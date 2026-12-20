@@ -82,6 +82,10 @@ void PrintUsage() {
               << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
               << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
               << "      frames and milliseconds are counted.\n"
+              << "    --frame-log-session turns on the Issue #649 session metadata comment line\n"
+              << "      for the frame log (off by default): once armed, build, adapter,\n"
+              << "      resolution, target fps, switches and session start UTC are written\n"
+              << "      once after the version header, before frame 0.\n"
               << "    --shader-heap-ceiling puts the N7 ceiling in front of every graphics pipeline\n"
               << "      compile (off by default): a compile that would cross it is refused as\n"
               << "      shader-heap-exhausted with the limit, built, free and peak bytes.\n"
@@ -864,6 +868,8 @@ int main(int argc, char** argv) {
                 cfg.enable_xmem_mapping = true;
             } else if (arg == "--readiness-gate") {
                 cfg.enable_readiness_gate = true;
+            } else if (arg == "--frame-log-session") {
+                cfg.enable_frame_log_session = true;
             } else if (arg == "--shader-heap-ceiling") {
                 cfg.enable_shader_heap_ceiling = true;
             } else if (arg == "--frames" && i + 1 < argc) {

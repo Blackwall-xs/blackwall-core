@@ -24,6 +24,9 @@
 #include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
@@ -651,6 +654,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             // and save evidence producers for one boot and restores them here.
             saved.push_back({blackwall::kFrameLogSwitchName, false, {}});
             saved.push_back({blackwall::kFrameLogPathName, false, {}});
+            // Issue #649: the internal session metadata transport variable is
+            // published for one boot and restored here, so a later boot in the
+            // same process never inherits an earlier run's session line.
+            saved.push_back({blackwall::kFrameLogSessionEnvName, false, {}});
             saved.push_back({blackwall::input::kInputEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
@@ -758,6 +765,52 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_IN_PROCESS", in_process ? "1" : "0");
     set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
     set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
+
+    // Issue #649: hand the frame-log session metadata to the writer once, at
+    // boot, after every switch the profile, safe mode and boot mode publish
+    // and before the guest can close frame 0 (FrameLogWriter::FromEnvironment
+    // consumes the metadata on the first present). The publish below encodes
+    // the line into the internal BLACKWALL_FRAME_LOG_SESSION environment
+    // variable, which the d3d12_xs shim module and a child process both read,
+    // as well as the in-module store; the writer is reached before the
+    // CreateProcessA child spawn further down, so the child inherits the
+    // variable with the rest of the runner environment. The line is written
+    // right after the version header, before frame 0.
+    //   * build_id: kVersionBanner sanitized to the session charset.
+    //   * adapter: the device probe description, or "unknown" when the probe
+    //     names none. The description is the adapter, not a title or a path.
+    //   * resolution: the runner holds no render target size at boot; the guest
+    //     creates its swap chain later and config_.render_width/render_height
+    //     are set by no flag or profile key. Unset is recorded as "unknown"
+    //     rather than guessing a size the run does not use.
+    //   * target_fps: the effective BLACKWALL_FCAP value this boot published,
+    //     the same value the present pacer reads; 0 when no fixed rate.
+    //   * switches: BLACKWALL_FRAME_LOG with its effective value (1 when the
+    //     run is armed, directly or through --run-dir) followed by every
+    //     cache-affecting warm-manifest switch in effect, joined with ','.
+    //   * session_start_utc: the system clock as ISO-8601 UTC.
+    // The gate is off by default. With the switch off no probe and no scan run
+    // and nothing is handed in, so the boot is byte-identical to one without
+    // the session line.
+    blackwall::FrameLogSessionBootInput session_input;
+    if (config_.enable_frame_log_session) {
+        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
+        const char* frame_cap = std::getenv("BLACKWALL_FCAP");
+        const char* frame_log_switch = std::getenv(blackwall::kFrameLogSwitchName);
+        session_input.build_id = blackwall::SessionBuildId();
+        session_input.adapter = adapter_info.description;
+        session_input.frame_cap = frame_cap != nullptr ? frame_cap : "";
+        session_input.frame_log_switch = frame_log_switch != nullptr ? frame_log_switch : "";
+        for (const blackwall::gpu::WarmEnvSwitchClass& entry :
+             blackwall::gpu::WarmEnvSwitchClassifications()) {
+            if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
+            const char* value = std::getenv(entry.name);
+            if (value == nullptr || value[0] == '\0') continue;
+            session_input.cache_affecting_switches.push_back(std::string(entry.name) + "=" + value);
+        }
+        session_input.session_start_utc = blackwall::SessionStartUtc();
+    }
+    blackwall::PublishBootSessionMetadata(config_.enable_frame_log_session, session_input);
 
     // Issue #646: a child-process run reserves nothing in the parent. When the
     // entry step could not see the resolved mode (for example a title profile

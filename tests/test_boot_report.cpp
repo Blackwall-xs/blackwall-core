@@ -34,6 +34,7 @@
 #include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/safe_mode.h"
@@ -1637,6 +1638,171 @@ private:
 
 bool EnvVarIsSet(const char* name) { return std::getenv(name) != nullptr; }
 
+// Sets an environment variable for one test and restores the test process as it
+// found it when the scope ends, on both the Win32 block a child inherits and
+// the C runtime copy the test reads.
+class ScopedEnvValue {
+public:
+    explicit ScopedEnvValue(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        if (value != nullptr) {
+            present_ = true;
+            value_ = value;
+        }
+    }
+    ~ScopedEnvValue() {
+        if (present_) {
+            SetEnvironmentVariableA(name_, value_.c_str());
+            _putenv_s(name_, value_.c_str());
+        } else {
+            Clear();
+        }
+    }
+    void Set(const std::string& value) {
+        SetEnvironmentVariableA(name_, value.c_str());
+        _putenv_s(name_, value.c_str());
+    }
+    void Clear() {
+        SetEnvironmentVariableA(name_, nullptr);
+        _putenv_s(name_, "");
+    }
+
+private:
+    const char* name_;
+    bool present_ = false;
+    std::string value_;
+};
+
+// The armed frame log of a real probe boot carries the version header, then
+// the session metadata line, then frame 0, and the line appears once and parses
+// back through the public reader.
+void VerifyArmedSessionLog(const std::string& path, const char* mode) {
+    const std::string text = ReadText(path);
+    SX_REQUIRE(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    const size_t header_end = text.find('\n');
+    SX_REQUIRE(header_end != std::string::npos);
+    const size_t session_end = text.find('\n', header_end + 1);
+    SX_REQUIRE(session_end != std::string::npos);
+    const std::string session_line = text.substr(header_end + 1, session_end - header_end - 1);
+    blackwall::FrameLogSessionMetadata parsed{};
+    SX_REQUIRE(blackwall::ParseFrameLogSessionMetadata(session_line, &parsed));
+    SX_REQUIRE(parsed.present);
+    SX_REQUIRE(parsed.schema_version == 1);
+    SX_REQUIRE(parsed.build_id == blackwall::SessionBuildId());
+    SX_REQUIRE(!parsed.adapter.empty());
+    SX_REQUIRE(parsed.resolution == "unknown");
+    SX_REQUIRE(parsed.target_fps == 0);
+    SX_REQUIRE(Contains(parsed.switches, "BLACKWALL_FRAME_LOG=1"));
+    SX_REQUIRE(parsed.session_start_utc.size() == 20);
+    SX_REQUIRE(parsed.session_start_utc.back() == 'Z');
+    const size_t frame0 = text.find("frame=0 ", session_end);
+    SX_REQUIRE(frame0 != std::string::npos);
+    SX_REQUIRE(frame0 > session_end);
+    SX_REQUIRE(text.find("# blackwall-frame-log session", session_end + 1) == std::string::npos);
+    std::vector<blackwall::FrameLogSample> samples;
+    blackwall::FrameLogSessionMetadata out{};
+    std::string error;
+    SX_REQUIRE(blackwall::ReadFrameLogFile(path, &samples, &out, &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(out.present);
+    SX_REQUIRE(out.build_id == parsed.build_id);
+    SX_REQUIRE(samples.size() >= 3);
+    SX_REQUIRE(samples[0].frame == 0);
+    (void)mode;
+}
+
+// Issue #649, production boundary: the real runner boot arms the frame log on
+// the synthetic probe, the metadata is built in the runner process, and the
+// writer runs in the d3d12_xs shim module (a second copy of the library) and,
+// in child mode, in the child process. Both only receive the line through the
+// internal environment variable the runner publishes, so this fails if the
+// transport is ever module or process local again. A gate-off boot writes the
+// header and frame 0 with no session line.
+void TestFrameLogSessionThroughRunner() {
+    const std::string armed_log = TempPath("blackwall_boot_report_session_armed.log");
+    const std::string child_log = TempPath("blackwall_boot_report_session_child.log");
+    const std::string off_log = TempPath("blackwall_boot_report_session_off.log");
+    const std::string log_path = TempPath("blackwall_boot_report_session_boot.log");
+    std::remove(armed_log.c_str());
+    std::remove(child_log.c_str());
+    std::remove(off_log.c_str());
+
+    ScopedEnvValue frame_log("BLACKWALL_FRAME_LOG");
+    ScopedEnvValue frame_log_path("BLACKWALL_FRAME_LOG_PATH");
+    ScopedEnvValue session_env("BLACKWALL_FRAME_LOG_SESSION");
+    frame_log.Set("1");
+    session_env.Clear();
+
+    // Armed in-process boot: the publisher is blackwall.exe, the writer is the
+    // d3d12_xs shim DLL inside it.
+    frame_log_path.Set(armed_log);
+    const ProcessResult inproc = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--warp", "--headless", "--in-process",
+         "--frames", "3", "--frame-log-session"},
+        log_path);
+    SX_REQUIRE(inproc.started);
+    if (inproc.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] armed in-process boot output:\n%s\n",
+                     inproc.output.c_str());
+    }
+    SX_REQUIRE(inproc.exit_code == 0);
+    SX_REQUIRE(inproc.leaked_letters.empty());
+    VerifyArmedSessionLog(armed_log, "in-process");
+
+    // Armed child-process boot: the child inherits the internal variable with
+    // the rest of the runner environment and writes the log from its own copy
+    // of the shim module.
+    frame_log_path.Set(child_log);
+    const ProcessResult child = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--mode", "child", "--headless", "--warp",
+         "--frames", "3", "--frame-log-session"},
+        log_path);
+    SX_REQUIRE(child.started);
+    if (child.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] armed child boot output:\n%s\n",
+                     child.output.c_str());
+    }
+    SX_REQUIRE(child.exit_code == 0);
+    SX_REQUIRE(child.leaked_letters.empty());
+    VerifyArmedSessionLog(child_log, "child");
+
+    // Gate off: the same boot without --frame-log-session writes the header
+    // then frame 0 and no session line, and reads back with no metadata.
+    frame_log_path.Set(off_log);
+    const ProcessResult off = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--warp", "--headless", "--in-process",
+         "--frames", "2"},
+        log_path);
+    SX_REQUIRE(off.started);
+    if (off.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] gate-off boot output:\n%s\n",
+                     off.output.c_str());
+    }
+    SX_REQUIRE(off.exit_code == 0);
+    SX_REQUIRE(off.leaked_letters.empty());
+    const std::string off_text = ReadText(off_log);
+    SX_REQUIRE(off_text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    SX_REQUIRE(!Contains(off_text, "# blackwall-frame-log session"));
+    const size_t off_header_end = off_text.find('\n');
+    SX_REQUIRE(off_header_end != std::string::npos);
+    SX_REQUIRE(off_text.compare(off_header_end + 1, 8, "frame=0 ") == 0);
+    std::vector<blackwall::FrameLogSample> off_samples;
+    blackwall::FrameLogSessionMetadata off_meta{};
+    std::string off_error;
+    SX_REQUIRE(blackwall::ReadFrameLogFile(off_log, &off_samples, &off_meta, &off_error));
+    SX_REQUIRE(off_error.empty());
+    SX_REQUIRE(!off_meta.present);
+    SX_REQUIRE(off_samples.size() >= 2);
+    SX_REQUIRE(off_samples[0].frame == 0);
+
+    std::remove(armed_log.c_str());
+    std::remove(child_log.c_str());
+    std::remove(off_log.c_str());
+}
+
 void WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     SX_REQUIRE(out.good());
@@ -1823,7 +1989,8 @@ void TestBootPrintPlanThroughRunner() {
          "--headless", "--in-process", "--import-routing", "--tls-slot0-redirect",
          "--safe-mode", "--gpu", "--vulkan", "--package-drive", letter, "--thread-placement",
          "--cores", "0-3", "--reserved-cores", "1", "--cpu-topology", "8c16t", "--fcap", "60",
-         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--shader-heap-ceiling",
+         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--frame-log-session",
+         "--shader-heap-ceiling",
          "--trace", "--boot-trace", "--stats", "--force-relocate"},
         log_path);
     SX_REQUIRE(ok.started);
@@ -1868,6 +2035,7 @@ void TestBootPrintPlanThroughRunner() {
     SX_REQUIRE(Contains(ok.output, "\"force_relocate\": true"));
     SX_REQUIRE(Contains(ok.output, "\"xmem_mapping\": true"));
     SX_REQUIRE(Contains(ok.output, "\"readiness_gate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"frame_log_session\": true"));
     SX_REQUIRE(Contains(ok.output, "\"shader_heap_ceiling\": true"));
     SX_REQUIRE(Contains(ok.output, "\"thread_placement\": true"));
     SX_REQUIRE(Contains(ok.output, "\"cores\": \"0-3\""));
@@ -2216,6 +2384,7 @@ int main() {
     TestRunEvidenceDirectoryThroughRunner();
     TestBootPlanInProcess();
     TestBootPrintPlanThroughRunner();
+    TestFrameLogSessionThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
 #endif

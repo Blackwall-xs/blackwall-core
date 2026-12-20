@@ -4,11 +4,22 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "blackwall/bench/statistics.h"
 
@@ -19,12 +30,15 @@ constexpr char kFlagsNone[] = "none";
 
 std::string Unsigned(uint64_t value) { return std::to_string(value); }
 
-// Session values are a no-space charset: no white space or control characters,
-// because the session line is a comment whose tokens are split on single
-// spaces. Rejecting them here keeps a written line unambiguous.
+// Session values are a no-space ASCII charset: no white space, control
+// character or non-ASCII byte, because the session line is a comment whose
+// tokens are split on single spaces. Rejecting them here keeps a written line
+// unambiguous and keeps the comparison tool comparing the same encoded values
+// the builder produces.
 bool IsValidSessionValue(const std::string& value) {
     for (const char c : value) {
-        if (c == ' ' || c < 0x20 || c == 0x7f) return false;
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (byte <= 0x20 || byte == 0x7f || byte >= 0x80) return false;
     }
     return true;
 }
@@ -1344,6 +1358,17 @@ void FrameLogWriter::Flush() {
     if (std::fflush(file_) != 0) Fail();
 }
 
+// Clears the internal session transport variable from this process after the
+// writer has consumed it, so one boot hands the metadata over exactly once.
+void ConsumeFrameLogSessionEnvironment() noexcept {
+#if defined(_WIN32)
+    SetEnvironmentVariableA(kFrameLogSessionEnvName, nullptr);
+    _putenv_s(kFrameLogSessionEnvName, "");
+#else
+    unsetenv(kFrameLogSessionEnvName);
+#endif
+}
+
 FrameLogWriter* FrameLogWriter::FromEnvironment() {
     // The switch is read once: a run either logs every frame or none, and the
     // file is opened before the first frame that asks for it.
@@ -1351,7 +1376,34 @@ FrameLogWriter* FrameLogWriter::FromEnvironment() {
         if (!FrameLogSwitchOn(std::getenv(kFrameLogSwitchName))) return nullptr;
         const char* path = std::getenv(kFrameLogPathName);
         if (!path || !path[0]) return nullptr;
-        auto opened = std::make_unique<FrameLogWriter>(path);
+        // Issue #649: one-time metadata handed in at boot, transported from the
+        // runner in the internal environment variable so it reaches the writer
+        // module (the d3d12_xs shim) and a child-process writer too. The value
+        // is consumed here, written right after the version header and before
+        // frame 0, and never seen again. A malformed value fails closed: no
+        // log is opened and no partial or made-up session line is written.
+        // With the variable absent or empty the in-module pending store is the
+        // fallback for tests and same-module callers.
+        FrameLogSessionMetadata metadata{};
+        const char* encoded = std::getenv(kFrameLogSessionEnvName);
+        if (encoded != nullptr && encoded[0] != '\0') {
+            const std::string line(encoded);
+            ConsumeFrameLogSessionEnvironment();
+            // Both channels are spent together, so a same-module writer that
+            // published through the environment spends its store as well and
+            // the one-time contract holds whichever path delivered the line.
+            (void)TakePendingSessionMetadata();
+            if (!ParseFrameLogSessionMetadata(line, &metadata)) {
+                std::fprintf(stderr,
+                             "[blackwall][frame_log] malformed %s value; frame log not opened\n",
+                             kFrameLogSessionEnvName);
+                return nullptr;
+            }
+        } else {
+            if (encoded != nullptr) ConsumeFrameLogSessionEnvironment();
+            metadata = TakePendingSessionMetadata();
+        }
+        auto opened = std::make_unique<FrameLogWriter>(path, metadata);
         if (!opened->ok()) return nullptr;
         return opened;
     }();

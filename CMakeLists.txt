@@ -250,6 +250,7 @@ add_library(blackwall_core STATIC
     src/runtime/matrix_command.cpp
     src/runtime/impact_counter.cpp
     src/runtime/frame_log.cpp
+    src/runtime/frame_log_session.cpp
     src/runtime/frame_stall_watchdog.cpp
     src/runtime/child_run_state.cpp
     src/bench/frame_time.cpp
@@ -580,6 +581,7 @@ blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
+blackwall_enable_warnings_for_source(src/runtime/frame_log_session.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_stall_watchdog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/child_run_state.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)

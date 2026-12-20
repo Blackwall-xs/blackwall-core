@@ -17,16 +17,19 @@ no title.
 
 ## Switches
 
-Both switches live in the runner switch table in
-[`ENV_SWITCHES.md`](ENV_SWITCHES.md). The environment is read only in
-`src/runtime/frame_log.cpp`; `src/gpu/present_pacing.cpp` asks that module for
-the cached writer (`FrameLogWriter::FromEnvironment()`).
+These switches live in the runner switch table in
+[`ENV_SWITCHES.md`](ENV_SWITCHES.md). The log switches and the internal session
+transport variable are read in `src/runtime/frame_log.cpp` (the transport
+variable is published by `src/runtime/frame_log_session.cpp`);
+`src/gpu/present_pacing.cpp` asks that module for the cached writer
+(`FrameLogWriter::FromEnvironment()`).
 
 | Name | Default | Effect |
 | :--- | :--- | :--- |
 | `BLACKWALL_FRAME_LOG` | off | Exact `1` arms the per-frame log. Absent, empty or any other value leaves it off and no file is opened. Read once per process. |
 | `BLACKWALL_FRAME_LOG_PATH` | unset (off) | File the log is written to when `BLACKWALL_FRAME_LOG=1`. An empty or unset path leaves the log off even with the switch on. |
 | `BLACKWALL_FRAME_LOG_GPU_US` | off | Exact `1` arms the bounded per-frame GPU timestamp query pair that feeds the optional `gpu_us` field (schema v3, issue #757). Absent, empty or any other value leaves the present path reading no GPU tick and writing no `gpu_us`. Read once per process. A record still needs `BLACKWALL_FRAME_LOG=1` to be written. Classified runtime-only: it changes no warm-cache identity or cached bytes. |
+| `BLACKWALL_FRAME_LOG_SESSION` | unset (off) | Internal runner channel for the session metadata line (issue #649), never set by a user: when `--frame-log-session` is on, the runner publishes the sanitized session line it built at boot here before the guest runs and before a child process is spawned; `FrameLogWriter::FromEnvironment` reads and consumes it once, opens no log on a malformed value, and falls back to the in-module one-time store when it is absent or empty. Read once per process. |
 
 Both log switches (and the GPU capture switch) are class B changes: with them
 off, `PresentPacer::EndFrame` writes nothing, no timestamp tick is read and the
@@ -190,7 +193,7 @@ Logs written by a runner that records session metadata carry one comment line
 immediately after the version header and before the first record:
 
 ```
-blackwall-frame-log v1
+blackwall-frame-log v3
 # blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 session_start_utc=2026-12-17T12:00:00Z
 frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
 ```
@@ -199,10 +202,10 @@ frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 fl
 | :--- | :--- |
 | `schema` | Session metadata schema version, currently `1`. |
 | `build_id` | The build the log came from (changelist, content hash, or the like). |
-| `adapter` | The adapter the run used. |
-| `resolution` | The render resolution, e.g. `1920x1080`. |
-| `target_fps` | The fixed frame rate the run was paced to, or `0` when unpaced. |
-| `switches` | The title/run switches that shaped the log. |
+| `adapter` | The adapter the device probe named (the adapter description), or `unknown` when the probe named none. |
+| `resolution` | The render resolution, e.g. `1920x1080`, when the runner knows it. The guest creates its swap chain after boot and the runner holds no render target size at boot, so a line written at boot records `unknown`. |
+| `target_fps` | The fixed frame rate the run was paced to, from the effective `BLACKWALL_FCAP` value the present pacer reads: a positive rate in frames per second, or `0` when the run has no fixed target (`-1`, `0` or unset). |
+| `switches` | `BLACKWALL_FRAME_LOG` with its effective value (`1` when the run is armed, directly or through `--run-dir`, otherwise `0`), followed by the cache-affecting warm-manifest switches in effect, joined with `,` (a no-space separator), e.g. `BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64`. |
 | `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
 
 The line is a comment, so older readers that do not understand it skip it and
@@ -211,9 +214,40 @@ frame logs that lack metadata. `ReadFrameLogFile(path, &samples, &metadata, &err
 the line when present and leaves `metadata` unchanged otherwise. None of the
 fields name a title, a package, a capture or a user path.
 
+The runner writes the line at boot when the class B switch `--frame-log-session`
+is on (off by default, also reported as `switches.frame_log_session` in the boot
+report and the boot plan). The metadata is built once, after the title profile,
+safe mode and boot mode have published their switches and before the guest can
+close frame 0: `build_id` is the sanitized version banner, `adapter` comes from
+the device probe, `target_fps` and `switches` are read from the published
+environment (`BLACKWALL_FCAP`, `BLACKWALL_FRAME_LOG` and the cache-affecting
+warm-manifest entries), and `session_start_utc` is the system clock.
+
+**Transport to the writer.** The write itself runs inside the present pacer of
+the `d3d12_xs` shim module (a second copy of the library, with its own copy of
+the one-time store) and, in a child-process boot, in the child process. The
+built metadata therefore travels over the environment both already share: the
+runner encodes it as the exact session line in the internal variable
+`BLACKWALL_FRAME_LOG_SESSION` (as well as keeping it in the in-module store),
+set before an in-process guest reaches its first present and before the child
+`CreateProcessA` spawn, which inherits the runner environment. The
+`BootModeEnvironmentGuard` snapshots and restores the variable like the other
+runner switches, so a later boot in the same process never inherits an earlier
+session line. `FrameLogWriter::FromEnvironment` reads the variable when it opens
+the log, consumes it, and writes the header, then the session line, then frame
+0. A malformed value fails closed: the writer prints one named line to stderr
+and opens no log, so no header, no partial line and no made-up values are
+written. With the variable absent or empty the writer falls back to the
+in-module one-time store (tests and same-module callers). With the switch off
+no probe runs, nothing is published and the log is byte-identical to one
+written without it.
+
 The session line is one comment line whose tokens are `key=value` pairs split
 on single spaces. Values use a no-space charset: a value may not contain a
-space, a tab, or any control character. `FrameLogSessionHeaderLine` refuses to
+space, a tab, or any control character, and may not contain a non-ASCII byte
+(>= 0x80). Spaces and tabs at both ends are trimmed; an invalid byte inside the
+value is replaced with `_` and a run of invalid bytes collapses to one `_`, so a
+value keeps its identity while staying encodable. `FrameLogSessionHeaderLine` refuses to
 format a line whose values break that encoding, or whose `schema` is not `1`,
 so the writer never emits an ambiguous session line; `FrameLogWriter` fails
 when it is asked to write metadata it cannot encode. A malformed session line,

@@ -244,6 +244,7 @@ BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
     switches.force_relocate = config.force_relocate;
     switches.xmem_mapping = config.enable_xmem_mapping;
     switches.readiness_gate = config.enable_readiness_gate;
+    switches.frame_log_session = config.enable_frame_log_session;
     switches.shader_heap_ceiling = config.enable_shader_heap_ceiling;
     switches.thread_placement = config.enable_thread_placement;
     switches.cores = config.core_selection;
@@ -380,6 +381,7 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "    \"force_relocate\": " + JsonBool(sw.force_relocate) + ",\n";
     out += "    \"xmem_mapping\": " + JsonBool(sw.xmem_mapping) + ",\n";
     out += "    \"readiness_gate\": " + JsonBool(sw.readiness_gate) + ",\n";
+    out += "    \"frame_log_session\": " + JsonBool(sw.frame_log_session) + ",\n";
     out += "    \"shader_heap_ceiling\": " + JsonBool(sw.shader_heap_ceiling) + ",\n";
     out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
     out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";
@@ -599,6 +601,7 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
         if (!read_bool(switches, "force_relocate", &sw.force_relocate)) return false;
         if (!read_bool(switches, "xmem_mapping", &sw.xmem_mapping)) return false;
         if (!read_bool(switches, "readiness_gate", &sw.readiness_gate)) return false;
+        if (!read_bool(switches, "frame_log_session", &sw.frame_log_session)) return false;
         if (!read_bool(switches, "shader_heap_ceiling", &sw.shader_heap_ceiling)) return false;
         if (!read_bool(switches, "thread_placement", &sw.thread_placement)) return false;
         if (!read_string(switches, "cores", &sw.cores)) return false;

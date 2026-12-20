@@ -238,6 +238,7 @@ std::string FormatBootPlanJson(const BootPlan& plan,
     out += "    \"force_relocate\": " + JsonBool(sw.force_relocate) + ",\n";
     out += "    \"xmem_mapping\": " + JsonBool(sw.xmem_mapping) + ",\n";
     out += "    \"readiness_gate\": " + JsonBool(sw.readiness_gate) + ",\n";
+    out += "    \"frame_log_session\": " + JsonBool(sw.frame_log_session) + ",\n";
     out += "    \"shader_heap_ceiling\": " + JsonBool(sw.shader_heap_ceiling) + ",\n";
     out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
     out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";

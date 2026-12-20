@@ -138,6 +138,7 @@ struct BootSwitches {
     bool force_relocate = false;
     bool xmem_mapping = false;
     bool readiness_gate = false;
+    bool frame_log_session = false;
     bool shader_heap_ceiling = false;
     bool thread_placement = false;
     std::string cores;

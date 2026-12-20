@@ -604,6 +604,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_GPU_US", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_PATH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #649: the session metadata transport feeds the frame log only
+        // and changes no cached bytes and no cache identity.
+        {"BLACKWALL_FRAME_LOG_SESSION", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #617: the frame-stall watchdog only observes the present path
         // and exits; it changes no cached bytes and no cache identity.
         {"BLACKWALL_FRAME_STALL_GRACE_MS", WarmEnvCacheClass::kRuntimeOnly},
