@@ -451,13 +451,19 @@ jobs:
           path: linux-sanitizers-ctest.log
           if-no-files-found: warn
 
-  # Hardware GPU lane 1 of 2 (issue #570): manual trigger only. Runner
-  # requirements: a self-hosted Windows x64 host with a D3D12-capable hardware
-  # adapter, the D3D12 Agility SDK runtime where the image needs it, and the
-  # runner labels [self-hosted, windows, x64, gpu]. No such runner is
-  # registered today, so a manual dispatch waits in the queue until one is.
-  # Evidence: the doctor JSON adapter report and the CTest JUnit XML of the gpu
-  # label set, uploaded as artifacts even when the run fails.
+  # Hardware GPU lane 1 of 2 (issue #570, extended by issue #743): manual
+  # trigger only. Runner requirements: a self-hosted Windows x64 host with a
+  # D3D12-capable hardware adapter, the D3D12 Agility SDK runtime where the
+  # image needs it, and the runner labels [self-hosted, windows, x64, gpu]. No
+  # such runner is registered today, so a manual dispatch waits in the queue
+  # until one is. Evidence: the doctor JSON adapter report, the CTest JUnit XML
+  # and log of the gpu label set, the Stage 4 benchmark report at the 30 fps
+  # tier with the swapchain present path and required targets, the armed frame
+  # log of the hardware probe boot and the performance gate log and summary,
+  # uploaded as artifacts even when a step fails. Until a hardware host-class
+  # baseline is recorded the performance gate step runs with --report-only, so
+  # its log says the thresholds are reported and not enforced
+  # (docs/BENCHMARKS.md section 6.6).
   live-gpu-windows:
     name: Live GPU lane (Windows D3D12, manual)
     if: github.event_name == 'workflow_dispatch' && inputs.live_gpu_windows
@@ -473,8 +479,8 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-      - name: Build
-        run: cmake --build build
+      - name: Build the runner, the benchmark harness and the boot probe
+        run: cmake --build build --target blackwall blackwall_bench default_boot_probe
 
       - name: Record the host adapter report
         run: ./build/blackwall.exe --doctor --json > live-gpu-adapter.json
@@ -483,6 +489,52 @@ jobs:
         shell: bash
         run: |
           ctest --test-dir build -L gpu --output-on-failure --output-junit live-gpu-ctest.xml | tee live-gpu-ctest.log
+
+      # Issue #743: the Stage 4 benchmark on the hardware adapter with the
+      # swapchain present path at the generic 30 fps tier and the tier
+      # thresholds counted as a gate. The report is written before the exit
+      # status is returned, so a failed target gate still leaves the numbers
+      # it failed on in stage4-hw-30fps.json. pipefail keeps the bench exit
+      # status (2 on a failed Stage 4 gate) from being masked by tee. The step
+      # carries if: always() so a failing gpu CTest still leaves the report and
+      # the frame log for the upload; its own exit status still fails the job.
+      - name: Run the Stage 4 benchmark with the swapchain at the 30 fps tier
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          ./build/blackwall_bench.exe --present-swapchain --budget-tier 30fps --require-targets --json stage4-hw-30fps.json | tee stage4-hw-bench.log
+
+      # The frame log writer lives in the runner's present path, so the lane
+      # arms it on the synthetic probe boot on the hardware adapter through the
+      # documented switches, the same way build-and-test arms it on the probe
+      # under WARP (docs/ENV_SWITCHES.md, docs/FRAME_LOG.md). if: always() keeps
+      # the frame log produced even when the benchmark or gpu CTest failed.
+      - name: Boot the probe on the hardware adapter with the frame log armed
+        if: always()
+        shell: bash
+        env:
+          BLACKWALL_FRAME_LOG: "1"
+          BLACKWALL_FRAME_LOG_PATH: stage4-hw-frame-log.log
+        run: |
+          ./build/blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120
+          test -s stage4-hw-frame-log.log
+
+      # Report-only until a hardware host-class baseline is recorded: the gate
+      # prints its REPORT-ONLY banner and exits 0 even when a threshold fails
+      # or the hardware adapter matches no baseline host class. pipefail keeps
+      # a malformed report (exit 1) failing the step.
+      - name: Report the Stage 4 performance gate for the hardware report
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          python tools/stage4_perf_gate.py \
+            --report stage4-hw-30fps.json \
+            --baseline tools/stage4_baseline.json \
+            --expect-budget-tier 30fps \
+            --report-only \
+            --json-summary stage4-hw-gate-summary.json | tee stage4-hw-gate.log
 
       - name: Keep the Windows GPU evidence
         if: always()
@@ -493,6 +545,11 @@ jobs:
             live-gpu-adapter.json
             live-gpu-ctest.xml
             live-gpu-ctest.log
+            stage4-hw-30fps.json
+            stage4-hw-bench.log
+            stage4-hw-frame-log.log
+            stage4-hw-gate.log
+            stage4-hw-gate-summary.json
           if-no-files-found: warn
 
   # Hardware GPU lane 2 of 2 (issue #570): manual trigger only. Runner
