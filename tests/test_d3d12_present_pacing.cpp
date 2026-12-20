@@ -22,17 +22,23 @@
 // figures they were drawn from are printed.
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/runtime/frame_log.h"
 #include "sx_check.h"
 
 #include <windows.h>
 
 #include <d3d12.h>
 
+#include <process.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -71,9 +77,117 @@ D3D12XBOX_PRESENT_PACING_STATS PacingStats() {
     return stats;
 }
 
+// Issue #922: a fresh WARP process with the frame-log GPU-time switch armed.
+// It presents twelve frames through the queue path so the live shim timestamp
+// pair records and resolves real queue ticks; the parent reads the log after
+// the process closes it.
+int RunFrameGpuLiveChild(const char* path) {
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_PRESENT_VSYNC", "0");
+    _putenv_s("BLACKWALL_FRAME_LOG", "1");
+    _putenv_s("BLACKWALL_FRAME_LOG_PATH", path);
+    _putenv_s("BLACKWALL_FRAME_LOG_GPU_US", "1");
+
+    void* device = nullptr;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    const IID device_iid = __uuidof(ID3D12Device);
+    if (D3D12XboxCreateDevice(nullptr, &params, &device_iid, &device) < 0 || device == nullptr) {
+        return 1;
+    }
+    void* queue = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qdesc{};
+    qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (Call(device, kDevCreateCommandQueue, &qdesc, static_cast<void*>(nullptr), &queue) != 0 ||
+        queue == nullptr) {
+        return 2;
+    }
+    D3D12_RESOURCE_DESC texture_desc = {};
+    texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture_desc.Width = 256;
+    texture_desc.Height = 144;
+    texture_desc.DepthOrArraySize = 1;
+    texture_desc.MipLevels = 1;
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    void* frame = nullptr;
+    if (Call(device, kDevCreateCommittedResource, &heap, uintptr_t{0}, &texture_desc,
+             static_cast<uintptr_t>(D3D12_RESOURCE_STATE_COMMON), static_cast<void*>(nullptr),
+             static_cast<void*>(nullptr), &frame) != 0 ||
+        frame == nullptr) {
+        return 3;
+    }
+    uint64_t plane[8] = {};
+    plane[1] = 1;
+    plane[2] = reinterpret_cast<uint64_t>(frame);
+    if (Call(device, kDevSetFrameIntervalX, static_cast<void*>(nullptr), uintptr_t{10000},
+             uintptr_t{1}, uintptr_t{0}) != 0) {
+        return 4;
+    }
+    for (int frame_index = 0; frame_index < 12; ++frame_index) {
+        if (Call(queue, kQueuePresentX, uintptr_t{1}, plane, static_cast<void*>(nullptr)) != 0) {
+            return 5;
+        }
+    }
+    Call(queue, kRelease);
+    Call(device, kRelease);
+    return 0;
+}
+
+// Issue #922: the live shim GPU timestamp tick source over a WARP queue, the
+// [STATS] outcome field text, and the GPU block the frame log writes.
+void TestLiveFrameGpuTickSource() {
+    char field[96] = {};
+    FormatFrameGpuTickStatsFields(field, sizeof(field), 3, 4);
+    SX_REQUIRE(std::string(field) == "framegpu_ok=3 framegpu_refused=4 ");
+
+    const std::string path = "test_d3d12_present_pacing_frame_gpu.log";
+    std::remove(path.c_str());
+    char self_path[MAX_PATH] = {};
+    SX_REQUIRE(GetModuleFileNameA(nullptr, self_path, MAX_PATH) > 0);
+    const char* child_argv[] = {self_path, "--frame-gpu-live-child", path.c_str(), nullptr};
+    const int rc = static_cast<int>(_spawnv(_P_WAIT, self_path, child_argv));
+    if (rc != 0) {
+        std::fprintf(stderr, "[test_d3d12_present_pacing] frame gpu child exited %d\n", rc);
+    }
+    SX_REQUIRE(rc == 0);
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    SX_REQUIRE(!text.empty());
+    std::vector<blackwall::FrameLogSample> samples;
+    blackwall::FrameLogSessionSummary summary{};
+    std::string error;
+    SX_REQUIRE(blackwall::ParseFrameLogText(text, &samples, &summary, &error));
+    SX_REQUIRE(samples.size() == 12);
+    size_t with_gpu = 0;
+    for (const blackwall::FrameLogSample& sample : samples) {
+        if (sample.gpu_us.has_value()) {
+            ++with_gpu;
+            SX_REQUIRE(*sample.gpu_us > 0);
+        }
+    }
+    SX_REQUIRE(with_gpu >= 1);
+    SX_REQUIRE(summary.present);
+    SX_REQUIRE(summary.period.gpu_frames == with_gpu);
+    SX_REQUIRE(text.find("gpu_frames=") != std::string::npos);
+    std::printf("[test_d3d12_present_pacing] live frame gpu ticks: %zu of %zu records carry gpu_us,"
+                " session gpu_frames=%llu\n",
+                with_gpu, samples.size(),
+                static_cast<unsigned long long>(summary.period.gpu_frames));
+    std::remove(path.c_str());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--frame-gpu-live-child") == 0) {
+        return RunFrameGpuLiveChild(argv[2]);
+    }
     _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
     // The device, a queue and the frame texture a title presents: the first
@@ -392,6 +506,10 @@ int main() {
 
     // The queue goes away with its window and its swap chain.
     SX_REQUIRE(Call(queue, kRelease) == 0);
+
+    // Issue #922: the live GPU timestamp tick source on a WARP queue, in a
+    // fresh child process so the class B switch is read once there.
+    TestLiveFrameGpuTickSource();
 
     std::printf("[test_d3d12_present_pacing] OK\n");
     return 0;

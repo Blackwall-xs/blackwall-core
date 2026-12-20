@@ -2078,3 +2078,18 @@ inline void FormatCommandAllocatorStatsFields(char* out, size_t capacity,
         static_cast<unsigned long long>(host_refusals));
     if (written < 0) out[0] = '\0';
 }
+
+// Issue #922: formats the two live GPU timestamp tick source outcome fields the
+// shim [STATS] line carries ("framegpu_ok=<n> framegpu_refused=<n> "), so the
+// stats line and the device-free test read the same text. `resolved` counts the
+// pairs the source answered to the present pacer and `refused` the frames it
+// answered no reading for (the switch off, no timestamp support, a pair still
+// in flight or a pair the bounded timestamp pair refused).
+inline void FormatFrameGpuTickStatsFields(char* out, size_t capacity, uint64_t resolved,
+                                          uint64_t refused) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "framegpu_ok=%llu framegpu_refused=%llu ",
+        static_cast<unsigned long long>(resolved), static_cast<unsigned long long>(refused));
+    if (written < 0) out[0] = 0;
+}
