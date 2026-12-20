@@ -1122,6 +1122,27 @@ struct Adapter {
         if (info_queue != nullptr) info_queue->ClearStoredMessages();
     }
 
+    // Issue #565: the stored debug-layer messages, joined, for a refusal
+    // reason. The layer names the exact shader feature the host refused, such
+    // as "Shader wants wave lane count of 32 but maximum wave lane count for
+    // device is 4", where the bare HRESULT says only E_INVALIDARG.
+    std::string DebugMessagesText() const {
+        if (info_queue == nullptr) return {};
+        const UINT64 stored = info_queue->GetNumStoredMessages();
+        std::string text;
+        for (UINT64 i = 0; i < stored; ++i) {
+            SIZE_T size = 0;
+            if (FAILED(info_queue->GetMessage(i, nullptr, &size)) || size == 0) continue;
+            std::vector<char> bytes(size);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+            if (FAILED(info_queue->GetMessage(i, message, &size))) continue;
+            if (message->pDescription == nullptr) continue;
+            if (!text.empty()) text += "; ";
+            text += message->pDescription;
+        }
+        return text;
+    }
+
     // Counts what the debug layer stored since the last clear, printing every
     // message so a violation names itself. Corruption and errors both fail the
     // case; an informational layer is no layer at all.
@@ -1417,8 +1438,10 @@ struct Adapter {
             }
             std::ostringstream refused;
             refused << "CreateComputePipelineState refused the lifted module (0x" << std::hex
-                    << static_cast<uint32_t>(compiled) << std::dec
-                    << "); the adapter cannot run this case";
+                    << static_cast<uint32_t>(compiled) << std::dec << ")";
+            const std::string debug_text = DebugMessagesText();
+            if (!debug_text.empty()) refused << ": " << debug_text;
+            refused << "; the adapter cannot run this case";
             ReportSkippedPart(kTestName, CasePart(description, info.name), refused.str());
             signature->Release();
             return Outcome::kSkip;
@@ -1581,13 +1604,31 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
     if (SUCCEEDED(adapter.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1,
                                                       sizeof(options1)))) {
-        if (options1.WaveLaneCountMin > 32u) {
-            std::ostringstream reason;
-            reason << "the adapter's waves hold at least "
-                   << static_cast<uint32_t>(options1.WaveLaneCountMin)
-                   << " lanes, the module runs 32";
-            ReportSkippedPart(kTestName, CasePart(adapter.description, info.name), reason.str());
-            return Outcome::kSkip;
+        // Issue #565: the module's declared wave lane range against the
+        // adapter's own. A lifted module with no wave operation declares no
+        // width (the unconstrained PSV0 range 0..UINT32_MAX) and runs at any
+        // adapter wave size, so the software adapter's 4..4 range is no bar
+        // to it. A module that declares a width (the compute wave-size
+        // metadata the lifter writes only when the module uses wave
+        // operations) is refused at CreateComputeShader with "Shader wants
+        // wave lane count of 32 but maximum wave lane count for device is 4"
+        // when the adapter cannot meet it, so the case is skipped with both
+        // ranges named instead of counting a host limit as a finding.
+        const uint32_t declared_min = module.wave_lane_count_min;
+        const uint32_t declared_max = module.wave_lane_count_max;
+        if (declared_min != 0u || declared_max != 0xFFFFFFFFu) {
+            if (!options1.WaveOps || options1.WaveLaneCountMax < declared_min ||
+                options1.WaveLaneCountMin > declared_max) {
+                std::ostringstream reason;
+                reason << "the module declares a required wave of " << declared_min << ".."
+                       << declared_max << " lanes, the adapter runs "
+                       << static_cast<uint32_t>(options1.WaveLaneCountMin) << ".."
+                       << static_cast<uint32_t>(options1.WaveLaneCountMax)
+                       << (options1.WaveOps ? "" : " with no wave operations");
+                ReportSkippedPart(kTestName, CasePart(adapter.description, info.name),
+                                  reason.str());
+                return Outcome::kSkip;
+            }
         }
         // A driver without 64-bit float support answers the f64 case's
         // pipeline with a refusal at creation time, which is the clean skip
