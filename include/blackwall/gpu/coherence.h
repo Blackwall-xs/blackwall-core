@@ -2135,6 +2135,85 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// The deferred release wiring (issue #581)
+// ---------------------------------------------------------------------------
+//
+// The queue above landed with no caller: a resource proxy the title released
+// to zero was destroyed on the spot, under whatever locks the thread that
+// called `Release` held, and on a title that churns resources the submitting
+// thread stalled behind the destruction. This wiring is the piece the D3D12.X
+// shim drives: it owns the queue, keeps the destroy action of each retired
+// resource under the id the queue holds, and runs those actions only after the
+// fence has passed and only when the caller says the submission lock is not
+// held.
+//
+// Behind `BLACKWALL_DEFERRED_RELEASE_QUEUE` (exact `1`, off by default, read
+// fresh on every retirement): with the switch off the shim takes the path it
+// took before this wiring existed - the destroy action runs inline and no
+// counter of the wiring moves.
+
+// The switch that arms the deferred release. Only the exact value "1" arms it.
+inline constexpr const char* kDeferredReleaseQueueEnvVar = "BLACKWALL_DEFERRED_RELEASE_QUEUE";
+
+// "1" arms the deferred release; anything else, unset or empty included,
+// leaves it off.
+bool DeferredReleaseSwitchIsOn(const char* value) noexcept;
+
+// The switch read fresh from the environment, so a test that flips the
+// variable in its own process sees the flip.
+bool DeferredReleaseQueueEnabled() noexcept;
+
+// Holds the retired resources of one process. `Retire` names a destroy action
+// under a fresh id and hands the id, the current fence value and the flights
+// in flight to the queue; `Poll` runs the destroy actions whose fence has run
+// past, in retirement order; `DrainAll` runs every action still held when no
+// fence will pass any more (device teardown).
+//
+// Lock rule: the destroy actions never run under a lock of this object, and
+// `Poll` and `DrainAll` run nothing while the caller names the submission lock
+// as held, so a destroy never lands inside the submission path's locked
+// section. The actions are user code: a destroy may retire another resource.
+class DeferredReleaseWiring {
+public:
+    using DestroyAction = std::function<void()>;
+
+    DeferredReleaseWiring() = default;
+    DeferredReleaseWiring(const DeferredReleaseWiring&) = delete;
+    DeferredReleaseWiring& operator=(const DeferredReleaseWiring&) = delete;
+
+    // Retires one resource. A null action retires nothing and answers 0. The
+    // answer is the retirement id, the handle the shim's own table can use.
+    uint64_t Retire(DestroyAction destroy, uint64_t current_fence_value, uint64_t flights);
+
+    // Runs the destroy actions whose fence the completed value has run past,
+    // in retirement order, with no lock of this object held. While
+    // `under_submission_lock` is true nothing runs and every action stays
+    // pending for a later poll. Returns how many actions ran.
+    size_t Poll(uint64_t completed_fence_value, bool under_submission_lock = false);
+
+    // Runs every destroy action still held, in retirement order, under the
+    // same lock rule as `Poll`. Returns how many actions ran.
+    size_t DrainAll(bool under_submission_lock = false);
+
+    // The resources the wiring still holds.
+    size_t PendingCount() const;
+    DeferredReleaseStats GetStats() const;
+
+private:
+    size_t RunActions(const std::vector<uint64_t>& ids);
+
+    std::atomic<uint64_t> next_id_{1};
+    DeferredReleaseQueue queue_;
+    mutable std::mutex actions_mutex_;
+    std::unordered_map<uint64_t, DestroyAction> actions_;
+};
+
+// The stats line of the wiring: "defrel_queued=<n> defrel_released=<n>
+// defrel_peak_pending=<n>" (the resources retired, the ones a poll released
+// and the most the wiring held at once).
+std::string FormatDeferredReleaseStats(const DeferredReleaseStats& stats);
+
+// ---------------------------------------------------------------------------
 // The commit-headroom valve and long-session memory smoother (issue #580)
 // ---------------------------------------------------------------------------
 //

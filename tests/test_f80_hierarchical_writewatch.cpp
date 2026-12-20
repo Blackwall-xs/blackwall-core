@@ -31,7 +31,12 @@
 //  * a promotion pass moves the read-only spilled shadow buffers back oldest
 //    first, at most a frame's byte budget of them, and leaves the rest;
 //  * a retired resource is named by a poll only once the fence has run past
-//    its flights plus the fixed delay, in the order it was retired.
+//    its flights plus the fixed delay, in the order it was retired;
+//  * Issue #581: the deferred release wiring the D3D12.X shim drives: with a
+//    fake fence, the destroy actions run in retirement order once the fence
+//    passes, never while the submission lock is named held, a destroy action
+//    may retire another resource, DrainAll runs what is held at teardown, and
+//    the counters and the stats line carry queued, released and peak pending.
 #include "sx_check.h"
 
 #include <algorithm>
@@ -741,6 +746,126 @@ void TestDeferredRelease() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #581: the deferred release wiring the D3D12.X shim drives
+// ---------------------------------------------------------------------------
+//
+// A fake fence stands in for the queue's own: `completed` is the value the test
+// advances by hand and the release fence is the queue's arithmetic (current +
+// flights + 64). The checks prove the order the destroy actions run in, that
+// nothing runs while the submission lock is named held, that a destroy action
+// may retire another resource (the wiring holds no lock while the actions
+// run), and that the counters carry queued, released and peak pending.
+
+void TestDeferredReleaseWiring() {
+    struct FakeFence {
+        uint64_t completed = 0;
+        void AdvanceTo(uint64_t value) { completed = value; }
+    };
+
+    // The switch: exact "1" only, read fresh, and off by default.
+    ScopedEnvVar env(gpu::kDeferredReleaseQueueEnvVar);
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("0");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("true");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("1 ");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("1");
+    SX_REQUIRE(gpu::DeferredReleaseQueueEnabled());
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+
+    gpu::DeferredReleaseWiring wiring;
+    FakeFence fence;
+    std::vector<uint64_t> destroyed;
+    auto retire_action = [&destroyed](uint64_t id) {
+        return gpu::DeferredReleaseWiring::DestroyAction(
+            [&destroyed, id]() { destroyed.push_back(id); });
+    };
+
+    // Retired at the fake fence's value 100 with four flights in flight: the
+    // queue's margin is 64, so the resource goes at 168.
+    const uint64_t id1 = wiring.Retire(retire_action(1), 100, 4);
+    SX_REQUIRE(id1 != 0);
+    SX_REQUIRE(wiring.PendingCount() == 1);
+
+    // Below the release fence nothing runs, and a poll while the submission
+    // lock is named held runs nothing either even once the fence has passed.
+    fence.AdvanceTo(167);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+    SX_REQUIRE(destroyed.empty());
+    fence.AdvanceTo(168);
+    SX_REQUIRE(wiring.Poll(fence.completed, /*under_submission_lock=*/true) == 0);
+    SX_REQUIRE(destroyed.empty());
+    SX_REQUIRE(wiring.PendingCount() == 1);
+    // Outside the submission lock the poll releases it, once.
+    SX_REQUIRE(wiring.Poll(fence.completed, /*under_submission_lock=*/false) == 1);
+    SX_REQUIRE(destroyed.size() == 1 && destroyed[0] == 1);
+    SX_REQUIRE(wiring.PendingCount() == 0);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+
+    // Three retirements at one fence leave in retirement order.
+    destroyed.clear();
+    wiring.Retire(retire_action(5), 200, 0);
+    wiring.Retire(retire_action(6), 200, 0);
+    wiring.Retire(retire_action(7), 200, 0);
+    fence.AdvanceTo(200 + gpu::kDeferredReleaseFenceDelay - 1);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+    fence.AdvanceTo(200 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 3);
+    SX_REQUIRE(destroyed.size() == 3);
+    SX_REQUIRE(destroyed[0] == 5 && destroyed[1] == 6 && destroyed[2] == 7);
+
+    // A destroy action retires another resource: the wiring holds no lock of
+    // its own while the actions run, so the re-entrant retirement lands.
+    destroyed.clear();
+    const uint64_t reentrant =
+        wiring.Retire([&wiring, &destroyed]() {
+            destroyed.push_back(10);
+            wiring.Retire(gpu::DeferredReleaseWiring::DestroyAction(
+                              [&destroyed]() { destroyed.push_back(11); }),
+                          0, 0);
+        }, 300, 0);
+    SX_REQUIRE(reentrant != 0);
+    fence.AdvanceTo(300 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 1);
+    SX_REQUIRE(destroyed.size() == 1 && destroyed[0] == 10);
+    // The re-entrant retirement waits for its own fence (0 + 0 + 64).
+    SX_REQUIRE(wiring.PendingCount() == 1);
+    SX_REQUIRE(wiring.Poll(1000) == 1);
+    SX_REQUIRE(destroyed.size() == 2 && destroyed[1] == 11);
+
+    // DrainAll runs what is still held whatever its fence, in retirement
+    // order: the device teardown path, where no fence passes any more.
+    destroyed.clear();
+    wiring.Retire(retire_action(20), 100000, 0);
+    wiring.Retire(retire_action(21), 100000, 0);
+    SX_REQUIRE(wiring.DrainAll(/*under_submission_lock=*/true) == 0);
+    SX_REQUIRE(destroyed.empty());
+    SX_REQUIRE(wiring.DrainAll(/*under_submission_lock=*/false) == 2);
+    SX_REQUIRE(destroyed.size() == 2 && destroyed[0] == 20 && destroyed[1] == 21);
+    SX_REQUIRE(wiring.PendingCount() == 0);
+
+    // A null action retires nothing and answers 0.
+    SX_REQUIRE(wiring.Retire(gpu::DeferredReleaseWiring::DestroyAction(), 0, 0) == 0);
+
+    // The counters: eight resources were retired (1, 5, 6, 7, 10, 11, 20, 21),
+    // every one of them was released by a poll or the drain, and the most the
+    // wiring held at once was the three retired together at fence 200. With
+    // the switch off the wiring is never called and every counter stays zero.
+    const gpu::DeferredReleaseStats stats = wiring.GetStats();
+    SX_REQUIRE(stats.retired == 8);
+    SX_REQUIRE(stats.released == 8);
+    SX_REQUIRE(stats.pending_peak == 3);
+
+    // The stats line carries the three counts the switch promises.
+    SX_REQUIRE(gpu::FormatDeferredReleaseStats(stats) ==
+               "defrel_queued=8 defrel_released=8 defrel_peak_pending=3");
+}
+
+// ---------------------------------------------------------------------------
 // The kernel's read-only watch: overflow rejection and rollback
 // ---------------------------------------------------------------------------
 
@@ -899,6 +1024,7 @@ int main() {
     TestStreamedRangeWiring();
     TestSpillBackPromotion();
     TestDeferredRelease();
+    TestDeferredReleaseWiring();
     std::printf("f80 hierarchical write-watch: all checks passed\n");
     return 0;
 }
