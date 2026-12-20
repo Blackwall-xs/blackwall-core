@@ -526,10 +526,22 @@ void WaveCascadeThroughTheCache() {
     std::filesystem::create_directories(dir, ec);
     SX_REQUIRE(!ec);
 
-    // A 64-lane compute program of whole 64-lane waves: the 32-lane host
-    // default lifts it with the emulation, and the module differs from the one
-    // the program's own wave produces.
-    const NativeProgram wave64_cs = SimpleProgram(HwStage::Cs, /*wave64=*/true);
+    // A 64-lane compute program of whole 64-lane waves that uses the wave
+    // lane index: the 32-lane host default lifts it with the emulation, and the
+    // module differs from the one the program's own wave produces. Issue #565:
+    // a wave-free program declares no wave width at all, so its native and
+    // emulated modules are now the same bytes (checked below).
+    NativeProgram wave64_cs = SimpleProgram(HwStage::Cs, /*wave64=*/true);
+    {
+        // `v_mbcnt_lo_u32_b32 v0, exec, 0` ahead of the end: the lowering
+        // emits dx.op.waveGetLaneIndex, so the module declares its wave width.
+        NativeProgram lane = SimpleProgram(HwStage::Cs, /*wave64=*/true);
+        lane.code.clear();
+        PushU32(lane.code, (0x35u << 26) | (0x365u << 16) | 0u);
+        PushU32(lane.code, (128u << 9) | 126u);
+        PushU32(lane.code, (0x17Fu << 23) | (1u << 16));
+        wave64_cs = lane;
+    }
     LiftOptions native{};
     LiftOptions emulated{};
     emulated.host_wave_size = 32;
@@ -554,6 +566,18 @@ void WaveCascadeThroughTheCache() {
     SX_REQUIRE(cache.Lift(wave64_cs, emulated, again).ok());
     SX_REQUIRE(again == emulated_module);
     SX_REQUIRE(cache.Stats().hits == 1);
+
+    // Issue #565: a wave-free 64-lane program declares no wave width, so the
+    // emulated and native lifts emit the same module under their two keys.
+    {
+        const NativeProgram wave_free = SimpleProgram(HwStage::Cs, /*wave64=*/true);
+        std::vector<uint8_t> native_free;
+        std::vector<uint8_t> emulated_free;
+        SX_REQUIRE(cache.Lift(wave_free, native, native_free).ok());
+        SX_REQUIRE(cache.Lift(wave_free, emulated, emulated_free).ok());
+        SX_REQUIRE(!native_free.empty());
+        SX_REQUIRE(native_free == emulated_free);
+    }
 
     // A 64-lane program whose stage the emulation cannot place (a vertex
     // program has no group-wide thread index) is not refused: the cascade

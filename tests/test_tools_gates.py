@@ -417,9 +417,7 @@ class TestCtestSkipBudget(unittest.TestCase):
         ),
         (
             "test_rdna2_gpu_conformance",
-            "[blackwall-skip-summary] test=test_rdna2_gpu_conformance ran=0 skipped=22\n"
-            "[blackwall-skip] test=test_rdna2_gpu_conformance reason=no adapter ran a "
-            "live dispatch: the lift half is all this host could conformance-check",
+            "[blackwall-skip-summary] test=test_rdna2_gpu_conformance ran=6 skipped=14",
             5.0,
         ),
         ("test_pass", "[test_pass] ok", 0.5),
@@ -466,8 +464,7 @@ class TestCtestSkipBudget(unittest.TestCase):
         self.assertEqual(report["failures"], [])
         self.assertEqual(
             [entry["test"] for entry in report["skips"]],
-            ["test_bcpack_gpu", "test_d3d12_pipeline_library",
-             "test_rdna2_gpu_conformance"],
+            ["test_bcpack_gpu", "test_d3d12_pipeline_library"],
         )
         self.assertEqual(len(report["summaries"]), 1)
         self.assertEqual(summary["count"], 4)
@@ -485,7 +482,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             with open(report_path, "r", encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["verdict"], "pass")
-        self.assertEqual(len(written["skips"]), 3)
+        self.assertEqual(len(written["skips"]), 2)
 
     def test_unexpected_skip_fails_with_test_name_and_reason(self):
         blocks = self.MATCHING + (
@@ -559,7 +556,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             [("cpu.log", self._log(cpu_only))], partial=True
         )
         self.assertEqual(partial["verdict"], "pass")
-        self.assertEqual(len(partial["missing"]), 3)
+        self.assertEqual(len(partial["missing"]), 2)
         unexpected = cpu_only + (
             ("test_extra",
              "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
@@ -2270,8 +2267,32 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
             ("0x1414", "warp", "10.0"),
         )
+        # Issue #565: the wave-free lifted modules pass on WARP, the f64 case
+        # reports the same finding the discrete adapter does and the wave-using
+        # cases plus the six driver-miscompile shapes from #592 skip on the
+        # host wave range.
+        warp_outcomes = {case["case"]: case["outcome"] for case in warp["cases"]}
         self.assertEqual(
-            sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
+            warp_outcomes,
+            {
+                "alu_i32": "pass",
+                "alu_f32_exact": "pass",
+                "i64_alu": "pass",
+                "trig_preop_f64": "finding",
+                "lds_atomics": "skip",
+                "global_atomic": "skip",
+                "quad_swizzle": "skip",
+                "crosslane_bpermute": "skip",
+                "wave_reduce_u32": "skip",
+                "cfg_divergence": "skip",
+                "descriptor_table": "skip",
+                "driver_fma_contraction": "skip",
+                "driver_signed_zero": "skip",
+                "driver_nan_compare": "skip",
+                "driver_i32_signed_div": "skip",
+                "driver_i64_unsigned_div": "skip",
+                "driver_i64_loop_carry": "skip",
+            },
         )
 
 

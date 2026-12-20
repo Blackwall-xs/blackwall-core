@@ -128,8 +128,8 @@ and `driver_i64_loop_carry` match the CPU reference on the discrete adapter;
 `driver_signed_zero` (the driver returns `-0.0` for `0.0 - +0.0` and for
 `-0.0 + 0.0`) and `driver_nan_compare` (the driver sets the ordered-not-equal
 bit on a NaN comparison, giving mask `0xA` where `0x2` is expected) are
-findings; WARP refuses every shape pipeline with `0x80070057`, the same clean
-skip the lifted cases take on this host.
+findings; WARP skips all six shapes on its 4-lane wave range, the same
+capability skip the wave-using lifted cases take on this host.
 
 ## Running it
 
@@ -305,11 +305,26 @@ reproducible per adapter.
   - `dxil.dll` accepts every lifted case (lift half: 11 cases lifted and
     validated).
 
-**WARP refusal:** on this host WARP refuses every lifted container at
-`CreateComputePipelineState` with `0x80070057` while the same containers pass
-`dxil.dll` and execute on the discrete adapter. Each refusal is logged as a
-clean skip with the HRESULT. The cause is open; the refused containers are the
-starting point.
+**WARP software adapter:** on this host WARP reports a 4..4 wave lane range
+(`D3D12_OPTIONS1`) and used to refuse every lifted container at
+`CreateComputePipelineState` with `0x80070057`. The debug layer named the
+cause: "ID3D12Device::CreateComputeShader: Shader wants wave lane count of 32
+but maximum wave lane count for device is 4. To check for support, check
+device caps via the CheckFeatureSupport() API". The lifter previously wrote a
+required wave width of 32 (DXIL entry metadata tag 11 and the PSV0 wave range)
+into every compute module, including modules with no `dx.op.wave*` call whose
+answer does not depend on the wave width. Issue #565 aligns the declaration
+with the module's own needs: a wave-free module declares no width (the PSV0
+range 0..UINT32_MAX) and WARP compiles and runs it, so `alu_i32`,
+`alu_f32_exact` and `i64_alu` pass on WARP and `trig_preop_f64` reports the
+same finding as the discrete adapter (identical expected and actual dwords). A
+module that uses wave operations keeps declaring 32..32; the runner's
+capability check skips a case whose declared range the adapter cannot meet and
+names both ranges, so the six wave-using cases and the six driver-miscompile
+shapes skip on WARP's 4-lane range with "the module declares a required wave
+of 32..32 lanes, the adapter runs 4..4", and `descriptor_table` skips on its
+`live=false` marker. A pipeline refusal still carries the debug-layer text
+beside the HRESULT. The regression test is `test_warp_shader_compile`.
 
 **Descriptor-table case gating:** the live dispatch of `descriptor_table`
 faults the process inside this host's AMD driver (the same `amdxc64.dll` fault
@@ -337,21 +352,26 @@ is the same document recorded from the development host: the discrete adapter
 class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: thirteen passes,
 three findings and the `descriptor_table` skip over the eleven lifted cases and
 the six driver-miscompile shapes) and the WARP class (vendor `0x1414`, `warp`,
-driver version class `10.0`, every case skipped). The `lds_atomics` and
+driver version class `10.0`: three passes, the `trig_preop_f64` finding the
+discrete adapter also reports, and thirteen skips, the six wave-using cases,
+`descriptor_table` and the six driver-miscompile shapes). The `lds_atomics` and
 `global_atomic` outcomes changed from finding to pass with issue #572, and
 `wave_reduce_u32` and `cfg_divergence` changed from finding to pass with issue
-#573, leaving `trig_preop_f64` as the one remaining lifted finding. On this
-revision the recorded run still reports `trig_preop_f64` as a finding on the
-discrete adapter, so the baseline records that outcome; the lowering fix named
-in issue #574 is pinned separately by `test_rdna2_f64_softops`. The six shape
-outcomes record `driver_signed_zero` and `driver_nan_compare` as findings on
-the discrete adapter and the other four shapes as passes, so the baseline
-records three findings in total (`trig_preop_f64`, `driver_signed_zero` and
-`driver_nan_compare`); a shape outcome changes through the same baseline update
-rule below. The three recorded-run fixtures under `tests/fixtures/conformance/`
-carry the eleven lifted cases with `wave_reduce_u32` and `cfg_divergence` as
-passes, and the counts in `tests/test_conformance_triage.cpp` match (`known=1`
-for the recorded lifted run and `known=3` for the baseline against itself).
+#573, leaving `trig_preop_f64` as the one remaining lifted finding on the
+discrete adapter, and the wave-free lifted containers compile and pass on WARP
+with issue #565. On this revision the recorded run still reports
+`trig_preop_f64` as a finding on both adapters, so the baseline records that
+outcome; the lowering fix named in issue #574 is pinned separately by
+`test_rdna2_f64_softops`. The six shape outcomes record `driver_signed_zero`
+and `driver_nan_compare` as findings on the discrete adapter and the other
+four shapes as passes, so the baseline records three findings on the discrete
+class and one on WARP in total (`trig_preop_f64` on both, `driver_signed_zero`
+and `driver_nan_compare` on the discrete class); a shape outcome changes
+through the same baseline update rule below. The three recorded-run fixtures
+under `tests/fixtures/conformance/` carry the eleven lifted cases with
+`wave_reduce_u32` and `cfg_divergence` as passes, and the counts in
+`tests/test_conformance_triage.cpp` match (`known=1` for the recorded lifted
+run and `known=4` for the baseline against itself).
 
 Triage mode is off by default. With `BLACKWALL_CONFORMANCE_TRIAGE=1` the run
 compares its recorded outcomes with the baseline, per adapter class:
@@ -478,8 +498,10 @@ on the RDNA3 form), and the RDNA4 address is rewritten with the
   `driver_signed_zero` and `driver_nan_compare` as findings and the other four
   as passes; the discrete adapter records thirteen passes, three findings and
   the `descriptor_table` skip.
-- WARP refuses every lifted container on this host with `0x80070057`; its
-  outcomes are skips, not passes.
+- WARP's 4-lane wave range still skips the six wave-using cases and the six
+  driver-miscompile shapes (thirteen of seventeen cases including
+  `descriptor_table`); its three wave-free lifted cases pass and
+  `trig_preop_f64` stays a recorded finding, not a pass.
 - The findings baseline is a recorded observation of one adapter class, not a
   measurement of another class: a class the baseline does not carry treats
   every finding as new until a reviewed baseline update records it.

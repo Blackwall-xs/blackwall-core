@@ -54,6 +54,13 @@ struct ShaderModuleInfo {
     uint32_t output_param_count = 0;
     uint32_t shader_model_major = 0;
     uint32_t shader_model_minor = 0;
+    // Issue #565: the wave lane range the container's PSV0 runtime info
+    // declares: the width the module asks the host to run it at. The defaults
+    // are the unconstrained range a module that declares no wave width
+    // carries (0 and UINT32_MAX), which is what the lifted lowering writes
+    // for a compute module with no wave operation.
+    uint32_t wave_lane_count_min = 0;
+    uint32_t wave_lane_count_max = 0xFFFFFFFFu;
     uint64_t content_hash = 0;
     bool has_raytracing_exports = false;
     bool has_embedded_root_signature = false;

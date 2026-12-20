@@ -435,6 +435,40 @@ void TestConcurrentLookupAndTeardown() {
     }
 }
 
+// Issue #565: lifts of the same key share one translation. Eight threads ask a
+// memory-only cache for the same program at once; one lift runs and the other
+// seven answer from the entry it stored, whichever way the threads interleave
+// (a caller that arrives during the lift waits for it, one that arrives after
+// hits the memory entry). Before the single flight each concurrent caller
+// lifted the program itself and counted its own miss.
+void TestConcurrentSameKeyLiftsShareOneLift() {
+    const NativeProgram program = SimpleProgram(28u);
+    const LiftOptions options{};
+    LiftCache cache;
+    SX_REQUIRE(cache.BindDevice(NextLiftDeviceToken()));
+    constexpr int kCallers = 8;
+    std::atomic<int> ready{0};
+    std::atomic<int> failures{0};
+    std::vector<std::vector<uint8_t>> modules(kCallers);
+    std::vector<std::thread> callers;
+    for (int t = 0; t < kCallers; ++t) {
+        callers.emplace_back([&cache, &program, &options, &ready, &failures, &modules, t]() {
+            ++ready;
+            while (ready.load() < kCallers) std::this_thread::yield();
+            const blackwall::Status st = cache.Lift(program, options, modules[t]);
+            if (!st.ok() || modules[t].empty()) ++failures;
+        });
+    }
+    for (std::thread& caller : callers) caller.join();
+    SX_REQUIRE(failures.load() == 0);
+    for (int t = 1; t < kCallers; ++t) {
+        SX_REQUIRE(modules[t] == modules[0]);
+    }
+    SX_REQUIRE(cache.Stats().misses == 1u);
+    SX_REQUIRE(cache.Stats().hits == static_cast<uint64_t>(kCallers - 1));
+    SX_REQUIRE(cache.MemoryEntries() == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -443,6 +477,7 @@ int main() {
     TestIdentityChangeRetiresEntries();
     TestDeviceOwnershipAndTeardown();
     TestConcurrentLookupAndTeardown();
+    TestConcurrentSameKeyLiftsShareOneLift();
     std::printf("[test_i585_translator_cache_retirement] translator identity, retirement and ownership: ok\n");
     return 0;
 }
