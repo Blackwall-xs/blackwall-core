@@ -140,15 +140,17 @@ int RunFrameGpuLiveChild(const char* path) {
 
 // Issue #922: the live shim GPU timestamp tick source over a WARP queue, the
 // [STATS] outcome field text, and the GPU block the frame log writes.
-void TestLiveFrameGpuTickSource(const char* self) {
+void TestLiveFrameGpuTickSource() {
     char field[96] = {};
     FormatFrameGpuTickStatsFields(field, sizeof(field), 3, 4);
     SX_REQUIRE(std::string(field) == "framegpu_ok=3 framegpu_refused=4 ");
 
     const std::string path = "test_d3d12_present_pacing_frame_gpu.log";
     std::remove(path.c_str());
-    const char* child_argv[] = {self, "--frame-gpu-live-child", path.c_str(), nullptr};
-    const int rc = static_cast<int>(_spawnv(_P_WAIT, self, child_argv));
+    char self_path[MAX_PATH] = {};
+    SX_REQUIRE(GetModuleFileNameA(nullptr, self_path, MAX_PATH) > 0);
+    const char* child_argv[] = {self_path, "--frame-gpu-live-child", path.c_str(), nullptr};
+    const int rc = static_cast<int>(_spawnv(_P_WAIT, self_path, child_argv));
     if (rc != 0) {
         std::fprintf(stderr, "[test_d3d12_present_pacing] frame gpu child exited %d\n", rc);
     }
@@ -507,7 +509,7 @@ int main(int argc, char** argv) {
 
     // Issue #922: the live GPU timestamp tick source on a WARP queue, in a
     // fresh child process so the class B switch is read once there.
-    TestLiveFrameGpuTickSource(argv[0]);
+    TestLiveFrameGpuTickSource();
 
     std::printf("[test_d3d12_present_pacing] OK\n");
     return 0;
