@@ -1328,14 +1328,22 @@ inline void CopySingleLineText(char* out, size_t capacity, const char* text) noe
 // once, one named line goes to `stream` (stderr by default) and the answer is
 // E_FAIL. A body that returns normally answers what it returned and writes
 // nothing. Nothing the body threw escapes this function.
+//
+// Issue #936: `call_site`, when given, is the counter of this one helper call
+// site and moves once beside the process-wide `contained` counter. It exists
+// so every guest-facing proxy slot can carry its own contained-exception count
+// without changing the total, and it is touched only on a contained throw, so
+// a non-throwing call stays allocation free.
 template <typename Body>
 inline intptr_t RunGuestCallBoundary(const char* call_name, std::atomic<uint64_t>& contained,
-                                     Body&& body, FILE* stream = stderr) noexcept {
+                                     Body&& body, FILE* stream = stderr,
+                                     std::atomic<uint64_t>* call_site = nullptr) noexcept {
     const char* name = call_name != nullptr ? call_name : "unknown call";
     try {
         return static_cast<intptr_t>(body());
     } catch (const std::exception& exception) {
         contained.fetch_add(1, std::memory_order_relaxed);
+        if (call_site != nullptr) call_site->fetch_add(1, std::memory_order_relaxed);
         char detail[160];
         CopySingleLineText(detail, sizeof(detail), exception.what());
         LogDeviceCallTraceNoThrow(stream,
@@ -1344,6 +1352,7 @@ inline intptr_t RunGuestCallBoundary(const char* call_name, std::atomic<uint64_t
         return kGuestCallFailureHresult;
     } catch (...) {
         contained.fetch_add(1, std::memory_order_relaxed);
+        if (call_site != nullptr) call_site->fetch_add(1, std::memory_order_relaxed);
         LogDeviceCallTraceNoThrow(stream,
                                   "[Blackwall][d3d12_xs] host exception contained at %s: "
                                   "unknown host exception\n",
@@ -1361,6 +1370,37 @@ inline void FormatContainedHostExceptionStatsField(char* out, size_t capacity,
     const int written = std::snprintf(out, capacity, "hostexc=%llu ",
                                       static_cast<unsigned long long>(contained));
     if (written < 0) out[0] = '\0';
+}
+
+// Issue #936: one helper call site's contained-exception count, named for the
+// [STATS] line ("<name>=<count> ").
+struct ContainedHostExceptionSite {
+    const char* name;
+    uint64_t count;
+};
+
+// Formats every named call site field into `out`, in order, each as
+// "<name>=<count> ". The text is truncated at the last whole field that fits
+// and always null terminated; a null out, a zero capacity or a null entry name
+// writes nothing for that entry.
+inline void FormatContainedHostExceptionSiteFields(char* out, size_t capacity,
+                                                   const ContainedHostExceptionSite* sites,
+                                                   size_t site_count) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    out[0] = '\0';
+    if (sites == nullptr) return;
+    size_t at = 0;
+    for (size_t i = 0; i < site_count; ++i) {
+        if (sites[i].name == nullptr) continue;
+        const int written = std::snprintf(
+            out + at, capacity - at, "%s=%llu ", sites[i].name,
+            static_cast<unsigned long long>(sites[i].count));
+        if (written < 0 || static_cast<size_t>(written) >= capacity - at) {
+            out[at] = '\0';
+            return;
+        }
+        at += static_cast<size_t>(written);
+    }
 }
 
 }  // namespace blackwall::gdk
