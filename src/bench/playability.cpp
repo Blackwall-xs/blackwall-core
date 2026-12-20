@@ -6,8 +6,9 @@
 // The record this reads is the `blackwall.playability.evidence/1` document of
 // docs/TITLE_BRINGUP.md: a run's own measurements (the boot report under the
 // `blackwall.boot-report/1` schema, a sustained frame-rate window, input,
-// audio and save evidence, and peak commit against a memory budget) filed
-// under a title id and one of the generic Stage 4 performance budget tiers.
+// audio and save evidence, peak commit against a memory budget, the VRAM band
+// budget status and the long-run memory growth report) filed under a title id
+// and one of the generic Stage 4 performance budget tiers.
 // The verifier names every field it needed and did not find, refuses an
 // unknown schema tag or tier id, and never reads game data or a user path.
 
@@ -22,8 +23,13 @@
 
 #include "blackwall/bench/targets.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/memory_telemetry.h"
 
 namespace blackwall::bench {
+
+static_assert(kPlayabilityMemoryGrowthMinSamples ==
+                  static_cast<uint64_t>(blackwall::kMemoryGrowthMinSamples),
+              "the playability growth sample minimum must match the growth tracker");
 
 namespace {
 
@@ -539,13 +545,19 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 8. memory_headroom: measured peak commit inside the run's memory budget.
+    // 8. memory_headroom: measured peak commit inside the run's memory budget,
+    // the VRAM band `budget_status` is not `fail`, a `memory.growth` report at
+    // or above the documented minimum sample count does not flag growth, and a
+    // run longer than kPlayabilityMemoryGrowthRequiredSeconds carries the
+    // growth object. The frame-pacing criterion slice of issue #741 landed
+    // before this memory slice in this source.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::MemoryHeadroom);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         bool measured = false;
         double peak = 0.0;
         double budget = 0.0;
+        std::string budget_status;
         const bool has_measured =
             sink.Bool(memory, "measured", "memory.measured", &measured);
         bool has_peak =
@@ -560,18 +572,105 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
             sink.Add("memory.budget_bytes");
             has_budget = false;
         }
+        bool has_status =
+            sink.String(memory, "budget_status", "memory.budget_status", &budget_status);
+        if (has_status && budget_status != "pass" && budget_status != "warn" &&
+            budget_status != "fail") {
+            sink.Add("memory.budget_status");
+            has_status = false;
+        }
+
+        // The run is long when its sustained window exceeds the documented
+        // threshold. A missing or non-numeric sustained.seconds is already
+        // named by sustained_frame_rate; here it means the run is not known to
+        // be long.
+        double sustained_seconds = 0.0;
+        const Json* const sustained_seconds_value = Member(sustained, "seconds");
+        const bool has_sustained_seconds =
+            IsType(sustained_seconds_value, Json::Type::kNumber) &&
+            std::isfinite(sustained_seconds_value->number);
+        if (has_sustained_seconds) {
+            sustained_seconds = sustained_seconds_value->number;
+        }
+        const bool long_run =
+            has_sustained_seconds && sustained_seconds > kPlayabilityMemoryGrowthRequiredSeconds;
+
+        std::string why;
+        auto append_reason = [&why](const std::string& reason) {
+            if (!why.empty()) {
+                why += "; ";
+            }
+            why += reason;
+        };
         if (!has_measured || !has_peak || !has_budget) {
-            row.detail = "the memory section is missing a measured peak or budget";
-        } else if (!measured) {
-            row.detail = "memory was not measured on this run";
-        } else if (peak > budget) {
-            row.detail = "peak commit " + FormatBytes(peak) + " bytes exceeds the memory budget " +
-                         FormatBytes(budget) + " bytes by " + FormatBytes(peak - budget) + " bytes";
+            append_reason("the memory section is missing a measured peak or budget");
+        }
+        if (!has_status) {
+            append_reason("memory.budget_status is missing or invalid");
+        }
+        if (has_measured && !measured) {
+            append_reason("memory was not measured on this run");
+        }
+        if (has_peak && has_budget && peak > budget) {
+            append_reason("peak commit " + FormatBytes(peak) + " bytes exceeds the memory budget " +
+                          FormatBytes(budget) + " bytes by " + FormatBytes(peak - budget) +
+                          " bytes");
+        }
+        if (has_status && budget_status == "fail") {
+            append_reason("memory.budget_status is fail");
+        }
+
+        bool growth_ok = true;
+        double growth_samples = 0.0;
+        bool growth_detected = false;
+        const Json* const growth = Member(memory, "growth");
+        if (IsType(growth, Json::Type::kObject)) {
+            const bool has_samples =
+                sink.Count(growth, "samples", "memory.growth.samples", &growth_samples);
+            const bool has_detected = sink.Bool(growth, "growth_detected",
+                                               "memory.growth.growth_detected", &growth_detected);
+            if (!has_samples || !has_detected) {
+                growth_ok = false;
+                append_reason("memory.growth is missing valid samples or growth_detected");
+            } else if (growth_samples >= static_cast<double>(kPlayabilityMemoryGrowthMinSamples) &&
+                       growth_detected) {
+                growth_ok = false;
+                append_reason("memory.growth.growth_detected is true at memory.growth.samples=" +
+                              FormatBytes(growth_samples) + " (minimum " +
+                              FormatBytes(static_cast<double>(kPlayabilityMemoryGrowthMinSamples)) +
+                              " samples)");
+            }
+        } else if (IsType(memory, Json::Type::kObject) && memory->Find("growth") != nullptr) {
+            growth_ok = false;
+            sink.Add("memory.growth");
+            sink.Add("memory.growth.samples");
+            sink.Add("memory.growth.growth_detected");
+            append_reason("memory.growth is not an object");
+        } else if (long_run) {
+            growth_ok = false;
+            sink.Add("memory.growth");
+            sink.Add("memory.growth.samples");
+            sink.Add("memory.growth.growth_detected");
+            append_reason("a run longer than " +
+                          FormatNumber(kPlayabilityMemoryGrowthRequiredSeconds) +
+                          " s requires memory.growth");
+        }
+
+        if (!why.empty() || !growth_ok || !row.missing_fields.empty()) {
+            if (why.empty()) {
+                why = "the memory evidence is incomplete";
+            }
+            row.passed = false;
+            row.detail = why;
         } else {
             row.passed = true;
             row.detail = "peak commit " + FormatBytes(peak) + " bytes within budget " +
                          FormatBytes(budget) + " bytes (headroom " + FormatBytes(budget - peak) +
-                         " bytes)";
+                         " bytes); memory.budget_status=" + budget_status +
+                         (IsType(growth, Json::Type::kObject)
+                              ? "; memory.growth samples=" + FormatBytes(growth_samples) +
+                                    ", growth_detected=" + (growth_detected ? "true" : "false")
+                              : "; memory.growth absent");
         }
         verdict.criteria.push_back(std::move(row));
     }

@@ -430,6 +430,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_RESERVED_CORES", "uint"},
     {"BLACKWALL_RESIDENCY_HEARTBEAT", "bool"},
     {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", "uint"},
+    {"BLACKWALL_RESIDENCY_PRIORITY_POLICY", "bool"},
     {"BLACKWALL_ROOT_BINDING_PROMOTION", "bool"},
     {"BLACKWALL_RT_DUMP", "path"},
     {"BLACKWALL_RT_UNBUILT_POLICY", "enum"},
