@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 // Issue #586: the deterministic audio and video sync harness.
 //
 // The checks here prove the harness measures what it claims without a title,
@@ -19,6 +21,7 @@
 #include "blackwall/bench/playability.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
 
 #include <cstdint>
@@ -831,6 +834,47 @@ void TestLiveFeedSwitchOff() {
     std::printf("[test_audio_video_sync] live switch off: no recorder, no file, no extra clock call\n");
 }
 
+void TestRunEvidenceAvSyncPathArmingAndSkip() {
+    const std::string directory = TempPath("test_audio_video_sync_run_dir_arm");
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    SX_REQUIRE(!ec);
+    const std::string expected = blackwall::RunEvidenceDirectoryPath(
+        directory, blackwall::kRunEvidenceAvSyncFile);
+    std::filesystem::remove(expected, ec);
+
+    // Unset or empty switch with a run directory: published to av-sync.json.
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == expected);
+    const char* armed = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(armed != nullptr && expected == armed);
+
+    // An explicit caller value wins and is left untouched.
+    const std::string caller_path = TempPath("test_audio_video_sync_caller_av_sync.json");
+    std::remove(caller_path.c_str());
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", caller_path.c_str()));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == caller_path);
+    const char* kept = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(kept != nullptr && caller_path == kept);
+
+    // An empty directory leaves the switch untouched.
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath("").empty());
+    const char* unarmed = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(unarmed == nullptr || unarmed[0] == '\0');
+
+    // Armed to the directory path but with neither a frame nor an audio pass:
+    // the finish answers false and leaves the document absent (skip case).
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == expected);
+    const int rc = RunTool(g_self_exe, {"--armed-skip-child", expected});
+    SX_REQUIRE(rc == 0);
+    SX_REQUIRE(!std::filesystem::exists(expected));
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    std::filesystem::remove_all(directory, ec);
+    std::printf("[test_audio_video_sync] run-dir arming: directory path, caller wins, empty "
+                "directory untouched, no-event finish leaves no document\n");
+}
+
 void TestLiveFeedArmedEnvironment() {
     const std::string path = TempPath("test_audio_video_sync_armed.json");
     std::remove(path.c_str());
@@ -906,6 +950,14 @@ int main(int argc, char** argv) {
         if (!std::filesystem::exists(argv[2])) return 3;
         return 0;
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--armed-skip-child") == 0) {
+        using blackwall::audio::AvSyncLiveRecorder;
+        AvSyncLiveRecorder* recorder = AvSyncLiveRecorder::FromEnvironment();
+        if (recorder == nullptr) return 1;
+        if (blackwall::audio::FinishAvSyncEvidenceFromEnvironment()) return 2;
+        if (std::filesystem::exists(argv[2])) return 3;
+        return 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
         using blackwall::audio::AvSyncLiveRecorder;
         using blackwall::gpu::PacingConfig;
@@ -964,6 +1016,7 @@ int main(int argc, char** argv) {
     TestLiveFeedOverrunShape();
     TestLiveFeedEvidenceAndCheckpoints();
     TestLiveFeedSwitchOff();
+    TestRunEvidenceAvSyncPathArmingAndSkip();
     TestLiveFeedArmedEnvironment();
     std::printf("[test_audio_video_sync] OK\n");
     return 0;

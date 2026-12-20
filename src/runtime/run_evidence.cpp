@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/runtime/diag_mcp.h"
@@ -355,6 +356,24 @@ bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* erro
 
 std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file) {
     return (std::filesystem::path(directory) / file).string();
+}
+
+std::string PublishRunEvidenceAvSyncPath(const std::string& directory) {
+    const char* current = std::getenv(audio::kAvSyncEvidenceSwitchName);
+    if (current != nullptr && current[0] != '\0') {
+        return current;
+    }
+    if (directory.empty()) {
+        return {};
+    }
+    const std::string path = RunEvidenceDirectoryPath(directory, kRunEvidenceAvSyncFile);
+#if defined(_WIN32)
+    SetEnvironmentVariableA(audio::kAvSyncEvidenceSwitchName, path.c_str());
+    _putenv_s(audio::kAvSyncEvidenceSwitchName, path.c_str());
+#else
+    setenv(audio::kAvSyncEvidenceSwitchName, path.c_str(), 1);
+#endif
+    return path;
 }
 
 std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error) {
@@ -1253,10 +1272,11 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),
-    //    passed through whole as the record's audio member. Issue #836: no boot
-    //    producer writes an audio evidence document yet, so the emitter skips
-    //    this artifact with a named reason and the builder accepts its absence:
-    //    the record's audio member states present false and the verifier fails
+    //    passed through whole as the record's audio member. Issue #923 arms the
+    //    live AV-sync producer to this file from --run-dir, so a boot that
+    //    observed a frame or audio pass writes it; when it is absent (no
+    //    observed event, or an explicit caller path took the document) the
+    //    record's audio member states present false and the verifier fails
     //    audio_present naming audio absence. A present but malformed file is
     //    still refused.
     {
