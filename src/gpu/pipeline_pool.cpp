@@ -42,6 +42,15 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Issue #642: a family pre-request lift job is queued in its own job-key
+// namespace, salted apart from the manifest pipeline key it pre-requests. The
+// sibling's own pooled compile later submits under the manifest key itself, so
+// a lift job that had taken that key would refuse that submission and leave the
+// caller to compile on the title thread. A failure of a lift job is booked
+// against its salted key too, never against the manifest key the real compile
+// uses.
+constexpr uint64_t kFamilyPrefetchJobSalt = 0xCBF29CE484222325ull;
+
 // Issue #616: the per-thread marker set by the pool's own worker threads.
 thread_local bool t_pipeline_worker = false;
 
@@ -265,6 +274,10 @@ std::string PipelineBookFromValue(const char* value) {
 bool PipelineWarmupFromValue(const char* value) {
     // Exact spelling only: the switch is off unless the run asked for it with 1.
     return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool PipelineFamilyPrefetchFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1078,15 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> removal_wakes{0};
     std::atomic<uint64_t> poll_iterations{0};
     FaultedPipelineStore faulted;
+    // Issue #642: the shader-family pre-request. The index is its own lock;
+    // the armed flag and the families already pre-requested sit under `mutex`.
+    PipelineFamilyIndex families;
+    std::set<uint64_t> family_prefetched;
+    bool family_prefetch_armed = false;
+    std::atomic<uint64_t> family_hits{0};
+    std::atomic<uint64_t> family_queued{0};
+    std::atomic<uint64_t> family_queue_refused{0};
+    std::atomic<uint64_t> family_cap_spilled{0};
 };
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
@@ -1111,6 +1133,122 @@ bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
     impl_->queue.push_back(key);
     impl_->submitted.fetch_add(1, std::memory_order_relaxed);
     impl_->queue_cv.notify_one();
+    return true;
+}
+
+bool PipelineWorkerPool::RecordFamily(const PipelineFamilyKey& key) {
+    bool spilled = false;
+    const bool added = impl_->families.Record(key, &spilled);
+    if (spilled) impl_->family_cap_spilled.fetch_add(1, std::memory_order_relaxed);
+    return added;
+}
+
+uint64_t PipelineWorkerPool::RecordFamilyBook(const std::vector<PipelineBookEntry>& book) {
+    uint64_t added = 0;
+    for (const PipelineBookEntry& entry : book) {
+        if (!entry.kind.empty() && entry.kind != "graphics") continue;
+        if (RecordFamily(PipelineFamilyKey{entry.key, entry.vs_digest})) ++added;
+    }
+    return added;
+}
+
+void PipelineWorkerPool::SetFamilyPrefetchArmed(bool armed) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->family_prefetch_armed = armed;
+}
+
+bool PipelineWorkerPool::FamilyPrefetchArmed() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->family_prefetch_armed;
+}
+
+bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
+                                          const FamilyCompileFactory& sibling_compile,
+                                          PipelineDeviceLostQuery device_lost, uint64_t family_key) {
+    // Off is Submit exactly: no family lookup, no counter, no sibling.
+    if (!FamilyPrefetchArmed()) {
+        return Submit(key, std::move(compile), std::move(device_lost));
+    }
+    std::vector<uint64_t> siblings;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->bad.count(key) != 0) {
+            impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (impl_->device_lost_excluded_keys.count(key) != 0) {
+            impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (impl_->jobs.count(key) != 0) return false;
+        Impl::Job job;
+        job.compile = std::move(compile);
+        job.device_lost = std::move(device_lost);
+        impl_->jobs.emplace(key, std::move(job));
+        impl_->queue.push_back(key);
+        impl_->submitted.fetch_add(1, std::memory_order_relaxed);
+        impl_->queue_cv.notify_one();
+        // The first accepted submission of a shader family pre-requests the
+        // siblings recorded for it. The family is marked looked at either way,
+        // so a later submission does not queue the same siblings again.
+        // The family record is named by `family_key` when the caller keeps a
+        // pool key separate from the manifest pipeline key (the COM proxy
+        // path does); zero falls back to the pool key.
+        const uint64_t lookup_key = family_key == 0 ? key : family_key;
+        const uint64_t shader = impl_->families.ShaderOf(lookup_key);
+        if (shader != 0 && impl_->family_prefetched.insert(shader).second) {
+            const std::vector<uint64_t> recorded = impl_->families.Siblings(shader, lookup_key);
+            for (uint64_t sibling : recorded) {
+                if (impl_->bad.count(sibling) != 0 ||
+                    impl_->device_lost_excluded_keys.count(sibling) != 0 ||
+                    impl_->jobs.count(sibling) != 0) {
+                    impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                siblings.push_back(sibling);
+            }
+            if (!siblings.empty()) {
+                impl_->family_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (siblings.empty()) return true;
+    // Build each sibling compile outside the pool lock: the factory may take
+    // its own lock or touch its own state, and no pool work waits on it.
+    std::vector<std::pair<uint64_t, Compile>> ready;
+    ready.reserve(siblings.size());
+    for (uint64_t sibling : siblings) {
+        Compile built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        if (!built) {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        ready.emplace_back(sibling, std::move(built));
+    }
+    if (ready.empty()) return true;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        for (auto& pending : ready) {
+            const uint64_t sibling = pending.first;
+            const uint64_t job_key = sibling ^ kFamilyPrefetchJobSalt;
+            if (impl_->bad.count(sibling) != 0 ||
+                impl_->device_lost_excluded_keys.count(sibling) != 0 ||
+                impl_->jobs.count(sibling) != 0 || impl_->jobs.count(job_key) != 0) {
+                impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            Impl::Job sibling_job;
+            sibling_job.compile = std::move(pending.second);
+            impl_->jobs.emplace(job_key, std::move(sibling_job));
+            impl_->queue.push_back(job_key);
+            impl_->submitted.fetch_add(1, std::memory_order_relaxed);
+            impl_->family_queued.fetch_add(1, std::memory_order_relaxed);
+            queued = true;
+        }
+    }
+    if (queued) impl_->queue_cv.notify_all();
     return true;
 }
 
@@ -1306,6 +1444,10 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.device_lost_skips = impl_->device_lost_skips.load(std::memory_order_relaxed);
     stats.removal_wakes = impl_->removal_wakes.load(std::memory_order_relaxed);
     stats.poll_iterations = impl_->poll_iterations.load(std::memory_order_relaxed);
+    stats.family_hits = impl_->family_hits.load(std::memory_order_relaxed);
+    stats.family_queued = impl_->family_queued.load(std::memory_order_relaxed);
+    stats.family_queue_refused = impl_->family_queue_refused.load(std::memory_order_relaxed);
+    stats.family_cap_spilled = impl_->family_cap_spilled.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
@@ -1444,6 +1586,91 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
     return entries;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #642: the shader-family index
+// ---------------------------------------------------------------------------
+
+PipelineFamilyIndex::PipelineFamilyIndex(uint32_t max_siblings)
+    : max_siblings_(max_siblings == 0 ? kMaxShaderFamilySiblings : max_siblings) {}
+
+bool PipelineFamilyIndex::Record(const PipelineFamilyKey& key, bool* spilled) {
+    if (spilled != nullptr) *spilled = false;
+    if (key.pipeline_key == 0 || key.shader_identity == 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shader_of_.count(key.pipeline_key) != 0) return false;
+    std::vector<uint64_t>& family = families_[key.shader_identity];
+    if (family.size() >= max_siblings_) {
+        ++cap_spilled_;
+        if (spilled != nullptr) *spilled = true;
+        return false;
+    }
+    family.push_back(key.pipeline_key);
+    shader_of_.emplace(key.pipeline_key, key.shader_identity);
+    return true;
+}
+
+uint64_t PipelineFamilyIndex::RecordBook(const std::vector<PipelineBookEntry>& book) {
+    uint64_t added = 0;
+    for (const PipelineBookEntry& entry : book) {
+        // Only a graphics state carries a vertex shader to share. A lift
+        // record or a compute record has no family in this slice.
+        if (!entry.kind.empty() && entry.kind != "graphics") continue;
+        if (Record(PipelineFamilyKey{entry.key, entry.vs_digest})) ++added;
+    }
+    return added;
+}
+
+std::vector<uint64_t> PipelineFamilyIndex::Siblings(uint64_t shader_identity,
+                                                    uint64_t exclude_key) const {
+    std::vector<uint64_t> siblings;
+    if (shader_identity == 0) return siblings;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = families_.find(shader_identity);
+    if (it == families_.end()) return siblings;
+    siblings.reserve(it->second.size());
+    for (uint64_t key : it->second) {
+        if (key == exclude_key) continue;
+        if (siblings.size() >= max_siblings_) break;
+        siblings.push_back(key);
+    }
+    return siblings;
+}
+
+uint64_t PipelineFamilyIndex::ShaderOf(uint64_t pipeline_key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = shader_of_.find(pipeline_key);
+    return it == shader_of_.end() ? 0 : it->second;
+}
+
+size_t PipelineFamilyIndex::FamilySize(uint64_t shader_identity) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = families_.find(shader_identity);
+    return it == families_.end() ? 0 : it->second.size();
+}
+
+size_t PipelineFamilyIndex::family_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return families_.size();
+}
+
+size_t PipelineFamilyIndex::pipeline_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return shader_of_.size();
+}
+
+uint64_t PipelineFamilyIndex::cap_spilled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cap_spilled_;
+}
+
+void PipelineFamilyIndex::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    families_.clear();
+    shader_of_.clear();
+    cap_spilled_ = 0;
+}
+
+// Issue #746: record one compute pipeline state in the book.
 bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
                                     const std::vector<uint8_t>& console_shader,
                                     uint64_t shader_digest, uint64_t shader_bytes,
