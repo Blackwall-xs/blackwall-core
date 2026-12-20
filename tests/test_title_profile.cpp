@@ -163,7 +163,9 @@ std::vector<DocSwitchRow> ParseRunnerSwitchRows(const std::string& doc) {
         if (trimmed.rfind(prefix, 0) != 0) continue;
         const size_t close = trimmed.find('`', 3);
         SX_REQUIRE(close != std::string::npos);
-        const size_t default_end = trimmed.find('|', close + 1);
+        const size_t name_cell_end = trimmed.find('|', close + 1);
+        SX_REQUIRE(name_cell_end != std::string::npos);
+        const size_t default_end = trimmed.find('|', name_cell_end + 1);
         SX_REQUIRE(default_end != std::string::npos);
         const size_t effect_start = default_end + 1;
         const size_t effect_end = trimmed.find('|', effect_start);
