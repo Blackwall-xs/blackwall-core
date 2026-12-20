@@ -1894,6 +1894,41 @@ int RunProxySlotExceptionBoundaryProbe() {
                     uint64_t{1});
     }
 
+    // Issue #936 review B1: slots 0, 1 and 2 (QueryInterface, AddRef and
+    // Release) are guest-facing too, so a throw armed there must be contained
+    // like on any other wired slot. Walk all three prefix slots of all 14
+    // proxy families through their built table entries, with the unknown
+    // throw on slot 2 and a std::exception on slots 0 and 1, and check E_FAIL,
+    // the per-slot count, the family count and the running total.
+    BlackwallResetContainedHostExceptionCount();
+    BlackwallDisarmProxySlotThrow();
+    uint64_t prefix_total = 0;
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            void* handler = nullptr;
+            SX_CHECK_EQ(BlackwallGetProxySlotHandler(family, slot, &handler), 0);
+            SX_CHECK(handler != nullptr);
+            const uint32_t mode = slot == 2 ? 2 : 1;
+            SX_CHECK_EQ(BlackwallArmProxySlotThrow(family, slot, mode), 0);
+            const intptr_t thrown = reinterpret_cast<SlotFn>(handler)(nullptr, 0, 0, 0);
+            SX_CHECK_EQ(thrown, kGuestCallFailureHresult);
+            SX_CHECK_EQ(static_cast<int32_t>(thrown), static_cast<int32_t>(0x80004005u));
+            ++prefix_total;
+            SX_CHECK_EQ(BlackwallProxySlotExceptionCount(family, slot), uint64_t{1});
+            SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(&stats), 0);
+            SX_CHECK_EQ(stats.Total, prefix_total);
+            SX_CHECK_EQ(stats.ProxyFamilies[family], static_cast<uint64_t>(slot + 1));
+            for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+                SX_CHECK_EQ(stats.CallbackSites[site], uint64_t{0});
+            }
+            // A neighbour slot of the same family that stays disarmed is not
+            // counted by this throw.
+            SX_CHECK_EQ(BlackwallProxySlotExceptionCount(family, slot + 3), uint64_t{0});
+            BlackwallDisarmProxySlotThrow();
+        }
+    }
+    SX_CHECK_EQ(prefix_total, uint64_t{42});
+
     // The exported probe keeps the total counter alone: it does not count as a
     // callback call site or a proxy family.
     BlackwallResetContainedHostExceptionCount();

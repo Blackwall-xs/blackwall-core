@@ -3001,6 +3001,10 @@ Entry GuardedProxySlot() noexcept {
                      static_cast<uint32_t>(slot), &fn,                                      \
                      ProxySlotCallSiteName<sizeof(#fn)>{#fn}>()
 
+// Issue #936: the three IUnknown slots (0 QueryInterface, 1 AddRef, 2 Release)
+// of every proxy table go through the same guard as the rest of its wired
+// slots, so a throw raised there is contained and answered with E_FAIL too.
+
 // Runs one counted probe slot body inside the boundary. Probe slots answer
 // E_NOTIMPL, so the formatted name costs nothing on a hot path.
 template <uint32_t Family, uint32_t Slot, typename Body>
@@ -3534,11 +3538,11 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetDisplayModeListX(
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
     return {
-        &OutputProxyQueryInterface,
-        &OutputProxyAddRef,
-        &OutputProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 0, OutputProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 1, OutputProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 2, OutputProxyRelease),
         &OutputProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -3695,11 +3699,11 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
     return {
-        &AdapterProxyQueryInterface,
-        &AdapterProxyAddRef,
-        &AdapterProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 0, AdapterProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 1, AdapterProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 2, AdapterProxyRelease),
         &AdapterProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -4349,11 +4353,11 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DescHeapProxyQueryInterface,
-        &DescHeapProxyAddRef,
-        &DescHeapProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 0, DescHeapProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 1, DescHeapProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 2, DescHeapProxyRelease),
         &DescHeapProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -4457,8 +4461,13 @@ intptr_t BLACKWALL_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintpt
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
-    return {&FenceProxyQueryInterface, &FenceProxyAddRef, &FenceProxyRelease, &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 0, FenceProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 1, FenceProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 2, FenceProxyRelease),
+        &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildFenceProxyVtable() {
     auto vtbl = MakeFenceProxyVtable(std::make_index_sequence<13>{});
@@ -4542,8 +4551,13 @@ intptr_t BLACKWALL_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintpt
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
-    return {&AllocProxyQueryInterface, &AllocProxyAddRef, &AllocProxyRelease, &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 0, AllocProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 1, AllocProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 2, AllocProxyRelease),
+        &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildAllocProxyVtable() {
     auto vtbl = MakeAllocProxyVtable(std::make_index_sequence<13>{});
@@ -4798,8 +4812,13 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, ui
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
-    return {&SimpleObjQueryInterface, &SimpleObjAddRef, &SimpleObjRelease, &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 0, SimpleObjQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 1, SimpleObjAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 2, SimpleObjRelease),
+        &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildSimpleObjVtable() {
     auto vtbl = MakeSimpleObjVtable(std::make_index_sequence<13>{});
@@ -7282,8 +7301,13 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uin
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
-    return {&HeapQueryInterface, &HeapAddRef, &HeapRelease, &HeapTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 0, HeapQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 1, HeapAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 2, HeapRelease),
+        &HeapTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildHeapProxyVtable() {
     auto vtbl = MakeHeapVtable(std::make_index_sequence<13>{});
@@ -11406,8 +11430,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
-    return {&ResProxyQueryInterface, &ResProxyAddRef, &ResProxyRelease, &ResProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 0, ResProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 1, ResProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 2, ResProxyRelease),
+        &ResProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 24> BuildResProxyVtable() {
     auto vtbl = MakeResProxyVtable(std::make_index_sequence<21>{});
@@ -15003,8 +15032,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
-    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease, &CmdListTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 2, CmdListRelease),
+        &CmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 // ID3D12GraphicsCommandList::CopyTiles. The tiles the region names are copied
 // from a buffer that has to hold a 64 KiB tile for each of them, so a region and
@@ -16072,10 +16106,14 @@ intptr_t BLACKWALL_GDK_CALLBACK DmaCmdListTracedSlot(void*, uintptr_t a1, uintpt
         });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
     std::index_sequence<Is...>) {
-    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease,
-            &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...};
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 2, CmdListRelease),
+        &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
     auto vtbl = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
@@ -16481,11 +16519,11 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
     return {
-        &QueueProxyQueryInterface,
-        &QueueProxyAddRef,
-        &QueueProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 0, QueueProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 1, QueueProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 2, QueueProxyRelease),
         &QueueProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -19633,11 +19671,11 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DxgiDevProxyQueryInterface,
-        &DxgiDevProxyAddRef,
-        &DxgiDevProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 0, DxgiDevProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 1, DxgiDevProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 2, DxgiDevProxyRelease),
         &DxgiDevProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -20204,11 +20242,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, ui
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
     return {
-        &ProxyQueryInterface,
-        &ProxyAddRef,
-        &ProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 0, ProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 1, ProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 2, ProxyRelease),
         &ProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
