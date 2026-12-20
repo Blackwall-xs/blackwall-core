@@ -655,6 +655,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
         // manifest; arming it changes no cached bytes and no cache identity.
+        // Issue #642: the shader-family pre-request only queues work on the
+        // pool; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #593: the per-frame compile wait budget and the free-memory gate
         // for large compiles decide when a frame defers or refuses a compile;

@@ -61,6 +61,17 @@ inline constexpr std::string_view kPipelineWarmupEnvVar = "BLACKWALL_PIPELINE_WA
 
 // The switch reader: true only for the exact spelling "1".
 bool PipelineWarmupFromValue(const char* value);
+// Issue #642: the shader-family pre-request switch. Exact "1" arms the
+// pre-request of a pipeline's recorded shader siblings on the pool; unset,
+// empty, "0" or any other spelling leaves every submission unchanged.
+inline constexpr std::string_view kPipelineFamilyPrefetchEnvVar =
+    "BLACKWALL_PIPELINE_FAMILY_PREFETCH";
+// The most sibling pipeline keys one shader family keeps and pre-requests. A
+// key past the cap is dropped and counted, never queued.
+inline constexpr uint32_t kMaxShaderFamilySiblings = 64;
+// True only for the exact spelling "1"; anything else leaves the pre-request
+// off.
+bool PipelineFamilyPrefetchFromValue(const char* value);
 
 // Issue #593: the per-frame compile wait budget and the free-memory gate for
 // large compiles. All three switches are class B and off by default: unset,
@@ -596,6 +607,66 @@ struct PipelinePoolStats {
     // answered kDeferred. Both stay zero when no wait parks and no gate is used.
     uint64_t wait_micros = 0;
     uint64_t deferred = 0;
+    // Issue #642: the shader-family pre-request counters. `family_hits` counts
+    // first submissions that found a recorded shader family; `family_queued`
+    // counts sibling compiles the pool accepted; `family_queue_refused` counts
+    // sibling keys the pool declined to queue (already queued or finished, bad
+    // in the journal, excluded by device loss, or a factory naming no compile);
+    // `family_cap_spilled` counts keys dropped when their family already held
+    // the 64-entry cap.
+    uint64_t family_hits = 0;
+    uint64_t family_queued = 0;
+    uint64_t family_queue_refused = 0;
+    uint64_t family_cap_spilled = 0;
+};
+
+// Issue #642: one pipeline key and the shader identity whose family it belongs
+// to. The identity is a shader digest the book and the shim both know (the
+// vertex shader's console digest for a graphics state); zero names no family
+// and is never indexed.
+struct PipelineFamilyKey {
+    uint64_t pipeline_key = 0;
+    uint64_t shader_identity = 0;
+    friend bool operator==(const PipelineFamilyKey&, const PipelineFamilyKey&) = default;
+};
+
+struct PipelineBookEntry;
+
+// Issue #642: the bounded family index. Every pipeline key a run has seen, in
+// the recorded pipeline book and in the live pipeline record, is filed under
+// its shader identity so another state sharing the shader can be found on the
+// first submission. A family holds at most `cap()` keys; a further key is
+// dropped and counted in `cap_spilled()`. Safe to call from several threads.
+class PipelineFamilyIndex {
+public:
+    explicit PipelineFamilyIndex(uint32_t max_siblings = kMaxShaderFamilySiblings);
+
+    // Records one key. False when the key or identity is zero, the key is
+    // already recorded or the family is at its cap; the cap case sets
+    // `*spilled` when a pointer is given and increments `cap_spilled()`.
+    bool Record(const PipelineFamilyKey& key, bool* spilled = nullptr);
+    // Records the graphics entries of a pipeline book under their vertex
+    // shader digest. Answers how many keys were added.
+    uint64_t RecordBook(const std::vector<PipelineBookEntry>& book);
+
+    // The bounded sibling lookup: up to `cap()` keys of the family other than
+    // `exclude_key`, in record order.
+    std::vector<uint64_t> Siblings(uint64_t shader_identity, uint64_t exclude_key) const;
+    // The shader identity recorded for `pipeline_key`, or zero when unknown.
+    uint64_t ShaderOf(uint64_t pipeline_key) const;
+    size_t FamilySize(uint64_t shader_identity) const;
+    size_t family_count() const;
+    size_t pipeline_count() const;
+    uint64_t cap_spilled() const;
+    uint32_t cap() const noexcept { return max_siblings_; }
+    void Clear();
+
+private:
+    uint32_t max_siblings_ = kMaxShaderFamilySiblings;
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> families_;
+    std::unordered_map<uint64_t, uint64_t> shader_of_;
+    uint64_t cap_spilled_ = 0;
 };
 
 // One worker pool over pipeline compiles.
@@ -608,6 +679,10 @@ struct PipelinePoolStats {
 class PipelineWorkerPool {
 public:
     using Compile = std::function<Status()>;
+    // Issue #642: builds the compile a pre-requested sibling gets from its
+    // pipeline key. An empty factory or an empty returned compile refuses that
+    // sibling without queueing it.
+    using FamilyCompileFactory = std::function<Compile(uint64_t)>;
 
     // Issue #753: when BLACKWALL_PIPELINE_FAULTED_LIST is exact "1" and a cache
     // directory is known (the faulted_directory argument when non-empty,
@@ -637,6 +712,27 @@ public:
     // loss (nothing is started for it). `device_lost` is asked only when the
     // compile fails; empty means every failure is a pipeline fault.
     bool Submit(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost = {});
+
+    // Issue #642: the shader-family pre-request. RecordFamily files a pipeline
+    // key under its shader identity (from the book or the live record);
+    // RecordFamilyBook files every graphics entry of a book under its vertex
+    // shader digest. With the pre-request armed, SubmitWithFamily behaves as
+    // Submit for `key` and, when this is the first accepted submission of its
+    // shader family, looks up the recorded siblings (at most 64) and queues
+    // each one the pool still needs, with the compile `sibling_compile(sibling_key)`
+    // answers. No wait is added or changed: every sibling is an ordinary job on
+    // the same workers, queued under a salted job key of its own so the
+    // sibling's manifest pipeline key stays free for its own pooled compile.
+    // `family_key`, when non-zero, names the family record
+    // for a caller whose pool key differs from its manifest pipeline key. With
+    // the pre-request off, SubmitWithFamily is Submit and moves no family counter.
+    bool RecordFamily(const PipelineFamilyKey& key);
+    uint64_t RecordFamilyBook(const std::vector<PipelineBookEntry>& book);
+    void SetFamilyPrefetchArmed(bool armed);
+    bool FamilyPrefetchArmed() const;
+    bool SubmitWithFamily(uint64_t key, Compile compile,
+                          const FamilyCompileFactory& sibling_compile,
+                          PipelineDeviceLostQuery device_lost = {}, uint64_t family_key = 0);
 
     // Waits for `key`, at most once and at most `wait_ms`. The first call for a
     // key waits; a later call returns the state it sees without waiting.
