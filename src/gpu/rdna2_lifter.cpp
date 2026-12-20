@@ -14175,7 +14175,11 @@ uint32_t LiftCache::WarmUp(const std::vector<NativeProgram>& programs, const Lif
 
 LiftCacheStats LiftCache::Stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    LiftCacheStats stats = stats_;
+    // The byte total lives beside the table it counts, so the report copies it
+    // in rather than duplicating a counter every store and eviction must move.
+    stats.memory_bytes = memory_bytes_;
+    return stats;
 }
 
 size_t LiftCache::MemoryEntries() const {
