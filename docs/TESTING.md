@@ -331,12 +331,31 @@ run on a push or a pull request. Trigger one by hand with
 
 | Job | Runner requirements | What it runs | Evidence artifact |
 | :--- | :--- | :--- | :--- |
-| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build, `blackwall --doctor --json`, then `ctest -L gpu --output-on-failure`. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`. |
+| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build of `blackwall`, `blackwall_bench` and `default_boot_probe`, `blackwall --doctor --json`, `ctest -L gpu --output-on-failure`, then the Stage 4 benchmark on the hardware adapter (issue #743), the armed frame log probe boot and the report-only performance gate. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`, `stage4-hw-30fps.json`, `stage4-hw-bench.log`, `stage4-hw-frame-log.log`, `stage4-hw-gate.log`, `stage4-hw-gate-summary.json`. |
 | `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the four portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
 
 No runner with those labels is registered today, so a manual dispatch waits in
 the queue until one exists. The evidence artifacts are uploaded with
 `if: always()`, so a failed hardware run still leaves its log and JUnit report
-for diagnosis. On the Linux Vulkan lane a device turns the bridge skip into the
+for diagnosis.
+
+On the Windows lane (issue #743) the Stage 4 benchmark runs on the hardware
+adapter with `blackwall_bench.exe --present-swapchain --budget-tier 30fps
+--require-targets --json stage4-hw-30fps.json`, after the build step
+`cmake --build build --target blackwall blackwall_bench default_boot_probe`.
+The frame log is armed on the probe boot on the hardware adapter
+(`blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120`
+with `BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`),
+because the frame log writer lives in the runner's present path. The
+performance gate then runs `python tools/stage4_perf_gate.py --report
+stage4-hw-30fps.json --baseline tools/stage4_baseline.json
+--expect-budget-tier 30fps --report-only --json-summary
+stage4-hw-gate-summary.json`. Until a hardware host-class baseline row is
+recorded the threshold step is report-only (docs/BENCHMARKS.md section 6.6):
+the gate logs the `REPORT-ONLY` banner and exits 0 even when a threshold fails
+or the adapter matches no baseline host class, while a malformed report still
+exits 1. The lane never uses the WARP ceiling to fail a hardware run. The
+lane's full verification needs a self-hosted Windows runner with a GPU; the
+workflow and artifact wiring is the worker-verifiable half. On the Linux Vulkan lane a device turns the bridge skip into the
 live half, whose log line is `[PASS] translated frame: 256 dispatch elements
 and ... drawn texels verified on the device`.

@@ -4516,10 +4516,22 @@ uint32_t ShimPipelineWorkers() {
 // it off with `BLACKWALL_PIPELINE_WAIT_MS=0`.
 bool PipelinePoolArmed() { return ShimPipelineWaitMs() > 0; }
 
+// Issue #642: the shader-family pre-request switch, read once per process.
+bool ShimPipelineFamilyPrefetchArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPipelineFamilyPrefetchEnvVar);
+        return blackwall::gpu::PipelineFamilyPrefetchFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     static blackwall::gpu::PipelineWorkerPool pool(
         ShimPipelineWorkers(), ShimPipelineWaitMs(),
         blackwall::gpu::kDefaultSlowPipelineMicros, blackwall::gpu::kDefaultBadPipelineStrikes);
+    static const bool family_armed =
+        (pool.SetFamilyPrefetchArmed(ShimPipelineFamilyPrefetchArmed()), true);
+    (void)family_armed;
     // i378: the arming decision is logged once, at the pool's first use.
     static const bool logged = []() {
         const blackwall::gpu::PipelinePoolSizing& sizing = ShimPipelineSizing();
@@ -4743,6 +4755,74 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
                                         "pipeline book entry names no shader blob");
     }
     return blackwall::Status::Ok();
+}
+
+// Issue #642: the book entries the family pre-request can lift, keyed by the
+// manifest pipeline key the family index records. Loaded once, only while the
+// switch is armed; with no book named it holds nothing and no sibling queues.
+struct ShimPipelineFamilyBook {
+    std::string directory;
+    std::unordered_map<uint64_t, blackwall::gpu::PipelineBookEntry> by_key;
+};
+
+std::shared_ptr<const ShimPipelineFamilyBook> ShimPipelineFamilyBookEntries() {
+    if (!ShimPipelineFamilyPrefetchArmed()) return nullptr;
+    static const std::shared_ptr<const ShimPipelineFamilyBook> book = []() {
+        auto loaded = std::make_shared<ShimPipelineFamilyBook>();
+        loaded->directory = ShimPipelineBookDirectory();
+        if (loaded->directory.empty()) {
+            return std::shared_ptr<const ShimPipelineFamilyBook>(loaded);
+        }
+        const std::filesystem::path path =
+            std::filesystem::path(loaded->directory) /
+            std::string(blackwall::gpu::kPipelineBookFileName);
+        const std::vector<blackwall::gpu::PipelineBookEntry> entries =
+            blackwall::gpu::ReadPipelineBook(path.string());
+        blackwall::gpu::PipelineWorkerPool& pool = ShimPipelinePool();
+        for (const blackwall::gpu::PipelineBookEntry& entry : entries) {
+            if (entry.kind.empty() || entry.kind == "graphics") {
+                pool.RecordFamily(blackwall::gpu::PipelineFamilyKey{entry.key, entry.vs_digest});
+                if (entry.key != 0) loaded->by_key.emplace(entry.key, entry);
+            }
+        }
+        return std::shared_ptr<const ShimPipelineFamilyBook>(loaded);
+    }();
+    return book;
+}
+
+// Issue #642: the compile a pre-requested sibling gets on the pool. It lifts
+// the sibling's recorded shader blobs into the device's lift cache so the
+// state's own creation later answers from the cache instead of lifting on the
+// title thread. A lift that is refused is logged and answered Ok: the sibling
+// pre-request must never mark the state bad in the frame pool, because the
+// state's own creation still has to compile it.
+blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory ShimFamilyCompileFactory(
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache) {
+    if (!ShimPipelineFamilyPrefetchArmed() || !lift_cache) return {};
+    const std::shared_ptr<const ShimPipelineFamilyBook> book = ShimPipelineFamilyBookEntries();
+    if (!book || book->by_key.empty()) return {};
+    const std::string directory = book->directory;
+    // The cache is captured by shared ownership, so a pre-requested sibling's
+    // lift job keeps it alive even after its device is torn down.
+    return [book, directory, lift_cache](uint64_t sibling_key)
+               -> blackwall::gpu::PipelineWorkerPool::Compile {
+        const auto it = book->by_key.find(sibling_key);
+        if (it == book->by_key.end()) return {};
+        const blackwall::gpu::PipelineBookEntry entry = it->second;
+        return [directory, entry, lift_cache, sibling_key]() -> blackwall::Status {
+            const blackwall::Status lifted = TranslateRecordedPreloadEntry(
+                std::filesystem::path(directory), entry, *lift_cache);
+            if (!lifted.ok()) {
+                std::fprintf(stderr,
+                             "[Blackwall][d3d12_xs] pipeline family prefetch refused "
+                             "state=%016llx: %s\n",
+                             static_cast<unsigned long long>(sibling_key),
+                             lifted.message.c_str());
+                std::fflush(stderr);
+            }
+            return blackwall::Status::Ok();
+        };
+    };
 }
 
 // Starts the in-run preload into `lift_cache`. Does nothing and returns null
@@ -5516,9 +5596,11 @@ struct DeferredGraphicsPipeline {
 // The pool's answer to one graphics compile: the state it built when the wait
 // covered it, and the calling thread's own compile when it did not. A failed
 // compile leaves `*out` null and returns the driver's error.
-HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
-                                        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-                                        uint64_t key, ID3D12PipelineState** out) {
+HRESULT CompileGraphicsPipelineWithPool(
+    ID3D12Device* native_dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t key,
+    ID3D12PipelineState** out,
+    const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {},
+    uint64_t family_key = 0) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
     const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
@@ -5553,7 +5635,8 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
     const blackwall::gpu::PipelineDeviceLostQuery device_gone = [native_dev]() -> bool {
         return native_dev == nullptr || native_dev->GetDeviceRemovedReason() != S_OK;
     };
-    ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref, key]() -> blackwall::Status {
+    const auto background_compile =
+        [native_dev, deferred, root_ref, key]() -> blackwall::Status {
         ID3D12PipelineState* built = nullptr;
         // F29: the worker's compile is guarded like the caller's, because a driver
         // compiler fault on a worker thread ends the process just as surely.
@@ -5568,7 +5651,16 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
                                             "background CreateGraphicsPipelineState failed");
         }
         return blackwall::Status::Ok();
-    }, device_gone);
+    };
+    // Issue #642: a non-empty family factory takes the family submission path,
+    // which queues the recorded shader siblings on this pool with the same
+    // bounded wait. An empty factory leaves the call the one it was.
+    if (family_compile) {
+        ShimPipelinePool().SubmitWithFamily(key, background_compile, family_compile, device_gone,
+                                            family_key);
+    } else {
+        ShimPipelinePool().Submit(key, background_compile, device_gone);
+    }
     // Issue #839: the same device-removal query wakes this wait as soon as the
     // device is gone, instead of holding the title's thread out to the pool's
     // wait bound before it compiles the state on a dead device.
@@ -17926,16 +18018,19 @@ struct XboxD3D12DeviceProxy {
     // the module a state becomes is worth not lifting again, and a run that wants
     // it on disk answers through the pipeline library instead.
     std::mutex lift_cache_mutex;
-    std::unique_ptr<blackwall::rdna2::LiftCache> lift_cache;
+    // Issue #642: the cache is held through a shared pointer because a queued
+    // or running family pre-request lift job keeps the cache alive after this
+    // proxy has been released.
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache;
     // Issue #576: this proxy's in-run preload of the recorded pipeline book.
     // Declared after the lift cache so its workers are waited on before the
     // cache they write into is destroyed.
     std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
 
-    blackwall::rdna2::LiftCache& LiftCacheRef() {
+    std::shared_ptr<blackwall::rdna2::LiftCache> LiftCacheRef() {
         std::lock_guard<std::mutex> lock(lift_cache_mutex);
-        if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
-        return *lift_cache;
+        if (!lift_cache) lift_cache = std::make_shared<blackwall::rdna2::LiftCache>();
+        return lift_cache;
     }
 
     // The proxy lift cache's own hit and miss counts, or false when no lift has
@@ -19392,8 +19487,9 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     // held for the whole call, so a record made on another thread cannot free it
     // underneath the lift.
     const auto learned = LearnedFallbackTable();
+    const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache = device->LiftCacheRef();
     const blackwall::Status translate_st = blackwall::TranslateXboxShaderToPc(
-        console, translated, &device->LiftCacheRef(), contract_digest, learned.get(),
+        console, translated, lift_cache.get(), contract_digest, learned.get(),
         stage_metadata, extra_outputs);
     return translate_st;
 }
@@ -19772,6 +19868,13 @@ intptr_t CreateGraphicsPipelineStateBody(
     // re-lifts the console program, not the module the first lift emitted.
     const void* console_vs_bytes = desc.VS.pShaderBytecode;
     const size_t console_vs_size = desc.VS.BytecodeLength;
+    // Issue #642: the vertex shader's console digest, the same identity the
+    // pipeline book records as vs_digest, is the state's shader family.
+    const uint64_t family_shader_identity =
+        console_vs_bytes != nullptr && console_vs_size != 0
+            ? blackwall::HashShaderBytes(static_cast<const uint8_t*>(console_vs_bytes),
+                                         console_vs_size)
+            : 0;
     for (const StageTranslation& stage : stages) {
         if (stage.slot->pShaderBytecode == nullptr || stage.slot->BytecodeLength == 0) continue;
         const blackwall::Status translated = TranslateComShaderStage(
@@ -19912,8 +20015,16 @@ intptr_t CreateGraphicsPipelineStateBody(
         // The library answered the state: nothing was compiled.
     } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
         compiled_by_pool = true;
-        hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
-                                             &pc_pso);
+        // Issue #642: the pool key is the manifest pipeline key both creation
+        // paths and the book share, and the state joins its shader family so a
+        // first submission can pre-request the recorded siblings.
+        if (ShimPipelineFamilyPrefetchArmed() && family_shader_identity != 0) {
+            ShimPipelinePool().RecordFamily(
+                blackwall::gpu::PipelineFamilyKey{manifest_key, family_shader_identity});
+        }
+        hr = CompileGraphicsPipelineWithPool(
+            obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
+            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
         }
@@ -26079,7 +26190,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // states; with the switch off nothing here runs.
         ResolveShimPipelineWarmup();
         if (ShimPipelineWarmupArmed()) {
-            proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
+            const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+                proxy->LiftCacheRef();
+            proxy->preload_run = StartShimPipelinePreload(*lift_cache);
         }
         *ppvDevice = proxy;
         return S_OK;
@@ -29631,7 +29744,9 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // recorded book is preloaded into it as well when the switch arms it.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed()) {
-        proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
+        const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+            proxy->LiftCacheRef();
+        proxy->preload_run = StartShimPipelinePreload(*lift_cache);
     }
     *out_guest_device = proxy;
     return 0;
@@ -30540,9 +30655,19 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     // answered from the cache rather than lifted again; with the switch off
     // this is the translation it was. The root signature blob digest is the
     // lift contract both the preload and this path key by.
-    blackwall::rdna2::LiftCache* lift_cache =
-        (ShimPipelineWarmupArmed() && dev.backend != nullptr) ? &dev.backend->LiftCache()
-                                                              : nullptr;
+    // Issue #642: the family pre-request also lifts recorded siblings into the
+    // same cache, so the handle path consults it while either switch is armed.
+    // The cache is held through a shared pointer because the family factory
+    // captures it by value: a sibling lift job queued or running when this
+    // device is destroyed keeps the cache alive instead of touching a freed one.
+    std::shared_ptr<blackwall::rdna2::LiftCache> family_lift_cache;
+    if ((ShimPipelineWarmupArmed() || ShimPipelineFamilyPrefetchArmed()) &&
+        dev.backend != nullptr) {
+        family_lift_cache = dev.backend->LiftCacheShared();
+    }
+    blackwall::rdna2::LiftCache* lift_cache = family_lift_cache.get();
+    const uint64_t family_shader_identity =
+        blackwall::HashShaderBytes(vs_in.data(), vs_in.size());
     const uint64_t lift_contract = lift_cache ? rs_it->second->lift_contract_digest : 0ull;
     if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr, lift_cache, lift_contract);
         !st.ok()) {
@@ -30724,8 +30849,13 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             // this path, because a compile that may be refused has to be the
             // caller's own.
             LoadPipelineJournalFor(dev.pipeline_cache_directory);
-            hr = CompileGraphicsPipelineWithPool(native_dev, pso_desc, library_digest,
-                                                 &entry->native);
+            if (ShimPipelineFamilyPrefetchArmed() && family_shader_identity != 0) {
+                ShimPipelinePool().RecordFamily(
+                    blackwall::gpu::PipelineFamilyKey{library_digest, family_shader_identity});
+            }
+            hr = CompileGraphicsPipelineWithPool(
+                native_dev, pso_desc, library_digest, &entry->native,
+                ShimFamilyCompileFactory(family_lift_cache));
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
                 retry_under_twin();
