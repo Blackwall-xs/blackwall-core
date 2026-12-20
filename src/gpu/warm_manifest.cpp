@@ -655,6 +655,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
         // manifest; arming it changes no cached bytes and no cache identity.
+        // Issue #642: the shader-family pre-request only queues work on the
+        // pool; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
@@ -693,6 +696,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_RESERVED_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #578: the residency priority policy assigns and demotes host
+        // resource priorities; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_RESIDENCY_PRIORITY_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #751: the unbuilt-structure policy drops unbuilt ray work and

@@ -1398,6 +1398,19 @@ uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1) {
     return out;
 }
 
+std::array<uint32_t, 4> LdsAtomicsLaneDwords(uint32_t lane) {
+    // The lane initializes its slot to its own number, so every returning
+    // operation and every read-back has an answer distinct from its neighbours.
+    return {lane, lane + 1u, 9u, lane};
+}
+
+uint32_t GlobalAtomicCounter(uint32_t lanes) {
+    // Sum of lane + 1 over the lanes, in 32-bit wrapping arithmetic.
+    uint32_t sum = 0;
+    for (uint32_t lane = 0; lane < lanes; ++lane) sum += lane + 1u;
+    return sum;
+}
+
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c) {
     // The eight-bit lerp: the first two sources multiplied and the third
     // brought in at bit 8, with the half-way rounding the form's 0x80 carries.
@@ -1825,16 +1838,16 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append) {
 
 DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t data0,
                                 const uint32_t* data1, uint8_t data1_count,
+                                uint8_t offset0, uint8_t offset1,
                                 uint32_t* lds, uint32_t lds_dwords) {
     // The model `rdna2_isa.h` states: the two address layouts the later ISAs
-    // give these forms, the DATA_VALID push run, the return-or-pop step and the
-    // two-pop form's second pop.  The stack-size wrap and the RDNA4 status
-    // fields are the deferred parts named there; the index is carried linearly
-    // (the RDNA4 rolling slot within its five bits) and every slot access is
-    // bounded by the declared LDS block: a slot at or past `lds_dwords`
-    // answers zero on a read and is dropped on a write, never folded onto
-    // dword 0.  `src/gpu/rdna2_lifter.cpp` applies the same rule over DXIL
-    // values.
+    // give these forms, the short-stack wrap at the size the instruction's
+    // OFFSET fields carry, the DATA_VALID push run, the return-or-pop step and
+    // the two-pop form's second pop, and the RDNA4 status fields written back
+    // with the updated address.  Every slot access is bounded by the declared
+    // LDS block: a slot at or past `lds_dwords` answers zero on a read and is
+    // dropped on a write, never folded onto dword 0.  The lowering applies the
+    // same rule over DXIL values.
     const bool rdna4 = form != DsBvhStackForm::kRtnB32;
     const uint8_t pushes = (form == DsBvhStackForm::kRtnB32 ||
                             form == DsBvhStackForm::kPush4Pop1B32)
@@ -1848,20 +1861,38 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
     }
 
     uint32_t base = 0;
-    uint32_t index = 0;  // dword slot within the lane's stack / rolling slot
+    uint32_t index = 0;  // dword slot within the lane's ring
+    uint32_t capacity = 0;
     if (rdna4) {
         base = (addr >> 15u) & 0x3FFFu;
         index = (addr >> 10u) & 0x1Fu;
+        const uint32_t size = static_cast<uint32_t>(offset0) & 0x1Fu;
+        capacity = (size == 0u) ? 32u : size;
     } else {
-        // RDNA3 layout: the base is the dword index at ADDR[31:18] and the
-        // index is read as a 16-bit byte offset at ADDR[15:0], so its dword
-        // slot is (ADDR & 0xFFFF) >> 2.  Bits 17:16 are carried through the
-        // writeback untouched here; the later public driver sources describe
-        // them as part of a 0-17 index, which the deferred stack-size wrap
-        // keeps out of reach of the modelled subset.
+        // RDNA3 layout: the base is the dword index at ADDR[31:18], the index
+        // is the 16-bit byte offset at ADDR[15:0], so its dword slot is
+        // (ADDR & 0xFFFF) >> 2.  Bits 17:16 are carried through untouched.
+        // OFFSET1[5:4] selects the short-stack size: 0 is 8 dwords, 1 is 16,
+        // 2 is 32 and 3 is 64.
         base = addr >> 18u;
         index = (addr & 0xFFFFu) >> 2u;
+        capacity = 8u << ((static_cast<uint32_t>(offset1) >> 4u) & 0x3u);
     }
+    // The ring keeps its index inside [0, capacity): an incoming index past
+    // the bound wraps onto the ring before the first access.
+    index %= capacity;
+
+    uint32_t valid_entries = 0;
+    uint32_t entries_to_tlas = 0;
+    uint32_t has_overflowed = 0;
+    uint32_t blas_to_tlas_pop = 0;
+    if (rdna4) {
+        valid_entries = addr & 0x1Fu;
+        entries_to_tlas = (addr >> 5u) & 0x1Fu;
+        has_overflowed = (addr >> 30u) & 1u;
+        blas_to_tlas_pop = (addr >> 31u) & 1u;
+    }
+    const uint32_t valid_limit = (capacity > 31u) ? 31u : capacity;
 
     const auto load = [&](uint32_t slot) -> uint32_t {
         const uint32_t at = base + slot;
@@ -1872,16 +1903,25 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         if (lds != nullptr && at < lds_dwords) lds[at] = value;
     };
     const auto advance = [&](uint32_t& slot) {
-        slot = rdna4 ? ((slot + 1u) & 0x1Fu) : ((slot + 1u) & 0x3FFFu);
+        slot = (slot + 1u == capacity) ? 0u : (slot + 1u);
     };
-    const auto retreat = [&](uint32_t& slot) -> bool {
-        if (rdna4) {
-            slot = (slot + 0x1Fu) & 0x1Fu;
-            return true;
+    const auto retreat = [&](uint32_t& slot) {
+        slot = (slot == 0u) ? (capacity - 1u) : (slot - 1u);
+    };
+    const auto note_push = [&]() {
+        if (!rdna4) return;
+        if (valid_entries >= valid_limit) {
+            has_overflowed = 1u;
+        } else {
+            valid_entries += 1u;
         }
-        if (slot == 0u) return false;
-        slot = (slot - 1u) & 0x3FFFu;
-        return true;
+    };
+    const auto note_pop = [&]() {
+        if (!rdna4) return;
+        if (valid_entries > 0u) valid_entries -= 1u;
+        const bool crossed = (entries_to_tlas == 1u);
+        if (entries_to_tlas > 0u) entries_to_tlas -= 1u;
+        blas_to_tlas_pop = crossed ? 1u : 0u;
     };
     const auto valid = [&](uint32_t value) -> bool {
         if (value == kDsBvhInvalidNode) return false;
@@ -1896,6 +1936,7 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         const uint32_t value = data1[i];
         if (!keep) continue;
         if (valid(value)) {
+            note_push();
             store(index, value);
             advance(index);
         } else if (value == data0) {
@@ -1910,16 +1951,15 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
     if (valid(last)) {
         out.returned0 = last;
     } else {
-        // The pop reads the last pushed slot: the index retreats first, then
-        // the slot is read and overwritten with INVALID_NODE.  On the RDNA3
-        // layout an index already at zero has no slot below it, so the answer
-        // is INVALID_NODE and the index stays put (the modelled underflow).
-        if (retreat(index)) {
-            out.returned0 = load(index);
-            store(index, kDsBvhInvalidNode);
-        } else {
-            out.returned0 = kDsBvhInvalidNode;
-        }
+        // The pop retreats the ring, then reads the slot and overwrites it
+        // with INVALID_NODE.  On both layouts the retreat wraps at the
+        // capacity, so a full stack whose index sits at zero pops its last
+        // slot; a pop on an empty stack wraps the same way and answers what
+        // the last slot holds.
+        retreat(index);
+        note_pop();
+        out.returned0 = load(index);
+        store(index, kDsBvhInvalidNode);
     }
 
     if (second_pop) {
@@ -1927,26 +1967,33 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         // holds is itself valid.  The RDNA4 ISA leaves the upper dword
         // unspecified when the attempt fails; the model answers INVALID_NODE.
         uint32_t candidate = index;
-        if (retreat(candidate)) {
-            const uint32_t value = load(candidate);
-            if (valid(value)) {
-                out.returned1 = value;
-                store(candidate, kDsBvhInvalidNode);
-                index = candidate;
-            } else {
-                out.returned1 = kDsBvhInvalidNode;
-            }
+        retreat(candidate);
+        const uint32_t value = load(candidate);
+        if (valid(value)) {
+            note_pop();
+            out.returned1 = value;
+            store(candidate, kDsBvhInvalidNode);
+            index = candidate;
         } else {
             out.returned1 = kDsBvhInvalidNode;
         }
     }
 
     if (rdna4) {
-        const uint32_t cleared = addr & ~(0x1Fu << 10u);
-        out.new_addr = cleared | ((index & 0x1Fu) << 10u);
+        if (entries_to_tlas > valid_entries) entries_to_tlas = valid_entries;
+        const uint32_t has_tlas_in_stack = (entries_to_tlas != 0u) ? 1u : 0u;
+        const uint32_t base_kept = addr & (0x3FFFu << 15u);
+        out.new_addr = base_kept |
+                       ((index & 0x1Fu) << 10u) |
+                       ((entries_to_tlas & 0x1Fu) << 5u) |
+                       (valid_entries & 0x1Fu) |
+                       (has_tlas_in_stack << 29u) |
+                       ((has_overflowed & 1u) << 30u) |
+                       ((blas_to_tlas_pop & 1u) << 31u);
     } else {
         // Writeback of the RDNA3 index into ADDR[15:0]; bits 31:16, including
-        // bits 17:16, are carried through from the incoming address.
+        // the stack-size bits 17:16, are carried through from the incoming
+        // address.
         const uint32_t cleared = addr & 0xFFFF0000u;
         out.new_addr = cleared | ((index & 0x3FFFu) << 2u);
     }
