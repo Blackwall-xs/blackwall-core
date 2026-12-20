@@ -58,6 +58,12 @@ constexpr uint64_t kUnknownDeviceId = 0xFFFFFFFFFFFFFFFFull;
 constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
 constexpr uint64_t kVirtualMouseId = 3;
+// Issue #943: the id an aggregate device reports; it names no entry in the
+// flat device table, which keeps the three virtual devices.
+constexpr uint64_t kVirtualAggregateId = 4;
+// Issue #943: bound on the dispatcher queue. When full the oldest queued
+// delivery is dropped and the next delivery carries the overrun flag.
+constexpr size_t kDispatcherQueueCapacity = 64;
 
 // Issue #845: the public header's device-not-found code (0x838A0002); the
 // device-disconnected code sits below it at 0x838A0001 and the two reading
@@ -133,6 +139,19 @@ struct GiCallbackRecord {
     bool stopped = false;
 };
 
+// Issue #943: one queued callback delivery behind IGameInputDispatcher. While
+// a dispatcher object is held, state-change callbacks are appended here oldest
+// first instead of firing inline; Dispatch drains them and StopCallback or
+// UnregisterCallback drop the entries their token owns.
+struct GiQueuedCallback {
+    uint64_t token = 0;
+    GiReadingRingEntry reading{};
+    bool has_overrun = false;
+};
+
+struct GiDispatcherProxy;
+struct GiDeviceProxy;
+
 // Issue #850: the poll loop waits on this small control block, which outlives
 // the client when a reading callback releases the last reference on the poll
 // thread. The thread itself holds only a weak reference to the client.
@@ -195,6 +214,26 @@ struct GameInputObject {
     GAMEINPUT_GAMEPAD_STATE c_gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> c_keys;
     GAMEINPUT_MOUSE_STATE c_mouse{};
+
+    // Issue #943: the injected keyboard and mouse states, the way
+    // gamepad_injected already backs the virtual gamepad, so the COM reading
+    // path and the aggregate device carry an injected event.
+    bool keyboard_injected = false;
+    std::vector<GAMEINPUT_KEY_STATE> injected_keys;
+    bool mouse_injected = false;
+    GAMEINPUT_MOUSE_STATE injected_mouse{};
+
+    // Issue #943: manual dispatch mode. While at least one dispatcher object
+    // is alive, reading callback deliveries queue here oldest first and run on
+    // IGameInputDispatcher::Dispatch; the last release returns to automatic
+    // dispatch and drains what is left. The aggregate list holds the live
+    // aggregate device proxies this client handed out, guarded by its own lock
+    // so a device filter never nests under the callback lock.
+    std::deque<GiQueuedCallback> dispatcher_queue;
+    std::vector<GiDispatcherProxy*> dispatchers;
+    std::atomic<uint32_t> live_dispatchers{0};
+    std::mutex aggregates_mu;
+    std::vector<uintptr_t> aggregates;
 
     // Issue #850: one poll thread per client, started on the first reading
     // callback when the cadence switch is positive and stopped when the client
@@ -353,6 +392,7 @@ constexpr GiGuid kIidIAgileObject = {0x94EA2B94u, 0xE9CCu, 0x49E0u, {0xC0, 0xFF,
 constexpr GiGuid kIidIGameInputDevice = {0x31DD86FBu, 0x4C1Bu, 0x408Au, {0x86, 0x8F, 0x43, 0x9B, 0x3C, 0xD4, 0x71, 0x25}};
 constexpr GiGuid kIidIGameInputReading = {0x2156947Au, 0xE1FAu, 0x4DE0u, {0xA3, 0x0B, 0xD8, 0x12, 0x93, 0x1D, 0xBD, 0x8D}};
 constexpr GiGuid kIidIGameInputRawDeviceReport = {0x61F08CF1u, 0x1FFCu, 0x40CAu, {0xA2, 0xB8, 0xE1, 0xAB, 0x8B, 0xC5, 0xB6, 0xDC}};
+constexpr GiGuid kIidIGameInputDispatcher = {0x415EED2Eu, 0x98CBu, 0x42C2u, {0x8F, 0x28, 0xB9, 0x46, 0x01, 0x07, 0x4E, 0x31}};
 
 bool GiGuidIs(uintptr_t riid, const GiGuid& guid) {
     return riid && std::memcmp(reinterpret_cast<const void*>(riid), &guid, sizeof(guid)) == 0;
@@ -383,6 +423,22 @@ struct GiDeviceProxy {
     uint64_t device_id = 0;
     GiString name{};
     alignas(8) uint8_t info[kDeviceInfoSize] = {};
+    // Issue #943: set only on an aggregate device proxy. It keeps the client
+    // that made it alive so a late release still unregisters from a live owner;
+    // the three process-lifetime virtual devices leave it empty.
+    std::shared_ptr<GameInputObject> owner;
+};
+
+// Issue #943: one live IGameInputDispatcher reference. Holding one switches
+// the client to manual dispatch and releasing the last one returns it to the
+// automatic poll-path delivery.
+struct GiDispatcherProxy {
+    const GiComFn* lpVtbl = nullptr;
+    std::atomic<uint32_t> ref_count{1};
+    std::shared_ptr<GameInputObject> owner;
+#if defined(_WIN32)
+    HANDLE wait_event = nullptr;
+#endif
 };
 
 struct GiReadingProxy {
@@ -684,6 +740,100 @@ GiDeviceProxy& VirtualDeviceFor(uint64_t device_id) {
     if (device_id == kVirtualKeyboardId) return VirtualKeyboard();
     if (device_id == kVirtualMouseId) return VirtualMouse();
     return VirtualGamepad();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #943: the aggregate device. There is one virtual device per kind, so
+// an aggregate created with a supported kind presents the union of the three:
+// its device information advertises every virtual kind, and the reading and
+// state calls resolve the requested kind to the matching virtual device entry.
+// The proxy is reference counted and owned by the client that created it.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kVirtualAggregateKinds =
+    kPadSupportedInput | GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_MOUSE;
+
+bool IsAggregateDevicePointer(GameInputObject* obj, uintptr_t device) {
+    if (!obj || device == 0) return false;
+    std::lock_guard<std::mutex> lk(obj->aggregates_mu);
+    const auto& list = obj->aggregates;
+    return std::find(list.begin(), list.end(), device) != list.end();
+}
+
+// A device filter of zero means any virtual device, the device pointer itself
+// narrows to that device, and an aggregate device pointer matches every
+// virtual device entry it presents.
+bool ReadingFilterDeviceMatches(GameInputObject* obj, uintptr_t filter, uintptr_t device_ptr) {
+    if (filter == 0 || filter == device_ptr) return true;
+    return IsAggregateDevicePointer(obj, filter);
+}
+
+intptr_t BLACKWALL_GI_CALL AggQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+    auto** out = reinterpret_cast<void**>(ppv);
+    if (!out) return kE_POINTER;
+    *out = nullptr;
+    if (!GiGuidIs(riid, kIidIUnknown) && !GiGuidIs(riid, kIidIAgileObject) &&
+        !GiGuidIs(riid, kIidIGameInputDevice)) {
+        return kE_NOINTERFACE;
+    }
+    static_cast<GiDeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *out = self;
+    return kS_OK;
+}
+
+intptr_t BLACKWALL_GI_CALL AggAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return static_cast<intptr_t>(
+        static_cast<GiDeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+intptr_t BLACKWALL_GI_CALL AggRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    auto* device = static_cast<GiDeviceProxy*>(self);
+    const uint32_t remaining = device->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (remaining == 0) {
+        const std::shared_ptr<GameInputObject> owner = device->owner;
+        if (owner) {
+            std::lock_guard<std::mutex> lk(owner->aggregates_mu);
+            auto& list = owner->aggregates;
+            const uintptr_t address = reinterpret_cast<uintptr_t>(device);
+            list.erase(std::remove(list.begin(), list.end(), address), list.end());
+        }
+        delete device;
+    }
+    return static_cast<intptr_t>(remaining);
+}
+
+std::array<GiComFn, 22> BuildAggregateDeviceVtable() {
+    std::array<GiComFn, 22> vtbl = kGiDeviceVtbl;
+    vtbl[0] = &AggQueryInterface;
+    vtbl[1] = &AggAddRef;
+    vtbl[2] = &AggRelease;
+    return vtbl;
+}
+
+const auto kGiAggregateDeviceVtbl = BuildAggregateDeviceVtable();
+
+GiDeviceProxy* MakeVirtualAggregate(const std::shared_ptr<GameInputObject>& owner) {
+    auto* d = new (std::nothrow) GiDeviceProxy();
+    if (!d) return nullptr;
+    d->lpVtbl = kGiAggregateDeviceVtbl.data();
+    d->device_id = kVirtualAggregateId;
+    d->owner = owner;
+    static constexpr char kName[] = "Blackwall Virtual Aggregate Device";
+    static constexpr char kId[] = "Blackwall.VirtualAggregate.0";
+    const size_t name_len = sizeof(kName) - 1;
+    d->name.size_in_bytes = static_cast<uint32_t>(name_len);
+    d->name.code_point_count = static_cast<uint32_t>(name_len);
+    d->name.data = kName;
+    const uint16_t vendor = 0x045Eu;
+    const uint16_t product = 0x0000u;
+    const uint32_t supported = kVirtualAggregateKinds;
+    std::memcpy(d->info + kInfoOffVendorId, &vendor, sizeof(vendor));
+    std::memcpy(d->info + kInfoOffProductId, &product, sizeof(product));
+    std::memcpy(d->info + kInfoOffDeviceId, kId, std::min<size_t>(std::strlen(kId), 32));
+    std::memcpy(d->info + kInfoOffSupportedInput, &supported, sizeof(supported));
+    const GiString* name_ptr = &d->name;
+    std::memcpy(d->info + kInfoOffName, &name_ptr, sizeof(name_ptr));
+    return d;
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,13 +1301,15 @@ uintptr_t DevicePointerForId(uint64_t device_id) {
     return 0;
 }
 
-// A device pointer filter of zero means "any device"; a pointer that is not one
-// of the virtual devices matches no reading.
-uint64_t DeviceIdForPointer(uintptr_t device) {
+// A device pointer filter of zero means "any device"; an aggregate device
+// pointer matches all three virtual devices; a pointer that is not one of them
+// matches no reading.
+uint64_t DeviceIdForPointer(uintptr_t device, GameInputObject* obj) {
     if (device == 0) return 0;
     if (device == reinterpret_cast<uintptr_t>(&VirtualGamepad())) return kVirtualGamepadId;
     if (device == reinterpret_cast<uintptr_t>(&VirtualKeyboard())) return kVirtualKeyboardId;
     if (device == reinterpret_cast<uintptr_t>(&VirtualMouse())) return kVirtualMouseId;
+    if (IsAggregateDevicePointer(obj, device)) return 0;
     return kUnknownDeviceId;
 }
 
@@ -1208,6 +1360,70 @@ GiReadingProxy* ReadingFromRingEntry(const GiReadingRingEntry& entry) {
 typedef void (BLACKWALL_GI_CALL* GiReadingCallbackFn)(uint64_t token, void* context, void* reading,
                                                      bool has_overrun);
 
+// Issue #943: signal or clear the dispatcher wait handles to match whether the
+// queue holds work. Called with the object lock released.
+void SyncDispatcherWaitEvents(GameInputObject* obj) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lk(obj->mu);
+    const bool pending = !obj->dispatcher_queue.empty();
+    for (GiDispatcherProxy* dispatcher : obj->dispatchers) {
+        if (!dispatcher->wait_event) continue;
+        if (pending) {
+            SetEvent(dispatcher->wait_event);
+        } else {
+            ResetEvent(dispatcher->wait_event);
+        }
+    }
+#else
+    (void)obj;
+#endif
+}
+
+// Runs one queued delivery if its registration is still live, and releases the
+// snapshot afterwards. A stopped or unregistered token drops its work here.
+void DeliverQueuedCallback(GameInputObject* obj, const GiQueuedCallback& item) {
+    GiCallbackRecord reg;
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        const auto it = obj->callbacks.find(item.token);
+        if (it != obj->callbacks.end() && !it->second.stopped && it->second.type == kGiCallbackReading &&
+            it->second.callback != 0) {
+            reg = it->second;
+            active = true;
+        }
+    }
+    if (!active) return;
+    GiReadingProxy* reading = ReadingFromRingEntry(item.reading);
+    if (!reading) return;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInputDispatcher::Dispatch callback tok=" << reg.token
+                  << " kind=0x" << std::hex << item.reading.input_kind << std::dec
+                  << " seq=" << item.reading.sequence << "\n";
+    }
+    reinterpret_cast<GiReadingCallbackFn>(reg.callback)(reg.token, reinterpret_cast<void*>(reg.context), reading,
+                                                       item.has_overrun);
+    ReadRelease(reading, 0, 0, 0);
+}
+
+// Delivers what is left of the queue in order once the last dispatcher is
+// released and automatic dispatch resumes. A callback that creates a new
+// dispatcher mid-drain hands the rest of the queue back to manual mode.
+void DrainDispatcherQueue(GameInputObject* obj) {
+    for (;;) {
+        if (obj->live_dispatchers.load(std::memory_order_acquire) > 0) break;
+        GiQueuedCallback item;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            if (obj->dispatcher_queue.empty()) break;
+            item = std::move(obj->dispatcher_queue.front());
+            obj->dispatcher_queue.pop_front();
+        }
+        DeliverQueuedCallback(obj, item);
+    }
+    SyncDispatcherWaitEvents(obj);
+}
+
 // The analog threshold filters a gamepad change: a change of buttons fires it,
 // and an axis-only change fires it only when some axis moved at least the
 // threshold away from the previous snapshot of the same kind.
@@ -1240,18 +1456,75 @@ bool ReadingChangeExceedsThreshold(GameInputObject* obj, const GiReadingProxy* c
     return false;
 }
 
-// Fires every active reading callback whose device and kind filter match the
-// snapshot a state change produced. The title runs with the object lock
-// dropped on a reading of its own, and the lent reference is taken back after
-// the call; the callback may stop or unregister itself.
-void NotifyReadingCallbacks(GameInputObject* obj, const GiReadingProxy* changed, uintptr_t device_ptr) {
+// Issue #943: while a dispatcher is held, the state-change deliveries the
+// match loop would fire inline are appended to the dispatcher queue oldest
+// first, one entry per matching registration, and run later on Dispatch.
+void EnqueueReadingCallbacks(GameInputObject* obj, const GiReadingProxy* changed, uintptr_t device_ptr) {
     std::vector<GiCallbackRecord> matches;
     {
         std::lock_guard<std::mutex> lk(obj->mu);
         for (const auto& kv : obj->callbacks) {
             const GiCallbackRecord& reg = kv.second;
             if (reg.stopped || reg.type != kGiCallbackReading || reg.callback == 0) continue;
-            if (reg.device != 0 && reg.device != device_ptr) continue;
+            if (!ReadingFilterDeviceMatches(obj, reg.device, device_ptr)) continue;
+            if (!ReadingKindMatches(reg.input_kind, changed->input_kind)) continue;
+            matches.push_back(reg);
+        }
+    }
+    if (matches.empty()) return;
+    GiReadingRingEntry snapshot;
+    snapshot.device_id = changed->device_id;
+    snapshot.input_kind = changed->input_kind;
+    snapshot.sequence = changed->sequence;
+    snapshot.timestamp = changed->timestamp;
+    snapshot.snapshot_index = changed->snapshot_index;
+    snapshot.gamepad = changed->gamepad;
+    snapshot.keys = changed->keys;
+    snapshot.mouse = changed->mouse;
+    snapshot.raw_report = changed->raw_report;
+    bool queued = false;
+    for (const GiCallbackRecord& reg : matches) {
+        if (!ReadingChangeExceedsThreshold(obj, changed, reg.analog_threshold)) continue;
+        bool active = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            const auto it = obj->callbacks.find(reg.token);
+            active = it != obj->callbacks.end() && !it->second.stopped;
+        }
+        if (!active) continue;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            GiQueuedCallback item;
+            item.token = reg.token;
+            item.reading = snapshot;
+            if (obj->dispatcher_queue.size() >= kDispatcherQueueCapacity) {
+                obj->dispatcher_queue.pop_front();
+                item.has_overrun = true;
+            }
+            obj->dispatcher_queue.push_back(std::move(item));
+        }
+        queued = true;
+    }
+    if (queued) SyncDispatcherWaitEvents(obj);
+}
+
+// Fires every active reading callback whose device and kind filter match the
+// snapshot a state change produced. The title runs with the object lock
+// dropped on a reading of its own, and the lent reference is taken back after
+// the call; the callback may stop or unregister itself. With a dispatcher held
+// the delivery is queued instead of fired.
+void NotifyReadingCallbacks(GameInputObject* obj, const GiReadingProxy* changed, uintptr_t device_ptr) {
+    if (obj->live_dispatchers.load(std::memory_order_acquire) > 0) {
+        EnqueueReadingCallbacks(obj, changed, device_ptr);
+        return;
+    }
+    std::vector<GiCallbackRecord> matches;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        for (const auto& kv : obj->callbacks) {
+            const GiCallbackRecord& reg = kv.second;
+            if (reg.stopped || reg.type != kGiCallbackReading || reg.callback == 0) continue;
+            if (!ReadingFilterDeviceMatches(obj, reg.device, device_ptr)) continue;
             if (!ReadingKindMatches(reg.input_kind, changed->input_kind)) continue;
             matches.push_back(reg);
         }
@@ -1557,7 +1830,15 @@ ComSampleResult SampleComReading(GameInputObject* obj, ComSampleKind which, bool
     } else if (which == ComSampleKind::Keyboard) {
         reading->input_kind = GAMEINPUT_KIND_KEYBOARD;
         reading->device_id = kVirtualKeyboardId;
-        SampleHostKeyboardMouse(&reading->keys, &reading->mouse);
+        bool injected = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            if (obj->keyboard_injected) {
+                reading->keys = obj->injected_keys;
+                injected = true;
+            }
+        }
+        if (!injected) SampleHostKeyboardMouse(&reading->keys, &reading->mouse);
         std::lock_guard<std::mutex> lk(obj->mu);
         if (!SameKeyState(reading->keys, obj->last_keys)) {
             obj->last_keys = reading->keys;
@@ -1582,8 +1863,18 @@ ComSampleResult SampleComReading(GameInputObject* obj, ComSampleKind which, bool
     } else {
         reading->input_kind = GAMEINPUT_KIND_MOUSE;
         reading->device_id = kVirtualMouseId;
-        std::vector<GAMEINPUT_KEY_STATE> unused_keys;
-        SampleHostKeyboardMouse(&unused_keys, &reading->mouse);
+        bool injected = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            if (obj->mouse_injected) {
+                reading->mouse = obj->injected_mouse;
+                injected = true;
+            }
+        }
+        if (!injected) {
+            std::vector<GAMEINPUT_KEY_STATE> unused_keys;
+            SampleHostKeyboardMouse(&unused_keys, &reading->mouse);
+        }
         std::lock_guard<std::mutex> lk(obj->mu);
         if (std::memcmp(&reading->mouse, &obj->last_mouse, sizeof(GAMEINPUT_MOUSE_STATE)) != 0) {
             obj->last_mouse = reading->mouse;
@@ -1649,7 +1940,7 @@ bool PollNeedsKind(GameInputObject* obj, uint32_t kind, uintptr_t device_ptr) {
     for (const auto& kv : obj->callbacks) {
         const GiCallbackRecord& reg = kv.second;
         if (reg.stopped || reg.type != kGiCallbackReading || reg.callback == 0) continue;
-        if (reg.device != 0 && reg.device != device_ptr) continue;
+        if (!ReadingFilterDeviceMatches(obj, reg.device, device_ptr)) continue;
         if (ReadingKindMatches(reg.input_kind, kind)) return true;
     }
     return false;
@@ -1735,12 +2026,15 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
     const uintptr_t pad_ptr = reinterpret_cast<uintptr_t>(&VirtualGamepad());
     const uintptr_t keyboard_ptr = reinterpret_cast<uintptr_t>(&VirtualKeyboard());
     const uintptr_t mouse_ptr = reinterpret_cast<uintptr_t>(&VirtualMouse());
+    // Issue #943: an aggregate device presents all three virtual entries, so
+    // the requested kind resolves to its matching entry.
+    const bool aggregate = IsAggregateDevicePointer(obj, device);
     const bool wants_gamepad =
-        (kind & GAMEINPUT_KIND_GAMEPAD) != 0 && (device == 0 || device == pad_ptr);
+        (kind & GAMEINPUT_KIND_GAMEPAD) != 0 && (device == 0 || device == pad_ptr || aggregate);
     const bool wants_keyboard = !wants_gamepad && (kind & GAMEINPUT_KIND_KEYBOARD) != 0 &&
-                                (device == 0 || device == keyboard_ptr);
+                                (device == 0 || device == keyboard_ptr || aggregate);
     const bool wants_mouse = !wants_gamepad && !wants_keyboard && (kind & GAMEINPUT_KIND_MOUSE) != 0 &&
-                             (device == 0 || device == mouse_ptr);
+                             (device == 0 || device == mouse_ptr || aggregate);
     if (!wants_gamepad && !wants_keyboard && !wants_mouse) {
         if (GameInputTraceEnabled()) {
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
@@ -1776,7 +2070,7 @@ intptr_t WalkReadingRing(void* self, uintptr_t reference, uint32_t input_kind, u
     if (!obj || !out || reference < 0x10000) return kE_INVALIDARG;
     *out = nullptr;
     const auto* ref = reinterpret_cast<const GiReadingProxy*>(reference);
-    const uint64_t device_id = DeviceIdForPointer(device);
+    const uint64_t device_id = DeviceIdForPointer(device, obj);
     GiReadingProxy* answer = nullptr;
     bool found_reference = false;
     {
@@ -1955,17 +2249,25 @@ intptr_t BLACKWALL_GI_CALL GiRegisterSystemButtonCallback(
 }
 
 // IGameInput::StopCallback (vtable[12], void): the registration stays in the
-// table and stops being delivered.
+// table and stops being delivered. Issue #943: queued dispatcher work for the
+// token is dropped with it.
 intptr_t BLACKWALL_GI_CALL GiStopCallback(void* self, uintptr_t tok, uintptr_t, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     bool stopped = false;
     if (obj) {
-        std::lock_guard<std::mutex> lk(obj->mu);
-        const auto it = obj->callbacks.find(tok);
-        if (it != obj->callbacks.end()) {
-            it->second.stopped = true;
-            stopped = true;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            const auto it = obj->callbacks.find(tok);
+            if (it != obj->callbacks.end()) {
+                it->second.stopped = true;
+                stopped = true;
+            }
+            auto& queued = obj->dispatcher_queue;
+            queued.erase(std::remove_if(queued.begin(), queued.end(),
+                                        [tok](const GiQueuedCallback& item) { return item.token == tok; }),
+                         queued.end());
         }
+        SyncDispatcherWaitEvents(obj);
     }
     if (GameInputTraceEnabled()) {
         std::cerr << "[Blackwall][GameInput] IGameInput::StopCallback(tok=" << tok
@@ -1976,13 +2278,21 @@ intptr_t BLACKWALL_GI_CALL GiStopCallback(void* self, uintptr_t tok, uintptr_t, 
 
 // IGameInput::UnregisterCallback (vtable[13], bool): true when a registration
 // was removed. Delivery is synchronous, so there is no in-flight callback to
-// wait for and the timeout is not spent.
+// wait for and the timeout is not spent. Issue #943: queued dispatcher work for
+// the token is dropped with it.
 intptr_t BLACKWALL_GI_CALL GiUnregisterCallback(void* self, uintptr_t tok, uintptr_t timeout_us, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     bool removed = false;
     if (obj) {
-        std::lock_guard<std::mutex> lk(obj->mu);
-        removed = obj->callbacks.erase(tok) != 0;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            removed = obj->callbacks.erase(tok) != 0;
+            auto& queued = obj->dispatcher_queue;
+            queued.erase(std::remove_if(queued.begin(), queued.end(),
+                                        [tok](const GiQueuedCallback& item) { return item.token == tok; }),
+                         queued.end());
+        }
+        SyncDispatcherWaitEvents(obj);
     }
     if (GameInputTraceEnabled()) {
         std::cerr << "[Blackwall][GameInput] IGameInput::UnregisterCallback(tok=" << tok
@@ -2070,7 +2380,7 @@ intptr_t BLACKWALL_GI_CALL GiGetTemporalReading(void* self, uint64_t timestamp, 
     auto** out = reinterpret_cast<void**>(pp_reading);
     if (!obj || !out || timestamp == 0) return kE_INVALIDARG;
     *out = nullptr;
-    const uint64_t device_id = DeviceIdForPointer(device);
+    const uint64_t device_id = DeviceIdForPointer(device, obj);
     if (device_id == kUnknownDeviceId) return GiRefuseUnknownDevice("GetTemporalReading", device);
     GiReadingProxy* answer = nullptr;
     const GiReadingRingEntry* best = nullptr;
@@ -2226,6 +2536,192 @@ intptr_t BLACKWALL_GI_CALL GiEnableOemDeviceSupport(void* self, uint16_t vendor_
     return kS_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #943: IGameInputDispatcher (public IID 415EED2E-98CB-42C2-8F28-
+// B94601074E31, five slots). Slot 3 Dispatch(quotaInMicroseconds) drains the
+// queued callback deliveries oldest first and answers whether work remains;
+// slot 4 OpenWaitHandle(HANDLE*) hands out a duplicate of the event that is
+// signalled while the queue holds work. A held dispatcher switches the client
+// to manual dispatch, and releasing the last reference restores the automatic
+// poll-path delivery.
+// ---------------------------------------------------------------------------
+
+intptr_t BLACKWALL_GI_CALL DispQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+    auto** out = reinterpret_cast<void**>(ppv);
+    if (!out) return kE_POINTER;
+    *out = nullptr;
+    if (!GiGuidIs(riid, kIidIUnknown) && !GiGuidIs(riid, kIidIAgileObject) &&
+        !GiGuidIs(riid, kIidIGameInputDispatcher)) {
+        return kE_NOINTERFACE;
+    }
+    static_cast<GiDispatcherProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *out = self;
+    return kS_OK;
+}
+
+intptr_t BLACKWALL_GI_CALL DispAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return static_cast<intptr_t>(
+        static_cast<GiDispatcherProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+intptr_t BLACKWALL_GI_CALL DispRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    auto* dispatcher = static_cast<GiDispatcherProxy*>(self);
+    const uint32_t remaining = dispatcher->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (remaining != 0) return static_cast<intptr_t>(remaining);
+    const std::shared_ptr<GameInputObject> owner = dispatcher->owner;
+#if defined(_WIN32)
+    if (dispatcher->wait_event) CloseHandle(dispatcher->wait_event);
+#endif
+    if (!owner) {
+        delete dispatcher;
+        return 0;
+    }
+    bool was_last = false;
+    {
+        std::lock_guard<std::mutex> lk(owner->mu);
+        auto& list = owner->dispatchers;
+        list.erase(std::remove(list.begin(), list.end(), dispatcher), list.end());
+        was_last = owner->live_dispatchers.fetch_sub(1, std::memory_order_acq_rel) == 1;
+    }
+    delete dispatcher;
+    if (was_last) DrainDispatcherQueue(owner.get());
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL DispDispatch(void* self, uint64_t quota_us, uintptr_t, uintptr_t) {
+    auto* dispatcher = static_cast<GiDispatcherProxy*>(self);
+    if (!dispatcher || !dispatcher->owner) return 0;
+    GameInputObject* obj = dispatcher->owner.get();
+    const auto started = std::chrono::steady_clock::now();
+    const uint64_t kMaxQuotaUs = 0x7FFFFFFFFFFFFFFFull;
+    const uint64_t capped_quota = quota_us > kMaxQuotaUs ? kMaxQuotaUs : quota_us;
+    for (;;) {
+        GiQueuedCallback item;
+        bool have_item = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            if (!obj->dispatcher_queue.empty()) {
+                item = std::move(obj->dispatcher_queue.front());
+                obj->dispatcher_queue.pop_front();
+                have_item = true;
+            }
+        }
+        if (!have_item) break;
+        DeliverQueuedCallback(obj, item);
+        bool more = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            more = !obj->dispatcher_queue.empty();
+        }
+        if (!more) break;
+        // A zero quota flushes exactly one item, as Dispatch documents.
+        if (capped_quota == 0) break;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (elapsed >= static_cast<int64_t>(capped_quota)) break;
+    }
+    SyncDispatcherWaitEvents(obj);
+    bool pending = false;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        pending = !obj->dispatcher_queue.empty();
+    }
+    return pending ? 1 : 0;
+}
+
+intptr_t BLACKWALL_GI_CALL DispOpenWaitHandle(void* self, uintptr_t out_handle, uintptr_t, uintptr_t) {
+    auto* dispatcher = static_cast<GiDispatcherProxy*>(self);
+    auto** out = reinterpret_cast<void**>(out_handle);
+    if (!dispatcher || !out) return kE_INVALIDARG;
+    *out = nullptr;
+#if defined(_WIN32)
+    if (!dispatcher->wait_event) return kE_NOTIMPL;
+    HANDLE duplicate = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), dispatcher->wait_event, GetCurrentProcess(), &duplicate, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        return static_cast<int32_t>(0x80004005u);
+    }
+    *out = duplicate;
+    return kS_OK;
+#else
+    return kE_NOTIMPL;
+#endif
+}
+
+const std::array<GiComFn, 5> kGiDispatcherVtbl = {
+    &DispQueryInterface,
+    &DispAddRef,
+    &DispRelease,
+    reinterpret_cast<GiComFn>(&DispDispatch),
+    reinterpret_cast<GiComFn>(&DispOpenWaitHandle),
+};
+
+// IGameInput::CreateDispatcher (vtable[14]): with the switch armed, returns a
+// dispatcher object and switches the client to manual dispatch until its last
+// reference is released. With the switch off it keeps the named counted
+// E_NOTIMPL refusal.
+intptr_t BLACKWALL_GI_CALL GiCreateDispatcher(void* self, uintptr_t out_dispatcher, uintptr_t, uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<14>(self, out_dispatcher, 0, 0);
+    auto* obj = static_cast<GameInputObject*>(self);
+    auto** out = reinterpret_cast<void**>(out_dispatcher);
+    if (!obj || !out) return kE_INVALIDARG;
+    *out = nullptr;
+    const std::shared_ptr<GameInputObject> owner = obj->self_weak.lock();
+    if (!owner) return kE_INVALIDARG;
+    auto* dispatcher = new (std::nothrow) GiDispatcherProxy();
+    if (!dispatcher) return kE_OUTOFMEMORY;
+    dispatcher->lpVtbl = kGiDispatcherVtbl.data();
+    dispatcher->owner = owner;
+#if defined(_WIN32)
+    dispatcher->wait_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!dispatcher->wait_event) {
+        delete dispatcher;
+        return kE_OUTOFMEMORY;
+    }
+#endif
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        obj->dispatchers.push_back(dispatcher);
+        obj->live_dispatchers.fetch_add(1, std::memory_order_release);
+    }
+    SyncDispatcherWaitEvents(obj);
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::CreateDispatcher -> S_OK\n";
+    }
+    *out = dispatcher;
+    return kS_OK;
+}
+
+// IGameInput::CreateAggregateDevice (vtable[15], inputKind, device): with the
+// switch armed, returns a reference-counted aggregate device that presents the
+// union of the virtual gamepad, keyboard and mouse, or E_INVALIDARG when the
+// requested kind names none of them. With the switch off it keeps the named
+// counted E_NOTIMPL refusal.
+intptr_t BLACKWALL_GI_CALL GiCreateAggregateDevice(void* self, uintptr_t input_kind, uintptr_t out_device,
+                                                   uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<15>(self, input_kind, out_device, 0);
+    auto* obj = static_cast<GameInputObject*>(self);
+    auto** out = reinterpret_cast<void**>(out_device);
+    if (!obj || !out) return kE_INVALIDARG;
+    *out = nullptr;
+    if ((static_cast<uint32_t>(input_kind) & kVirtualAggregateKinds) == 0) return kE_INVALIDARG;
+    const std::shared_ptr<GameInputObject> owner = obj->self_weak.lock();
+    if (!owner) return kE_INVALIDARG;
+    GiDeviceProxy* device = MakeVirtualAggregate(owner);
+    if (!device) return kE_OUTOFMEMORY;
+    {
+        std::lock_guard<std::mutex> lk(obj->aggregates_mu);
+        obj->aggregates.push_back(reinterpret_cast<uintptr_t>(device));
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::CreateAggregateDevice(kind=0x" << std::hex << input_kind
+                  << std::dec << ") -> S_OK\n";
+    }
+    *out = device;
+    return kS_OK;
+}
+
 template <size_t... Is>
 constexpr std::array<GiComFn, sizeof...(Is) + 3> MakeGiVtable(std::index_sequence<Is...>) {
     return {
@@ -2249,6 +2745,8 @@ std::array<GiComFn, 22> BuildGiVtable() {
     vtbl[11] = reinterpret_cast<GiComFn>(&GiRegisterKeyboardLayoutCallback);
     vtbl[12] = &GiStopCallback;
     vtbl[13] = &GiUnregisterCallback;
+    vtbl[14] = reinterpret_cast<GiComFn>(&GiCreateDispatcher);
+    vtbl[15] = reinterpret_cast<GiComFn>(&GiCreateAggregateDevice);
     vtbl[16] = reinterpret_cast<GiComFn>(&GiFindDeviceFromId);
     vtbl[17] = reinterpret_cast<GiComFn>(&GiFindDeviceFromObject);
     vtbl[18] = reinterpret_cast<GiComFn>(&GiFindDeviceFromPlatformHandle);
@@ -2698,6 +3196,8 @@ int32_t GameInputInjectKeyState(
     }
 
     std::lock_guard<std::mutex> lk(obj->mu);
+    obj->injected_keys = entry.keys;
+    obj->keyboard_injected = true;
     obj->PushReading(std::move(entry));
     return kS_OK;
 }
@@ -2720,6 +3220,8 @@ int32_t GameInputInjectMouseState(
         GAMEINPUT_MOUSE_BUTTON5 | GAMEINPUT_MOUSE_WHEEL_TILT_LEFT | GAMEINPUT_MOUSE_WHEEL_TILT_RIGHT;
 
     std::lock_guard<std::mutex> lk(obj->mu);
+    obj->injected_mouse = entry.mouse;
+    obj->mouse_injected = true;
     obj->PushReading(std::move(entry));
     return kS_OK;
 }

@@ -30,10 +30,43 @@ namespace {
 // a bound of hours would give that up.
 constexpr uint32_t kFenceWaitTimeoutCeilingMs = 300000;
 constexpr uint32_t kResidencyLogLineCap = 16;
+// One report line per invalid-value wait, capped so a title whose fence stays
+// all-ones cannot flood the log; the counter keeps counting past the cap.
+constexpr uint32_t kFenceInvalidValueLogLineCap = 16;
+
+std::atomic<uint64_t> g_fence_invalid_value_count{0};
 
 uint32_t HeartbeatSliceFor(uint32_t remaining_ms, uint32_t slice_ms) {
     if (remaining_ms == 0) return 0;
     return remaining_ms < slice_ms ? remaining_ms : slice_ms;
+}
+
+void LogFenceInvalidValueSummary(const FenceWaitReport& report, uint32_t timeout_ms) {
+    static std::atomic<uint32_t> emitted{0};
+    if (emitted.fetch_add(1, std::memory_order_relaxed) >= kFenceInvalidValueLogLineCap) {
+        return;
+    }
+    const std::string line = FenceWaitInvalidValueReportLine(report, timeout_ms);
+    std::fprintf(stderr, "[Blackwall][fence] %s\n", line.c_str());
+}
+
+// Answers a wait from one completed-value read. True when the read settled
+// the wait: Reached is completion and Invalid is the all-ones reading, which
+// is counted and named in one report line. False means still pending or no
+// probe was supplied, and the wait carries on as before.
+bool SettleFromCompletedValue(FenceCompletedFn completed, void* context,
+                              uint32_t timeout_ms, FenceWaitReport* report) {
+    if (!completed) return false;
+    const FenceCompletedState state = completed(context);
+    if (state == FenceCompletedState::Pending) return false;
+    if (state == FenceCompletedState::Reached) {
+        report->outcome = FenceWaitOutcome::Signalled;
+        return true;
+    }
+    report->outcome = FenceWaitOutcome::InvalidValue;
+    g_fence_invalid_value_count.fetch_add(1, std::memory_order_relaxed);
+    LogFenceInvalidValueSummary(*report, timeout_ms);
+    return true;
 }
 
 }  // namespace
@@ -44,6 +77,7 @@ const char* FenceWaitOutcomeName(FenceWaitOutcome outcome) noexcept {
         case FenceWaitOutcome::Timeout: return "timeout";
         case FenceWaitOutcome::HeartbeatTimeout: return "heartbeat_timeout";
         case FenceWaitOutcome::DeviceRemoved: return "device_removed";
+        case FenceWaitOutcome::InvalidValue: return "invalid_value";
         case FenceWaitOutcome::WaitFailed: return "wait_failed";
     }
     return "timeout";
@@ -110,13 +144,21 @@ uint32_t NextFenceSliceMs(uint32_t remaining_ms) {
 
 FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait_slice,
                                             FenceRemovedReasonFn removed_reason,
-                                            uint32_t timeout_ms, uint32_t slice_ms) {
+                                            uint32_t timeout_ms, uint32_t slice_ms,
+                                            FenceCompletedFn completed) {
     const uint32_t interval = slice_ms == 0 ? kFenceWaitSliceMs : slice_ms;
     const FenceWaitOutcome timeout_outcome =
         interval == kFenceWaitSliceMs ? FenceWaitOutcome::Timeout
                                       : FenceWaitOutcome::HeartbeatTimeout;
     FenceWaitReport report;
     report.outcome = timeout_outcome;
+    // The fence's own completed value decides the wait before any slice is
+    // spent: the all-ones value answers InvalidValue at once with nothing
+    // waited, a value already at or past what the wait awaits answers
+    // Signalled with nothing waited, and a pending value slices as before.
+    if (SettleFromCompletedValue(completed, context, timeout_ms, &report)) {
+        return report;
+    }
     if (!wait_slice || !removed_reason || timeout_ms == 0) {
         // No way to wait, or no budget to wait within: the caller asked for
         // a bounded wait and cannot have one, which is reported as a timeout
@@ -167,24 +209,31 @@ FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait
             report.outcome = FenceWaitOutcome::DeviceRemoved;
             return report;
         }
+        // The wake reads the fence's completed value too, so a fence that
+        // starts reading all ones after the wait began is named on that wake
+        // instead of spending the rest of the bound on it.
+        if (SettleFromCompletedValue(completed, context, timeout_ms, &report)) {
+            return report;
+        }
     }
     return report;
 }
 
 FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
-                                FenceRemovedReasonFn removed_reason, uint32_t timeout_ms) {
+                                FenceRemovedReasonFn removed_reason, uint32_t timeout_ms,
+                                FenceCompletedFn completed) {
     return WaitFenceSlicedWithInterval(context, wait_slice, removed_reason, timeout_ms,
-                                       kFenceWaitSliceMs);
+                                       kFenceWaitSliceMs, completed);
 }
 
 FenceWaitReport WaitResidencyHeartbeat(void* context, FenceWaitSliceFn wait_slice,
                                        FenceRemovedReasonFn removed_reason,
-                                       uint32_t timeout_ms) {
+                                       uint32_t timeout_ms, FenceCompletedFn completed) {
     if (!ResidencyHeartbeatEnabled()) {
-        return WaitFenceSliced(context, wait_slice, removed_reason, timeout_ms);
+        return WaitFenceSliced(context, wait_slice, removed_reason, timeout_ms, completed);
     }
     FenceWaitReport report = WaitFenceSlicedWithInterval(
-        context, wait_slice, removed_reason, timeout_ms, ResidencyHeartbeatMs());
+        context, wait_slice, removed_reason, timeout_ms, ResidencyHeartbeatMs(), completed);
     if (report.outcome == FenceWaitOutcome::Timeout) {
         report.outcome = FenceWaitOutcome::HeartbeatTimeout;
     }
@@ -198,6 +247,21 @@ std::string FenceWaitSummaryLine(const FenceWaitReport& report, uint32_t timeout
                   FenceWaitOutcomeName(report.outcome), report.slices, report.waited_ms,
                   timeout_ms, static_cast<unsigned>(report.removed_reason));
     return std::string(line);
+}
+
+uint64_t FenceWaitInvalidValueCount() noexcept {
+    return g_fence_invalid_value_count.load(std::memory_order_relaxed);
+}
+
+void ResetFenceWaitInvalidValueCount() noexcept {
+    g_fence_invalid_value_count.store(0, std::memory_order_relaxed);
+}
+
+std::string FenceWaitInvalidValueReportLine(const FenceWaitReport& report,
+                                            uint32_t timeout_ms) {
+    return FenceWaitSummaryLine(report, timeout_ms) +
+           " invalid_value_count=" +
+           std::to_string(g_fence_invalid_value_count.load(std::memory_order_relaxed));
 }
 
 namespace {
@@ -221,12 +285,21 @@ struct GpuFenceContext {
     ID3D12Device* device;
     ID3D12Fence* fence;
     HANDLE event;
+    uint64_t awaited;
 };
 
 FenceSliceResult WaitSliceOnEvent(void* context, uint32_t slice_ms) {
     auto* state = static_cast<GpuFenceContext*>(context);
     const DWORD result = WaitForSingleObject(state->event, slice_ms);
-    if (result == WAIT_OBJECT_0) return FenceSliceResult::Signalled;
+    if (result == WAIT_OBJECT_0) {
+        // The event can carry a signal that belongs to an earlier arming of
+        // the same event. Only the fence's own completed value answers for
+        // this wait: a value still below the awaited one is not completion.
+        return ClassifyFenceCompletedValue(state->fence->GetCompletedValue(),
+                                           state->awaited) == FenceCompletedState::Reached
+                   ? FenceSliceResult::Signalled
+                   : FenceSliceResult::Timeout;
+    }
     if (result == WAIT_TIMEOUT) return FenceSliceResult::Timeout;
     // WAIT_FAILED, WAIT_ABANDONED and anything else the wait object reports:
     // the slice could not be served, fail fast instead of burning the bound.
@@ -239,6 +312,25 @@ int32_t FenceDeviceRemovedReason(void* context) {
     return SUCCEEDED(reason) ? 0 : static_cast<int32_t>(reason);
 }
 
+FenceCompletedState CompletedFenceState(void* context) {
+    auto* state = static_cast<GpuFenceContext*>(context);
+    return ClassifyFenceCompletedValue(state->fence->GetCompletedValue(), state->awaited);
+}
+
+FenceCompletedState ArmedCompletedFenceState(void* context) {
+    auto* state = static_cast<GpuFenceContext*>(context);
+    const FenceCompletedState state_read =
+        ClassifyFenceCompletedValue(state->fence->GetCompletedValue(), state->awaited);
+    // Once the completion event is armed, completion is answered by the event
+    // wait, which consumes the auto-reset signal. Settling on Reached here
+    // would return with the armed event still signalled, and the next wait
+    // would read that leftover signal as its own completion. Only the
+    // all-ones value settles the wait from the probe, because no submission
+    // will ever signal the event for it.
+    return state_read == FenceCompletedState::Invalid ? FenceCompletedState::Invalid
+                                                      : FenceCompletedState::Pending;
+}
+
 }  // namespace
 
 FenceWaitReport WaitGpuFenceSliced(void* device_ptr, void* fence_ptr, uint64_t value,
@@ -248,24 +340,37 @@ FenceWaitReport WaitGpuFenceSliced(void* device_ptr, void* fence_ptr, uint64_t v
     FenceWaitReport report;
     report.outcome = FenceWaitOutcome::WaitFailed;
     if (!device || !fence || !event) return report;
-    if (fence->GetCompletedValue() >= value) {
-        report.outcome = FenceWaitOutcome::Signalled;
-        return report;
+    const uint32_t timeout_ms = FenceWaitTimeoutMs();
+    const bool heartbeat = ResidencyHeartbeatEnabled();
+    GpuFenceContext context{device, fence, static_cast<HANDLE>(event), value};
+    // The fence is read once before the completion event is armed. The
+    // all-ones completed value is the invalid-value outcome: the wait answers
+    // it at once, with nothing waited and the event never armed, because no
+    // submission will ever signal it. A value already reached is Signalled
+    // the same way, and the event is armed only for a pending value.
+    if (ClassifyFenceCompletedValue(fence->GetCompletedValue(), value) !=
+        FenceCompletedState::Pending) {
+        return WaitResidencyHeartbeat(&context, &WaitSliceOnEvent, &FenceDeviceRemovedReason,
+                                      timeout_ms, &CompletedFenceState);
     }
     // The helper owns the arming, and arms exactly once. A second
     // `SetEventOnCompletion` for a value the fence has already reached sets
     // the event at once, and an auto-reset event nobody waits on afterwards
     // stays signalled - the next frame's wait would then return before that
     // frame's GPU work has run, which is the bug this single call avoids.
-    if (FAILED(fence->SetEventOnCompletion(value, static_cast<HANDLE>(event)))) {
+    // A signal left over from an earlier arming of the same event is cleared
+    // before arming, so it cannot be read as this wait's completion either.
+    HANDLE completion_event = static_cast<HANDLE>(event);
+    ResetEvent(completion_event);
+    if (FAILED(fence->SetEventOnCompletion(value, completion_event))) {
         return report;
     }
-    GpuFenceContext context{device, fence, static_cast<HANDLE>(event)};
-    const uint32_t timeout_ms = FenceWaitTimeoutMs();
-    const bool heartbeat = ResidencyHeartbeatEnabled();
     const FenceWaitReport wait_report =
         WaitResidencyHeartbeat(&context, &WaitSliceOnEvent, &FenceDeviceRemovedReason,
-                               timeout_ms);
+                               timeout_ms, &ArmedCompletedFenceState);
+    // The wait leaves the event clear for the next wait, whether it ended on
+    // the event, on the probe or on the bound.
+    ResetEvent(completion_event);
     if (heartbeat &&
         (FenceWaitTimedOut(wait_report.outcome) ||
          wait_report.outcome == FenceWaitOutcome::DeviceRemoved)) {

@@ -1,25 +1,37 @@
 // F81 - sliced GPU fence waits with early device-removed detection.
 // Device-free: the sliced wait is driven through injected callbacks, so the
-// slice schedule, the timeout accounting, the removal polling and the three
-// outcomes are checked against a fake fence rather than a GPU.
+// slice schedule, the timeout accounting, the removal polling, the completed
+// value checkpoints and the outcomes are checked against a fake fence rather
+// than a GPU.
 #include "sx_check.h"
 
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>
+#endif
+
 #include "blackwall/gpu/fence_wait.h"
 
+using blackwall::gpu::ClassifyFenceCompletedValue;
+using blackwall::gpu::FenceCompletedState;
 using blackwall::gpu::FenceRemovedReasonFn;
 using blackwall::gpu::FenceSliceResult;
+using blackwall::gpu::FenceWaitInvalidValueCount;
+using blackwall::gpu::FenceWaitInvalidValueReportLine;
 using blackwall::gpu::FenceWaitOutcome;
 using blackwall::gpu::FenceWaitReport;
 using blackwall::gpu::FenceWaitSliceFn;
 using blackwall::gpu::FenceWaitTimeoutFromValue;
 using blackwall::gpu::kDefaultFenceWaitTimeoutMs;
+using blackwall::gpu::kFenceInvalidValue;
 using blackwall::gpu::kFenceWaitSliceMs;
 using blackwall::gpu::NextFenceSliceMs;
+using blackwall::gpu::ResetFenceWaitInvalidValueCount;
 using blackwall::gpu::WaitFenceSliced;
 
 namespace {
@@ -35,7 +47,21 @@ struct FakeFence {
     int32_t removed_reason = 0;
     // How many times the removal reason was polled.
     uint32_t reason_polls = 0;
+    // Completed-value state the probe answers. A read takes the next entry
+    // of `completed_states` while one is left, then `completed` forever.
+    FenceCompletedState completed = FenceCompletedState::Pending;
+    std::vector<FenceCompletedState> completed_states;
+    // How many times the completed value was read through the probe.
+    uint32_t completed_reads = 0;
 };
+
+FenceCompletedState CompletedProbe(void* context) {
+    auto* fence = static_cast<FakeFence*>(context);
+    const uint32_t read = fence->completed_reads;
+    fence->completed_reads += 1;
+    if (read < fence->completed_states.size()) return fence->completed_states[read];
+    return fence->completed;
+}
 
 FenceSliceResult WaitSlice(void* context, uint32_t slice_ms) {
     auto* fence = static_cast<FakeFence*>(context);
@@ -62,11 +88,65 @@ std::string OutcomeName(FenceWaitOutcome outcome) {
     switch (outcome) {
         case FenceWaitOutcome::Signalled: return "Signalled";
         case FenceWaitOutcome::Timeout: return "Timeout";
+        case FenceWaitOutcome::HeartbeatTimeout: return "HeartbeatTimeout";
         case FenceWaitOutcome::DeviceRemoved: return "DeviceRemoved";
+        case FenceWaitOutcome::InvalidValue: return "InvalidValue";
         case FenceWaitOutcome::WaitFailed: return "WaitFailed";
     }
     return "?";
 }
+
+#if defined(_WIN32)
+// Captures what a wait writes to stderr, so the invalid-value report line can
+// be checked as printed. Windows CRT descriptor only.
+class StderrCapture {
+public:
+    explicit StderrCapture(const char* path) : path_(path) {
+        std::fflush(stderr);
+        saved_fd_ = _dup(_fileno(stderr));
+        if (fopen_s(&file_, path_.c_str(), "w+") != 0) {
+            file_ = nullptr;
+        }
+        if (file_ != nullptr) {
+            _dup2(_fileno(file_), _fileno(stderr));
+        }
+    }
+
+    ~StderrCapture() {
+        if (saved_fd_ >= 0) {
+            std::fflush(stderr);
+            _dup2(saved_fd_, _fileno(stderr));
+            _close(saved_fd_);
+        }
+        if (file_ != nullptr) {
+            std::fclose(file_);
+        }
+        std::remove(path_.c_str());
+    }
+
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Text() {
+        std::fflush(stderr);
+        if (file_ == nullptr) return {};
+        std::fflush(file_);
+        if (std::fseek(file_, 0, SEEK_SET) != 0) return {};
+        std::string out;
+        char buffer[256];
+        size_t got = 0;
+        while ((got = std::fread(buffer, 1, sizeof(buffer), file_)) > 0) {
+            out.append(buffer, got);
+        }
+        return out;
+    }
+
+private:
+    std::string path_;
+    std::FILE* file_ = nullptr;
+    int saved_fd_ = -1;
+};
+#endif
 
 }  // namespace
 
@@ -249,6 +329,175 @@ int main() {
         SX_REQUIRE(fence.slice_requests.size() == 2);
         SX_REQUIRE(fence.reason_polls == 2);
     }
+
+    // Issue #946: the all-ones completed value is the invalid-value outcome.
+    // It is not completion and not a timeout, and it is spelled out in the
+    // outcome name.
+    const volatile uint64_t invalid_value = kFenceInvalidValue;
+    SX_REQUIRE(invalid_value == ~static_cast<uint64_t>(0));
+    SX_REQUIRE(ClassifyFenceCompletedValue(kFenceInvalidValue, 0) ==
+               FenceCompletedState::Invalid);
+    SX_REQUIRE(ClassifyFenceCompletedValue(kFenceInvalidValue, 1) ==
+               FenceCompletedState::Invalid);
+    SX_REQUIRE(ClassifyFenceCompletedValue(kFenceInvalidValue, kFenceInvalidValue) ==
+               FenceCompletedState::Invalid);
+    SX_REQUIRE(ClassifyFenceCompletedValue(4, 5) == FenceCompletedState::Pending);
+    SX_REQUIRE(ClassifyFenceCompletedValue(5, 5) == FenceCompletedState::Reached);
+    SX_REQUIRE(ClassifyFenceCompletedValue(6, 5) == FenceCompletedState::Reached);
+    SX_REQUIRE(std::strcmp(blackwall::gpu::FenceWaitOutcomeName(FenceWaitOutcome::InvalidValue),
+                           "invalid_value") == 0);
+    SX_REQUIRE(!blackwall::gpu::FenceWaitTimedOut(FenceWaitOutcome::InvalidValue));
+
+    // An all-ones completed value answers InvalidValue at once: no slice is
+    // asked for, no time is counted, the removal reason is not polled, and
+    // the wait is counted and named in one report line.
+    {
+        ResetFenceWaitInvalidValueCount();
+        FakeFence fence;
+        fence.completed = FenceCompletedState::Invalid;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(report.removed_reason == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+        SX_REQUIRE(fence.reason_polls == 0);
+        SX_REQUIRE(fence.completed_reads == 1);
+        SX_REQUIRE(FenceWaitInvalidValueCount() == 1);
+        const std::string line = FenceWaitInvalidValueReportLine(report, 30000);
+        SX_REQUIRE(line.find("outcome=invalid_value") != std::string::npos);
+        SX_REQUIRE(line.find("slices=0") != std::string::npos);
+        SX_REQUIRE(line.find("waited_ms=0") != std::string::npos);
+        SX_REQUIRE(line.find("invalid_value_count=1") != std::string::npos);
+    }
+
+    // The invalid-value reading is answered even when there is no way to
+    // slice or no budget to wait within: the fence already said everything.
+    {
+        ResetFenceWaitInvalidValueCount();
+        FakeFence fence;
+        fence.completed = FenceCompletedState::Invalid;
+        const FenceWaitReport no_callbacks =
+            WaitFenceSliced(&fence, nullptr, nullptr, 30000, &CompletedProbe);
+        SX_REQUIRE(no_callbacks.outcome == FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(no_callbacks.slices == 0);
+        SX_REQUIRE(no_callbacks.waited_ms == 0);
+        const FenceWaitReport zero_budget =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 0, &CompletedProbe);
+        SX_REQUIRE(zero_budget.outcome == FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(zero_budget.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+        SX_REQUIRE(FenceWaitInvalidValueCount() == 2);
+    }
+
+    // A completed value still returns complete, with nothing waited and no
+    // slice asked for.
+    {
+        FakeFence fence;
+        fence.completed = FenceCompletedState::Reached;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::Signalled);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+        SX_REQUIRE(fence.reason_polls == 0);
+        SX_REQUIRE(fence.completed_reads == 1);
+    }
+
+    // A pending value still slices: the probe is read once before the first
+    // slice and once after every empty slice, and a fence that signals on the
+    // second slice ends there as before.
+    {
+        FakeFence fence;
+        fence.completed = FenceCompletedState::Pending;
+        fence.signal_on_slice = 2;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::Signalled);
+        SX_REQUIRE(report.slices == 2);
+        SX_REQUIRE(report.waited_ms == 2 * kFenceWaitSliceMs);
+        SX_REQUIRE(fence.slice_requests.size() == 2);
+        SX_REQUIRE(fence.completed_reads == 2);
+    }
+
+    // The all-ones value read after an empty slice ends the wait on that wake:
+    // InvalidValue, the spent slice counted, nothing beyond it asked for.
+    {
+        ResetFenceWaitInvalidValueCount();
+        FakeFence fence;
+        fence.completed_states = {FenceCompletedState::Pending, FenceCompletedState::Invalid};
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(report.slices == 1);
+        SX_REQUIRE(report.waited_ms == kFenceWaitSliceMs);
+        SX_REQUIRE(fence.slice_requests.size() == 1);
+        SX_REQUIRE(fence.completed_reads == 2);
+        SX_REQUIRE(FenceWaitInvalidValueCount() == 1);
+    }
+
+    // A value that reaches the awaited value between slices answers Signalled
+    // on that wake, with the spent slice counted.
+    {
+        FakeFence fence;
+        fence.completed_states = {FenceCompletedState::Pending, FenceCompletedState::Reached};
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::Signalled);
+        SX_REQUIRE(report.slices == 1);
+        SX_REQUIRE(report.waited_ms == kFenceWaitSliceMs);
+        SX_REQUIRE(fence.slice_requests.size() == 1);
+    }
+
+    // A device removed mid-wait is still named DeviceRemoved with its reason,
+    // the removal poll standing ahead of the completed-value read on a wake.
+    {
+        FakeFence fence;
+        fence.removed_reason = static_cast<int32_t>(0x887A0006u);
+        fence.completed = FenceCompletedState::Invalid;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        // The pre-wait completed read answers first on an all-ones value.
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::InvalidValue);
+        ResetFenceWaitInvalidValueCount();
+        FakeFence awake;
+        awake.completed_states = {FenceCompletedState::Pending};
+        awake.removed_reason = static_cast<int32_t>(0x887A0005u);
+        struct RemovedAfterFirstSlice {
+            static int32_t Poll(void* context) {
+                auto* state = static_cast<FakeFence*>(context);
+                state->reason_polls += 1;
+                return state->slice_requests.empty() ? 0 : state->removed_reason;
+            }
+        };
+        const FenceWaitReport removed =
+            WaitFenceSliced(&awake, &WaitSlice, &RemovedAfterFirstSlice::Poll, 30000,
+                            &CompletedProbe);
+        SX_REQUIRE(removed.outcome == FenceWaitOutcome::DeviceRemoved);
+        SX_REQUIRE(removed.removed_reason == static_cast<int32_t>(0x887A0005u));
+        SX_REQUIRE(removed.slices == 1);
+        SX_REQUIRE(FenceWaitInvalidValueCount() == 0);
+    }
+
+#if defined(_WIN32)
+    // The report line is printed to stderr with the outcome name and the
+    // running invalid-value count.
+    {
+        ResetFenceWaitInvalidValueCount();
+        StderrCapture capture("test_f81_fence_wait_stderr.tmp");
+        FakeFence fence;
+        fence.completed = FenceCompletedState::Invalid;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSlice, &RemovedReason, 30000, &CompletedProbe);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::InvalidValue);
+        const std::string text = capture.Text();
+        SX_REQUIRE(text.find("[Blackwall][fence] ") != std::string::npos);
+        SX_REQUIRE(text.find("outcome=invalid_value") != std::string::npos);
+        SX_REQUIRE(text.find("invalid_value_count=1") != std::string::npos);
+    }
+#endif
 
     std::cout << "test_f81_fence_wait: all checks passed\n";
     return 0;

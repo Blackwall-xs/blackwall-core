@@ -904,8 +904,13 @@ int main() {
         SX_CHECK_EQ(Call(input, kGiRegisterKeyboardLayoutCallback, static_cast<void*>(nullptr),
                          static_cast<void*>(nullptr), &OnReading, &system_token),
                     kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiCreateDispatcher, &object_out), kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad}, &object_out), kNotImpl);
+        // Issue #943: with the switch off both slots keep the named counted
+        // E_NOTIMPL refusal, printed and counted per call.
+        SX_CHECK(CheckGiRefusal(kGiCreateDispatcher, "CreateDispatcher",
+                                [&] { return Call(input, kGiCreateDispatcher, &object_out); }));
+        SX_CHECK(CheckGiRefusal(kGiCreateAggregateDevice, "CreateAggregateDevice", [&] {
+            return Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad}, &object_out);
+        }));
         SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(device_id_value), &object_out),
                     kNotImpl);
         SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, static_cast<void*>(nullptr), &object_out), kNotImpl);
@@ -940,8 +945,8 @@ int main() {
 
     // 9. Issue #845: with BLACKWALL_INPUT_DEVICE_SLOTS=1 the remaining offline
     //    IGameInput slots answer from the virtual device model; the switch off
-    //    already refused them above, and the two slots with no offline answer
-    //    keep their named counted refusal.
+    //    already refused them above. Issue #943: the dispatcher and aggregate
+    //    device slots answer under the same switch.
     {
         SetDeviceSlotsSwitch("1");
         void* input = reinterpret_cast<void*>(gi);
@@ -1079,16 +1084,19 @@ int main() {
         Call(r_late, 2);
         Call(pad_reading, 2);
 
-        // The two IGameInput slots with no offline answer keep the named
-        // counted E_NOTIMPL refusal, printed and counted per call.
-        void* object_out = nullptr;
-        SX_CHECK(CheckGiRefusal(kGiCreateDispatcher, "CreateDispatcher",
-                                [&] { return Call(input, kGiCreateDispatcher, &object_out); }));
-        SX_CHECK(CheckGiRefusal(kGiCreateAggregateDevice, "CreateAggregateDevice",
-                                [&] {
-                                    return Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad},
-                                                &object_out);
-                                }));
+        // Issue #943: with the switch armed CreateDispatcher returns a
+        // dispatcher object and CreateAggregateDevice returns an aggregate
+        // device, each released through its own Release.
+        void* dispatcher = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateDispatcher, &dispatcher), intptr_t{0});
+        SX_CHECK(dispatcher != nullptr);
+        if (dispatcher) Call(dispatcher, 2);
+        void* aggregate = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateAggregateDevice,
+                         uintptr_t{kKindGamepad | kKindKeyboard | kKindMouse}, &aggregate),
+                    intptr_t{0});
+        SX_CHECK(aggregate != nullptr);
+        if (aggregate) Call(aggregate, 2);
         if (pad_device) Call(pad_device, 2);
         SetDeviceSlotsSwitch("");
     }

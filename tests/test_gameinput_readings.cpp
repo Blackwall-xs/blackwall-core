@@ -21,6 +21,13 @@
 #include "blackwall/input/gameinput_abi.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <io.h>
 #include <process.h>
 #endif
@@ -76,7 +83,17 @@ intptr_t Call(void* object, int slot, Args... args) {
 constexpr int kGiGetCurrentReading = 4;
 constexpr int kGiRegisterReadingCallback = 8;
 constexpr int kGiStopCallback = 12;
+constexpr int kGiUnregisterCallback = 13;
+constexpr int kGiCreateDispatcher = 14;
+constexpr int kGiCreateAggregateDevice = 15;
+constexpr int kDispAddRef = 1;
+constexpr int kDispRelease = 2;
+constexpr int kDispDispatch = 3;
+constexpr int kDispOpenWaitHandle = 4;
 constexpr int kReadGetSequenceNumber = 4;
+constexpr int kReadGetKeyCount = 14;
+constexpr int kReadGetKeyState = 15;
+constexpr int kReadGetMouseState = 16;
 constexpr int kRawRelease = 2;
 constexpr int kRawGetDevice = 3;
 constexpr int kRawGetRawDataSize = 5;
@@ -815,6 +832,311 @@ void TestPollPumpSharedRing() {
     SetPollSharedCadence("");
 }
 
+// Issue #943: the dispatcher and aggregate-device slots behind
+// BLACKWALL_INPUT_DEVICE_SLOTS. With the switch armed, CreateDispatcher returns
+// a dispatcher whose queue takes callback deliveries on the virtual device model
+// poll path and drains them in order on Dispatch, and StopCallback drops queued
+// work; CreateAggregateDevice returns a device that presents the union of the
+// virtual gamepad, keyboard and mouse readings. With the switch off both slots
+// answer the named counted E_NOTIMPL refusal and the remaining device refusals
+// still increment their counters.
+struct DispatcherOrderEvents {
+    int count = 0;
+    uint32_t buttons[8] = {};
+    uint64_t tokens[8] = {};
+    bool overrun[8] = {};
+};
+
+void GI_CALL OnDispatcherOrderReading(uint64_t token, void* context, void* reading, bool has_overrun) {
+    auto* events = static_cast<DispatcherOrderEvents*>(context);
+    if (events->count < 8 && reading) {
+        GAMEINPUT_GAMEPAD_STATE state{};
+        if ((Call(reading, kReadGetGamepadState, &state) & 0xFF) != 0) {
+            events->buttons[events->count] = state.Buttons;
+        }
+        events->tokens[events->count] = token;
+        events->overrun[events->count] = has_overrun;
+    }
+    ++events->count;
+}
+
+void TestGameInputDispatcherAggregate() {
+    SetPollSharedCadence("");
+    SetDeviceSlotsSwitch("1");
+    uint64_t gi = 0;
+    CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+
+    // CreateDispatcher answers a dispatcher object; a null out pointer is
+    // refused. AddRef and Release follow COM counting.
+    void* dispatcher = nullptr;
+    CHECK_EQ(Call(input, kGiCreateDispatcher, &dispatcher), intptr_t{0});
+    CHECK(dispatcher != nullptr);
+    CHECK_EQ(Call(input, kGiCreateDispatcher, static_cast<void*>(nullptr)), kE_INVALIDARG);
+    if (!dispatcher) return;
+    CHECK_EQ(Call(dispatcher, kDispAddRef), intptr_t{2});
+    CHECK_EQ(Call(dispatcher, kDispRelease), intptr_t{1});
+
+    // An enqueued delivery is one observed state change. With the dispatcher
+    // held the reading callback queues instead of firing inline, and Dispatch
+    // runs the queued callbacks oldest first. A zero quota flushes exactly one.
+    DispatcherOrderEvents events;
+    uint64_t token = 0;
+    CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                  uintptr_t{GAMEINPUT_KIND_GAMEPAD}, 0.0f, static_cast<void*>(&events),
+                  &OnDispatcherOrderReading, &token),
+             intptr_t{0});
+    CHECK(token != 0);
+    GAMEINPUT_GAMEPAD_STATE first{};
+    first.Buttons = GAMEINPUT_GAMEPAD_A;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &first), 0);
+    void* reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    if (reading) Call(reading, 2);
+    GAMEINPUT_GAMEPAD_STATE second{};
+    second.Buttons = GAMEINPUT_GAMEPAD_B;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &second), 0);
+    reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    if (reading) Call(reading, 2);
+    CHECK_EQ(events.count, 0);
+
+    // Dispatch with a zero quota runs exactly one callback and reports work
+    // still pending; a generous quota drains the rest and reports none.
+    CHECK_EQ(Call(dispatcher, kDispDispatch, uint64_t{0}), intptr_t{1});
+    CHECK_EQ(events.count, 1);
+    CHECK_EQ(events.buttons[0], static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    CHECK_EQ(events.tokens[0], token);
+    CHECK_EQ(Call(dispatcher, kDispDispatch, uint64_t{1000000}), intptr_t{0});
+    CHECK_EQ(events.count, 2);
+    CHECK_EQ(events.buttons[1], static_cast<uint32_t>(GAMEINPUT_GAMEPAD_B));
+    CHECK_EQ(events.buttons[0], static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    CHECK_EQ(Call(dispatcher, kDispDispatch, uint64_t{1000000}), intptr_t{0});
+    CHECK_EQ(events.count, 2);
+
+#if defined(_WIN32)
+    // OpenWaitHandle hands out a wait handle that is signalled while queued
+    // work is pending and resets once Dispatch drains the queue.
+    void* wait_handle = nullptr;
+    CHECK_EQ(Call(dispatcher, kDispOpenWaitHandle, &wait_handle), intptr_t{0});
+    CHECK(wait_handle != nullptr);
+    if (wait_handle) {
+        CHECK_EQ(WaitForSingleObject(static_cast<HANDLE>(wait_handle), 0), DWORD{WAIT_TIMEOUT});
+    }
+    GAMEINPUT_GAMEPAD_STATE third{};
+    third.Buttons = GAMEINPUT_GAMEPAD_X;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &third), 0);
+    reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    if (reading) Call(reading, 2);
+    if (wait_handle) {
+        CHECK_EQ(WaitForSingleObject(static_cast<HANDLE>(wait_handle), 0), DWORD{WAIT_OBJECT_0});
+    }
+    CHECK_EQ(Call(dispatcher, kDispDispatch, uint64_t{1000000}), intptr_t{0});
+    CHECK_EQ(events.count, 3);
+    CHECK_EQ(events.buttons[2], static_cast<uint32_t>(GAMEINPUT_GAMEPAD_X));
+    if (wait_handle) {
+        CHECK_EQ(WaitForSingleObject(static_cast<HANDLE>(wait_handle), 0), DWORD{WAIT_TIMEOUT});
+        CloseHandle(static_cast<HANDLE>(wait_handle));
+    }
+#endif
+
+    // StopCallback drops the queued work its token owns: the next Dispatch
+    // finds an empty queue and the callback does not run.
+    GAMEINPUT_GAMEPAD_STATE fourth{};
+    fourth.Buttons = GAMEINPUT_GAMEPAD_Y;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &fourth), 0);
+    reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    if (reading) Call(reading, 2);
+    Call(input, kGiStopCallback, token, uintptr_t{0});
+    CHECK_EQ(Call(dispatcher, kDispDispatch, uint64_t{1000000}), intptr_t{0});
+    CHECK_EQ(events.count, 3);
+
+    // Releasing the last dispatcher returns the client to automatic delivery:
+    // a state change fires the callback inline again.
+    CHECK_EQ(Call(dispatcher, kDispRelease), intptr_t{0});
+    DispatcherOrderEvents automatic;
+    uint64_t automatic_token = 0;
+    CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                  uintptr_t{GAMEINPUT_KIND_GAMEPAD}, 0.0f, static_cast<void*>(&automatic),
+                  &OnDispatcherOrderReading, &automatic_token),
+             intptr_t{0});
+    GAMEINPUT_GAMEPAD_STATE fifth{};
+    fifth.Buttons = GAMEINPUT_GAMEPAD_MENU;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &fifth), 0);
+    reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    if (reading) Call(reading, 2);
+    CHECK_EQ(automatic.count, 1);
+    CHECK_EQ(automatic.buttons[0], static_cast<uint32_t>(GAMEINPUT_GAMEPAD_MENU));
+    CHECK_EQ(Call(input, kGiUnregisterCallback, automatic_token, uint64_t{0}), intptr_t{1});
+
+    // CreateAggregateDevice refuses a kind that names no virtual device and
+    // answers a device that presents the union of the three virtual kinds.
+    void* aggregate = nullptr;
+    CHECK_EQ(Call(input, kGiCreateAggregateDevice, uintptr_t{0}, &aggregate), kE_INVALIDARG);
+    CHECK(aggregate == nullptr);
+    CHECK_EQ(Call(input, kGiCreateAggregateDevice,
+                  uintptr_t{GAMEINPUT_KIND_GAMEPAD | GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_MOUSE},
+                  &aggregate),
+             intptr_t{0});
+    CHECK(aggregate != nullptr);
+    if (aggregate) {
+        const auto* info = reinterpret_cast<const uint8_t*>(Call(aggregate, kDevGetDeviceInfo));
+        CHECK(info != nullptr);
+        if (info) {
+            uint32_t supported = 0;
+            std::memcpy(&supported, info + 0x68, sizeof(supported));
+            CHECK_EQ(supported & (GAMEINPUT_KIND_GAMEPAD | GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_MOUSE),
+                     (GAMEINPUT_KIND_GAMEPAD | GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_MOUSE));
+        }
+        CHECK_EQ(Call(aggregate, kDevGetDeviceStatus) & 3, intptr_t{3});
+
+        // The aggregate exposes the virtual gamepad reading.
+        GAMEINPUT_GAMEPAD_STATE pad{};
+        pad.Buttons = GAMEINPUT_GAMEPAD_A | GAMEINPUT_GAMEPAD_LEFT_SHOULDER;
+        pad.LeftThumbstickY = 0.5f;
+        CHECK_EQ(GameInputInjectGamepadState(gi, 0, &pad), 0);
+        reading = nullptr;
+        CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD}, aggregate, &reading),
+                 intptr_t{0});
+        CHECK(reading != nullptr);
+        if (reading) {
+            GAMEINPUT_GAMEPAD_STATE got{};
+            CHECK_EQ(Call(reading, kReadGetGamepadState, &got) & 0xFF, intptr_t{1});
+            CHECK_EQ(got.Buttons, pad.Buttons);
+            CHECK_NEAR(got.LeftThumbstickY, pad.LeftThumbstickY);
+            void* device = nullptr;
+            Call(reading, kReadGetDevice, &device);
+            CHECK(device != nullptr);
+            if (device) Call(device, kDevRelease);
+            Call(reading, 2);
+        }
+
+        // The aggregate exposes a keyboard event injected through the model.
+        GAMEINPUT_KEY_STATE keys[2]{};
+        keys[0].VirtualKey = 'W';
+        keys[0].CodePoint = 'w';
+        keys[1].VirtualKey = ' ';
+        keys[1].CodePoint = ' ';
+        CHECK_EQ(GameInputInjectKeyState(gi, 0, keys, 2), 0);
+        reading = nullptr;
+        CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_KEYBOARD}, aggregate, &reading),
+                 intptr_t{0});
+        CHECK(reading != nullptr);
+        if (reading) {
+            CHECK_EQ(Call(reading, kReadGetKeyCount), intptr_t{2});
+            GAMEINPUT_KEY_STATE got_keys[4] = {};
+            CHECK_EQ(Call(reading, kReadGetKeyState, uintptr_t{4}, got_keys), intptr_t{2});
+            CHECK_EQ(got_keys[0].VirtualKey, static_cast<uint8_t>('W'));
+            CHECK_EQ(got_keys[1].VirtualKey, static_cast<uint8_t>(' '));
+            Call(reading, 2);
+        }
+
+        // The aggregate exposes the injected mouse reading too, and a reading
+        // callback registered with the aggregate as its device filter matches
+        // keyboard state changes.
+        GAMEINPUT_MOUSE_STATE mouse{};
+        mouse.Buttons = GAMEINPUT_MOUSE_LEFT;
+        mouse.PositionX = 120;
+        mouse.PositionY = 80;
+        CHECK_EQ(GameInputInjectMouseState(gi, 0, &mouse), 0);
+        reading = nullptr;
+        CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_MOUSE}, aggregate, &reading),
+                 intptr_t{0});
+        CHECK(reading != nullptr);
+        if (reading) {
+            GAMEINPUT_MOUSE_STATE got_mouse{};
+            CHECK_EQ(Call(reading, kReadGetMouseState, &got_mouse) & 0xFF, intptr_t{1});
+            CHECK_EQ(got_mouse.Buttons, static_cast<uint32_t>(GAMEINPUT_MOUSE_LEFT));
+            CHECK_EQ(got_mouse.PositionX, int64_t{120});
+            Call(reading, 2);
+        }
+        DispatcherOrderEvents filtered;
+        uint64_t filtered_token = 0;
+        CHECK_EQ(Call(input, kGiRegisterReadingCallback, aggregate, uintptr_t{GAMEINPUT_KIND_KEYBOARD}, 0.0f,
+                      static_cast<void*>(&filtered), &OnDispatcherOrderReading, &filtered_token),
+                 intptr_t{0});
+        GAMEINPUT_KEY_STATE more_keys[1]{};
+        more_keys[0].VirtualKey = 'A';
+        CHECK_EQ(GameInputInjectKeyState(gi, 0, more_keys, 1), 0);
+        reading = nullptr;
+        CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_KEYBOARD},
+                      static_cast<void*>(nullptr), &reading),
+                 intptr_t{0});
+        CHECK(reading != nullptr);
+        if (reading) Call(reading, 2);
+        CHECK_EQ(filtered.count, 1);
+        CHECK_EQ(Call(input, kGiUnregisterCallback, filtered_token, uint64_t{0}), intptr_t{1});
+
+        // Releasing the aggregate unregisters it: the same pointer no longer
+        // resolves a virtual reading.
+        Call(aggregate, kDevRelease);
+        reading = nullptr;
+        CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD}, aggregate, &reading),
+                 kReadingNotFound);
+        CHECK(reading == nullptr);
+    }
+    CHECK_EQ(GameInputDestroy(gi), 0);
+
+    // Switch off: both slots keep the named counted E_NOTIMPL refusal, and the
+    // remaining device refusals still increment their counters.
+    SetDeviceSlotsSwitch("");
+    uint64_t gi2 = 0;
+    CHECK_EQ(GameInputCreate(&gi2), 0);
+    void* input2 = reinterpret_cast<void*>(gi2);
+    void* refused = reinterpret_cast<void*>(0x1);
+    CHECK_EQ(Call(input2, kGiCreateDispatcher, &refused), kE_NOTIMPL);
+    CHECK_EQ(Call(input2, kGiCreateAggregateDevice, uintptr_t{GAMEINPUT_KIND_GAMEPAD}, &refused),
+             kE_NOTIMPL);
+    reading = nullptr;
+    CHECK_EQ(Call(input2, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    void* device = nullptr;
+    if (reading) Call(reading, kReadGetDevice, &device);
+    if (device) {
+        void* object_out = nullptr;
+        CHECK(CheckDeviceRefusal(kDevCreateForceFeedbackEffect, "CreateForceFeedbackEffect", [&] {
+            return Call(device, kDevCreateForceFeedbackEffect, uintptr_t{0}, static_cast<void*>(nullptr),
+                        &object_out);
+        }));
+        CHECK(CheckDeviceRefusal(kDevSetHapticMotorState, "SetHapticMotorState", [&] {
+            return Call(device, kDevSetHapticMotorState, uintptr_t{0}, static_cast<void*>(nullptr));
+        }));
+        CHECK(CheckDeviceRefusal(kDevSendRawDeviceOutput, "SendRawDeviceOutput", [&] {
+            return Call(device, kDevSendRawDeviceOutput, static_cast<void*>(nullptr));
+        }));
+        CHECK(CheckDeviceRefusal(kDevSendRawDeviceOutputWithResponse, "SendRawDeviceOutputWithResponse", [&] {
+            return Call(device, kDevSendRawDeviceOutputWithResponse, static_cast<void*>(nullptr), &object_out);
+        }));
+        CHECK(CheckDeviceRefusal(kDevExecuteRawDeviceIoControl, "ExecuteRawDeviceIoControl", [&] {
+            return Call(device, kDevExecuteRawDeviceIoControl, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), uintptr_t{0}, static_cast<void*>(nullptr),
+                        static_cast<void*>(nullptr));
+        }));
+        Call(device, kDevRelease);
+    }
+    if (reading) Call(reading, 2);
+    CHECK_EQ(GameInputDestroy(gi2), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -828,6 +1150,7 @@ int main() {
     TestDeviceRawReportViewAndRefusals();
     TestComReadingHistory();
     TestPollPumpSharedRing();
+    TestGameInputDispatcherAggregate();
     if (g_failures != 0) {
         std::cerr << "[test_gameinput_readings] " << g_failures << " check(s) failed\n";
         return 1;
