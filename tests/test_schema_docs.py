@@ -261,6 +261,16 @@ EMITTERS = (
             "include/blackwall/gpu/conformance_findings.h",
             ("adapters",),
             fixture=("json", "tests/fixtures/conformance/baseline.json")),
+    Emitter("ctest_skip_report",
+            ("const", "tools/check_ctest_skips.py", "SKIP_REPORT_SCHEMA"),
+            "tools/check_ctest_skips.py",
+            ("logs", "expected", "blocks", "skip_parts", "skips", "summaries",
+             "unexpected", "missing", "reason_mismatches", "failures", "verdict")),
+    Emitter("ctest_duration_summary",
+            ("const", "tools/check_ctest_skips.py", "DURATION_SUMMARY_SCHEMA"),
+            "tools/check_ctest_skips.py",
+            ("factor", "floor_seconds", "count", "tests", "slowest", "baseline",
+             "regressions")),
 )
 
 

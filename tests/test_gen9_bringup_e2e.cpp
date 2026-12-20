@@ -811,7 +811,8 @@ void LegInputEvidence(const std::filesystem::path& package_dir, const std::files
         "\"key\":\"save-0123456789abcdef\",\"present\":true,\"write_count\":1,"
         "\"readback_count\":1,\"bytes_written\":64,\"sequence\":4,"
         "\"readback_ok\":true,\"restart_ok\":true},"
-        "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
+        "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000,"
+        "\"budget_status\":\"pass\"}}";
     const blackwall::bench::PlayabilityVerdict verdict =
         blackwall::bench::VerifyPlayabilityEvidence(record);
     CHECK(verdict.status == blackwall::bench::PlayabilityStatus::kPass);

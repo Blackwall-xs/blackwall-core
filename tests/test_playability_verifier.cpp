@@ -36,6 +36,8 @@ namespace {
 
 using blackwall::bench::kPlayabilityBootReportSchema;
 using blackwall::bench::kPlayabilityEvidenceSchema;
+using blackwall::bench::kPlayabilityMemoryGrowthMinSamples;
+using blackwall::bench::kPlayabilityMemoryGrowthRequiredSeconds;
 using blackwall::bench::kPlayabilitySustainedWindowSeconds;
 using blackwall::bench::kPlayabilityVerdictSchema;
 using blackwall::bench::ParsePlayabilityTier;
@@ -128,6 +130,15 @@ struct Evidence {
     bool memory_measured = true;
     double peak_commit_bytes = 3435973836.0;
     double budget_bytes = 8589934592.0;
+    bool include_memory_budget_status = true;
+    std::string memory_budget_status = "pass";
+    bool include_memory_growth = false;
+    bool memory_growth_raw = false;
+    std::string memory_growth_literal = "null";
+    bool include_growth_samples = true;
+    double growth_samples = 0.0;
+    bool include_growth_detected = true;
+    bool growth_detected = false;
 
     std::string Build() const {
         std::string json = "{\"schema\":\"" + schema + "\"";
@@ -187,7 +198,31 @@ struct Evidence {
             json += std::string(",\"memory\":{\"measured\":") +
                     (memory_measured ? "true" : "false") +
                     ",\"peak_commit_bytes\":" + Number(peak_commit_bytes) +
-                    ",\"budget_bytes\":" + Number(budget_bytes) + "}";
+                    ",\"budget_bytes\":" + Number(budget_bytes);
+            if (include_memory_budget_status) {
+                json += ",\"budget_status\":\"" + memory_budget_status + "\"";
+            }
+            if (include_memory_growth) {
+                if (memory_growth_raw) {
+                    json += ",\"growth\":" + memory_growth_literal;
+                } else {
+                    json += ",\"growth\":{";
+                    bool wrote = false;
+                    if (include_growth_samples) {
+                        json += "\"samples\":" + Number(growth_samples);
+                        wrote = true;
+                    }
+                    if (include_growth_detected) {
+                        if (wrote) {
+                            json += ",";
+                        }
+                        json += std::string("\"growth_detected\":") +
+                                (growth_detected ? "true" : "false");
+                    }
+                    json += "}";
+                }
+            }
+            json += "}";
         }
         json += "}";
         return json;
@@ -517,6 +552,159 @@ void TestFailingMemoryHeadroom() {
     SX_REQUIRE(Contains(Row(negative_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
                         "missing a measured peak or budget"));
     SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Issue #756: a passing fixture with a passing band status and no growth
+    // object passes memory_headroom and names the status in its detail.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::MemoryHeadroom).name == "memory_headroom");
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status=pass"));
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth absent"));
+
+    // A band status of warn passes; only fail fails the criterion.
+    Evidence warn;
+    warn.memory_budget_status = "warn";
+    const PlayabilityVerdict warn_verdict = VerifyPlayabilityEvidence(warn.Build());
+    SX_REQUIRE(warn_verdict.passed());
+    SX_REQUIRE(RowPassed(warn_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(warn_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status=warn"));
+
+    // A band status of fail fails naming memory_headroom and the field.
+    Evidence band_fail;
+    band_fail.memory_budget_status = "fail";
+    const PlayabilityVerdict band_fail_verdict = VerifyPlayabilityEvidence(band_fail.Build());
+    SX_REQUIRE(band_fail_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).name ==
+               "memory_headroom");
+    SX_REQUIRE(Contains(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "fail"));
+    SX_REQUIRE(Contains(band_fail_verdict.summary, "memory_headroom"));
+    SX_REQUIRE(RowPassed(band_fail_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // An unknown band status is invalid, not silently accepted.
+    Evidence bad_status;
+    bad_status.memory_budget_status = "unknown";
+    const PlayabilityVerdict bad_status_verdict = VerifyPlayabilityEvidence(bad_status.Build());
+    SX_REQUIRE(!RowPassed(bad_status_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(bad_status_verdict, "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(bad_status_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(!RowPassed(bad_status_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // An old record without a band status fails naming the field, never passes.
+    Evidence old_record;
+    old_record.include_memory_budget_status = false;
+    const PlayabilityVerdict old_verdict = VerifyPlayabilityEvidence(old_record.Build());
+    SX_REQUIRE(old_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(old_verdict, "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(old_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(!RowPassed(old_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_verdict.summary, "memory_headroom"));
+
+    // A growth report at or above the minimum sample count fails memory_headroom
+    // naming the criterion and the growth fields, even on a short run.
+    Evidence growth;
+    growth.include_memory_growth = true;
+    growth.growth_samples = static_cast<double>(kPlayabilityMemoryGrowthMinSamples);
+    growth.growth_detected = true;
+    const PlayabilityVerdict growth_verdict = VerifyPlayabilityEvidence(growth.Build());
+    SX_REQUIRE(growth_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(growth_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(Row(growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.samples"));
+    SX_REQUIRE(Contains(growth_verdict.summary, "memory_headroom"));
+    SX_REQUIRE(growth_verdict.missing_fields.empty());
+    SX_REQUIRE(RowPassed(growth_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Below the minimum sample count the flag is not a growth report; a report
+    // with growth_detected false also passes.
+    Evidence below_min;
+    below_min.include_memory_growth = true;
+    below_min.growth_samples =
+        static_cast<double>(kPlayabilityMemoryGrowthMinSamples - 1);
+    below_min.growth_detected = true;
+    const PlayabilityVerdict below_min_verdict = VerifyPlayabilityEvidence(below_min.Build());
+    SX_REQUIRE(RowPassed(below_min_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(below_min_verdict.passed());
+    Evidence no_growth_flag;
+    no_growth_flag.include_memory_growth = true;
+    no_growth_flag.growth_samples = 120.0;
+    no_growth_flag.growth_detected = false;
+    const PlayabilityVerdict no_growth_verdict =
+        VerifyPlayabilityEvidence(no_growth_flag.Build());
+    SX_REQUIRE(no_growth_verdict.passed());
+    SX_REQUIRE(Contains(Row(no_growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "growth_detected=false"));
+
+    // A run longer than the documented threshold requires a growth object and
+    // names every missing growth field. The exact threshold boundary is not a
+    // long run.
+    Evidence long_run;
+    long_run.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(long_run.Build()),
+                         PlayabilityCriterion::MemoryHeadroom));
+    Evidence long_run_missing;
+    long_run_missing.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds + 1.0;
+    const PlayabilityVerdict long_missing_verdict =
+        VerifyPlayabilityEvidence(long_run_missing.Build());
+    SX_REQUIRE(long_missing_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth"));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth.samples"));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(Row(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "requires memory.growth"));
+    SX_REQUIRE(Contains(Row(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "300.000"));
+    SX_REQUIRE(!RowPassed(long_missing_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A long run with a valid growth report passes when no growth is flagged,
+    // and fails on growth when the tracker flags it.
+    Evidence long_report;
+    long_report.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds + 1.0;
+    long_report.include_memory_growth = true;
+    long_report.growth_samples = 3.0;
+    long_report.growth_detected = false;
+    SX_REQUIRE(VerifyPlayabilityEvidence(long_report.Build()).passed());
+    long_report.growth_detected = true;
+    const PlayabilityVerdict long_growth_verdict =
+        VerifyPlayabilityEvidence(long_report.Build());
+    SX_REQUIRE(!RowPassed(long_growth_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(long_growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.growth_detected"));
+
+    // A present growth member of the wrong type, or a growth object missing a
+    // field, is named as an invalid or missing field instead of passing.
+    Evidence growth_not_object;
+    growth_not_object.include_memory_growth = true;
+    growth_not_object.memory_growth_raw = true;
+    growth_not_object.memory_growth_literal = "[]";
+    const PlayabilityVerdict growth_type_verdict =
+        VerifyPlayabilityEvidence(growth_not_object.Build());
+    SX_REQUIRE(!RowPassed(growth_type_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(growth_type_verdict, "memory.growth"));
+    SX_REQUIRE(!RowPassed(growth_type_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    Evidence growth_missing_field;
+    growth_missing_field.include_memory_growth = true;
+    growth_missing_field.include_growth_samples = false;
+    growth_missing_field.growth_detected = false;
+    const PlayabilityVerdict growth_missing_verdict =
+        VerifyPlayabilityEvidence(growth_missing_field.Build());
+    SX_REQUIRE(!RowPassed(growth_missing_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(growth_missing_verdict, "memory.growth.samples"));
+    SX_REQUIRE(!RowPassed(growth_missing_verdict, PlayabilityCriterion::EvidenceCompleteness));
 }
 
 void TestEvidenceCompleteness() {
@@ -528,6 +716,7 @@ void TestEvidenceCompleteness() {
     SX_REQUIRE(HasMissing(memory_verdict, "memory.measured"));
     SX_REQUIRE(HasMissing(memory_verdict, "memory.peak_commit_bytes"));
     SX_REQUIRE(HasMissing(memory_verdict, "memory.budget_bytes"));
+    SX_REQUIRE(HasMissing(memory_verdict, "memory.budget_status"));
     SX_REQUIRE(Contains(Row(memory_verdict, PlayabilityCriterion::EvidenceCompleteness).detail,
                         "memory.measured"));
     SX_REQUIRE(Contains(PlayabilityVerdictText(memory_verdict), "missing: memory.measured"));
