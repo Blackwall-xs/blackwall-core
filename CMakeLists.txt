@@ -2190,6 +2190,10 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # host; the live half dispatches each case on the discrete adapter and on WARP
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
+# Issue #573: the device-free half of the conformance runner also runs the two
+# fixed cases on the software RDNA2 reference oracle, so the active-lane masks
+# the saveexec predicate leaves are pinned without an adapter.
+target_sources(test_rdna2_gpu_conformance PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
 # Issue #565: the WARP software adapter compiles a wave-free lifted compute
 # container (CreateComputePipelineState, debug layer clean and dxil.dll

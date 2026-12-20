@@ -299,6 +299,17 @@ struct LiftReport {
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
     // by something other than one of those operations - is not counted.
     uint32_t wave_reductions = 0;
+    // How many of those loops had their latch back edge emitted as the
+    // constant false, one per collapsed whole-wave reduction: the header's
+    // intrinsic answered what the loop would have accumulated, so the edge that
+    // would come back for the next iteration is never taken and the exit block
+    // carries the intrinsic's answer on both of its edges.  Issue #573: the
+    // header emitted the intrinsic but the latch kept its back edge, so the
+    // loop still ran every iteration and the value that left it was the
+    // intrinsic of the last iteration's accumulator, not the reduction of the
+    // value the loop entered with.  This field counts the edges that are gone,
+    // so a device-free test can pin the rule.
+    uint32_t wave_reduction_back_edges_elided = 0;
     // Stage i354: how many natural loops the structuring named were bounded with
     // an iteration counter and a guard edge, and the cap they were bounded at.  A
     // loop whose carried value the optimizer folds away - the header phi's
