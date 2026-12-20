@@ -220,8 +220,10 @@ The same table backs four surfaces:
 - the `memory` object of a `blackwall.playability.evidence/1` record
   ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10), which adds the current and
   peak RSS, commit and tracked GPU bytes, the band, the three ceilings and the
-  statuses beside the existing `peak_commit_bytes` and `budget_bytes` that the
-  `memory_headroom` criterion reads.
+  statuses beside the existing `peak_commit_bytes` and `budget_bytes`; the
+  `memory_headroom` criterion reads `budget_status`, fails on `fail`, and reads
+  `growth.samples` and `growth.growth_detected` (requiring `growth` on runs
+  longer than 300 s, at least 3 samples for a growth verdict).
 
 **Long-run growth.** The check is `DetectMonotonicGrowth` and
 `MemoryGrowthTracker` in `include/blackwall/runtime/memory_telemetry.h`. It

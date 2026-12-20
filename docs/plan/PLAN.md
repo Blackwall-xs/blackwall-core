@@ -70,7 +70,7 @@ below, judged at one of the two generic performance budget tiers (`30fps` or
 | `input_present` | Input evidence is present |
 | `audio_present` | Audio evidence is present |
 | `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed |
-| `memory_headroom` | Measured peak commit stayed inside the run's memory budget |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, a growth report at or above 3 samples does not flag growth, and a run longer than 300 s carries `memory.growth` |
 | `evidence_completeness` | Every required evidence field is present and valid |
 
 The tier thresholds are defined by issue #567 (the Stage 4 budget tiers of

@@ -186,7 +186,7 @@ is to make the mismatches visible and reproducible per adapter.
   `BLACKWALL_CONFORMANCE_TRIAGE=1` the run printed `known=3 new=0 fixed=0
   changed=0` and exited 0, matching the updated baseline.
 - 2026-12-19, issue #573, Radeon RX 6750 XT (vendor 0x1002, device 0x73df),
-  driver 32.0.31013.0, debug layer on, local Release build with
+  driver 32.0.21045.29003, debug layer on, local Release build with
   `-DBLACKWALL_WARNINGS_AS_ERRORS=ON` (branch before issue #572 merged):
   - `BLACKWALL_CONFORMANCE_STRICT=1`: `wave_reduce_u32` and `cfg_divergence`
     report `[pass]` on the discrete adapter; the run exits 1 on the then
