@@ -10528,20 +10528,21 @@ Status LiftRdna2ToDxil(
                            name == "ds_bvh_stack_push4_pop1_rtn_b32" ||
                            name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
                            name == "ds_bvh_stack_push8_pop2_rtn_b64") {
-                    // Issue #461: the four LDS BVH stack forms.  The model is
-                    // the one `DsBvhStackStep` states over plain integers and
-                    // `rdna2_isa.h` documents: decode the stack address in the
-                    // layout its generation uses, push the valid DATA1 dwords
-                    // in order, then return the last DATA1 dword when it is
-                    // valid or pop the stack, and write the updated address
-                    // back into the in-out ADDR VGPR.  The two-pop form makes
-                    // a second pop when the next slot holds a valid entry.  A
-                    // slot at or past the declared LDS block answers zero on a
-                    // read and is dropped on a write, the rule `rdna2_isa.h`
-                    // states: an out-of-range address never lands in dword 0.
-                    // The short-stack wrap at the configured size and the
-                    // RDNA4 status fields other than the rolling slot are
-                    // deferred, as `rdna2_isa.h` names them.
+                    // Issue #461: the four LDS BVH stack forms, completed by
+                    // issue #640.  The model is the one `DsBvhStackStep`
+                    // states over plain integers and `rdna2_isa.h` documents:
+                    // decode the stack address in the layout its generation
+                    // uses, wrap the ring at the short-stack size the
+                    // instruction's OFFSET field carries, push the valid DATA1
+                    // dwords in order, then return the last DATA1 dword when it
+                    // is valid or pop the stack, rewrite the RDNA4 status
+                    // fields from the updated state, and write the updated
+                    // address back into the in-out ADDR VGPR.  The two-pop
+                    // form makes a second pop when the next slot holds a valid
+                    // entry.  A slot at or past the declared LDS block answers
+                    // zero on a read and is dropped on a write, the rule
+                    // `rdna2_isa.h` states: an out-of-range address never lands
+                    // in dword 0.
                     if (!ds->addr.has_value() || ds->data.size() < 2u) {
                         record_unsupported(name);
                         for (const auto& [r, sv] : inst.writes) {
@@ -10556,6 +10557,15 @@ Status LiftRdna2ToDxil(
                                                     : 7u;
                         const uint32_t data1_count =
                             (name == "ds_bvh_stack_push8_pop1_rtn_b32" || pop2) ? 8u : 4u;
+                        // The short-stack size the OFFSET field carries:
+                        // OFFSET0[4:0] entries on RDNA4 (zero selects the full
+                        // 32-slot ring), OFFSET1[5:4] on RDNA3 (0 to 3 for 8,
+                        // 16, 32 and 64 dwords).
+                        const uint32_t rdna4_size = static_cast<uint32_t>(ds->offset0) & 0x1Fu;
+                        const uint32_t capacity =
+                            rdna4 ? ((rdna4_size == 0u) ? 32u : rdna4_size)
+                                  : (8u << ((static_cast<uint32_t>(ds->offset1) >> 4u) & 0x3u));
+                        const uint32_t valid_limit = (capacity > 31u) ? 31u : capacity;
                         const dxil::V invalid = mod.I32(kDsBvhInvalidNode);
                         const dxil::V addr = read_op(cur, inst, *ds->addr);
                         const dxil::V data0 = read_vgpr_n(ds->data[0], 0u);
@@ -10593,6 +10603,30 @@ Status LiftRdna2ToDxil(
                                                 mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(2u)),
                                                 mod.I32(0x3FFFu));
                         }
+                        // The ring keeps its index inside [0, capacity).
+                        index = mod.EmitBin(cur, dxil::Bin::URem, index, mod.I32(capacity));
+
+                        dxil::V valid_entries{};
+                        dxil::V entries_to_tlas{};
+                        dxil::V has_overflowed{};
+                        dxil::V blas_to_tlas_pop{};
+                        if (rdna4) {
+                            valid_entries =
+                                mod.EmitBin(cur, dxil::Bin::And, addr, mod.I32(0x1Fu));
+                            entries_to_tlas = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(5u)),
+                                mod.I32(0x1Fu));
+                            has_overflowed = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(30u)),
+                                mod.I32(1u));
+                            blas_to_tlas_pop = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(31u)),
+                                mod.I32(1u));
+                        }
+
                         const auto valid_of = [&](const dxil::V& value) -> dxil::V {
                             const dxil::V not_invalid =
                                 mod.EmitCmp(cur, dxil::pred::kNe, value, invalid);
@@ -10608,25 +10642,43 @@ Status LiftRdna2ToDxil(
                                 mod.Bool(false));
                         };
                         const auto advance = [&](const dxil::V& slot) -> dxil::V {
-                            const dxil::V next = mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(1u));
-                            return mod.EmitBin(cur, dxil::Bin::And, next,
-                                               mod.I32(rdna4 ? 0x1Fu : 0x3FFFu));
+                            const dxil::V next =
+                                mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(1u));
+                            const dxil::V wrapped = mod.EmitCmp(
+                                cur, dxil::pred::kUgeI, next, mod.I32(capacity));
+                            return mod.EmitSelect(cur, wrapped, mod.I32(0u), next);
                         };
-                        const auto retreat = [&](dxil::V& slot) -> dxil::V {
-                            if (rdna4) {
-                                slot = mod.EmitBin(cur, dxil::Bin::And,
-                                                   mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(0x1Fu)),
-                                                   mod.I32(0x1Fu));
-                                return mod.Bool(true);
-                            }
-                            const dxil::V can =
-                                mod.EmitCmp(cur, dxil::pred::kUgtI, slot, mod.I32(0u));
+                        const auto retreat = [&](dxil::V& slot) {
+                            const dxil::V at_zero =
+                                mod.EmitCmp(cur, dxil::pred::kEq, slot, mod.I32(0u));
                             const dxil::V down =
-                                mod.EmitBin(cur, dxil::Bin::And,
-                                            mod.EmitBin(cur, dxil::Bin::Sub, slot, mod.I32(1u)),
-                                            mod.I32(0x3FFFu));
-                            slot = mod.EmitSelect(cur, can, down, slot);
-                            return can;
+                                mod.EmitBin(cur, dxil::Bin::Sub, slot, mod.I32(1u));
+                            slot = mod.EmitSelect(cur, at_zero, mod.I32(capacity - 1u), down);
+                        };
+                        const auto note_pop_status = [&](const dxil::V& cond) {
+                            if (!rdna4) return;
+                            const dxil::V v_more =
+                                mod.EmitCmp(cur, dxil::pred::kUgtI, valid_entries, mod.I32(0u));
+                            const dxil::V v_down = mod.EmitBin(
+                                cur, dxil::Bin::Sub, valid_entries, mod.I32(1u));
+                            valid_entries = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, v_more, v_down, valid_entries),
+                                valid_entries);
+                            const dxil::V t_more =
+                                mod.EmitCmp(cur, dxil::pred::kUgtI, entries_to_tlas, mod.I32(0u));
+                            const dxil::V t_was_one =
+                                mod.EmitCmp(cur, dxil::pred::kEq, entries_to_tlas, mod.I32(1u));
+                            const dxil::V t_down = mod.EmitBin(
+                                cur, dxil::Bin::Sub, entries_to_tlas, mod.I32(1u));
+                            entries_to_tlas = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, t_more, t_down, entries_to_tlas),
+                                entries_to_tlas);
+                            blas_to_tlas_pop = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, t_was_one, mod.I32(1u), mod.I32(0u)),
+                                blas_to_tlas_pop);
                         };
                         const auto addr_of = [&](const dxil::V& slot) -> dxil::V {
                             return mod.EmitBin(cur, dxil::Bin::Add, base, slot);
@@ -10659,6 +10711,24 @@ Status LiftRdna2ToDxil(
                             const dxil::V valid = valid_of(value);
                             const dxil::V push =
                                 mod.EmitSelect(cur, keep, valid, mod.Bool(false));
+                            if (rdna4) {
+                                // A push on a full ring overwrites the oldest
+                                // entry and sets the sticky overflow bit; a
+                                // push with room adds one valid entry.
+                                const dxil::V full = mod.EmitCmp(
+                                    cur, dxil::pred::kUgeI, valid_entries,
+                                    mod.I32(valid_limit));
+                                const dxil::V plus = mod.EmitBin(
+                                    cur, dxil::Bin::Add, valid_entries, mod.I32(1u));
+                                valid_entries = mod.EmitSelect(
+                                    cur, push,
+                                    mod.EmitSelect(cur, full, valid_entries, plus),
+                                    valid_entries);
+                                const dxil::V overflow_set = mod.EmitSelect(
+                                    cur, full, mod.I32(1u), has_overflowed);
+                                has_overflowed = mod.EmitSelect(
+                                    cur, push, overflow_set, has_overflowed);
+                            }
                             store_if(push, index, value);
                             index = mod.EmitSelect(cur, push, advance(index), index);
                             // An entry equal to the last visited node ends the
@@ -10677,39 +10747,74 @@ Status LiftRdna2ToDxil(
                         const dxil::V do_pop =
                             mod.EmitSelect(cur, last_valid, mod.Bool(false), mod.Bool(true));
                         dxil::V pop_slot = index;
-                        const dxil::V pop_ok = retreat(pop_slot);
+                        retreat(pop_slot);
                         const dxil::V pop_value = lds_load_dw(addr_of(pop_slot));
-                        const dxil::V pop_cond =
-                            mod.EmitSelect(cur, do_pop, pop_ok, mod.Bool(false));
                         const dxil::V returned0 =
-                            mod.EmitSelect(cur, last_valid, last,
-                                           mod.EmitSelect(cur, pop_ok, pop_value, invalid));
+                            mod.EmitSelect(cur, last_valid, last, pop_value);
                         index = mod.EmitSelect(cur, do_pop, pop_slot, index);
-                        store_if(pop_cond, pop_slot, invalid);
+                        note_pop_status(do_pop);
+                        store_if(do_pop, pop_slot, invalid);
 
                         dxil::V returned1 = invalid;
                         if (pop2) {
                             dxil::V candidate = index;
-                            const dxil::V candidate_ok = retreat(candidate);
+                            retreat(candidate);
                             const dxil::V candidate_value = lds_load_dw(addr_of(candidate));
                             const dxil::V candidate_valid = valid_of(candidate_value);
-                            const dxil::V pop2_cond = mod.EmitSelect(
-                                cur, candidate_ok, candidate_valid, mod.Bool(false));
-                            index = mod.EmitSelect(cur, pop2_cond, candidate, index);
+                            index = mod.EmitSelect(cur, candidate_valid, candidate, index);
                             returned1 =
-                                mod.EmitSelect(cur, pop2_cond, candidate_value, invalid);
-                            store_if(pop2_cond, candidate, invalid);
+                                mod.EmitSelect(cur, candidate_valid, candidate_value, invalid);
+                            note_pop_status(candidate_valid);
+                            store_if(candidate_valid, candidate, invalid);
                         }
 
                         dxil::V new_addr{};
                         if (rdna4) {
-                            const dxil::V cleared = mod.EmitBin(
-                                cur, dxil::Bin::And, addr, mod.I32(~(0x1Fu << 10u)));
-                            const dxil::V field = mod.EmitBin(
+                            const dxil::V too_many = mod.EmitCmp(
+                                cur, dxil::pred::kUgtI, entries_to_tlas, valid_entries);
+                            entries_to_tlas = mod.EmitSelect(
+                                cur, too_many, valid_entries, entries_to_tlas);
+                            const dxil::V has_tlas = mod.EmitCmp(
+                                cur, dxil::pred::kNe, entries_to_tlas, mod.I32(0u));
+                            const dxil::V has_tlas_i = mod.EmitSelect(
+                                cur, has_tlas, mod.I32(1u), mod.I32(0u));
+                            // Keep the stack base at ADDR[28:15]; the ring,
+                            // the TLAS countdown, the valid count and the
+                            // three status bits are rewritten.
+                            dxil::V fields = mod.EmitBin(
+                                cur, dxil::Bin::And, addr, mod.I32(0x1FFF8000u));
+                            const dxil::V ring_field = mod.EmitBin(
                                 cur, dxil::Bin::Shl,
                                 mod.EmitBin(cur, dxil::Bin::And, index, mod.I32(0x1Fu)),
                                 mod.I32(10u));
-                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, cleared, field);
+                            fields = mod.EmitBin(cur, dxil::Bin::Or, fields, ring_field);
+                            const dxil::V tlas_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, entries_to_tlas,
+                                            mod.I32(0x1Fu)),
+                                mod.I32(5u));
+                            fields = mod.EmitBin(cur, dxil::Bin::Or, fields, tlas_field);
+                            fields = mod.EmitBin(
+                                cur, dxil::Bin::Or, fields,
+                                mod.EmitBin(cur, dxil::Bin::And, valid_entries, mod.I32(0x1Fu)));
+                            const dxil::V overflow_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, has_overflowed, mod.I32(1u)),
+                                mod.I32(30u));
+                            const dxil::V tlas_pop_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, blas_to_tlas_pop,
+                                            mod.I32(1u)),
+                                mod.I32(31u));
+                            const dxil::V flags = mod.EmitBin(
+                                cur, dxil::Bin::Or,
+                                mod.EmitBin(
+                                    cur, dxil::Bin::Or,
+                                    mod.EmitBin(cur, dxil::Bin::Shl, has_tlas_i,
+                                                mod.I32(29u)),
+                                    overflow_field),
+                                tlas_pop_field);
+                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, fields, flags);
                         } else {
                             const dxil::V cleared = mod.EmitBin(
                                 cur, dxil::Bin::And, addr, mod.I32(0xFFFF0000u));
