@@ -133,14 +133,39 @@ duration. Both samples happen only when `BLACKWALL_FRAME_LOG_GPU_US=1`; with the
 switch off, or with no tick source installed, the pacer reads no GPU tick and
 writes no `gpu_us`.
 
+**The live tick source (issue #922).** With the switch armed the shim installs
+a live GPU tick source on the present pacer. On the first armed frame it makes
+one bounded pair: a two-slot `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` query heap, its
+16-byte readback buffer, a fence and two short direct command lists on the
+queue the frame presents on (the handle-based present path, which names no
+queue, has the shim make one on the device). The begin list records slot 0 at
+the frame origin, the end list records slot 1 after the frame's submissions,
+resolves both slots into the readback buffer and signals the fence. The next
+frame polls that fence once, never waits, and maps the readback only after it
+has passed, so the pair answered on frame N is the pair frame N-1 recorded:
+`gpu_us` carries one frame of lag and the present path never stalls on the GPU.
+`FrameGpuTickAdapter` (`include/blackwall/gpu/pass_profiler.h`,
+`src/gpu/pass_profiler.cpp`) is the device-free half: the queue sits behind
+`FrameGpuQueryPort`, a refused or unavailable pair answers false, writes no
+`gpu_us` and is counted, and `FrameGpuTimestampPair` answers the frequency,
+disjoint and span-over-ceiling refusals. An adapter with no timestamp support,
+or a heap, resource, list or fence that did not come up, releases what it made,
+creates no pair and leaks no query heap. The shim `[STATS]` line carries
+`framegpu_ok=` and `framegpu_refused=` through `FormatFrameGpuTickStatsFields`
+(`include/blackwall/gpu/d3d12_xs_abi.h`); both are zero with the switch off,
+because no pair is made.
+
 **Hardware limits.** A GPU timestamp is a reading of the queue's timestamp
 clock, so the duration is only as good as the queue the ticks come from and a
 frame that overlaps the next one in the GPU pipeline is measured to the
-resolution the pair resolves. This change does not record into a live D3D12
-query heap: the tick source is injected, so a run with the switch on and no
-injected source writes a v3 log whose records carry no `gpu_us`, exactly like a
-v2 log. No retail title was measured with the field, and the figures below are
-made up.
+resolution the pair resolves. The live bracket on the queue present path starts
+when the frame origin takes its slot and closes after the present copy, so it
+measures the GPU span between those two submissions, not a title's whole render
+work; a title that submits after the present starts is outside the bracket. The
+pair is one frame in flight and one frame behind, so a pair whose fence has not
+passed by the next frame is refused rather than waited on. A device without
+timestamp support answers no reading and counts a refusal per frame. No retail
+title was measured with the field, and the figures below are made up.
 
 **The session summary block.** When at least one record carried `gpu_us`, the
 v3 session summary line carries the GPU series on its own keys after

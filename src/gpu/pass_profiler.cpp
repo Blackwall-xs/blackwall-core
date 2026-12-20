@@ -141,6 +141,43 @@ std::optional<uint64_t> FrameGpuTimestampPair::End(const FrameGpuTicks& tick) {
     return ResolveFrameGpuUs(begin_.ticks, tick.ticks, tick.frequency_hz);
 }
 
+// Issue #922: the device-free half of the live frame GPU tick adapter.
+bool FrameGpuTickAdapter::SampleBegin(FrameGpuQueryPort* port, FrameGpuTicks* out) {
+    has_pending_ = false;
+    FrameGpuQueryResult result;
+    const bool resolved = port != nullptr && port->TryReadPrevious(&result) && result.available;
+    // Record the new frame's begin only after the previous pair was read, so
+    // the two query slots are never overwritten while a pair is in flight.
+    if (port != nullptr) port->RecordBegin();
+    if (!resolved) {
+        ++refused_total_;
+        return false;
+    }
+    // The bounded pair answers the frequency, disjoint and ceiling refusals.
+    if (!pair_.Begin(result.begin)) {
+        ++refused_total_;
+        return false;
+    }
+    if (!pair_.End(result.end).has_value()) {
+        ++refused_total_;
+        return false;
+    }
+    begin_ = result.begin;
+    end_ = result.end;
+    has_pending_ = true;
+    ++resolved_total_;
+    if (out != nullptr) *out = begin_;
+    return true;
+}
+
+bool FrameGpuTickAdapter::SampleEnd(FrameGpuQueryPort* port, FrameGpuTicks* out) {
+    if (port != nullptr) port->RecordEnd();
+    if (!has_pending_) return false;
+    has_pending_ = false;
+    if (out != nullptr) *out = end_;
+    return true;
+}
+
 namespace {
 
 // A pass whose edges did not both come back is untimed, never a guess.
