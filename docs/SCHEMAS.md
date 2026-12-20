@@ -235,7 +235,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.stage4-gate-summary/1` | `tools/stage4_perf_gate.py --json-summary <path>`, `build_summary` | [`BENCHMARKS.md`](BENCHMARKS.md) section 6.6 | `schema` first, then `title_id`, `host_class`, `legacy_baseline`, `passed`, `exit_code`, `lines`, optional `adapter_pattern`, optional `cpu_count`, optional `ram_class`, optional `known_classes`, optional `error`, optional `report_only`. |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`, optional `max_frames_stops` (written only when the maximum-frames cap stopped the run). |
 | `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`. |
-| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
+| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
@@ -296,6 +296,37 @@ An older record without `pacing` still parses and fails `frame_pacing`, naming
 `pacing.seconds` as missing fields. The offline directory builder fills `pacing`
 from `frame-log.txt` when the log has frame records; a log with none leaves the
 member out rather than writing zeros.
+
+---
+
+## 5.1 `blackwall.playability.evidence/1` memory member (issue #756)
+
+The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
+10.1 carries a `memory` object that the verifier's `memory_headroom` criterion
+reads together with the sustained window duration. The criterion reads these
+fields:
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `memory.measured` | boolean | Whether the run measured its memory. `false` fails `memory_headroom`. |
+| `memory.peak_commit_bytes` | number | Peak private commit in bytes, non-negative. Compared against `memory.budget_bytes`. |
+| `memory.budget_bytes` | number | The run's memory budget in bytes, positive. |
+| `memory.budget_status` | string | The generic VRAM-band overall budget status: `pass`, `warn` or `fail`. `pass` and `warn` pass; `fail` fails `memory_headroom`. A missing, non-string or unknown value fails naming `memory.budget_status`. |
+| `memory.growth.samples` | number | The number of memory samples the growth tracker saw, a non-negative whole number. Required when `memory.growth` is present or when the run is longer than 300 s. |
+| `memory.growth.growth_detected` | boolean | The growth tracker's verdict over its samples. Required with `memory.growth.samples`; true at `samples` of at least 3 fails `memory_headroom`. |
+| `sustained.seconds` | number | The sustained measurement window in seconds. A run longer than 300 s (`kPlayabilityMemoryGrowthRequiredSeconds`) must carry `memory.growth` with both fields above. |
+
+The growth sample minimum is 3 (`kPlayabilityMemoryGrowthMinSamples`, matching
+`kMemoryGrowthMinSamples` in `include/blackwall/runtime/memory_telemetry.h`):
+below 3 samples `growth_detected` is not a valid growth report and does not
+fail `memory_headroom`. The emitted `band`, `rss_bytes`, `peak_rss_bytes`,
+`commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the ceilings,
+the per-metric statuses and the drift byte fields are not read by this
+criterion. An older record without `memory.budget_status` still parses and
+fails `memory_headroom` naming `memory.budget_status`; a long run without
+`memory.growth` fails naming `memory.growth`, `memory.growth.samples` and
+`memory.growth.growth_detected`. The criterion never refuses the record for
+these memory fields.
 
 ---
 
