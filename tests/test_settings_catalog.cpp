@@ -398,6 +398,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_LOOP_SHAPE", "bool"},
     {"BLACKWALL_LOW4G_CUSHION", "bool"},
     {"BLACKWALL_MAX_FRAMES", "uint"},
+    {"BLACKWALL_MEMORY_WAIT_WATCHER", "bool"},
     {"BLACKWALL_MINIDUMP_DIR", "path"},
     {"BLACKWALL_MINIDUMP_KEEP", "uint"},
     {"BLACKWALL_MIP_RESIDENCY_GUARD", "bool"},

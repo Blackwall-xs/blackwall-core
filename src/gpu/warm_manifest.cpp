@@ -662,6 +662,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_LOOP_SHAPE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LOW4G_CUSHION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MAX_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_MEMORY_WAIT_WATCHER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MINIDUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MINIDUMP_KEEP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MIP_RESIDENCY_GUARD", WarmEnvCacheClass::kRuntimeOnly},

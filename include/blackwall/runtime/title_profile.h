@@ -84,6 +84,7 @@ struct TitleProfile {
     std::optional<bool> gpu_state_shadow;        // BLACKWALL_GPU_STATE_SHADOW
     std::optional<bool> hud;                     // BLACKWALL_HUD
     std::optional<bool> input_device_slots;      // BLACKWALL_INPUT_DEVICE_SLOTS
+    std::optional<bool> memory_wait_watcher;     // BLACKWALL_MEMORY_WAIT_WATCHER
     std::optional<bool> mip_residency_guard;     // BLACKWALL_MIP_RESIDENCY_GUARD
     std::optional<bool> net_host_sockets;        // BLACKWALL_NET_HOST_SOCKETS
     std::optional<bool> pipeline_faulted_list;   // BLACKWALL_PIPELINE_FAULTED_LIST

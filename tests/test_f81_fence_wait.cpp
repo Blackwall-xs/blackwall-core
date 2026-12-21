@@ -5,10 +5,12 @@
 // than a GPU.
 #include "sx_check.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -30,9 +32,18 @@ using blackwall::gpu::FenceWaitTimeoutFromValue;
 using blackwall::gpu::kDefaultFenceWaitTimeoutMs;
 using blackwall::gpu::kFenceInvalidValue;
 using blackwall::gpu::kFenceWaitSliceMs;
+using blackwall::gpu::kMemoryWaitWord32;
+using blackwall::gpu::kMemoryWaitWord64;
+using blackwall::gpu::MemoryWaitOutcome;
+using blackwall::gpu::MemoryWaitOutcomeName;
+using blackwall::gpu::MemoryWaitStats;
+using blackwall::gpu::MemoryWaitStatsSnapshot;
+using blackwall::gpu::MemoryWaitTeardown;
 using blackwall::gpu::NextFenceSliceMs;
+using blackwall::gpu::NotifyMemoryValueWrite;
 using blackwall::gpu::ResetFenceWaitInvalidValueCount;
 using blackwall::gpu::WaitFenceSliced;
+using blackwall::gpu::WaitOnMemoryValue;
 
 namespace {
 
@@ -498,6 +509,82 @@ int main() {
         SX_REQUIRE(text.find("invalid_value_count=1") != std::string::npos);
     }
 #endif
+
+    // Memory-value wait watcher: a value written completes the wait and
+    // increments `completed`, with no watcher thread until a wait registers.
+    {
+        MemoryWaitTeardown();
+        // Already-set: value present at registration answers at once.
+        alignas(8) uint32_t cell7 = 7;
+        const MemoryWaitStats before_already = MemoryWaitStatsSnapshot();
+        const MemoryWaitOutcome already = WaitOnMemoryValue(&cell7, 7, kMemoryWaitWord32, 200);
+        SX_REQUIRE(already == MemoryWaitOutcome::AlreadySet);
+        SX_REQUIRE(std::strcmp(MemoryWaitOutcomeName(already), "already_set") == 0);
+        const MemoryWaitStats before = MemoryWaitStatsSnapshot();
+        SX_REQUIRE(before.already_set >= before_already.already_set + 1);
+        // Watcher-not-shown check: the already-set fast path registers no wait,
+        // so no watcher thread is created; `watcher_created` only moves once a
+        // real wait registers.
+        SX_REQUIRE(before.watcher_created == before_already.watcher_created);
+        // A value written by another thread completes the waiter.
+        alignas(8) uint32_t cell_write = 0;
+        std::thread writer([&cell_write]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            cell_write = 42;
+            NotifyMemoryValueWrite(&cell_write);
+        });
+        const MemoryWaitOutcome written =
+            WaitOnMemoryValue(&cell_write, 42, kMemoryWaitWord32, 1000);
+        writer.join();
+        SX_REQUIRE(written == MemoryWaitOutcome::Completed);
+        const MemoryWaitStats after = MemoryWaitStatsSnapshot();
+        SX_REQUIRE(after.completed >= before.completed + 1);
+        SX_REQUIRE(after.watcher_created >= 1);
+        SX_REQUIRE(std::strcmp(MemoryWaitOutcomeName(written), "completed") == 0);
+        MemoryWaitTeardown();
+    }
+
+    // Memory-value wait watcher: timeout completes and increments `timed_out`.
+    {
+        MemoryWaitTeardown();
+        alignas(8) uint32_t cell = 0;
+        const MemoryWaitOutcome timed =
+            WaitOnMemoryValue(&cell, 99, kMemoryWaitWord32, 80);
+        SX_REQUIRE(timed == MemoryWaitOutcome::TimedOut);
+        const MemoryWaitStats stats = MemoryWaitStatsSnapshot();
+        SX_REQUIRE(stats.timed_out >= 1);
+        MemoryWaitTeardown();
+    }
+
+    // Memory-value wait watcher: already-set returns at once and increments
+    // `already_set` without spawning a watcher thread.
+    {
+        MemoryWaitTeardown();
+        alignas(8) uint64_t cell64 = 0xdeadbeefu;
+        const MemoryWaitStats before = MemoryWaitStatsSnapshot();
+        const MemoryWaitOutcome already =
+            WaitOnMemoryValue(&cell64, 0xdeadbeefu, kMemoryWaitWord64, 1000);
+        SX_REQUIRE(already == MemoryWaitOutcome::AlreadySet);
+        const MemoryWaitStats stats = MemoryWaitStatsSnapshot();
+        SX_REQUIRE(stats.already_set >= before.already_set + 1);
+        SX_REQUIRE(stats.watcher_created == before.watcher_created);
+        MemoryWaitTeardown();
+    }
+
+    // Memory-value wait watcher: with nothing waited on, teardown starts no
+    // watcher thread (`watcher_created` does not move) and `active_waiters`
+    // stays 0.
+    {
+        MemoryWaitTeardown();
+        const MemoryWaitStats before = MemoryWaitStatsSnapshot();
+        MemoryWaitTeardown();
+        const MemoryWaitStats empty = MemoryWaitStatsSnapshot();
+        // With nothing waited on, teardown leaves no active waiter and starts
+        // no watcher thread of its own.
+        SX_REQUIRE(empty.active_waiters == 0);
+        SX_REQUIRE(empty.watcher_created == before.watcher_created);
+        MemoryWaitTeardown();
+    }
 
     std::cout << "test_f81_fence_wait: all checks passed\n";
     return 0;

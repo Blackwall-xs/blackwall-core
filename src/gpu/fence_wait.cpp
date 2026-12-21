@@ -5,9 +5,16 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #if defined(_WIN32)
@@ -35,6 +42,274 @@ constexpr uint32_t kResidencyLogLineCap = 16;
 constexpr uint32_t kFenceInvalidValueLogLineCap = 16;
 
 std::atomic<uint64_t> g_fence_invalid_value_count{0};
+
+// ---------------------------------------------------------------------------
+// Memory-value wait watcher.
+//
+// One lazy watcher thread owns every address a title waits on. A waiter
+// registers an address, the expected 32- or 64-bit word value and a bounded
+// budget; the watcher sleeps on a condition variable and wakes when a write
+// notifies the address, when the bounded poll expires, or on teardown. A
+// value already held at registration answers `AlreadySet` at once with no
+// watcher thread. The thread starts only when the first wait is registered
+// and stops on teardown, so nothing waited on means no watcher thread exists.
+
+constexpr uint32_t kMemoryWaitWord32 = 4;
+constexpr uint32_t kMemoryWaitWord64 = 8;
+constexpr uint32_t kMemoryWaitPollMs = 25;
+
+// One watched address: the expected value, the word size, and the waiters
+// parked on it. A waiter is parked once, keyed by its own atomic outcome so
+// the watcher can publish completion without touching the waiter's stack.
+struct MemoryWaiter {
+    std::atomic<MemoryWaitOutcome> outcome{MemoryWaitOutcome::TimedOut};
+    std::atomic<bool> parked{false};
+    std::atomic<bool> done{false};
+};
+
+using MemoryWaiterPtr = std::shared_ptr<MemoryWaiter>;
+
+struct MemoryWatchedAddress {
+    void* address = nullptr;
+    uint64_t expected = 0;
+    uint32_t word_bytes = kMemoryWaitWord32;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<MemoryWaiterPtr> waiters;
+};
+
+struct MemoryWatchState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::unordered_map<void*, std::unique_ptr<MemoryWatchedAddress>> watched;
+    std::thread watcher;
+    std::atomic<bool> running{false};
+    bool stop = false;
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint64_t> timed_out{0};
+    std::atomic<uint64_t> already_set{0};
+    std::atomic<uint64_t> watcher_created{0};
+    std::atomic<uint64_t> active_waiters{0};
+};
+
+MemoryWatchState& MemoryWatchStateGlobal() {
+    static MemoryWatchState* state = new MemoryWatchState();
+    return *state;
+}
+
+bool MemoryReadWord(void* address, uint32_t word_bytes, uint64_t* out) {
+    if (!address || (word_bytes != kMemoryWaitWord32 && word_bytes != kMemoryWaitWord64))
+        return false;
+    if (word_bytes == kMemoryWaitWord32) {
+        uint32_t v = 0;
+        std::memcpy(&v, address, sizeof(v));
+        *out = static_cast<uint64_t>(v);
+    } else {
+        uint64_t v = 0;
+        std::memcpy(&v, address, sizeof(v));
+        *out = v;
+    }
+    return true;
+}
+
+bool MemoryWordEquals(void* address, uint32_t word_bytes, uint64_t expected) {
+    uint64_t value = 0;
+    if (!MemoryReadWord(address, word_bytes, &value)) return false;
+    return value == expected;
+}
+
+// The watcher loop: parks on each registered address's condition variable with
+// a bounded poll, publishes completion when the expected value arrives, and
+// exits when the state is stopped and nothing is waited on anymore.
+void MemoryWatcherLoop(MemoryWatchState* state) {
+    while (true) {
+        std::vector<MemoryWatchedAddress*> batch;
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->cv.wait(lock, [&] {
+                return state->stop || !state->watched.empty();
+            });
+            if (state->stop && state->watched.empty()) {
+                state->running = false;
+                return;
+            }
+            batch.reserve(state->watched.size());
+            for (auto& pair : state->watched) batch.push_back(pair.second.get());
+        }
+        for (auto* watched : batch) {
+            std::unique_lock<std::mutex> wlock(watched->mutex);
+            bool any_parked = false;
+            for (auto& waiter : watched->waiters) {
+                if (waiter->done.load(std::memory_order_acquire)) continue;
+                waiter->parked.store(true, std::memory_order_release);
+                any_parked = true;
+            }
+            if (!any_parked) continue;
+            // Bounded poll: wake on write notification or on the poll interval.
+            if (watched->cv.wait_for(wlock, std::chrono::milliseconds(kMemoryWaitPollMs),
+                                     [&] {
+                                         for (auto& waiter : watched->waiters) {
+                                             if (!waiter->done.load(std::memory_order_acquire)) {
+                                                 return MemoryWordEquals(watched->address,
+                                                                         watched->word_bytes,
+                                                                         watched->expected);
+                                             }
+                                         }
+                                         return false;
+                                     })) {
+                // A write notified or the value arrived: mark every un-done
+                // waiter on this address completed. compare_exchange makes the
+                // mark-and-count atomic so a waiter that observed the value
+                // first is not counted twice.
+                for (auto& waiter : watched->waiters) {
+                    bool expected = false;
+                    if (!waiter->done.compare_exchange_strong(
+                            expected, true, std::memory_order_acq_rel,
+                            std::memory_order_acquire))
+                        continue;
+                    waiter->outcome.store(MemoryWaitOutcome::Completed,
+                                          std::memory_order_release);
+                    state->completed.fetch_add(1, std::memory_order_relaxed);
+                    state->active_waiters.fetch_sub(1, std::memory_order_release);
+                }
+            }
+        }
+        // Drop waiters that are done, and drop addresses with none left.
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            for (auto it = state->watched.begin(); it != state->watched.end();) {
+                auto& watched = it->second;
+                std::lock_guard<std::mutex> wlock(watched->mutex);
+                watched->waiters.erase(
+                    std::remove_if(watched->waiters.begin(), watched->waiters.end(),
+                                   [](const MemoryWaiterPtr& w) {
+                                       return w->done.load(std::memory_order_acquire);
+                                   }),
+                    watched->waiters.end());
+                if (watched->waiters.empty()) it = state->watched.erase(it);
+                else ++it;
+            }
+            if (state->watched.empty() && state->stop) {
+                state->running = false;
+                return;
+            }
+        }
+    }
+}
+
+// Ensures the watcher thread exists. Called only from WaitOnMemoryValue once a
+// wait is actually registered, so nothing waited on means no watcher thread.
+void MemoryEnsureWatcher(MemoryWatchState& state) {
+    if (state.running.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.running.load(std::memory_order_acquire)) return;
+    if (state.watcher.joinable()) state.watcher.join();
+    state.stop = false;
+    state.running.store(true, std::memory_order_release);
+    state.watcher = std::thread(&MemoryWatcherLoop, &state);
+    state.watcher_created.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+MemoryWaitOutcome WaitOnMemoryValue(void* address, uint64_t expected,
+                                    uint32_t word_bytes, uint32_t timeout_ms) noexcept {
+    MemoryWatchState& state = MemoryWatchStateGlobal();
+    // Already-set answers at once with no watcher thread and nothing waited.
+    if (MemoryWordEquals(address, word_bytes, expected)) {
+        state.already_set.fetch_add(1, std::memory_order_relaxed);
+        return MemoryWaitOutcome::AlreadySet;
+    }
+    MemoryEnsureWatcher(state);
+    // Register the waiter: shared ownership so the watcher can publish an
+    // outcome after this call returns without touching freed memory.
+    auto waiter = std::make_shared<MemoryWaiter>();
+    waiter->outcome.store(MemoryWaitOutcome::TimedOut, std::memory_order_relaxed);
+    waiter->parked.store(false, std::memory_order_relaxed);
+    waiter->done.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        auto& watched = state.watched[address];
+        if (!watched) watched = std::make_unique<MemoryWatchedAddress>();
+        watched->address = address;
+        watched->expected = expected;
+        watched->word_bytes = word_bytes;
+        watched->waiters.push_back(waiter);
+    }
+    state.active_waiters.fetch_add(1, std::memory_order_relaxed);
+    state.cv.notify_all();
+    // Wait for the watcher to publish an outcome, or for the bounded budget
+    // to be spent. Each re-check re-reads the address so a write that raced
+    // registration is not missed.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (!waiter->done.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        if (MemoryWordEquals(address, word_bytes, expected)) {
+            waiter->outcome.store(MemoryWaitOutcome::Completed,
+                                  std::memory_order_release);
+            waiter->done.store(true, std::memory_order_release);
+            state.completed.fetch_add(1, std::memory_order_relaxed);
+            state.active_waiters.fetch_sub(1, std::memory_order_release);
+            break;
+        }
+        const uint64_t left_ms =
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      deadline - now)
+                                      .count());
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            left_ms < kMemoryWaitPollMs ? left_ms : kMemoryWaitPollMs));
+    }
+    if (!waiter->done.load(std::memory_order_acquire)) {
+        waiter->done.store(true, std::memory_order_release);
+        state.timed_out.fetch_add(1, std::memory_order_relaxed);
+        state.active_waiters.fetch_sub(1, std::memory_order_release);
+        return MemoryWaitOutcome::TimedOut;
+    }
+    return waiter->outcome.load(std::memory_order_acquire);
+}
+
+void NotifyMemoryValueWrite(void* address) noexcept {
+    MemoryWatchState& state = MemoryWatchStateGlobal();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto it = state.watched.find(address);
+    if (it == state.watched.end()) return;
+    it->second->cv.notify_all();
+}
+
+MemoryWaitStats MemoryWaitStatsSnapshot() noexcept {
+    MemoryWatchState& state = MemoryWatchStateGlobal();
+    MemoryWaitStats stats;
+    stats.completed = state.completed.load(std::memory_order_relaxed);
+    stats.timed_out = state.timed_out.load(std::memory_order_relaxed);
+    stats.already_set = state.already_set.load(std::memory_order_relaxed);
+    stats.watcher_created = state.watcher_created.load(std::memory_order_relaxed);
+    stats.active_waiters = state.active_waiters.load(std::memory_order_relaxed);
+    return stats;
+}
+
+void MemoryWaitTeardown() noexcept {
+    MemoryWatchState& state = MemoryWatchStateGlobal();
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.stop = true;
+        state.cv.notify_all();
+    }
+    if (state.watcher.joinable()) state.watcher.join();
+    state.running.store(false, std::memory_order_release);
+}
+
+const char* MemoryWaitOutcomeName(MemoryWaitOutcome outcome) noexcept {
+    switch (outcome) {
+        case MemoryWaitOutcome::Completed: return "completed";
+        case MemoryWaitOutcome::TimedOut: return "timed_out";
+        case MemoryWaitOutcome::AlreadySet: return "already_set";
+    }
+    return "timed_out";
+}
+
+namespace {
 
 uint32_t HeartbeatSliceFor(uint32_t remaining_ms, uint32_t slice_ms) {
     if (remaining_ms == 0) return 0;

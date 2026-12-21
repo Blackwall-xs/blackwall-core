@@ -26,6 +26,7 @@
   "gpu_state_shadow": false,
   "hud": false,
   "input_device_slots": false,
+  "memory_wait_watcher": false,
   "mip_residency_guard": false,
   "net_host_sockets": false,
   "pipeline_faulted_list": false,

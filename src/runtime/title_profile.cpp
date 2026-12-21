@@ -213,6 +213,7 @@ constexpr ClassBProfileBinding kClassBProfileBindings[] = {
     {"gpu_state_shadow", "BLACKWALL_GPU_STATE_SHADOW", &TitleProfile::gpu_state_shadow},
     {"hud", "BLACKWALL_HUD", &TitleProfile::hud},
     {"input_device_slots", "BLACKWALL_INPUT_DEVICE_SLOTS", &TitleProfile::input_device_slots},
+    {"memory_wait_watcher", "BLACKWALL_MEMORY_WAIT_WATCHER", &TitleProfile::memory_wait_watcher},
     {"mip_residency_guard", "BLACKWALL_MIP_RESIDENCY_GUARD", &TitleProfile::mip_residency_guard},
     {"net_host_sockets", "BLACKWALL_NET_HOST_SOCKETS", &TitleProfile::net_host_sockets},
     {"pipeline_faulted_list", "BLACKWALL_PIPELINE_FAULTED_LIST", &TitleProfile::pipeline_faulted_list},

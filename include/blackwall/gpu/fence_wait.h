@@ -187,6 +187,54 @@ std::string FenceWaitSummaryLine(const FenceWaitReport& report, uint32_t timeout
 uint64_t FenceWaitInvalidValueCount() noexcept;
 void ResetFenceWaitInvalidValueCount() noexcept;
 
+/// The word sizes a memory-value wait can watch.
+constexpr uint32_t kMemoryWaitWord32 = 4;
+constexpr uint32_t kMemoryWaitWord64 = 8;
+
+/// How one memory-value wait ended.
+enum class MemoryWaitOutcome {
+    /// The watched address reached the expected value.
+    Completed,
+    /// The bounded wait spent its budget without the value arriving.
+    TimedOut,
+    /// The address already held the expected value when the wait registered;
+    /// answered at once with no watcher thread and nothing waited.
+    AlreadySet,
+};
+
+/// Process-wide counters kept by the memory-value wait watcher.
+struct MemoryWaitStats {
+    uint64_t completed = 0;
+    uint64_t timed_out = 0;
+    uint64_t already_set = 0;
+    uint64_t watcher_created = 0;
+    uint64_t active_waiters = 0;
+};
+
+/// Registers a wait on one host memory address. The watcher wakes when the
+/// address holds `expected` (a 32- or 64-bit word, read through `word_bytes`),
+/// the bounded budget is spent, or a write notifies it. Returns `AlreadySet`
+/// when the address already holds the value, answered at once with no watcher
+/// thread. The watcher thread starts lazily on the first registered wait and
+/// shuts down on teardown or when nothing is waited on anymore.
+MemoryWaitOutcome WaitOnMemoryValue(void* address, uint64_t expected,
+                                    uint32_t word_bytes, uint32_t timeout_ms) noexcept;
+
+/// Notifies watchers that a value was written at one host memory address, so a
+/// waiter waiting on that address wakes without waiting out its bounded poll.
+void NotifyMemoryValueWrite(void* address) noexcept;
+
+/// The watcher's process-wide counters.
+MemoryWaitStats MemoryWaitStatsSnapshot() noexcept;
+
+/// Tears the watcher down: wakes every waiter with `TimedOut`, stops the
+/// watcher thread, and clears the registry. Safe to call when nothing is
+/// waited on.
+void MemoryWaitTeardown() noexcept;
+
+/// Human-readable name of one memory-wait outcome.
+const char* MemoryWaitOutcomeName(MemoryWaitOutcome outcome) noexcept;
+
 /// The one report line for an invalid-value wait: the summary fields with the
 /// outcome named `invalid_value` and the process's invalid-value count so
 /// far. A wait that reads the all-ones value prints one such line to stderr,
