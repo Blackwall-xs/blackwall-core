@@ -372,6 +372,17 @@ struct RtRecordSlot {
     uint64_t build_frame = 0;
     uint32_t generation = 0;
     uint32_t reserved = 0;
+    // Issue #929: the command list token that built the current version,
+    // whether that version has been submitted, and one earlier version kept
+    // while an unsubmitted trace may still name it. A token of 0 is a
+    // device-level build, visible at once to every list.
+    uint64_t list_token = 0;
+    uint64_t submitted = 0;
+    uint64_t earlier_build_frame = 0;
+    uint32_t earlier_generation = 0;
+    uint32_t earlier_reserved = 0;
+    uint64_t earlier_list_token = 0;
+    uint64_t earlier_submitted = 0;
 };
 
 struct RtRecordData {
@@ -381,6 +392,8 @@ struct RtRecordData {
     uint64_t clears = 0;
     uint64_t first_drop_logged = 0;
     uint64_t evictions = 0;
+    uint64_t earlier_version_binds = 0;
+    uint64_t unsubmitted_refusals = 0;
     RtRecordSlot slots[kRtRecordSlots];
 };
 
@@ -488,8 +501,8 @@ private:
     RtRecordData* data_ = nullptr;
 };
 
-bool LookupRecordLocked(const RtRecordData& data, uint64_t address, uint32_t* out_generation,
-                        uint32_t* out_frames_since_build) noexcept {
+bool LookupRecordSlotLocked(const RtRecordData& data, uint64_t address,
+                            RtRecordSlot* out_slot) noexcept {
     if (!IsRecordableRtAddress(address)) {
         return false;
     }
@@ -500,14 +513,8 @@ bool LookupRecordLocked(const RtRecordData& data, uint64_t address, uint32_t* ou
             return false;
         }
         if (slot.address == address) {
-            if (out_generation != nullptr) {
-                *out_generation = slot.generation;
-            }
-            if (out_frames_since_build != nullptr) {
-                const uint64_t elapsed =
-                    data.frame >= slot.build_frame ? data.frame - slot.build_frame : 0;
-                *out_frames_since_build =
-                    elapsed > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsed);
+            if (out_slot != nullptr) {
+                *out_slot = slot;
             }
             return true;
         }
@@ -515,18 +522,45 @@ bool LookupRecordLocked(const RtRecordData& data, uint64_t address, uint32_t* ou
     return false;
 }
 
-uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address) noexcept {
+bool LookupRecordLocked(const RtRecordData& data, uint64_t address, uint32_t* out_generation,
+                        uint32_t* out_frames_since_build) noexcept {
+    RtRecordSlot slot{};
+    if (!LookupRecordSlotLocked(data, address, &slot)) {
+        return false;
+    }
+    if (out_generation != nullptr) {
+        *out_generation = slot.generation;
+    }
+    if (out_frames_since_build != nullptr) {
+        const uint64_t elapsed = data.frame >= slot.build_frame ? data.frame - slot.build_frame : 0;
+        *out_frames_since_build =
+            elapsed > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsed);
+    }
+    return true;
+}
+
+uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address, uint64_t list_token) noexcept {
     if (!IsRecordableRtAddress(address)) {
         return 0;
     }
+    const uint64_t submitted = list_token == 0 ? 1 : 0;
     const size_t start = RtRecordSlotFor(address);
     size_t tombstone = kRtRecordSlots;
     for (size_t n = 0; n < kRtRecordSlots; ++n) {
         const size_t index = (start + n) & kRtRecordMask;
         RtRecordSlot& slot = data.slots[index];
         if (slot.address == address) {
+            // Issue #929: keep the version that was current as the one earlier
+            // version, so a trace already bound to it keeps binding it while the
+            // new build is unsubmitted on its own list.
+            slot.earlier_generation = slot.generation;
+            slot.earlier_build_frame = slot.build_frame;
+            slot.earlier_list_token = slot.list_token;
+            slot.earlier_submitted = slot.submitted;
             ++slot.generation;
             slot.build_frame = data.frame;
+            slot.list_token = list_token;
+            slot.submitted = submitted;
             ++data.builds_seen;
             return slot.generation;
         }
@@ -542,6 +576,8 @@ uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address) noexcept {
             target.address = address;
             target.generation = 1;
             target.build_frame = data.frame;
+            target.list_token = list_token;
+            target.submitted = submitted;
             ++data.builds_seen;
             return 1;
         }
@@ -559,9 +595,80 @@ uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address) noexcept {
     evicted.address = address;
     evicted.generation = 1;
     evicted.build_frame = data.frame;
+    evicted.list_token = list_token;
+    evicted.submitted = submitted;
     ++data.evictions;
     ++data.builds_seen;
     return 1;
+}
+
+// Issue #929: marks every recorded version whose build list is `list_token` as
+// submitted, so a trace on another list binds the submitted version.
+void MarkListSubmittedLocked(RtRecordData& data, uint64_t list_token) noexcept {
+    if (list_token == 0 || data.builds_seen == 0) {
+        return;
+    }
+    for (size_t i = 0; i < kRtRecordSlots; ++i) {
+        RtRecordSlot& slot = data.slots[i];
+        if (slot.address == kRtRecordEmpty || slot.address == kRtRecordTombstone) {
+            continue;
+        }
+        if (slot.list_token == list_token) {
+            slot.submitted = 1;
+        }
+        if (slot.earlier_generation != 0 && slot.earlier_list_token == list_token) {
+            slot.earlier_submitted = 1;
+        }
+    }
+}
+
+struct RtChosenVersion {
+    uint32_t generation = 0;
+    uint32_t frames_since_build = 0;
+    bool earlier_version_bind = false;
+    bool unsubmitted_refusal = false;
+};
+
+// Issue #929: the version a call on `list_token` binds. Same-list and
+// device-level builds are visible at once; another list's build is visible
+// once that list has submitted; otherwise the kept earlier version is used
+// when it is visible, and when no version is visible the unsubmitted build is
+// refused and the caller sees the structure as unbuilt.
+RtChosenVersion ChooseVisibleVersionLocked(const RtRecordData& data, const RtRecordSlot& slot,
+                                           uint64_t list_token) noexcept {
+    RtChosenVersion chosen;
+    auto frames_of = [&data](uint64_t build_frame) noexcept -> uint32_t {
+        const uint64_t elapsed = data.frame >= build_frame ? data.frame - build_frame : 0;
+        return elapsed > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsed);
+    };
+    auto visible = [list_token](uint32_t generation, uint64_t token,
+                                uint64_t submitted) noexcept -> bool {
+        if (generation == 0) {
+            return false;
+        }
+        if (token == 0) {
+            return true;
+        }
+        if (token == list_token) {
+            return true;
+        }
+        return submitted != 0;
+    };
+    if (visible(slot.generation, slot.list_token, slot.submitted)) {
+        chosen.generation = slot.generation;
+        chosen.frames_since_build = frames_of(slot.build_frame);
+        return chosen;
+    }
+    if (visible(slot.earlier_generation, slot.earlier_list_token, slot.earlier_submitted)) {
+        chosen.generation = slot.earlier_generation;
+        chosen.frames_since_build = frames_of(slot.earlier_build_frame);
+        chosen.earlier_version_bind = true;
+        return chosen;
+    }
+    if (slot.generation != 0) {
+        chosen.unsubmitted_refusal = true;
+    }
+    return chosen;
 }
 
 bool ForgetLocked(RtRecordData& data, uint64_t address) noexcept {
@@ -690,7 +797,8 @@ std::string FormatRtUnbuiltDropLine(const char* entry_point, uint64_t structure_
     std::snprintf(line, sizeof(line),
                   "[Blackwall][rt-unbuilt] drop entry=%s structure=0x%llx kind=%s reason=%s "
                   "generation=%u frames_since_build=%u policy=%s hold_frames=%u "
-                  "drops=%llu clears=%llu builds_seen=%llu",
+                  "drops=%llu clears=%llu builds_seen=%llu earlier_version_binds=%llu "
+                  "unsubmitted_refusals=%llu",
                   entry_point != nullptr ? entry_point : "unknown",
                   static_cast<unsigned long long>(structure_address), is_build ? "build" : "dispatch",
                   decision.unbuilt ? "unbuilt" : (decision.held ? "held" : "built"),
@@ -698,13 +806,33 @@ std::string FormatRtUnbuiltDropLine(const char* entry_point, uint64_t structure_
                   RtUnbuiltPolicyModeName(policy.mode), policy.hold_frames,
                   static_cast<unsigned long long>(counters.drops),
                   static_cast<unsigned long long>(counters.clears),
-                  static_cast<unsigned long long>(counters.builds_seen));
+                  static_cast<unsigned long long>(counters.builds_seen),
+                  static_cast<unsigned long long>(counters.earlier_version_binds),
+                  static_cast<unsigned long long>(counters.unsubmitted_refusals));
     return std::string(line);
 }
 
 uint32_t RecordRtBuildGeneration(uint64_t structure_address) noexcept {
+    return RecordRtBuildGeneration(structure_address, 0);
+}
+
+uint32_t RecordRtBuildGeneration(uint64_t structure_address, uint64_t list_token) noexcept {
     RtRecordScope scope;
-    return RecordBuildLocked(scope.data(), structure_address);
+    return RecordBuildLocked(scope.data(), structure_address, list_token);
+}
+
+void MarkListSubmitted(uint64_t list_token) noexcept {
+    RtRecordScope scope;
+    MarkListSubmittedLocked(scope.data(), list_token);
+}
+
+uint32_t RtVisibleBuildGeneration(uint64_t structure_address, uint64_t list_token) noexcept {
+    RtRecordScope scope;
+    RtRecordSlot slot{};
+    if (!LookupRecordSlotLocked(scope.data(), structure_address, &slot)) {
+        return 0;
+    }
+    return ChooseVisibleVersionLocked(scope.data(), slot, list_token).generation;
 }
 
 bool ForgetRtBuildGeneration(uint64_t structure_address) noexcept {
@@ -739,19 +867,33 @@ uint64_t RtBuildFrame() noexcept {
 RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
                                          const RtUnbuiltPolicy& policy,
                                          const char* entry_point) {
+    return ConsultRtUnbuiltPolicy(structure_address, is_build, policy, entry_point, 0);
+}
+
+RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
+                                         const RtUnbuiltPolicy& policy,
+                                         const char* entry_point, uint64_t list_token) {
     RtUnbuiltDecision decision;
     bool first_drop = false;
     RtUnbuiltCounters counters;
     {
         RtRecordScope scope;
         RtRecordData& data = scope.data();
-        uint32_t generation = 0;
-        uint32_t frames = 0;
-        if (!LookupRecordLocked(data, structure_address, &generation, &frames)) {
-            generation = 0;
-            frames = 0;
+        RtChosenVersion chosen;
+        RtRecordSlot slot{};
+        if (LookupRecordSlotLocked(data, structure_address, &slot)) {
+            chosen = ChooseVisibleVersionLocked(data, slot, list_token);
         }
-        decision = EvaluateRtUnbuiltStructure(policy, is_build, generation, frames);
+        decision = EvaluateRtUnbuiltStructure(policy, is_build, chosen.generation,
+                                              chosen.frames_since_build);
+        if (policy.mode == RtUnbuiltPolicyMode::kDrop) {
+            if (chosen.unsubmitted_refusal) {
+                ++data.unsubmitted_refusals;
+            }
+            if (chosen.earlier_version_bind) {
+                ++data.earlier_version_binds;
+            }
+        }
         if (decision.drop) {
             ++data.drops;
             if (decision.clear_outputs) {
@@ -765,6 +907,8 @@ RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_bui
         counters.drops = data.drops;
         counters.clears = data.clears;
         counters.builds_seen = data.builds_seen;
+        counters.earlier_version_binds = data.earlier_version_binds;
+        counters.unsubmitted_refusals = data.unsubmitted_refusals;
     }
     if (first_drop) {
         EmitLogLine(FormatRtUnbuiltDropLine(entry_point, structure_address, is_build, policy,
@@ -780,6 +924,8 @@ RtUnbuiltCounters RtUnbuiltPolicyCounters() noexcept {
     counters.drops = data.drops;
     counters.clears = data.clears;
     counters.builds_seen = data.builds_seen;
+    counters.earlier_version_binds = data.earlier_version_binds;
+    counters.unsubmitted_refusals = data.unsubmitted_refusals;
     return counters;
 }
 
