@@ -156,6 +156,26 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
   `[blackwall-conformance-attribution-summary]` totals; the shapes still run
   and still record their outcomes when this switch is unset.
 
+## CI triage
+
+CI runs conformance triage of the conformance runner against the checked-in
+baseline on every push and pull request. The shared Windows runner
+(`build-and-test` in `.github/workflows/ci.yml`) runs `ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure`
+with `BLACKWALL_CONFORMANCE_TRIAGE=1` and
+`BLACKWALL_CONFORMANCE_BASELINE=tests/fixtures/conformance/baseline.json`,
+captures the `[blackwall-conformance-findings]` line to `conformance-findings.json`
+and uploads it as the `conformance-findings` artifact. Triage exits non-zero on
+a new finding; `BLACKWALL_CONFORMANCE_ALLOW_NEW` is not set in CI. The live
+half's whole-test and partial skip lines are left intact, so the CTest skip
+budget still matches `EXPECTED_SKIPS`.
+
+The shared runner's conformance triage keeps `EXPECTED_SKIPS` intact; CI runs
+conformance triage on the shared runner and keeps discrete-adapter triage
+manual: `live-gpu-windows` runs the same triage on the real discrete adapter
+only when a maintainer dispatches it (`workflow_dispatch` with
+`live_gpu_windows=true`), and uploads its findings with the
+`live-gpu-windows-evidence` artifact.
+
 ## Findings on the development host
 
 Host: AMD Radeon RX 6750 XT (vendor 0x1002, device 0x73df), driver
