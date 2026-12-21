@@ -507,17 +507,21 @@ void TestCrashClassificationRuleTable() {
     size_t row_count = 0;
     const blackwall::runtime::CrashRuleRow* rows = CrashRuleTable(&row_count);
     SX_REQUIRE(rows != nullptr);
-    SX_REQUIRE(row_count == 12u);
-    // The table order is the documented order: device removed first, clean
-    // exit before the other-fault fallback.
+    SX_REQUIRE(row_count == 13u);
+    // The table order is the documented order: device removed first, the
+    // unclean-previous-end rule sits after no-boot and before clean-exit.
     SX_REQUIRE(rows[0].crash_class == CrashClass::DeviceRemoved);
     SX_REQUIRE(rows[0].confidence == CrashConfidence::High);
     SX_REQUIRE(rows[4].crash_class == CrashClass::OutOfMemory);
     SX_REQUIRE(rows[5].crash_class == CrashClass::AccessViolation);
     SX_REQUIRE(rows[7].crash_class == CrashClass::HangOrWatchdog);
     SX_REQUIRE(rows[9].crash_class == CrashClass::NoBoot);
-    SX_REQUIRE(rows[10].crash_class == CrashClass::CleanExit);
-    SX_REQUIRE(rows[11].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(rows[10].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(rows[10].confidence == CrashConfidence::Low);
+    SX_REQUIRE(std::string(rows[10].rule).find("unclean previous end marker") !=
+               std::string::npos);
+    SX_REQUIRE(rows[11].crash_class == CrashClass::CleanExit);
+    SX_REQUIRE(rows[12].crash_class == CrashClass::OtherFault);
     SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::DeviceRemoved)) ==
                "device-removed");
     SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::HangOrWatchdog)) ==
