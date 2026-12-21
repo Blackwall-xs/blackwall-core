@@ -184,12 +184,14 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
             SX_REQUIRE(b.cases[i].outcome == a.cases[i].outcome);
         }
     }
-    // The baseline compared with itself is all known and never fails: with
-    // issue #573 fixed, the three findings left on the discrete class are
-    // trig_preop_f64, driver_signed_zero and driver_nan_compare, plus the WARP
-    // class's own trig_preop_f64 finding (issue #565).
+    // The baseline compared with itself is all known and never fails: the three
+    // findings left on the discrete class are trig_preop_f64,
+    // driver_signed_zero and driver_nan_compare, plus the WARP class's own
+    // trig_preop_f64 finding (issue #565) and the other-class Microsoft Basic
+    // Render Driver's trig_preop_f64 finding, so the baseline carries five
+    // known findings total (issue #950).
     const TriageReport self = Triage(baseline, baseline);
-    SX_REQUIRE(self.known == 4u);
+    SX_REQUIRE(self.known == 5u);
     SX_REQUIRE(self.new_findings == 0u);
     SX_REQUIRE(self.fixed == 0u);
     SX_REQUIRE(self.changed == 0u);
