@@ -228,7 +228,7 @@ frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 fl
 | `schema` | Session metadata schema version, currently `1`. |
 | `build_id` | The build the log came from (changelist, content hash, or the like). |
 | `adapter` | The adapter the device probe named (the adapter description), or `unknown` when the probe named none. |
-| `resolution` | The render resolution, e.g. `1920x1080`, when the runner knows it. The guest creates its swap chain after boot and the runner holds no render target size at boot, so a line written at boot records `unknown`. |
+| `resolution` | The render resolution, e.g. `1920x1080`, when the runner knows it. The guest creates its swap chain after boot and the runner holds no render target size at boot, so a line written at boot records `unknown`. When the title's swap chain exists, the additive `#session_update` comment line of issue #934 carries the back-buffer extent and the selected adapter, and the comparison prefers those values. |
 | `target_fps` | The fixed frame rate the run was paced to, from the effective `BLACKWALL_FCAP` value the present pacer reads: a positive rate in frames per second, or `0` when the run has no fixed target (`-1`, `0` or unset). |
 | `switches` | `BLACKWALL_FRAME_LOG` with its effective value (`1` when the run is armed, directly or through `--run-dir`, otherwise `0`), followed by the cache-affecting warm-manifest switches in effect, joined with `,` (a no-space separator), e.g. `BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64`. |
 | `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
@@ -752,4 +752,48 @@ unsupported adapter writing no `gpu_us` record and no GPU session block.
 fresh WARP child where 11 of 12 records carry `gpu_us` and the session block
 matches. A 120-frame WARP probe boot with the switch armed wrote 119 `gpu_us`
 records and that session block; the same boot with the switch off wrote none.
+## Late session update: render size and selected adapter (issue #934)
+
+The session metadata comment line is built at boot, before the guest creates its
+swap chain, so its `resolution` was always `unknown` and its `adapter` was the
+boot device probe description rather than the adapter the title selected. The
+frame log now carries one additive late session update comment line once the
+title's swap chain exists:
+
+```
+blackwall-frame-log v3
+# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 resolution=unknown target_fps=60 switches=BLACKWALL_FRAME_LOG=1 session_start_utc=2026-12-17T12:00:00Z
+#session_update schema=1 resolution=1920x1080 adapter=Gen9
+frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
+```
+
+The line is a `#` comment, so an older reader skips it as it skips any other
+comment, and an older log without it parses and compares exactly as before. Its
+tokens are `key=value` pairs split on single spaces with the same no-space
+charset as the session line: `schema` (currently `1`), `resolution` (`WxH`) and
+`adapter` (the selected device adapter description). `schema=2`, a missing,
+repeated or unknown key, or a value that breaks the encoding is a read error
+rather than a skipped comment.
+
+`UpdateFrameLogSessionSwapchain(width, height, adapter)`
+(`include/blackwall/runtime/frame_log_session.h`,
+`src/runtime/frame_log_session.cpp`) is the one process-wide hook. It records
+the first known non-zero extent and the sanitized adapter description once;
+later calls are ignored. `src/shims/d3d12_xs_shim.cpp` remembers the selected
+DXGI adapter description at device creation and calls the hook inside
+`EnsurePresentSwapChain` when the swap chain exists and its back-buffer extent
+is known. A boot whose swap chain never exists never calls the hook: the session
+line keeps `unknown` and no update line is written.
+
+`FrameLogWriter` emits the update line once, beside the session metadata line:
+right after the session line when the update is already known when the writer
+opens, or before the next frame record or the close records when the update
+arrives later. A log that carries no session metadata line discards the pending
+update, so a gate-off boot stays byte-identical. `FrameLogSessionMetadata`
+carries the parsed update on `late_update`, and the parser applies its
+`resolution` and `adapter` over the boot values. `CompareFrameLogSessionMetadata`
+prefers the late values, so `blackwall_frame_log_compare` reports a late
+resolution or adapter mismatch with exit 3 while two logs with matching late
+values pass; an older log without the line keeps its session values, including
+`unknown`.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->

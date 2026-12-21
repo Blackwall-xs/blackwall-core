@@ -68,6 +68,14 @@ std::string SanitizeValueChars(const std::string& value) {
 FrameLogSessionMetadata g_pending_metadata{};
 bool g_metadata_taken = false;
 
+// Issue #934: one-time store for the late session update. The hook records the
+// first known swap-chain extent and selected device description once; the
+// writer takes the pending update once and emits one `#session_update` line.
+// A separate recorded flag keeps a second hook call from re-arming the update
+// after the writer already took it.
+FrameLogSessionUpdate g_pending_update{};
+bool g_update_recorded = false;
+
 // Writes or clears the internal session transport variable. Both the Win32
 // environment block (inherited by a child process) and the C runtime copy
 // (read by getenv in every module of this process) are updated together, the
@@ -116,6 +124,28 @@ FrameLogSessionMetadata BuildSessionMetadata(const std::string& build_id,
 
 std::string SanitizeSessionValue(const std::string& value) {
     return SanitizeValueChars(value);
+}
+
+void UpdateFrameLogSessionSwapchain(uint32_t width, uint32_t height,
+                                    const std::string& adapter) noexcept {
+    // Once when first known: a later call (a resize or a second device) does
+    // not rewrite the update the run already recorded, and a zero extent is
+    // not a known render size so it does not consume the one-time slot.
+    if (g_update_recorded || width == 0 || height == 0) return;
+    FrameLogSessionUpdate update{};
+    update.present = true;
+    update.schema_version = kFrameLogSessionMetadataVersion;
+    update.resolution = std::to_string(width) + "x" + std::to_string(height);
+    const std::string sanitized = SanitizeSessionValue(adapter);
+    update.adapter = sanitized.empty() ? std::string("unknown") : sanitized;
+    g_pending_update = update;
+    g_update_recorded = true;
+}
+
+FrameLogSessionUpdate TakePendingFrameLogSessionUpdate() noexcept {
+    FrameLogSessionUpdate taken = g_pending_update;
+    g_pending_update = FrameLogSessionUpdate{};
+    return taken;
 }
 
 std::string SessionBuildId() {
@@ -198,6 +228,8 @@ FrameLogSessionMetadata TakePendingSessionMetadata() noexcept {
 void ResetPendingSessionMetadataForTests() noexcept {
     g_pending_metadata = FrameLogSessionMetadata{};
     g_metadata_taken = false;
+    g_pending_update = FrameLogSessionUpdate{};
+    g_update_recorded = false;
     // A test starts from a clean state on both channels: the store and the
     // internal environment variable a previous publish may have left behind.
     SetSessionEnvironmentValue(std::string());
