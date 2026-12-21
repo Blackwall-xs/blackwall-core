@@ -75,6 +75,10 @@ struct ArtifactSummary {
     // bounded boot wrote at the path its `--report` argument named, empty when
     // the run left none.
     std::string boot_report;
+    // Issue #954: the raw text of the unclean-end marker file
+    // (`BLACKWALL_UNCLEAN_END_DIR` / `blackwall-unclean-end.marker`), empty
+    // when the switch is unset or the marker is missing; never fails the run.
+    std::string unclean_end_marker;
 };
 
 // The newest crash evidence record the fault path wrote, folded into the
@@ -114,6 +118,21 @@ struct DredEvidence {
     bool auto_breadcrumbs = false;
     bool page_fault = false;
     bool breadcrumb_context = false;
+};
+
+// Issue #954: the unclean-end marker the diagnose run read from
+// `BLACKWALL_UNCLEAN_END_DIR`, folded into the report and into the crash
+// classification input. `present` is true only when the marker existed and
+// parsed as `blackwall.unclean-end/1`; `malformed` is true when the file
+// existed but the reader refused it, in which case `present` stays false and
+// the report emits nothing new.
+struct UncleanEndInfo {
+    bool present = false;
+    bool malformed = false;
+    uint64_t malformed_count = 0;
+    std::string boot_id;
+    uint64_t started_unix_ms = 0;
+    bool safe_mode = false;
 };
 
 // Issue #848: the bounded boot's own `blackwall.boot-report/1` document folded
@@ -258,6 +277,10 @@ struct DiagnoseReport {
     // `matched` is false on a run that ended clean with nothing to classify,
     // where the JSON and Markdown emit nothing new.
     runtime::CrashClassification crash_classification;
+    // Issue #954: the unclean-end marker the run read from
+    // `BLACKWALL_UNCLEAN_END_DIR`, folded into the report and into the crash
+    // classification input.
+    UncleanEndInfo unclean_end;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first
     std::vector<WaitGroup> wait_groups;  // ranked, most threads first

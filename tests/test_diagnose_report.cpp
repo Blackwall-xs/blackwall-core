@@ -18,6 +18,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -506,17 +507,21 @@ void TestCrashClassificationRuleTable() {
     size_t row_count = 0;
     const blackwall::runtime::CrashRuleRow* rows = CrashRuleTable(&row_count);
     SX_REQUIRE(rows != nullptr);
-    SX_REQUIRE(row_count == 12u);
-    // The table order is the documented order: device removed first, clean
-    // exit before the other-fault fallback.
+    SX_REQUIRE(row_count == 13u);
+    // The table order is the documented order: device removed first, the
+    // unclean-previous-end rule sits after no-boot and before clean-exit.
     SX_REQUIRE(rows[0].crash_class == CrashClass::DeviceRemoved);
     SX_REQUIRE(rows[0].confidence == CrashConfidence::High);
     SX_REQUIRE(rows[4].crash_class == CrashClass::OutOfMemory);
     SX_REQUIRE(rows[5].crash_class == CrashClass::AccessViolation);
     SX_REQUIRE(rows[7].crash_class == CrashClass::HangOrWatchdog);
     SX_REQUIRE(rows[9].crash_class == CrashClass::NoBoot);
-    SX_REQUIRE(rows[10].crash_class == CrashClass::CleanExit);
-    SX_REQUIRE(rows[11].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(rows[10].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(rows[10].confidence == CrashConfidence::Low);
+    SX_REQUIRE(std::string(rows[10].rule).find("unclean previous end marker") !=
+               std::string::npos);
+    SX_REQUIRE(rows[11].crash_class == CrashClass::CleanExit);
+    SX_REQUIRE(rows[12].crash_class == CrashClass::OtherFault);
     SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::DeviceRemoved)) ==
                "device-removed");
     SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::HangOrWatchdog)) ==
@@ -1462,6 +1467,137 @@ void TestBootReportInput() {
     }
 }
 
+// Issue #954: with BLACKWALL_UNCLEAN_END_DIR unset, no marker file is read,
+// the JSON and Markdown stay byte-identical to the pre-#954 output and the
+// crash classifier reads no unclean-end input.
+void TestUncleanEndMarkerSwitchUnset() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    ArtifactSummary artifacts;
+    artifacts.boot_report =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"clean\"}";
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+#else
+    unsetenv("BLACKWALL_UNCLEAN_END_DIR");
+#endif
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.artifacts.unclean_end_marker.empty());
+    SX_REQUIRE(!report.unclean_end.present);
+    SX_REQUIRE(!report.unclean_end.malformed);
+    SX_REQUIRE(report.unclean_end.malformed_count == 0u);
+    SX_REQUIRE(report.unclean_end.boot_id.empty());
+    SX_REQUIRE(report.unclean_end.started_unix_ms == 0u);
+    SX_REQUIRE(!report.unclean_end.safe_mode);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"unclean_end\"") == std::string::npos);
+    SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\",") != std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("Unclean end") == std::string::npos);
+    SX_REQUIRE(markdown.find("- Boot report: parsed") != std::string::npos);
+}
+
+// Issue #954: with the switch set but no marker file beside the artifacts,
+// nothing is read and nothing new is emitted.
+void TestUncleanEndMarkerMissing() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    ArtifactSummary artifacts;
+    artifacts.boot_report =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"clean\"}";
+    const std::string dir = std::filesystem::temp_directory_path().generic_string() +
+                            "/blackwall_unclean_end_missing";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    SX_REQUIRE(!ec);
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", dir.c_str());
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.artifacts.unclean_end_marker.empty());
+    SX_REQUIRE(!report.unclean_end.present);
+    SX_REQUIRE(!report.unclean_end.malformed);
+    SX_REQUIRE(report.unclean_end.malformed_count == 0u);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"unclean_end\"") == std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("Unclean end") == std::string::npos);
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+#else
+    unsetenv("BLACKWALL_UNCLEAN_END_DIR");
+#endif
+}
+
+// Issue #954: a valid marker folds into the report, adds a ranked finding and
+// feeds the unclean-previous-end rule to the crash classifier.
+void TestUncleanEndMarkerValid() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    ArtifactSummary artifacts;
+    artifacts.boot_report =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"clean\"}";
+    artifacts.unclean_end_marker =
+        "schema=blackwall.unclean-end/1\n"
+        "boot_id=0x0123456789abcdef\n"
+        "started_unix_ms=1700000000000\n"
+        "safe_mode=1\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.unclean_end.present);
+    SX_REQUIRE(!report.unclean_end.malformed);
+    SX_REQUIRE(report.unclean_end.boot_id == "0x0123456789abcdef");
+    SX_REQUIRE(report.unclean_end.started_unix_ms == 1700000000000u);
+    SX_REQUIRE(report.unclean_end.safe_mode);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"unclean_end\":{\"present\":true") != std::string::npos);
+    SX_REQUIRE(json.find("\"boot_id\":\"0x0123456789abcdef\"") != std::string::npos);
+    SX_REQUIRE(json.find("\"started_unix_ms\":1700000000000") != std::string::npos);
+    SX_REQUIRE(json.find("\"safe_mode\":true") != std::string::npos);
+    SX_REQUIRE(json.find("\"kind\":\"unclean-end\"") != std::string::npos);
+    SX_REQUIRE(json.find("\"class\":\"other-fault\"") != std::string::npos);
+    SX_REQUIRE(json.find("\"confidence\":\"low\"") != std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("Unclean end") != std::string::npos);
+    SX_REQUIRE(markdown.find("0x0123456789abcdef") != std::string::npos);
+}
+
+// Issue #954: a malformed marker is counted once, sets nothing present, and
+// emits nothing new in JSON or Markdown.
+void TestUncleanEndMarkerMalformed() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    ArtifactSummary artifacts;
+    artifacts.boot_report =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"clean\"}";
+    artifacts.unclean_end_marker = "not a marker record at all\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(!report.unclean_end.present);
+    SX_REQUIRE(report.unclean_end.malformed);
+    SX_REQUIRE(report.unclean_end.malformed_count == 1u);
+    SX_REQUIRE(report.unclean_end.boot_id.empty());
+    SX_REQUIRE(report.unclean_end.started_unix_ms == 0u);
+    SX_REQUIRE(!report.unclean_end.safe_mode);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"unclean_end\"") == std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("Unclean end") == std::string::npos);
+}
+
 int CallDiagnoseCommand(const std::vector<std::string>& args) {
     std::vector<std::string> owned = args;
     std::vector<char*> argv;
@@ -1508,6 +1644,10 @@ int main() {
 
     TestBootLaunchFlags();
     TestBootReportInput();
+    TestUncleanEndMarkerSwitchUnset();
+    TestUncleanEndMarkerMissing();
+    TestUncleanEndMarkerValid();
+    TestUncleanEndMarkerMalformed();
     TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }
