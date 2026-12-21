@@ -44,18 +44,30 @@ No title binary, asset, offset or capture is used by either.
 - **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
   accepts a different PFN per address. The binding table keys on frame and
   view with an alias count: one frame may be bound at several addresses, each
-  bind adding a view and one alias, and a write through one exact-path view is
-  visible through every other. Unbinding one view leaves the frame bound at
-  the addresses that remain, and a frame the allocator owns returns to the
-  store only when its last view is dropped. Unmap preserves the reservation so
-  the range can be mapped again.
+  bind adding a view and one alias, and a write through one view is visible
+  through every other on the exact path and on the copy fallback alike.
+  Unbinding one view leaves the frame bound at the addresses that remain, and
+  a frame the allocator owns returns to the store only when its last view is
+  dropped. Unmap preserves the reservation so the range can be mapped again.
+  On the copy fallback path the allocator keeps one shared backing page per
+  frame keyed by PFN (`shared_backings_`): the first bind creates it and seeds
+  it from the store, a later alias maps the same page with no copy, and the
+  store copy-back runs once when the last alias unbinds. A whole 2 MiB cluster
+  on an exact host that supports the single 2 MiB view is reserved as one
+  2 MiB placeholder and mapped with one 2 MiB `MapViewOfFile3` view instead of
+  32 64 KiB views; a host without that path keeps the 64 KiB placeholder or
+  fallback path. Dropping part of a 2 MiB cluster view splits the placeholder
+  back into 64 KiB views for the remaining pages.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
   Frame aliases are carried too: `aliased_frames` (frames bound at two or more
   addresses right now), `max_frame_aliases` (the most views one frame reached
   since reset) and `alias_bindings_total` (binds that added a second or later
-  view of a frame already bound). ADR 0004 adds per range class:
+  view of a frame already bound). Issue #937 adds `shared_backing_pages` and
+  `shared_backing_pages_total` for the per-frame fallback backing pages, and
+  `views_2mb` and `views_2mb_total` for single 2 MiB cluster views, live and
+  since reset. ADR 0004 adds per range class:
   `ranges_by_rung[rung][class]`, `bytes_copied_by_class[class]`,
   `refused_ranges` for every refusal and `refused_distinct_ranges` for the ones
   that got a log line.
@@ -415,7 +427,13 @@ it.
 A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `AllocatePages`, there is no fallback to fragmented frames for `Commit` with
 `Page2MB`: if the free frames exist but no whole cluster is free, the commit
-fails with `OutOfMemory`.
+fails with `OutOfMemory`. On an exact host that supports it, a `Page2MB`
+reservation takes one 2 MiB placeholder per cluster and `Commit` maps one
+whole-cluster 2 MiB view (`MapClusterAtIdentity`); the metrics count it as one
+`views_2mb`. On every other host the same cluster keeps the 64 KiB path and the
+view counter stays zero. Unmapping part of a 2 MiB view splits the cluster back
+into 64 KiB placeholder views for the remaining pages, so partial `Unmap` and
+`Decommit` keep their 64 KiB contract.
 
 ## Guest allocation failure reporting (issue #843)
 
@@ -437,26 +455,35 @@ set, print their stderr line, and leave the test working directory empty.
 
 - The selftest is not a title run. It proves the mapping engine and the heap
   selection, not AAA title memory behaviour.
-- 2 MiB pages are allocated and tracked as clusters, but the platform view is
-  still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
+- 2 MiB pages are allocated and tracked as clusters. On an exact host that
+  supports the mapping API set, a whole 2 MiB cluster is one 2 MiB placeholder
+  and one 2 MiB view (counted in `views_2mb`); on a host that does not support
+  it, the same cluster keeps the 64 KiB placeholder or fallback path. A partial
+  `Unmap` or `Decommit` of a 2 MiB view demotes the cluster to 64 KiB views,
+  which is counted as the 2 MiB view being released. A 2 MiB cluster view is
+  not a 64 KiB exact span, so `DescribeSpan` refuses it and the F71 section
+  promotion falls through to the direct opened-heap path unchanged.
 - One frame can be bound at several addresses through the alias count, but
   `Commit` still allocates fresh frames: a second view of a committed frame is
   added by `Map` or `MapScatter` naming its PFN, and there is no separate
   commit-alias form. On the exact path the views share the frame's section
   pages, so a write through one view is visible through every other.
-- The copy fallback copies through the store on map and unmap, so it has
-  snapshot semantics per view rather than the shared memory of the exact
-  Windows path. Each view is a private identity page seeded from the store at
-  bind and copied back at unbind: a write through one view of an aliased frame
-  is not visible through another view of the same frame, and when two views
-  unbind the copy that goes back to the store last wins there.
+- The copy fallback still copies through the store on first bind and on the
+  last unbind, but every alias of a frame shares one backing page keyed by
+  PFN, so a write through one alias is visible through every other and the
+  store copy-back runs once when the last alias unbinds. The shared backing
+  page belongs to one allocator: two allocators over the same store do not
+  share a fallback backing page. A host without the 2 MiB view path still uses
+  the 64 KiB fallback pages for `Page2MB`.
 - **The allocator destructor copies bound fallback pages back to the store.**
-  On a host without exact-host-VA the page contents live in a private page at
-  the identity address. Before the `XMemVirtualAllocator` destructor drops a
-  still-bound fallback view through `DropPageView`, it copies that page back to
-  the store through the same `CopyPageToStore` path `UnbindPage` uses and
-  records the copied bytes in `XMemMetrics`. A page already unbound is no longer
-  in the binding table, so it is not copied a second time. An exact-host-VA
+  On a host without exact-host-VA the page contents live in the frame's shared
+  backing page at the identity address. Before the `XMemVirtualAllocator`
+  destructor drops the last still-bound fallback view of a frame through
+  `DropPageView`, it copies that shared page back to the store through the same
+  `CopyPageToStore` path `UnbindPage` uses and records the copied bytes in
+  `XMemMetrics`. Earlier aliases of the same frame drop their views without a
+  copy, and a page already unbound is no longer in the binding table, so it is
+  not copied a second time. An exact-host-VA
   view maps the store's own section, so the store already holds its bytes and
   teardown makes no copy on that path. If the store refuses a teardown copy the
   failure is recorded in `XMemMetrics` (`failed_copies_total`) and the view is
