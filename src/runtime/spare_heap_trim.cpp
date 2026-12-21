@@ -3,6 +3,7 @@
 
 #include "blackwall/runtime/spare_heap_trim.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -54,6 +55,14 @@ bool g_worker_running = false;
 std::thread g_worker;
 std::shared_ptr<SpareHeapTrimPump> g_worker_pump;
 std::vector<gpu::SpareHeapPoolProbe> g_worker_probes;
+uint32_t g_device_registrations[gpu::kSpareHeapPoolCount] = {};
+
+std::vector<gpu::SpareHeapPoolProbe>::iterator FindProbeLocked(gpu::SpareHeapPool pool) {
+    return std::find_if(g_worker_probes.begin(), g_worker_probes.end(),
+                        [pool](const gpu::SpareHeapPoolProbe& probe) {
+                            return probe.pool == pool;
+                        });
+}
 
 uint64_t SteadyNowMs() {
     return static_cast<uint64_t>(
@@ -81,22 +90,79 @@ void WorkerLoop(std::shared_ptr<SpareHeapTrimPump> pump,
 
 }  // namespace
 
-void RegisterSpareHeapTrimProbe(const gpu::SpareHeapPoolProbe& probe) {
+bool RegisterSpareHeapTrimProbe(const gpu::SpareHeapPoolProbe& probe) {
     const size_t index = static_cast<size_t>(probe.pool);
-    if (index >= gpu::kSpareHeapPoolCount) return;
+    if (index >= gpu::kSpareHeapPoolCount) return false;
     std::lock_guard<std::mutex> lock(g_worker_mutex);
-    for (gpu::SpareHeapPoolProbe& existing : g_worker_probes) {
-        if (existing.pool == probe.pool) {
-            existing = probe;
-            return;
-        }
-    }
+    if (FindProbeLocked(probe.pool) != g_worker_probes.end()) return false;
     g_worker_probes.push_back(probe);
+    return true;
+}
+
+bool UnregisterSpareHeapTrimProbe(gpu::SpareHeapPool pool) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= gpu::kSpareHeapPoolCount) return false;
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    const auto it = FindProbeLocked(pool);
+    if (it == g_worker_probes.end()) return false;
+    g_worker_probes.erase(it);
+    return true;
+}
+
+uint32_t SpareHeapTrimProbeRegistrationCount() {
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    return static_cast<uint32_t>(g_worker_probes.size());
+}
+
+uint32_t SpareHeapTrimProbeRegistrationCount(gpu::SpareHeapPool pool) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= gpu::kSpareHeapPoolCount) return 0;
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    return FindProbeLocked(pool) == g_worker_probes.end() ? 0u : 1u;
 }
 
 void ClearSpareHeapTrimProbes() {
     std::lock_guard<std::mutex> lock(g_worker_mutex);
     g_worker_probes.clear();
+    for (uint32_t& count : g_device_registrations) count = 0;
+}
+
+bool AcquireSpareHeapTrimProbeForDevice(const gpu::SpareHeapPoolProbe& probe) {
+    const size_t index = static_cast<size_t>(probe.pool);
+    if (index >= gpu::kSpareHeapPoolCount) return false;
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    g_device_registrations[index] += 1;
+    if (g_device_registrations[index] > 1) return true;
+    if (FindProbeLocked(probe.pool) == g_worker_probes.end()) {
+        g_worker_probes.push_back(probe);
+    }
+    return true;
+}
+
+bool ReleaseSpareHeapTrimProbeForDevice(gpu::SpareHeapPool pool) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= gpu::kSpareHeapPoolCount) return false;
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    if (g_device_registrations[index] == 0) return false;
+    g_device_registrations[index] -= 1;
+    if (g_device_registrations[index] != 0) return true;
+    const auto it = FindProbeLocked(pool);
+    if (it != g_worker_probes.end()) g_worker_probes.erase(it);
+    return true;
+}
+
+uint32_t SpareHeapTrimDeviceRegistrationCount(gpu::SpareHeapPool pool) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= gpu::kSpareHeapPoolCount) return 0;
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    return g_device_registrations[index];
+}
+
+uint32_t SpareHeapTrimDeviceRegistrationCount() {
+    std::lock_guard<std::mutex> lock(g_worker_mutex);
+    uint32_t total = 0;
+    for (uint32_t count : g_device_registrations) total += count;
+    return total;
 }
 
 void NoteSpareHeapTrimPoolTouched(gpu::SpareHeapPool pool) {

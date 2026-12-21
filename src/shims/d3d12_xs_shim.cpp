@@ -100,6 +100,7 @@
 #include "blackwall/runtime/frame_log_session.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/low4g_cushion.h"
+#include "blackwall/runtime/spare_heap_trim.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
@@ -9578,8 +9579,32 @@ struct VramSlabArena {
     // One committed upload resource per slab slot the pool made. The slot index a
     // block names is stable for the pool's life, so this vector is indexed by it.
     std::vector<PooledStagingSlab> slabs;
-
+    // Issue #927: the spare-heap probe for this pool, built with the pool so
+    // its spare-bytes reading and bounded Trim stay tied to the same records.
+    blackwall::gpu::SpareHeapPoolProbe spare_probe;
 };
+
+// Gives back wholly free slabs in one bounded pass and releases the host upload
+// resources their slots stand for. A slab with a block in flight is never
+// trimmed, so no shadow holds a resource released here.
+uint64_t TrimSharedVramSlabs(VramSlabArena& arena) {
+    std::lock_guard<std::mutex> lock(arena.mutex);
+    const uint64_t returned =
+        arena.pool.TrimBounded(blackwall::gpu::kSpareHeapTrimMaxBytesPerPass);
+    if (returned == 0) {
+        return 0;
+    }
+    for (size_t slot = 0; slot < arena.slabs.size(); ++slot) {
+        PooledStagingSlab& slab = arena.slabs[slot];
+        if (!slab.resource) continue;
+        if (!arena.pool.IsSlabTrimmed(static_cast<uint32_t>(slot))) continue;
+        slab.resource->Release();
+        slab.resource = nullptr;
+        slab.mapped = nullptr;
+        slab.bytes = 0;
+    }
+    return returned;
+}
 
 // Deliberately never destroyed: a slab's ID3D12Resource belongs to a device the
 // title made, and the device is gone by the time a static object's destructor
@@ -9589,9 +9614,26 @@ VramSlabArena& SharedVramSlabs() {
     static VramSlabArena* arena = [] {
         auto* made = new VramSlabArena();
         made->pool.SetSpillGuard(&SharedSpillGuard());
+        made->spare_probe.pool = blackwall::gpu::SpareHeapPool::kVramSlabs;
+        made->spare_probe.spare_reading = [made]() { return made->pool.SpareBytes(); };
+        made->spare_probe.trim = [made]() { return TrimSharedVramSlabs(*made); };
         return made;
     }();
     return *arena;
+}
+
+// Issue #927: the VRAM slab pool's spare-heap probe is registered for each
+// device's lifetime. The runtime registry counts the device registrations, so
+// a second device in the same process cannot double-register the probe and the
+// last device's teardown drops it.
+void AcquireVramSlabSpareHeapProbe() {
+    (void)blackwall::runtime::AcquireSpareHeapTrimProbeForDevice(
+        SharedVramSlabs().spare_probe);
+}
+
+void ReleaseVramSlabSpareHeapProbe() {
+    (void)blackwall::runtime::ReleaseSpareHeapTrimProbeForDevice(
+        blackwall::gpu::SpareHeapPool::kVramSlabs);
 }
 
 // Makes the committed upload resource a slab slot stands for, and answers false
@@ -10479,6 +10521,8 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
             std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
             SharedVramSlabs().pool.Release(shadow->upload_block);
         }
+        blackwall::runtime::NoteSpareHeapTrimPoolTouched(
+            blackwall::gpu::SpareHeapPool::kVramSlabs);
         shadow->upload = nullptr;
         shadow->upload_pooled = false;
         shadow->upload_block = blackwall::gpu::VramSlabBlock{};
@@ -10594,25 +10638,35 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
     // buffers then pays for the slabs its peak use of each class needs, not one
     // resource per buffer.
     if (VramSlabsEnabled() && staging <= blackwall::gpu::kVramSlabMaxBlockBytes) {
-        std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
-        if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
-                std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
-            SharedSpillGuard().SetLocalUsage(blackwall::SampleTrackedGpuAllocationBytes());
+        bool pooled = false;
+        {
+            std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+            if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+                    std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
+                SharedSpillGuard().SetLocalUsage(blackwall::SampleTrackedGpuAllocationBytes());
+            }
+            blackwall::gpu::VramSlabBlock block;
+            if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
+                EnsureVramSlabLocked(device, block.slab)) {
+                shadow->upload = SharedVramSlabs().slabs[block.slab].resource;
+                shadow->upload_pooled = true;
+                shadow->upload_block = block;
+                shadow->upload_offset = block.offset;
+                shadow->upload_bytes = staging;
+                pooled = true;
+            } else if (block.valid) {
+                // A pool that refused the request leaves the shadow to the
+                // committed path below, which is the same resource it would have
+                // had before this stage.
+                SharedVramSlabs().pool.Release(block);
+            }
         }
-        blackwall::gpu::VramSlabBlock block;
-        if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
-            EnsureVramSlabLocked(device, block.slab)) {
-            shadow->upload = SharedVramSlabs().slabs[block.slab].resource;
-            shadow->upload_pooled = true;
-            shadow->upload_block = block;
-            shadow->upload_offset = block.offset;
-            shadow->upload_bytes = staging;
+        // Handing out or returning a block is a pool touch: the spare-heap
+        // trimmer's idle age counts from here.
+        blackwall::runtime::NoteSpareHeapTrimPoolTouched(
+            blackwall::gpu::SpareHeapPool::kVramSlabs);
+        if (pooled) {
             return true;
-        }
-        // A pool that refused the request leaves the shadow to the committed path
-        // below, which is the same resource it would have had before this stage.
-        if (block.valid) {
-            SharedVramSlabs().pool.Release(block);
         }
     }
     D3D12_HEAP_PROPERTIES hp = {};
@@ -19107,6 +19161,10 @@ struct XboxD3D12DeviceProxy {
     // that was not opened from one, which then asks no library at all.
     uint64_t owner_device_handle = 0;
 
+    // Issue #927: whether this proxy holds one device-lifetime registration of
+    // the VRAM slab pool's spare-heap probe, released with the proxy.
+    bool holds_vram_slab_spare_probe = false;
+
     // F27: whether this device creates byte-offset buffer views, asked once and
     // remembered, because it decides how every buffer SRV is written. -1 is "not
     // asked yet".
@@ -19967,6 +20025,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
         // Stage F78: the device's query heap, readback buffer and resolve list
         // go with the last proxy over it.
         blackwall::gpu::passes::GpuPassProfiler::Global().DetachDevice(obj->pc_device);
+        if (obj->holds_vram_slab_spare_probe) {
+            ReleaseVramSlabSpareHeapProbe();
+            obj->holds_vram_slab_spare_probe = false;
+        }
 #endif
         delete obj;
     }
@@ -27454,6 +27516,8 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
+        AcquireVramSlabSpareHeapProbe();
+        proxy->holds_vram_slab_spare_probe = true;
         // Stage F78: the per-queue timestamp profiler holds one query heap per
         // host device; this is where the device joins it.
         blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(pc_dev, pc_dev);
@@ -28086,6 +28150,7 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
         state->preload_run = StartShimPipelinePreload(state->backend->LiftCache());
     }
 
+    AcquireVramSlabSpareHeapProbe();
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t handle = g_next_handle++;
     g_devices[handle] = std::move(state);
@@ -28133,6 +28198,9 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     if (it->second->backend) {
         blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
     }
+    // Issue #927: this device's share of the VRAM slab pool's spare-heap probe
+    // registration goes with it; the last device's teardown drops the probe.
+    ReleaseVramSlabSpareHeapProbe();
     // i751: the device's acceleration structures leave with it, so their build
     // generations are forgotten and a later device reusing a handle value does
     // not inherit them.
@@ -31175,6 +31243,8 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     native->AddRef();
     proxy->pc_device = native;
     proxy->pc_adapter = nullptr;
+    AcquireVramSlabSpareHeapProbe();
+    proxy->holds_vram_slab_spare_probe = true;
     // Stage F78: the per-queue timestamp profiler holds one query heap per
     // host device; this is where the handle path's device joins it.
     blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(native, native);

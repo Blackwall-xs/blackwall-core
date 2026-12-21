@@ -929,13 +929,28 @@ Status VramSlabPool::Release(const VramSlabBlock& block) {
 
 uint64_t VramSlabPool::Trim() {
     std::lock_guard<std::mutex> lock(mutex_);
+    return TrimLocked(std::numeric_limits<uint64_t>::max());
+}
+
+uint64_t VramSlabPool::TrimBounded(uint64_t max_bytes) {
+    if (max_bytes == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return TrimLocked(max_bytes);
+}
+
+uint64_t VramSlabPool::TrimLocked(uint64_t max_bytes) {
     uint64_t freed = 0;
     for (Slab& slab : slabs_) {
         if (slab.trimmed || slab.free_count != slab.block_count) {
             continue;
         }
-        slab.trimmed = true;
         const uint64_t bytes = static_cast<uint64_t>(slab.block_count) * slab.block_bytes;
+        if (bytes > max_bytes - freed) {
+            continue;
+        }
+        slab.trimmed = true;
         stats_.committed_bytes -= bytes;
         stats_.slabs -= 1;
         stats_.trimmed_slabs += 1;
@@ -955,6 +970,26 @@ uint64_t VramSlabPool::Trim() {
                    list.end());
     }
     return freed;
+}
+
+uint64_t VramSlabPool::SpareBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t spare = 0;
+    for (const Slab& slab : slabs_) {
+        if (slab.trimmed || slab.free_count != slab.block_count) {
+            continue;
+        }
+        spare += static_cast<uint64_t>(slab.block_count) * slab.block_bytes;
+    }
+    return spare;
+}
+
+bool VramSlabPool::IsSlabTrimmed(uint32_t index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (index >= slabs_.size()) {
+        return false;
+    }
+    return slabs_[index].trimmed;
 }
 
 void VramSlabPool::Clear() {
