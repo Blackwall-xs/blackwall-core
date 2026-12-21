@@ -1804,6 +1804,11 @@ set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_i752_spare_heap_trim tests/test_i752_spare_heap_trim.cpp)
 blackwall_enable_warnings(test_i752_spare_heap_trim)
 set_tests_properties(test_i752_spare_heap_trim PROPERTIES LABELS "win32;cpu")
+# Issue #927: the VRAM slab pool's spare-heap probe, its bounded Trim and the
+# counted device-lifetime registration. Device-free, so it joins the cpu lane.
+blackwall_add_test(test_spare_heap_trim tests/test_spare_heap_trim.cpp)
+blackwall_enable_warnings(test_spare_heap_trim)
+set_tests_properties(test_spare_heap_trim PROPERTIES LABELS "win32;cpu")
 # Issue #751: the ray tracing unbuilt-structure policy, its build generation
 # record, its switch, its counters, its one-time log line and the empty, valid
 # root a dropped call answers. Value types and the shared record only, so no

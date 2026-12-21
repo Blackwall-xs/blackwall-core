@@ -61,11 +61,26 @@ private:
 
 // The pool probes the worker ticks against. Registering stores the probe for
 // the worker, which reads `spare_reading` on every tick (register once with a
-// live reading, not a snapshot); registering replaces an earlier probe of the
-// same pool kind. ClearSpareHeapTrimProbes drops every probe, so call it before
-// destroying a pool a probe points at.
-void RegisterSpareHeapTrimProbe(const gpu::SpareHeapPoolProbe& probe);
+// live reading, not a snapshot). A pool kind holds one probe registration: a
+// second registration while one is live is refused and returns false, so a
+// second device in the same process cannot double-register it. ClearSpareHeapTrimProbes
+// drops every probe and resets the device registration counts, so call it
+// before destroying a pool a probe points at.
+bool RegisterSpareHeapTrimProbe(const gpu::SpareHeapPoolProbe& probe);
+bool UnregisterSpareHeapTrimProbe(gpu::SpareHeapPool pool);
+uint32_t SpareHeapTrimProbeRegistrationCount();
+uint32_t SpareHeapTrimProbeRegistrationCount(gpu::SpareHeapPool pool);
 void ClearSpareHeapTrimProbes();
+
+// Device-lifetime registration of a pool probe. The first device registers the
+// probe with the worker; a further device while the count is above zero only
+// counts its own lifetime and never registers the probe again. Releasing the
+// last device drops the probe, so teardown brings the registration count back
+// to zero.
+bool AcquireSpareHeapTrimProbeForDevice(const gpu::SpareHeapPoolProbe& probe);
+bool ReleaseSpareHeapTrimProbeForDevice(gpu::SpareHeapPool pool);
+uint32_t SpareHeapTrimDeviceRegistrationCount(gpu::SpareHeapPool pool);
+uint32_t SpareHeapTrimDeviceRegistrationCount();
 
 // Records that `pool` served work just now, so the worker's idle age counts
 // from here. Does nothing when the worker is not running.

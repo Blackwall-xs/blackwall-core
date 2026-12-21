@@ -599,6 +599,18 @@ public:
     // that gave back. A pool with blocks in flight keeps their slabs.
     uint64_t Trim();
 
+    // Releases wholly free slabs up to `max_bytes` and answers the bytes that
+    // gave back. Zero gives back nothing; the existing `Trim` is this with no
+    // bound.
+    uint64_t TrimBounded(uint64_t max_bytes);
+
+    // The bytes of the slabs whose blocks are all free, the memory a Trim can
+    // give back. A slab with a block in flight is not spare.
+    uint64_t SpareBytes() const;
+
+    // Whether the slab slot at `index` has been released by a Trim.
+    bool IsSlabTrimmed(uint32_t index) const;
+
     // Drops every record. A caller that owns host resources has to release
     // them first: the pool does not know they exist.
     void Clear();
@@ -643,6 +655,8 @@ private:
     Slab* FindSlab(uint32_t index);
     const Slab* FindSlab(uint32_t index) const;
     uint32_t NewSlab(uint32_t size_class);
+    // Releases wholly free slabs up to `max_bytes` with the pool lock held.
+    uint64_t TrimLocked(uint64_t max_bytes);
 
     uint64_t max_bytes_ = 0;
     // Slabs in creation order. A trimmed slab is marked, not erased, so the
@@ -2608,6 +2622,10 @@ inline constexpr const char* kSpareHeapTrimEnvVar = "BLACKWALL_TRIM_SPARE_HEAP";
 inline constexpr uint64_t kSpareHeapTrimIdleAgeMs = 5000;
 // The least time between two trimmer ticks.
 inline constexpr uint64_t kSpareHeapTrimTickMs = 1000;
+// The most bytes one spare-heap trim pass gives back from one pool. The shim
+// trims its VRAM slab pool in bounded passes so one tick cannot reclaim an
+// unbounded run of slabs at once.
+inline constexpr uint64_t kSpareHeapTrimMaxBytesPerPass = 64ull * 1024ull * 1024ull;
 
 // The pools the trimmer drives, one probe each.
 enum class SpareHeapPool : uint32_t {
