@@ -19,13 +19,19 @@
 //  * a program using two unlowered forms names them sorted and deduplicated;
 //  * the policy is read fresh on every translation and is folded into the lift
 //    key, so a container cached under diagnose is refused under reject and not
-//    answered from the cache.
+//    answered from the cache;
+//  * issue #651: a cache hit returns the stored report section, so the form is
+//    named on a hit without re-running the translator; a format 3 entry
+//    (header-only, no report section) is refused and healed; a tampered report
+//    section is refused and healed.
 
 #include "sx_check.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -41,6 +47,20 @@ using blackwall::ShaderUnsupportedOpcodeCounters;
 using blackwall::StatusCode;
 using blackwall::TranslateXboxShaderToPc;
 using blackwall::UnsupportedOpcodePolicy;
+using blackwall::rdna2::LiftCache;
+using blackwall::rdna2::LiftCacheEntryHeader;
+using blackwall::rdna2::LiftKey;
+using blackwall::rdna2::LiftOptions;
+using blackwall::rdna2::MakeLiftKey;
+using blackwall::rdna2::NativeProgram;
+using blackwall::rdna2::LiftCacheStats;
+constexpr uint8_t kTestEntryMagic[8] = {'B', 'W', 'L', 'I', 'F', 'T', 'L', '1'};
+inline std::string TestEntryFileName(uint64_t key) {
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%016llx.dxilcache",
+                  static_cast<unsigned long long>(key));
+    return std::string(text);
+}
 
 constexpr uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
 // The two SMEM cache-probe forms the synthetic containers use as unlowered
@@ -121,6 +141,19 @@ std::vector<uint8_t> CleanContainer() {
     std::vector<uint8_t> code;
     PushMrt0(code);
     return Xs2Container(code);
+}
+
+// A tiny RDNA2 compute program for direct cache exercises that bypass the shim.
+NativeProgram MakeComputeProgram(uint8_t source_vgpr) {
+    NativeProgram program;
+    program.stage = blackwall::rdna2::HwStage::Cs;
+    program.wave64 = false;
+    program.threads = {64u, 1u, 1u};
+    program.vgprs = 8;
+    program.sgprs = 8;
+    PushMov(program.code, 0u, source_vgpr);
+    PushEndpgm(program.code);
+    return program;
 }
 
 void SetPolicyEnv(const char* value) {
@@ -301,6 +334,226 @@ void CleanAndMultipleForms() {
     SX_REQUIRE(counters.refused == 0u);
 }
 
+// Writes an entry file using the raw header layout, with an optional report
+// section. Used to plant format 3 (header-only) and tampered-report entries.
+void WriteRawEntry(const std::filesystem::path& dir, const LiftKey& key,
+                   const std::vector<uint8_t>& payload,
+                   const std::vector<uint8_t>& report_section) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    LiftCacheEntryHeader header{};
+    std::memcpy(header.magic, kTestEntryMagic, sizeof(kTestEntryMagic));
+    header.format_version = LiftCache::kFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(header));
+    header.key = key.combined;
+    header.code_digest = key.code_digest;
+    header.options_digest = key.options_digest;
+    header.contract_digest = key.contract_digest;
+    header.translator_digest = key.translator_digest;
+    header.payload_bytes = static_cast<uint64_t>(payload.size());
+    header.payload_checksum =
+        blackwall::rdna2::LiftCacheChecksum(payload.data(), payload.size());
+    header.report_bytes = static_cast<uint64_t>(report_section.size());
+    header.report_checksum = report_section.empty()
+                                 ? 0
+                                 : blackwall::rdna2::LiftCacheChecksum(report_section.data(), report_section.size());
+    header.header_checksum = 0;
+    header.header_checksum =
+        blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
+    const std::string path = (dir / TestEntryFileName(key.combined)).string();
+    std::ofstream file(path, std::ios::binary);
+    SX_CHECK(file.is_open());
+    bool ok = true;
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    ok = ok && file.good();
+    if (!payload.empty()) {
+        file.write(reinterpret_cast<const char*>(payload.data()),
+                   static_cast<std::streamsize>(payload.size()));
+        ok = ok && file.good();
+    }
+    if (!report_section.empty()) {
+        file.write(reinterpret_cast<const char*>(report_section.data()),
+                   static_cast<std::streamsize>(report_section.size()));
+        ok = ok && file.good();
+    }
+    file.close();
+    SX_CHECK(ok);
+}
+
+// Reads back the report section from an entry file.
+std::vector<uint8_t> ReadReportSection(const std::filesystem::path& dir,
+                                       const LiftKey& key) {
+    const std::string path = (dir / TestEntryFileName(key.combined)).string();
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return {};
+    LiftCacheEntryHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!file.good()) return {};
+    std::vector<uint8_t> section(static_cast<size_t>(header.report_bytes));
+    file.seekg(static_cast<std::streamoff>(sizeof(header) + header.payload_bytes),
+               std::ios::beg);
+    if (!file.good()) return {};
+    if (!section.empty()) {
+        file.read(reinterpret_cast<char*>(section.data()),
+                  static_cast<std::streamsize>(section.size()));
+        if (!file.good()) return {};
+    }
+    return section;
+}
+
+// Rewrites an entry's report section, recomputing both checksums so the header
+// validates but the report bytes are whatever the caller planted.
+void RewriteReportSection(const std::filesystem::path& dir, const LiftKey& key,
+                          const std::vector<uint8_t>& section) {
+    const std::string path = (dir / TestEntryFileName(key.combined)).string();
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    SX_CHECK(file.is_open());
+    LiftCacheEntryHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    SX_CHECK(file.good());
+    file.seekp(static_cast<std::streamoff>(sizeof(header) + header.payload_bytes),
+               std::ios::beg);
+    SX_CHECK(file.good());
+    if (!section.empty()) {
+        file.write(reinterpret_cast<const char*>(section.data()),
+                   static_cast<std::streamsize>(section.size()));
+        SX_CHECK(file.good());
+    }
+    header.report_bytes = static_cast<uint64_t>(section.size());
+    header.report_checksum = section.empty()
+                                 ? 0
+                                 : blackwall::rdna2::LiftCacheChecksum(section.data(), section.size());
+    header.header_checksum = 0;
+    header.header_checksum =
+        blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
+    file.seekp(0, std::ios::beg);
+    SX_CHECK(file.good());
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    SX_CHECK(file.good());
+    file.close();
+}
+
+void CacheHitReturnsStoredReport() {
+    const std::filesystem::path dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "i564-cache-hit-report";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    SX_REQUIRE(std::filesystem::is_directory(dir, ec));
+
+    LiftCache cache(dir.string());
+    SetPolicyEnv(nullptr);
+    blackwall::ResetShaderUnsupportedOpcodeCounters();
+
+    // The cold diagnose lift names the form in the report.
+    ShaderTranslationResult first{};
+    SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), first, &cache).ok());
+    SX_REQUIRE(first.unsupported_opcodes.size() == 1u);
+    SX_REQUIRE(first.unsupported_opcodes[0] == "s_atc_probe");
+    SX_REQUIRE(cache.Stats().writes == 1u);
+
+    // The same program again is a cache hit: the report comes back from the
+    // stored section and names the same form.
+    ShaderTranslationResult again{};
+    SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), again, &cache).ok());
+    SX_REQUIRE(again.pc_bytecode == first.pc_bytecode);
+    SX_REQUIRE(again.unsupported_opcodes.size() == 1u);
+    SX_REQUIRE(again.unsupported_opcodes[0] == "s_atc_probe");
+
+    // The hit applies the diagnose policy to the restored report once, so the
+    // counter moves from the cold lift's one to two.
+    const ShaderUnsupportedOpcodeCounters after =
+        blackwall::GetShaderUnsupportedOpcodeCounters();
+    SX_REQUIRE(after.diagnosed == 2u);
+    SX_REQUIRE(after.refused == 0u);
+
+    SetPolicyEnv(nullptr);
+    std::filesystem::remove_all(dir, ec);
+}
+
+void FormatThreeEntryRefusedAndHealed() {
+    const std::filesystem::path dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "i564-format-three";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    SX_REQUIRE(std::filesystem::is_directory(dir, ec));
+
+    LiftCache cache(dir.string());
+    const NativeProgram program = MakeComputeProgram(1u);
+    const LiftOptions plain{};
+    const LiftKey key = MakeLiftKey(program, plain, 0);
+
+    // Plant a format 3 entry: same header layout but format_version-1, and no
+    // report section.  This build refuses format 3 outright.
+    LiftCacheEntryHeader header{};
+    std::memcpy(header.magic, kTestEntryMagic, sizeof(kTestEntryMagic));
+    header.format_version = LiftCache::kFormatVersion - 1u;  // format 3
+    header.header_bytes = static_cast<uint32_t>(sizeof(header));
+    header.key = key.combined;
+    header.code_digest = key.code_digest;
+    header.options_digest = key.options_digest;
+    header.contract_digest = key.contract_digest;
+    header.translator_digest = key.translator_digest;
+    header.payload_bytes = 4;
+    header.payload_checksum = blackwall::rdna2::LiftCacheChecksum("DXBC", 4);
+    header.report_bytes = 0;
+    header.report_checksum = 0;
+    header.header_checksum = 0;
+    header.header_checksum =
+        blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
+    std::vector<uint8_t> payload = {'D', 'X', 'B', 'C'};
+    WriteRawEntry(dir, key, payload, {});
+    SX_CHECK(std::filesystem::exists(dir / TestEntryFileName(key.combined)));
+
+    // The entry is refused as format 3 and healed by a fresh lift.
+    std::vector<uint8_t> healed;
+    SX_REQUIRE(cache.Lift(program, plain, healed).ok());
+    SX_REQUIRE(!healed.empty());
+    const LiftCacheStats stats = cache.Stats();
+    SX_CHECK_EQ(stats.corrupt_rejections, uint64_t{1});
+    SX_CHECK_EQ(stats.misses, uint64_t{1});
+    SX_CHECK_EQ(stats.writes, uint64_t{1});
+
+    std::filesystem::remove_all(dir, ec);
+}
+
+void TamperedReportSectionRefusedAndHealed() {
+    const std::filesystem::path dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "i564-tampered-report";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    SX_REQUIRE(std::filesystem::is_directory(dir, ec));
+
+    LiftCache cache(dir.string());
+    const NativeProgram program = MakeComputeProgram(1u);
+    const LiftOptions plain{};
+    const LiftKey key = MakeLiftKey(program, plain, 0);
+
+    // First lift writes a good entry with a report section.
+    std::vector<uint8_t> lifted;
+    SX_REQUIRE(cache.Lift(program, plain, lifted).ok());
+    SX_REQUIRE(cache.Stats().writes == 1u);
+    SX_REQUIRE(std::filesystem::exists(dir / TestEntryFileName(key.combined)));
+
+    // Tamper: flip a byte in the report section and recompute its checksum so
+    // the header still validates but the section itself does not deserialize.
+    auto section = ReadReportSection(dir, key);
+    SX_REQUIRE(!section.empty());
+    section[0] ^= 0xFFu;
+    RewriteReportSection(dir, key, section);
+
+    // A fresh cache over the same directory refuses the entry (its report
+    // section no longer validates) and heals it.
+    LiftCache fresh(dir.string());
+    std::vector<uint8_t> healed;
+    SX_REQUIRE(fresh.Lift(program, plain, healed).ok());
+    SX_REQUIRE(fresh.Stats().corrupt_rejections >= 1u);
+
+    std::filesystem::remove_all(dir, ec);
+}
+
 void ThePolicyIsPartOfTheLiftKey() {
     const std::filesystem::path dir =
         std::filesystem::path(BLACKWALL_BINARY_DIR) / "i564-lift-cache";
@@ -309,7 +562,7 @@ void ThePolicyIsPartOfTheLiftKey() {
     std::filesystem::create_directories(dir, ec);
     SX_REQUIRE(std::filesystem::is_directory(dir, ec));
 
-    blackwall::rdna2::LiftCache cache(dir.string());
+    LiftCache cache(dir.string());
     SetPolicyEnv(nullptr);
     blackwall::ResetShaderUnsupportedOpcodeCounters();
 
@@ -335,19 +588,20 @@ void ThePolicyIsPartOfTheLiftKey() {
 
     // A second diagnose translation of the same program is answered from the
     // in-memory cache: the module is the same one and the lift did not run
-    // again. The entry carries module bytes only, so a cache hit reports no
-    // forms and is not counted a second time; the cold lift above is the one
-    // that named them.
+    // again. LiftCache v4 restores the stored report on a cache hit, so the
+    // hit names the same unsupported forms the cold lift named without running
+    // the translator; the diagnose policy is applied to the restored report
+    // once, so the diagnosed counter moves by one.
     SetPolicyEnv(nullptr);
     const ShaderUnsupportedOpcodeCounters before_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     ShaderTranslationResult hit{};
     SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), hit, &cache).ok());
     SX_REQUIRE(hit.pc_bytecode == first.pc_bytecode);
-    SX_REQUIRE(hit.unsupported_opcodes.empty());
+    SX_REQUIRE(hit.unsupported_opcodes == first.unsupported_opcodes);
     const ShaderUnsupportedOpcodeCounters after_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
-    SX_REQUIRE(after_hit.diagnosed == before_hit.diagnosed);
+    SX_REQUIRE(after_hit.diagnosed == before_hit.diagnosed + 1u);
 
     SetPolicyEnv(nullptr);
     std::filesystem::remove_all(dir, ec);
@@ -361,6 +615,9 @@ int main() {
     RejectRefusesWithTheNamedForms();
     CleanAndMultipleForms();
     ThePolicyIsPartOfTheLiftKey();
+    CacheHitReturnsStoredReport();
+    FormatThreeEntryRefusedAndHealed();
+    TamperedReportSectionRefusedAndHealed();
     std::printf("[test_i564_unsupported_opcode_policy] reader, diagnose, reject and lift-key "
                 "checks passed\n");
     return 0;

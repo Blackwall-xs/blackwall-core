@@ -1594,6 +1594,175 @@ LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
     return report;
 }
 
+// Issue #651: bounds on the unsupported-form name list carried in a cache
+// report section, so one pathological entry cannot size the reader into
+// oblivion.  A name is a form the opcode table names, so it is short; the list
+// is deduplicated and sorted by the lifter before it is stored.
+constexpr size_t kLiftReportMaxUnsupportedForms = 64;
+constexpr size_t kLiftReportMaxUnsupportedFormBytes = 64;
+
+// The report section layout, all little-endian:
+//   u32  magic          == kLiftReportSectionMagic ("BWLR")
+//   u8   version        == kLiftReportSectionVersion
+//   u8   uses_spill_arena
+//   u32  irreducible_splits
+//   u8   wave_size_fallback
+//   u32  ray_query_traversals
+//   u32  ray_query_console_loops
+//   u8   mask_branches_proven...  (packed below as a series of u32/u8)
+//   u32  mask_branches_proven
+//   u32  mask_writes_elided
+//   u32  barriers_elided
+//   u32  lds_fences_emitted
+//   u8   early_depth_stencil
+//   u32  coalesced_buffer_loads
+//   u32  coalesced_buffer_load_ops
+//   u32  wave_reductions
+//   u32  loop_guards
+//   u32  loop_counter_cap
+//   u32  loop_literal_exempt
+//   u32  view_index_clamps
+//   u32  unsupported_opcodes count
+//   per name: u32 length, then length bytes (capped; longer names are refused)
+//   u64  checksum over everything above with this field taken as zero
+bool SerializeLiftReport(const LiftReport& report, std::vector<uint8_t>& out_section) {
+    out_section.clear();
+    const auto put_u8 = [&out_section](uint8_t v) {
+        out_section.push_back(v);
+    };
+    const auto put_u32 = [&out_section](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            out_section.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+        }
+    };
+    const auto put_u64 = [&out_section](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            out_section.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+        }
+    };
+    put_u32(static_cast<uint32_t>(kLiftReportSectionMagic));
+    put_u8(kLiftReportSectionVersion);
+    put_u8(report.uses_spill_arena ? 1u : 0u);
+    put_u32(report.irreducible_splits);
+    put_u8(report.wave_size_fallback ? 1u : 0u);
+    put_u32(report.ray_query_traversals);
+    put_u32(report.ray_query_console_loops);
+    put_u32(report.mask_branches_proven);
+    put_u32(report.mask_writes_elided);
+    put_u32(report.barriers_elided);
+    put_u32(report.lds_fences_emitted);
+    put_u8(report.early_depth_stencil ? 1u : 0u);
+    put_u32(report.coalesced_buffer_loads);
+    put_u32(report.coalesced_buffer_load_ops);
+    put_u32(report.wave_reductions);
+    put_u32(report.loop_guards);
+    put_u32(report.loop_counter_cap);
+    put_u32(report.loop_literal_exempt);
+    put_u32(report.view_index_clamps);
+    const uint32_t name_count =
+        static_cast<uint32_t>(std::min(report.unsupported_opcodes.size(),
+                                       static_cast<size_t>(kLiftReportMaxUnsupportedForms)));
+    put_u32(name_count);
+    for (uint32_t n = 0; n != name_count; ++n) {
+        const std::string& name = report.unsupported_opcodes[n];
+        const uint32_t length = static_cast<uint32_t>(
+            std::min(name.size(), static_cast<size_t>(kLiftReportMaxUnsupportedFormBytes)));
+        put_u32(length);
+        out_section.insert(out_section.end(), name.begin(), name.begin() + length);
+    }
+    const size_t checksum_at = out_section.size();
+    put_u64(0);
+    uint64_t checksum = LiftCacheChecksum(out_section.data(), out_section.size());
+    for (int i = 0; i < 8; ++i) {
+        out_section[checksum_at + i] = static_cast<uint8_t>((checksum >> (8 * i)) & 0xFFu);
+    }
+    return true;
+}
+
+bool DeserializeLiftReport(const uint8_t* data, size_t size, LiftReport& out_report) {
+    out_report = LiftReport{};
+    if (size < 8) return false;
+    const uint8_t* cursor = data;
+    const uint8_t* end = data + size;
+    const auto take = [&cursor, &end](size_t bytes) -> bool {
+        if (static_cast<size_t>(end - cursor) < bytes) return false;
+        cursor += bytes;
+        return true;
+    };
+    const auto read_u32 = [&cursor, &take](uint32_t& out) -> bool {
+        if (!take(4)) return false;
+        std::memcpy(&out, cursor - 4, sizeof(out));
+        return true;
+    };
+    const auto read_u8 = [&cursor, &take](uint8_t& out) -> bool {
+        if (!take(1)) return false;
+        out = cursor[-1];
+        return true;
+    };
+    uint32_t magic = 0;
+    uint8_t version = 0;
+    if (!read_u32(magic) || magic != kLiftReportSectionMagic) return false;
+    if (!read_u8(version) || version != kLiftReportSectionVersion) return false;
+    uint8_t v8 = 0;
+    uint32_t v32 = 0;
+    if (!read_u8(v8)) return false;
+    out_report.uses_spill_arena = v8 != 0;
+    if (!read_u32(v32)) return false;
+    out_report.irreducible_splits = v32;
+    if (!read_u8(v8)) return false;
+    out_report.wave_size_fallback = v8 != 0;
+    if (!read_u32(v32)) return false;
+    out_report.ray_query_traversals = v32;
+    if (!read_u32(v32)) return false;
+    out_report.ray_query_console_loops = v32;
+    if (!read_u32(v32)) return false;
+    out_report.mask_branches_proven = v32;
+    if (!read_u32(v32)) return false;
+    out_report.mask_writes_elided = v32;
+    if (!read_u32(v32)) return false;
+    out_report.barriers_elided = v32;
+    if (!read_u32(v32)) return false;
+    out_report.lds_fences_emitted = v32;
+    if (!read_u8(v8)) return false;
+    out_report.early_depth_stencil = v8 != 0;
+    if (!read_u32(v32)) return false;
+    out_report.coalesced_buffer_loads = v32;
+    if (!read_u32(v32)) return false;
+    out_report.coalesced_buffer_load_ops = v32;
+    if (!read_u32(v32)) return false;
+    out_report.wave_reductions = v32;
+    if (!read_u32(v32)) return false;
+    out_report.loop_guards = v32;
+    if (!read_u32(v32)) return false;
+    out_report.loop_counter_cap = v32;
+    if (!read_u32(v32)) return false;
+    out_report.loop_literal_exempt = v32;
+    if (!read_u32(v32)) return false;
+    out_report.view_index_clamps = v32;
+    if (!read_u32(v32)) return false;
+    const uint32_t name_count = v32;
+    if (name_count > kLiftReportMaxUnsupportedForms) return false;
+    for (uint32_t n = 0; n != name_count; ++n) {
+        if (!read_u32(v32)) return false;
+        const uint32_t length = v32;
+        if (length > kLiftReportMaxUnsupportedFormBytes) return false;
+        if (!take(length)) return false;
+        out_report.unsupported_opcodes.emplace_back(
+            reinterpret_cast<const char*>(cursor - length), length);
+    }
+    // After all fields and names, cursor sits at the 8-byte trailing checksum.
+    if (size < 8 || cursor != end - 8) return false;
+    uint64_t stored = 0;
+    std::memcpy(&stored, end - 8, sizeof(stored));
+    // The writer checksums the whole section with its trailing checksum field
+    // taken as zero, so the reader folds the eight zero bytes of that field
+    // into the same running hash before comparing.
+    uint64_t checksum = LiftCacheChecksum(data, size - 8);
+    for (int i = 0; i < 8; ++i) checksum *= kLiftCacheFnvPrime;
+    if (checksum != stored) return false;
+    return true;
+}
+
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc) {
@@ -13840,6 +14009,7 @@ void LiftCache::EnforceMemoryCapLocked() {
             lru_.erase(entry_it->second.lru_position);
             memory_.erase(entry_it);
             memory_bytes_ -= entry_bytes;
+            memory_reports_.erase(key);
             ++stats_.evictions;
             evicted = true;
             break;
@@ -13860,7 +14030,7 @@ std::string LiftCache::EntryPath(const LiftKey& key) const {
 }
 
 bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, LiftKey* out_key,
-                          std::vector<uint8_t>& out_dxbc) {
+                          std::vector<uint8_t>& out_dxbc, LiftReport* out_report) {
     std::FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return false;
     LiftCacheEntryHeader header{};
@@ -13881,14 +14051,18 @@ bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, Lift
         ok = LiftCacheChecksum(&checksummed, sizeof(checksummed)) == header.header_checksum;
     }
     // A length word past the ceiling is refused before anything is sized from it,
-    // and the file has to hold the header and exactly that many payload bytes: a
+    // and the file has to hold the header, exactly that many payload bytes and a
+    // report section whose length and checksum are stated in the header: a
     // truncated file and a file with anything appended are both refused.
     ok = ok && header.payload_bytes <= kMaxEntryBytes;
+    ok = ok && header.report_bytes <= kMaxEntryBytes;
     if (ok) {
         std::error_code ec;
         const auto file_bytes = std::filesystem::file_size(path, ec);
-        ok = !ec && static_cast<uint64_t>(file_bytes) ==
-                         static_cast<uint64_t>(sizeof(LiftCacheEntryHeader)) + header.payload_bytes;
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(sizeof(LiftCacheEntryHeader)) + header.payload_bytes +
+            header.report_bytes;
+        ok = !ec && static_cast<uint64_t>(file_bytes) == expected_bytes;
     }
     if (!ok) {
         std::fclose(file);
@@ -13911,18 +14085,39 @@ bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, Lift
     }
     std::vector<uint8_t> payload(static_cast<size_t>(header.payload_bytes));
     const size_t got = payload.empty() ? 0 : std::fread(payload.data(), 1, payload.size(), file);
+    if (got != payload.size()) {
+        std::fclose(file);
+        return false;
+    }
+    std::vector<uint8_t> report_section(static_cast<size_t>(header.report_bytes));
+    const size_t report_got =
+        report_section.empty() ? 0 : std::fread(report_section.data(), 1, report_section.size(), file);
     std::fclose(file);
-    if (got != payload.size()) return false;
+    if (report_got != report_section.size()) return false;
     if (LiftCacheChecksum(payload.data(), payload.size()) != header.payload_checksum) return false;
+    if (header.report_bytes != 0 &&
+        LiftCacheChecksum(report_section.data(), report_section.size()) != header.report_checksum)
+        return false;
     // A payload that is not a DXBC container is not a module this translator
     // wrote, whatever its checksums say.
     if (payload.size() < 32u || std::memcmp(payload.data(), "DXBC", 4) != 0) return false;
+    // A report section that fails to deserialize is a tampered entry: it is
+    // refused and the entry is rebuilt on the next lift, whether or not the
+    // caller asked for the report.
+    if (header.report_bytes != 0) {
+        LiftReport restored{};
+        if (!DeserializeLiftReport(report_section.data(), report_section.size(), restored)) return false;
+        if (out_report != nullptr) *out_report = std::move(restored);
+    } else if (out_report != nullptr) {
+        *out_report = LiftReport{};
+    }
     if (out_key) *out_key = key;
     out_dxbc = std::move(payload);
     return true;
 }
 
-bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc) {
+bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc,
+                           const LiftReport* report) {
     std::string directory;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -13933,6 +14128,11 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
     std::error_code ec;
     std::filesystem::create_directories(directory, ec);
     if (!std::filesystem::is_directory(directory, ec)) return false;
+
+    std::vector<uint8_t> report_section;
+    if (report != nullptr) {
+        if (!SerializeLiftReport(*report, report_section)) return false;
+    }
 
     LiftCacheEntryHeader header{};
     std::memcpy(header.magic, kEntryMagic, sizeof(kEntryMagic));
@@ -13945,6 +14145,10 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
     header.translator_digest = key.translator_digest;
     header.payload_bytes = static_cast<uint64_t>(dxbc.size());
     header.payload_checksum = LiftCacheChecksum(dxbc.data(), dxbc.size());
+    header.report_bytes = static_cast<uint64_t>(report_section.size());
+    header.report_checksum = report_section.empty()
+                                 ? 0
+                                 : LiftCacheChecksum(report_section.data(), report_section.size());
     header.header_checksum = 0;
     header.header_checksum = LiftCacheChecksum(&header, sizeof(header));
 
@@ -13957,6 +14161,21 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
         std::filesystem::remove(temp_path, ec);
         return false;
     }
+    if (!report_section.empty()) {
+        std::FILE* file = std::fopen(temp_path.c_str(), "ab");
+        if (!file) {
+            std::filesystem::remove(temp_path, ec);
+            return false;
+        }
+        bool ok =
+            std::fwrite(report_section.data(), 1, report_section.size(), file) ==
+            report_section.size();
+        if (std::fflush(file) != 0 || std::fclose(file) != 0) ok = false;
+        if (!ok) {
+            std::filesystem::remove(temp_path, ec);
+            return false;
+        }
+    }
     if (!ReplaceFileAtomically(temp_path, final_path.string())) {
         std::filesystem::remove(temp_path, ec);
         return false;
@@ -13964,7 +14183,8 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
     return true;
 }
 
-bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
+bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc,
+                       LiftReport* out_report) {
     std::lock_guard<std::mutex> lock(mutex_);
     // A cache detached by device teardown answers nothing, and a key of another
     // translator identity is not this cache's entry. Both are plain misses.
@@ -13972,6 +14192,12 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
     if (key.translator_digest != identity_.digest) return false;
     if (TakeMemoryEntryLocked(key.combined, out_dxbc)) {
         ++stats_.hits;
+        if (out_report != nullptr) {
+            const auto report_it = memory_reports_.find(key.combined);
+            *out_report = report_it == memory_reports_.end()
+                                ? LiftReport{}
+                                : report_it->second;
+        }
         return true;
     }
     if (directory_.empty()) return false;
@@ -13981,7 +14207,8 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
     if (!std::filesystem::exists(path, ec)) return false;
     std::vector<uint8_t> payload;
     LiftKey read_key;
-    if (!ReadEntry(path.string(), &key, &read_key, payload)) {
+    LiftReport report{};
+    if (!ReadEntry(path.string(), &key, &read_key, payload, &report)) {
         // A file that is there but does not validate is deleted, not believed: the
         // next lift of the same program writes a good one in its place.
         ++stats_.corrupt_rejections;
@@ -13989,7 +14216,9 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
         return false;
     }
     StoreMemoryEntryLocked(key.combined, payload);
+    memory_reports_[key.combined] = std::move(report);
     out_dxbc = std::move(payload);
+    if (out_report != nullptr) *out_report = memory_reports_[key.combined];
     ++stats_.disk_reloads;
     ++stats_.hits;
     return true;
@@ -13997,7 +14226,8 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
 
 Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
                        std::vector<uint8_t>& out_dxbc, uint64_t contract_digest,
-                       LiftReport* report) {
+                       LiftReport* report, bool* out_hit) {
+    if (out_hit != nullptr) *out_hit = false;
     // Issue #403: a failed translation leaves no stale module or report in a
     // caller that reuses its output across shaders on one worker.
     out_dxbc.clear();
@@ -14011,11 +14241,13 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         }
     }
     const LiftKey key = MakeLiftKeyForIdentity(program, options, contract_digest, Identity());
-    if (Lookup(key, out_dxbc)) {
+    LiftReport cached{};
+    if (Lookup(key, out_dxbc, &cached)) {
         // A cached module is the module a lift emits, so what it needs at run time
         // is read back out of it: an entry written before a report existed, or by
         // another build, still describes itself correctly.
-        if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+        if (report != nullptr) *report = cached;
+        if (out_hit != nullptr) *out_hit = true;
         return Status::Ok();
     }
     // Issue #565: one lift per key at a time. A caller that asks for a key
@@ -14055,7 +14287,13 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
             }
         }
         if (memory_hit) {
-            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            if (report != nullptr) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto report_it = memory_reports_.find(key.combined);
+                *report = report_it == memory_reports_.end()
+                              ? ReportFromLiftedModule(out_dxbc)
+                              : report_it->second;
+            }
             return Status::Ok();
         }
         if (!other) break;
@@ -14066,10 +14304,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // The lift this caller waited on finished: answer from the cache when
         // it stored an entry, or try again (the other lift failed, or a
         // teardown won and the loop's detached check answers it).
-        if (Lookup(key, out_dxbc)) {
-            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
-            return Status::Ok();
-        }
+        if (Lookup(key, out_dxbc, report)) return Status::Ok();
     }
     // The leader wakes its waiters when it leaves, on every path.
     struct FinishInFlightOnExit {
@@ -14085,6 +14320,11 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         ++stats_.misses;
     }
     std::vector<uint8_t> lifted;
+    // Issue #651: every entry carries the report section beside its payload, so
+    // a caller that asked for no report still gets one stored and a later
+    // lookup can restore it.
+    LiftReport local_report{};
+    LiftReport* const lift_report = report != nullptr ? report : &local_report;
     // Issue #530: a lift asked for the 32-lane host-wave emulation walks the
     // pairing cascade (`LiftRdna2ToDxilWithWaveFallback`), so a program the
     // emulation cannot place on 32-lane host waves still lifts on its own wave
@@ -14092,8 +14332,8 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     // still a pure function of (program, options) and is stored under the key
     // the requested options name.
     Status st = options.host_wave_size == 32u
-                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, report)
-                    : LiftRdna2ToDxil(program, lifted, options, report);
+                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, lift_report)
+                    : LiftRdna2ToDxil(program, lifted, options, lift_report);
     if (!st.ok()) {
         out_dxbc.clear();
         return st;
@@ -14108,6 +14348,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // would be an uncounted stale entry, so it is not stored either.
         if (!detached_ && key.translator_digest == identity_.digest) {
             StoreMemoryEntryLocked(key.combined, lifted);
+            memory_reports_[key.combined] = *lift_report;
             stored = true;
         }
     }
@@ -14118,7 +14359,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     // the bytecode stays usable and the next lookup is answered from memory.
     if (stored) {
         try {
-            if (WriteEntry(key, out_dxbc)) {
+            if (WriteEntry(key, out_dxbc, lift_report)) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++stats_.writes;
                 // The entry is now on disk, so the cap may evict it (or an
@@ -14149,7 +14390,6 @@ void LiftCache::FinishInFlightLift(uint64_t combined_key,
         done->cv.notify_all();
     }
 }
-
 uint32_t LiftCache::WarmUpFromDisk() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (detached_) return 0;
@@ -14167,7 +14407,8 @@ uint32_t LiftCache::WarmUpFromDisk() {
         if (!HasEntrySuffix(name)) continue;
         LiftKey key;
         std::vector<uint8_t> payload;
-        if (!ReadEntry(entry.path().string(), nullptr, &key, payload)) {
+        LiftReport report{};
+        if (!ReadEntry(entry.path().string(), nullptr, &key, payload, &report)) {
             ++stats_.corrupt_rejections;
             std::error_code remove_ec;
             std::filesystem::remove(entry.path(), remove_ec);
@@ -14183,6 +14424,7 @@ uint32_t LiftCache::WarmUpFromDisk() {
             continue;
         }
         StoreMemoryEntryLocked(key.combined, payload);
+        memory_reports_[key.combined] = std::move(report);
         ++loaded;
     }
     return loaded;
@@ -14211,11 +14453,11 @@ size_t LiftCache::MemoryEntries() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return memory_.size();
 }
-
 void LiftCache::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.retired_entries += memory_.size();
     ClearMemoryLocked();
+    memory_reports_.clear();
 }
 
 uint64_t LiftCache::SweepStaleDiskEntriesLocked() {

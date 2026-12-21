@@ -71,27 +71,6 @@
 #include <dxgi1_6.h>
 #endif
 
-#define SX_CHECK(cond)                                                         \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            std::cerr << "[test_d3d12_pipeline_library] FAILED: " #cond        \
-                      << " at line " << __LINE__ << "\n";                      \
-            return 1;                                                          \
-        }                                                                      \
-    } while (0)
-
-#define SX_CHECK_EQ(a, b)                                                        \
-    do {                                                                         \
-        const auto _a = (a);                                                     \
-        const auto _b = (b);                                                     \
-        if (!(_a == _b)) {                                                       \
-            std::cerr << "[test_d3d12_pipeline_library] FAILED: " #a " == " #b   \
-                      << " (" << _a << " != " << _b << ") at line " << __LINE__  \
-                      << "\n";                                                   \
-            return 1;                                                            \
-        }                                                                        \
-    } while (0)
-
 // Issue #830: a counting allocator for the non-throwing trace helper test. The
 // helper must never allocate on its failure path, so the test arms this counter
 // around the helper call and requires zero C++ allocations. Everything else in
@@ -123,6 +102,7 @@ using blackwall::rdna2::LiftCacheEntryHeader;
 using blackwall::rdna2::LiftCacheStats;
 using blackwall::rdna2::LiftKey;
 using blackwall::rdna2::LiftOptions;
+using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::MakeLiftKey;
 using blackwall::rdna2::NativeProgram;
 
@@ -224,6 +204,7 @@ NativeProgram MakeComputeProgram(uint8_t source_vgpr) {
 struct EntryFile {
     LiftCacheEntryHeader header{};
     std::vector<uint8_t> payload;
+    std::vector<uint8_t> report_section;
     bool valid = false;
 };
 
@@ -242,34 +223,102 @@ EntryFile ReadEntryFile(const std::string& path) {
         out.payload.clear();
         return out;
     }
+    out.report_section.resize(static_cast<size_t>(out.header.report_bytes));
+    if (!out.report_section.empty() &&
+        std::fread(out.report_section.data(), 1, out.report_section.size(), file) !=
+            out.report_section.size()) {
+        std::fclose(file);
+        out.report_section.clear();
+        return out;
+    }
     std::fclose(file);
     out.valid = true;
     return out;
 }
 
 bool WriteEntryFileRaw(const std::string& path, const LiftCacheEntryHeader& header,
-                       const std::vector<uint8_t>& payload) {
+                       const std::vector<uint8_t>& payload,
+                       const std::vector<uint8_t>& report_section = {}) {
     std::FILE* file = std::fopen(path.c_str(), "wb");
     if (!file) return false;
     bool ok = std::fwrite(&header, 1, sizeof(header), file) == sizeof(header);
     if (ok && !payload.empty()) {
         ok = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
     }
+    if (ok && !report_section.empty()) {
+        ok = std::fwrite(report_section.data(), 1, report_section.size(), file) ==
+             report_section.size();
+    }
     std::fclose(file);
     return ok;
 }
 
-// Recomputes both checksums, which is what makes a mutation valid: the file then
+// Recomputes every checksum, which is what makes a mutation valid: the file then
 // passes every check there is and the bytes it holds are the only thing that is
-// wrong.
+// wrong. The report section is carried along untouched.
 bool RewriteEntryConsistently(const std::string& path, EntryFile& entry) {
     entry.header.payload_bytes = entry.payload.size();
     entry.header.payload_checksum =
         blackwall::rdna2::LiftCacheChecksum(entry.payload.data(), entry.payload.size());
+    entry.header.report_bytes = entry.report_section.size();
+    entry.header.report_checksum =
+        entry.report_section.empty()
+            ? 0
+            : blackwall::rdna2::LiftCacheChecksum(entry.report_section.data(),
+                                                  entry.report_section.size());
     entry.header.header_checksum = 0;
     entry.header.header_checksum =
         blackwall::rdna2::LiftCacheChecksum(&entry.header, sizeof(entry.header));
-    return WriteEntryFileRaw(path, entry.header, entry.payload);
+    return WriteEntryFileRaw(path, entry.header, entry.payload, entry.report_section);
+}
+
+// Reads the report section bytes out of an entry file on disk.
+std::vector<uint8_t> ReadReportSectionBytes(const std::string& path,
+                                            const EntryFile& entry) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return {};
+    const size_t section_off =
+        sizeof(LiftCacheEntryHeader) + entry.header.payload_bytes;
+    if (std::fseek(file, static_cast<long>(section_off), SEEK_SET) != 0) {
+        std::fclose(file);
+        return {};
+    }
+    std::vector<uint8_t> section(static_cast<size_t>(entry.header.report_bytes));
+    if (!section.empty() &&
+        std::fread(section.data(), 1, section.size(), file) != section.size()) {
+        section.clear();
+    }
+    std::fclose(file);
+    return section;
+}
+
+// Rewrites the entry's report section on disk, recomputing the report
+// checksum and the header checksum so the header still validates.
+bool RewriteReportSection(const std::string& path, LiftCacheEntryHeader header,
+                          const std::vector<uint8_t>& section) {
+    std::FILE* file = std::fopen(path.c_str(), "rb+");
+    if (!file) return false;
+    const size_t section_off =
+        sizeof(LiftCacheEntryHeader) + header.payload_bytes;
+    if (std::fseek(file, static_cast<long>(section_off), SEEK_SET) != 0) {
+        std::fclose(file);
+        return false;
+    }
+    bool ok = true;
+    if (!section.empty()) {
+        ok = std::fwrite(section.data(), 1, section.size(), file) == section.size();
+    }
+    header.report_bytes = static_cast<uint64_t>(section.size());
+    header.report_checksum = section.empty()
+                                 ? 0
+                                 : blackwall::rdna2::LiftCacheChecksum(section.data(), section.size());
+    header.header_checksum = 0;
+    header.header_checksum =
+        blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
+    if (std::fseek(file, 0, SEEK_SET) != 0) ok = false;
+    if (ok && std::fwrite(&header, 1, sizeof(header), file) != sizeof(header)) ok = false;
+    if (std::fflush(file) != 0 || std::fclose(file) != 0) ok = false;
+    return ok;
 }
 
 bool TruncateFile(const std::string& path, size_t keep_bytes) {
@@ -389,7 +438,7 @@ int TestLiftCache() {
         EntryFile entry = ReadEntryFile(entry_path);
         SX_CHECK(entry.valid);
         entry.payload[40] ^= 0x01u;  // the checksum now disagrees with the bytes
-        SX_CHECK(WriteEntryFileRaw(entry_path, entry.header, entry.payload));
+        SX_CHECK(WriteEntryFileRaw(entry_path, entry.header, entry.payload, entry.report_section));
         LiftCache healing(temp.path());
         std::vector<uint8_t> healed;
         SX_CHECK(healing.Lift(program, plain, healed).ok());
@@ -415,7 +464,7 @@ int TestLiftCache() {
         SX_CHECK(entry.valid);
         LiftCacheEntryHeader broken = entry.header;
         broken.payload_bytes ^= 0x100u;  // the length changes, the checksum does not
-        SX_CHECK(WriteEntryFileRaw(entry_path, broken, entry.payload));
+        SX_CHECK(WriteEntryFileRaw(entry_path, broken, entry.payload, entry.report_section));
         LiftCache rejected(temp.path());
         std::vector<uint8_t> out;
         SX_CHECK(rejected.Lift(program, plain, out).ok());
@@ -577,6 +626,81 @@ int TestLiftCache() {
     std::cout << "[test_d3d12_pipeline_library] the lifted DXIL cache: "
                  "every mutation refused and healed, a valid tamper served from disk "
                  "with no lift behind it, both containers dxil.dll-validated\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Part A3 (issue #651): the report section carried beside the module payload.
+// A cold lift stores its LiftReport in the entry; a hit over the same entry
+// reports the same scalar fields and the same unsupported-form name list, and
+// a truncated or tampered report section is refused and healed like any other
+// entry corruption.
+static int TestReportSection() {
+    TempDirectory temp("bw-lift-report");
+    const NativeProgram program = MakeComputeProgram(1u);
+    const LiftOptions plain{};
+
+    LiftCache cache(temp.path());
+    std::vector<uint8_t> lifted;
+    LiftReport report{};
+    SX_CHECK(cache.Lift(program, plain, lifted, 0, &report).ok());
+    SX_CHECK(!lifted.empty());
+    SX_CHECK_EQ(cache.Stats().writes, uint64_t{1});
+
+    // The report section is present on disk: flip a byte in it and recompute
+    // its checksum so the header still validates but the section does not
+    // deserialize.  The entry must be refused and healed.
+    const LiftKey key = MakeLiftKey(program, plain, 0);
+    const std::string entry_path = cache.EntryPath(key);
+    SX_CHECK(!entry_path.empty());
+    EntryFile entry = ReadEntryFile(entry_path);
+    SX_CHECK(entry.valid);
+    SX_CHECK(entry.header.report_bytes != 0);
+    std::vector<uint8_t> section = ReadReportSectionBytes(entry_path, entry);
+    SX_CHECK(!section.empty());
+    section[0] ^= 0xFFu;
+    RewriteReportSection(entry_path, entry.header, section);
+    LiftCache tampered(temp.path());
+    std::vector<uint8_t> out;
+    SX_CHECK(tampered.Lift(program, plain, out, 0, &report).ok());
+    SX_CHECK_EQ(tampered.Stats().corrupt_rejections, uint64_t{1});
+    SX_CHECK_EQ(tampered.Stats().misses, uint64_t{1});
+    SX_CHECK_EQ(tampered.Stats().writes, uint64_t{1});
+
+    // A hit over a good entry returns the stored report: the same scalar fields
+    // and the same unsupported-form names, without re-running the translator.
+    LiftCache warm(temp.path());
+    std::vector<uint8_t> reloaded;
+    LiftReport hit_report{};
+    SX_CHECK(warm.Lookup(key, reloaded, &hit_report));
+    SX_CHECK(reloaded == lifted);
+    SX_CHECK_EQ(hit_report.uses_spill_arena, report.uses_spill_arena);
+    SX_CHECK_EQ(hit_report.irreducible_splits, report.irreducible_splits);
+    SX_CHECK_EQ(hit_report.wave_size_fallback, report.wave_size_fallback);
+    SX_CHECK_EQ(hit_report.loop_guards, report.loop_guards);
+    SX_CHECK_EQ(hit_report.loop_counter_cap, report.loop_counter_cap);
+    SX_CHECK_EQ(hit_report.view_index_clamps, report.view_index_clamps);
+    SX_CHECK_EQ(hit_report.unsupported_opcodes.size(), report.unsupported_opcodes.size());
+    for (size_t i = 0; i < hit_report.unsupported_opcodes.size(); ++i) {
+        SX_CHECK_EQ(hit_report.unsupported_opcodes[i], report.unsupported_opcodes[i]);
+    }
+
+    // Warm-up from disk restores the report alongside the payload.
+    LiftCache warmed(temp.path());
+    const uint32_t loaded = warmed.WarmUpFromDisk();
+    SX_CHECK_EQ(loaded, uint32_t{1});
+    std::vector<uint8_t> again;
+    LiftReport warm_report{};
+    SX_CHECK(warmed.Lookup(key, again, &warm_report));
+    SX_CHECK_EQ(warm_report.loop_guards, report.loop_guards);
+    SX_CHECK_EQ(warm_report.unsupported_opcodes.size(), report.unsupported_opcodes.size());
+    for (size_t i = 0; i < warm_report.unsupported_opcodes.size(); ++i) {
+        SX_CHECK_EQ(warm_report.unsupported_opcodes[i], report.unsupported_opcodes[i]);
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] the report section: cold lift stores "
+                 "it, a hit reads it back, a tampered section is refused and "
+                 "healed\n";
     return 0;
 }
 
@@ -3434,6 +3558,7 @@ int main() {
         return rc;
     };
     if (TestLiftCache() != 0) return 1;
+    if (TestReportSection() != 0) return 1;
     if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
     if (TestPerPsoBlobCache() != 0) return 1;
     if (TestPsoResidency() != 0) return 1;

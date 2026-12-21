@@ -48,27 +48,6 @@
 
 namespace {
 
-#define SX_CHECK(cond)                                                         \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            std::cerr << "[test_xmem_gpu_fault_buffer] FAILED: " #cond         \
-                      << " at line " << __LINE__ << "\n";                      \
-            return 1;                                                          \
-        }                                                                      \
-    } while (0)
-
-#define SX_CHECK_EQ(a, b)                                                            \
-    do {                                                                             \
-        const auto check_a = (a);                                                    \
-        const auto check_b = (b);                                                    \
-        if (!(check_a == check_b)) {                                                 \
-            std::cerr << "[test_xmem_gpu_fault_buffer] FAILED: " #a " == " #b        \
-                      << " (" << check_a << " != " << check_b << ") at line "        \
-                      << __LINE__ << "\n";                                           \
-            return 1;                                                                \
-        }                                                                            \
-    } while (0)
-
 using blackwall::BackfillGpuVaFaultPages;
 using blackwall::SpeculativelyPrepareGpuVaPage;
 using blackwall::XMemGpuVaBackfillReport;

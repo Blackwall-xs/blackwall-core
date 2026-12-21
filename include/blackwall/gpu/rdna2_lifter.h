@@ -747,12 +747,14 @@ constexpr uint64_t kLiftCacheFnvPrime = 1099511628211ull;
 
 uint64_t LiftCacheChecksum(const void* data, size_t size);
 
-// The on-disk entry, in the order it sits in the file: this fixed header, then
-// exactly `payload_bytes` of module.  Every field is validated on read.  An
-// entry that fails any of the checks is deleted and rebuilt, never parsed.
+// The on-disk entry, in the order it sits in the file: this fixed header,
+// then exactly `payload_bytes` of module, then a compact report section of
+// `report_bytes`.  Every field is validated on read.  An entry that fails any
+// of the checks is deleted and rebuilt, never parsed.
 //
 // `checksum` covers the header with its own field taken as zero, so a flipped
 // bit anywhere in the header is caught before any of it is believed.
+// `report_checksum` covers the report section with its own field taken as zero.
 struct LiftCacheEntryHeader {
     // "BWLIFTL1", and the only file name prefix the reader accepts.
     uint8_t magic[8];
@@ -772,9 +774,22 @@ struct LiftCacheEntryHeader {
     uint64_t translator_digest;
     uint64_t payload_bytes;
     uint64_t payload_checksum;
+    // Issue #651: size and checksum of the appended report section.
+    uint64_t report_bytes;
+    uint64_t report_checksum;
     uint64_t header_checksum;
 };
-static_assert(sizeof(LiftCacheEntryHeader) == 80, "the on-disk header is a fixed 80 bytes");
+static_assert(sizeof(LiftCacheEntryHeader) == 96, "the on-disk header is a fixed 96 bytes");
+
+// Issue #651: compact report section appended after the module payload.
+// The section layout: fixed-size scalar fields, then the unsupported opcode
+// name list (count + length-prefixed strings).  All integers little-endian.
+// A separate checksum covers the section for tamper detection.
+constexpr size_t kLiftReportSectionMagic = 0x42574C52;  // "BWLR"
+constexpr uint8_t kLiftReportSectionVersion = 1;
+
+bool SerializeLiftReport(const LiftReport& report, std::vector<uint8_t>& out_section);
+bool DeserializeLiftReport(const uint8_t* data, size_t size, LiftReport& out_report);
 
 // What one lift is identified by.  `combined` is the digest the entry file is
 // named and indexed by; the parts are repeated in the entry so a collision or a
@@ -860,8 +875,11 @@ public:
     // device class tag and the device-class-gated defaults, and issue #531 adds
     // the probed view-heap limit to the same options digest.  Format 4 is the
     // issue #585 entry, which carries the translator identity digest in the key
-    // and the header.  An entry of an earlier format is a key this build would
-    // never compute again and is refused and deleted rather than served.
+    // and the header, and issue #651 adds a compact report section appended
+    // after the module payload carrying scalar LiftReport fields and the
+    // sorted unsupported-form name list.  An entry of an earlier format is a
+    // key this build would never compute again and is refused and deleted
+    // rather than served.
     static constexpr uint32_t kFormatVersion = 4;
     // The largest module one entry may hold.  A length word past this is refused
     // before anything is sized from it.
@@ -924,16 +942,20 @@ public:
     // lifted still reports why.
     //
     // `report` (optional) is filled either way: a cold lift from the translator's
-    // own report, a cached one from the module the entry holds, so a caller cannot
-    // tell a hit from a miss by what the module says about itself.
+    // own report, a cached one from the stored summary in the entry, so a caller
+    // cannot tell a hit from a miss by what the module says about itself.
+    // `out_hit` (optional) is set to true when the module came from the cache
+    // (memory or disk), false when it was a cold lift or a healed entry.
     Status Lift(const NativeProgram& program, const LiftOptions& options,
                 std::vector<uint8_t>& out_dxbc, uint64_t contract_digest = 0,
-                LiftReport* report = nullptr);
+                LiftReport* report = nullptr, bool* out_hit = nullptr);
 
     // The read half on its own: true when a validated entry was copied into
     // `out_dxbc`, false on a miss or on an entry that failed validation (which
-    // is deleted).
-    bool Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc);
+    // is deleted).  If `out_report` is non-null and the entry was found, it is
+    // filled from the stored report section; on a miss it is zeroed.
+    bool Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc,
+                LiftReport* out_report = nullptr);
 
     // Warm-up.  `WarmUpFromDisk` reads every entry in the directory into the
     // memory table and answers how many were accepted.  `WarmUp` pre-lifts each
@@ -962,13 +984,16 @@ public:
 private:
     // Reads one entry file and validates all of it.  `expected` is null for a
     // warm-up read, where the key comes from the file itself, and the key to
-    // match otherwise.
+    // match otherwise.  If `out_report` is non-null and the entry has a valid
+    // report section, it is filled from the stored summary.
     bool ReadEntry(const std::string& path, const LiftKey* expected, LiftKey* out_key,
-                   std::vector<uint8_t>& out_dxbc);
+                   std::vector<uint8_t>& out_dxbc, LiftReport* out_report = nullptr);
     // Writes one entry atomically: a temporary file in the same directory first,
     // then a replace under a single call.  A crash leaves the old entry or none,
-    // never half an entry.
-    bool WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc);
+    // never half an entry.  If `report` is non-null, a report section is appended
+    // after the module payload carrying the diagnostic summary.
+    bool WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc,
+                    const LiftReport* report = nullptr);
 
     // Deletes entry files whose header parses as this format and whose
     // translator digest differs from `identity_.digest`.  Caller holds mutex_.
@@ -1015,6 +1040,7 @@ private:
     uint64_t memory_bytes_ = 0;
     uint64_t memory_cap_bytes_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<InFlightLift>> in_flight_;
+    std::unordered_map<uint64_t, LiftReport> memory_reports_;
     LiftCacheStats stats_;
     gpu::TranslatorIdentity identity_;
     gpu::LiftDeviceBinding device_;
