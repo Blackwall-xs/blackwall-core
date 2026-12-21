@@ -33,6 +33,7 @@ jobs:
     # protect-main ruleset, so it stays unchanged while this job also runs G5.
     name: Gates G1-G4
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -54,6 +55,7 @@ jobs:
 
   build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       # Issue #920: sccache with the GitHub Actions cache backend.
       SCCACHE_GHA_ENABLED: "true"
@@ -271,6 +273,7 @@ jobs:
   stage4-bench:
     name: Stage 4 bench report
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       # Issue #920: sccache with the GitHub Actions cache backend.
       SCCACHE_GHA_ENABLED: "true"
@@ -443,6 +446,7 @@ jobs:
 
   cpu-shader-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -505,6 +509,7 @@ jobs:
 
   xmem-mapping-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -570,6 +575,7 @@ jobs:
   vulkan-portable-linux:
     name: Vulkan portable (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -763,6 +769,7 @@ jobs:
     name: Live GPU lane (Windows D3D12, manual)
     if: github.event_name == 'workflow_dispatch' && inputs.live_gpu_windows
     runs-on: [self-hosted, windows, x64, gpu]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -858,6 +865,7 @@ jobs:
     name: Live Vulkan lane (Linux, manual)
     if: github.event_name == 'workflow_dispatch' && inputs.live_gpu_linux_vulkan
     runs-on: [self-hosted, linux, x64, vulkan]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 

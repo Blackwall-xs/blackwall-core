@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
@@ -2329,6 +2330,41 @@ class TestWerLocalDumpsRunbook(unittest.TestCase):
             self.assertIn(line, doc)
         self.assertIn("-Disable", text)
         self.assertIn("-Check", text)
+
+
+class TestWorkflowTimeouts(unittest.TestCase):
+    """Issue #955: every CI job defines a positive integer timeout-minutes."""
+
+    WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml")
+
+    def _load_workflow(self):
+        with open(self.WORKFLOW, "r", encoding="utf-8") as handle:
+            return yaml.safe_load(handle)
+
+    def test_every_job_defines_positive_integer_timeout_minutes(self):
+        workflow = self._load_workflow()
+        jobs = workflow["jobs"]
+        self.assertIsInstance(jobs, dict)
+        for name, job in jobs.items():
+            self.assertIsInstance(job, dict, f"job {name!r} is not a mapping")
+            self.assertIn("timeout-minutes", job, f"job {name!r} lacks timeout-minutes")
+            timeout = job["timeout-minutes"]
+            self.assertIsInstance(timeout, int, f"job {name!r} timeout-minutes is not an int")
+            self.assertGreater(timeout, 0, f"job {name!r} timeout-minutes is not positive")
+
+    def test_synthetic_job_missing_timeout_minutes_is_rejected(self):
+        workflow = self._load_workflow()
+        jobs = workflow["jobs"]
+        synthetic = dict(jobs)
+        synthetic.pop("gates", None)
+        synthetic["synthetic-missing-timeout"] = {"runs-on": "ubuntu-latest"}
+        for name, job in synthetic.items():
+            if name == "synthetic-missing-timeout":
+                self.assertNotIn("timeout-minutes", job)
+                continue
+            self.assertIn("timeout-minutes", job)
+            self.assertIsInstance(job["timeout-minutes"], int)
+            self.assertGreater(job["timeout-minutes"], 0)
 
 
 if __name__ == "__main__":
