@@ -1642,6 +1642,87 @@ void TestBuiltVerifierAcceptsWriterOutput() {
     SX_REQUIRE(RunCliProcess({temp.path(), "--tier", "60fps", "--out", record}, &out, &err) == 2);
 }
 
+// Issue #941: the directory-built record carries the four optional matrix key
+// members (`host_class`, `adapter`, `date`, `runner_version`) when the boot
+// report states them, and each is emitted only when present. A record lacking
+// one still parses but the matrix tool refuses it naming the missing field.
+void TestDirectoryRecordMatrixFields() {
+    TempDirectory temp("bw-run-evidence-matrix-fields");
+    RunFixture fixture;
+    fixture.boot_report = BootReportText("clean", 3700, false, "");
+    fixture.boot_report = std::string("{\"schema\":\"") + kRunEvidenceBootReportSchema +
+                          "\",\"runner_version\":\"0.1.0\",\"exit_class\":\"clean\","
+                          "\"frames_presented\":3700,\"device_lost\":false,"
+                          "\"host_class\":\"windows-warp\",\"adapter\":\"warp-basic-render-driver\","
+                          "\"date\":\"2026-12-18\",\"fault\":null}";
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json, "\"host_class\":\"windows-warp\""));
+    SX_REQUIRE(Contains(result.record_json, "\"adapter\":\"warp-basic-render-driver\""));
+    SX_REQUIRE(Contains(result.record_json, "\"date\":\"2026-12-18\""));
+    SX_REQUIRE(Contains(result.record_json, "\"runner_version\":\"0.1.0\""));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(verdict.passed());
+    SX_REQUIRE(verdict.ExitCode() == 0);
+
+    // Each member stays absent when the boot report omits it.
+    RunFixture bare;
+    bare.boot_report = BootReportText("clean", 3700, false, "");
+    WriteFixture(temp, bare);
+    const RunEvidenceBuildResult bare_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(bare_result.ok);
+    SX_REQUIRE(!Contains(bare_result.record_json, "\"host_class\""));
+    SX_REQUIRE(!Contains(bare_result.record_json, "\"adapter\""));
+    SX_REQUIRE(!Contains(bare_result.record_json, "\"date\""));
+    SX_REQUIRE(!Contains(bare_result.record_json, "\"runner_version\""));
+    const PlayabilityVerdict bare_verdict = VerifyBuilt(bare_result);
+    SX_REQUIRE(bare_verdict.status == PlayabilityStatus::kPass);
+}
+
+// Issue #941: the live accumulator states the four matrix key members when the
+// config sets them and emits each only when set.
+void TestAccumulatorMatrixFields() {
+    RunEvidenceConfig config = PassConfig();
+    config.host_class = "windows-warp";
+    config.adapter = "warp-basic-render-driver";
+    RunEvidenceAccumulator acc(config);
+    acc.MarkRunStart(0);
+    ArmPassingRun(&acc);
+    acc.SetDate("2026-12-18");
+    acc.SetRunnerVersion("0.1.0");
+    for (int i = 0; i <= 3600; ++i) {
+        acc.RecordPacerFrame(static_cast<int64_t>(i) * 1000000 / 60, true);
+    }
+    const std::string json = acc.RecordJson();
+    SX_REQUIRE(Contains(json, "\"host_class\":\"windows-warp\""));
+    SX_REQUIRE(Contains(json, "\"adapter\":\"warp-basic-render-driver\""));
+    SX_REQUIRE(Contains(json, "\"date\":\"2026-12-18\""));
+    SX_REQUIRE(Contains(json, "\"runner_version\":\"0.1.0\""));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(json);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(verdict.passed());
+    SX_REQUIRE(verdict.ExitCode() == 0);
+
+    // An accumulator with no matrix members set emits none of them.
+    RunEvidenceConfig bare;
+    bare.title_id = "synthetic-playable-run";
+    bare.tier = PlayabilityTier::k60Fps;
+    RunEvidenceAccumulator empty(bare);
+    empty.MarkRunStart(0);
+    for (int i = 0; i <= 30; ++i) {
+        empty.RecordPacerFrame(static_cast<int64_t>(i) * 1000000 / 60, true);
+    }
+    const std::string empty_json = empty.RecordJson();
+    SX_REQUIRE(!Contains(empty_json, "\"host_class\""));
+    SX_REQUIRE(!Contains(empty_json, "\"adapter\""));
+    SX_REQUIRE(!Contains(empty_json, "\"date\""));
+    SX_REQUIRE(!Contains(empty_json, "\"runner_version\""));
+}
+
 }  // namespace
 
 int main() {
@@ -1677,6 +1758,8 @@ int main() {
     TestExitClassForBootStatus();
     TestCliExitCodes();
     TestBuiltVerifierAcceptsWriterOutput();
+    TestDirectoryRecordMatrixFields();
+    TestAccumulatorMatrixFields();
     std::printf("test_run_evidence: all checks passed\n");
     return 0;
 }

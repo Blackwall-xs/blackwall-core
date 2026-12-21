@@ -215,6 +215,10 @@ struct RunEvidenceConfig {
     // Issue #582: the adapter's dedicated VRAM, used to classify the generic
     // VRAM band. Zero (unknown or UMA) selects the lowest band.
     uint64_t dedicated_video_memory_bytes = 0;
+    // Issue #941: the adapter description the boot probe named.
+    std::string adapter;
+    // Issue #941: the Stage 4 host class this run's adapter classifies into.
+    std::string host_class;
     size_t max_window_samples = kRunEvidenceMaxWindowSamples;
 };
 
@@ -306,6 +310,15 @@ struct RunEvidenceRecord {
     int64_t rss_drift_bytes = 0;
     int64_t commit_drift_bytes = 0;
     int64_t gpu_drift_bytes = 0;
+    // Issue #941: optional matrix key members, emitted only when known.
+    bool has_host_class = false;
+    std::string host_class;
+    bool has_adapter = false;
+    std::string adapter;
+    bool has_date = false;
+    std::string date;
+    bool has_runner_version = false;
+    std::string runner_version;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without
@@ -349,6 +362,14 @@ public:
     // Issue #582: the adapter's dedicated VRAM, which selects the generic
     // VRAM-band budget. Zero (unknown or software) keeps the lowest band.
     void SetDedicatedVideoMemoryBytes(uint64_t bytes);
+    // Issue #941: the adapter description the boot probe named.
+    void SetAdapter(std::string adapter);
+    // Issue #941: the Stage 4 host class this run's adapter classifies into.
+    void SetHostClass(std::string host_class);
+    // Issue #941: the UTC date the record is filed under.
+    void SetDate(std::string date);
+    // Issue #941: the runner version banner the record states.
+    void SetRunnerVersion(std::string runner_version);
 
     const RunEvidenceConfig& config() const noexcept { return config_; }
     uint64_t frames_presented() const noexcept { return frames_presented_; }
@@ -412,6 +433,8 @@ private:
     bool audio_present_ = false;
     std::string audio_json_;
     std::string save_json_;
+    // Issue #941: the date and runner version Finish stamps on the record.
+    RunEvidenceRecord record_;
 };
 
 // Issue #582: publish the selected adapter's dedicated VRAM in bytes into the
@@ -419,6 +442,10 @@ private:
 // the live session's band reflects the adapter the device was created on. A
 // no-op while `BLACKWALL_EVIDENCE_OUT` is unset.
 void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes);
+// Issue #941: writes the current UTC date as YYYY-MM-DD into `out`.
+std::string RunEvidenceCurrentDateUtc(std::string* out);
+// Issue #941: the boot probe adapter description the live writer's config
+// states (the adapter the device was created on).
 
 // The process-wide live writer the present pacer feeds. `FromEnvironment`
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
