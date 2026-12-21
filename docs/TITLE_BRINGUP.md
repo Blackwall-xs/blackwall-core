@@ -338,7 +338,7 @@ tiers:
 | `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s. | `sustained.presented_fps`, `sustained.seconds`, `tier` |
 | `frame_pacing` | The pacing sample's p95 and p99 frame periods stayed inside the selected tier's ceilings and its hitch count stayed inside the hitch budget (at most 1 percent of the sampled frames, rounded down). | `pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames`, `pacing.seconds`, `tier` |
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
-| `input_present` | Input evidence is present. | `input.present` |
+| `input_present` | Input evidence is present. When the `input` object also carries `latency_sample_count` and `max_latency_frames` (top level or under `high_water`), `max_latency_frames` must not exceed the tier's input latency budget of 2 presented frames (`kMaxInputLatencyFrames`); a record with only `present` keeps the presence-only pass and names latency as not judged, and `latency_sample_count` equal to 0 passes as no latency samples. | `input.present`, and when carried `input.latency_sample_count`, `input.max_latency_frames` or `input.high_water.max_latency_frames` |
 | `audio_present` | Audio evidence is present. When the `audio` object also carries the AV-sync quality members, `audio.within_budget` is true and `audio.failure_count` is zero; a legacy record with only `present` keeps the presence-only pass and names the absent quality fields in the detail. | `audio.present`, and when carried `audio.within_budget`, `audio.failure_count`, `audio.underrun_events`, `audio.overrun_events`, `audio.worst_drift_samples` |
 | `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed. | `save.present`, `save.readback_ok`, `save.restart_ok` |
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, and a `memory.growth` report at or above 3 samples does not flag growth; a run longer than 300 s must carry `memory.growth` with `samples` and `growth_detected`. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes`, `memory.budget_status`, `sustained.seconds`, and on runs longer than 300 s `memory.growth.samples`, `memory.growth.growth_detected` |
@@ -395,6 +395,18 @@ no input there. The live session reads the document from the path
 `BLACKWALL_INPUT_EVIDENCE` names at run end and folds it into `input` when the
 run evidence writer is armed (issue
 [#744](https://github.com/Blackwall-xs/blackwall-core/issues/744)).
+
+**The input latency rule.** Input that is present can still be too slow to reach
+the consumer, so `input_present` does not stop at presence when the `input`
+object also carries `latency_sample_count` and `max_latency_frames` (issue
+[#949](https://github.com/Blackwall-xs/blackwall-core/issues/949)). `max_latency_frames`
+must not exceed the tier's input latency budget of 2 presented frames
+(`kMaxInputLatencyFrames`); the detail names the measured value, the sample
+count and the budget whether the criterion passes or fails. When neither field
+is present the criterion keeps the legacy presence-only pass and says latency
+was not judged; when `latency_sample_count` is 0 it passes as no latency
+samples. A wrong value type fails naming the field (`input.latency_sample_count`
+or `input.max_latency_frames`, or `input.high_water.max_latency_frames`).
 
 **The save evidence rule.** The optional `save` object is the
 `blackwall.save-evidence/1` document of the save evidence producer (issue

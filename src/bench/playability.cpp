@@ -502,16 +502,89 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 5. input_present.
+    // 5. input_present. Input evidence is present. When the `input` object also
+    //    carries latency samples (`latency_sample_count` and `max_latency_frames`,
+    //    the latter at top level or under `high_water`), `max_latency_frames` must
+    //    not exceed the tier's input latency budget (`kMaxInputLatencyFrames`,
+    //    documented in docs/TITLE_BRINGUP.md). A legacy record whose `input` object
+    //    carries only `present` keeps the old pass on presence and names the absent
+    //    latency fields in the detail instead of failing (issue #949).
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::InputPresent);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         bool present = false;
-        if (sink.Bool(input, "present", "input.present", &present)) {
-            row.passed = present;
-            row.detail = present ? "input evidence is present" : "the run recorded no input";
-        } else {
+        if (!sink.Bool(input, "present", "input.present", &present)) {
             row.detail = "the record states no input evidence";
+        } else if (!present) {
+            row.detail = "the run recorded no input";
+        } else {
+            const Json* latency_count = Member(input, "latency_sample_count");
+            const Json* max_latency = Member(input, "max_latency_frames");
+            const Json* high_water = Member(input, "high_water");
+            const Json* high_water_max_latency =
+                IsType(high_water, Json::Type::kObject)
+                    ? high_water->Find("max_latency_frames")
+                    : nullptr;
+            const bool has_sample_count = latency_count != nullptr;
+            const bool max_latency_top_level = max_latency != nullptr;
+            const bool has_max_latency =
+                max_latency_top_level || high_water_max_latency != nullptr;
+            const Json* max_latency_object =
+                max_latency_top_level ? input : high_water;
+            const char* max_latency_path = max_latency_top_level
+                ? "input.max_latency_frames"
+                : "input.high_water.max_latency_frames";
+            if (!has_sample_count && !has_max_latency) {
+                row.passed = true;
+                row.detail = "input evidence is present (latency_sample_count and "
+                             "max_latency_frames absent; latency not judged)";
+            } else {
+                double sample_count = 0.0;
+                double max_frames = 0.0;
+                bool count_ok = true;
+                bool max_ok = true;
+                if (has_sample_count) {
+                    count_ok = sink.Count(input, "latency_sample_count",
+                                          "input.latency_sample_count",
+                                          &sample_count);
+                }
+                if (has_max_latency) {
+                    max_ok = sink.Number(max_latency_object, "max_latency_frames",
+                                         max_latency_path, &max_frames);
+                }
+                if (!count_ok || !max_ok) {
+                    row.passed = false;
+                    row.detail = "input latency members are missing or invalid: " +
+                                 Join(row.missing_fields, ", ");
+                } else if (has_sample_count && sample_count == 0.0) {
+                    row.passed = true;
+                    row.detail = "input evidence is present (latency_sample_count is 0; "
+                                 "no latency samples)";
+                } else if (has_sample_count && has_max_latency &&
+                           sample_count > 0.0) {
+                    const double budget = kMaxInputLatencyFrames;
+                    if (max_frames > budget) {
+                        row.passed = false;
+                        row.detail = "input max latency " + FormatBytes(max_frames) +
+                                     " frames exceeds the " + verdict.tier +
+                                     " tier budget of " + FormatNumber(budget) +
+                                     " frames (latency_sample_count=" +
+                                     FormatBytes(sample_count) + ")";
+                    } else {
+                        row.passed = true;
+                        row.detail = "input evidence is present within the " +
+                                     verdict.tier + " tier latency budget: " +
+                                     "max_latency_frames=" + FormatBytes(max_frames) +
+                                     " frames, latency_sample_count=" +
+                                     FormatBytes(sample_count) + ", budget=" +
+                                     FormatNumber(budget) + " frames";
+                    }
+                } else {
+                    row.passed = true;
+                    row.detail = "input evidence is present (latency_sample_count and "
+                                 "max_latency_frames not both present; latency not judged)";
+                }
+            }
         }
         verdict.criteria.push_back(std::move(row));
     }

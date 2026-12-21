@@ -98,10 +98,19 @@ inline constexpr double kPlayabilityMemoryGrowthRequiredSeconds = 300.0;
 // long-run growth report.
 inline constexpr uint64_t kPlayabilityMemoryGrowthMinSamples = 3;
 
+// The input latency budget, in presented frames: a change-to-consumer latency
+// sample over this many frames fails input_present. The input evidence
+// document's `latency_sample_count` and `max_latency_frames` (top level or
+// under `high_water`) carry the measurement; when neither is present the
+// criterion keeps the legacy presence-only pass and says latency was not
+// judged (issue #949).
+inline constexpr double kMaxInputLatencyFrames = 2.0;
+
 // The two generic Stage 4 performance budget tiers of issue #567
 // (`Stage4BudgetTier` in targets.h). A tier has a nominal rate in its id; its
 // full thresholds are the Stage 4 budget tiers of docs/BENCHMARKS.md section
 // 6.3.1.
+// kMaxInputLatencyFrames is declared above with the other budget constants.
 enum class PlayabilityTier : uint32_t {
     k30Fps = 0,
     k60Fps,
