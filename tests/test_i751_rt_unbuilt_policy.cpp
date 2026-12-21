@@ -12,6 +12,12 @@
 // build generation is dropped and counted, the first drop of the process logs
 // exactly one line, the outputs it clears are counted, and the record forgets,
 // re-records and evicts its oldest generation when the table fills.
+//
+// Issue #929 then pins the per-command-list visibility of a build: a build on
+// the same list binds at once, a build on another list that has not submitted
+// is refused to a trace on another list (counted in unsubmitted_refusals) and
+// binds after its list is submitted, and an in-place rebuild keeps the earlier
+// version for a trace already bound to it (counted in earlier_version_binds).
 
 #include "sx_check.h"
 
@@ -339,6 +345,94 @@ void TestTableEvictsOldestGeneration() {
     SX_REQUIRE(d.unbuilt);
 }
 
+// Issue #929: a structure record carries the build list token, a submitted
+// flag and one earlier version. These tests drive the list-aware record and
+// consultation directly with device-free tokens.
+void TestPerListVisibility() {
+    ResetAll();
+    const blackwall::RtUnbuiltPolicy drop = blackwall::ResolveRtUnbuiltPolicy("drop");
+
+    // A build on list A is visible at once to a trace on the same list A.
+    SX_REQUIRE(blackwall::RecordRtBuildGeneration(0x4000, 101) == 1u);
+    blackwall::RtUnbuiltDecision d =
+        blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestSameListTrace", 101);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(!d.unbuilt);
+    SX_REQUIRE(d.generation == 1u);
+
+    // A trace on another list B does not see list A's unsubmitted build: the
+    // structure is unbuilt to it, the trace is refused (dropped under the armed
+    // policy), and the refusal is counted.
+    blackwall::RtUnbuiltCounters counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.unsubmitted_refusals == 0u);
+    SX_REQUIRE(counters.earlier_version_binds == 0u);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestOtherListTrace", 202);
+    SX_REQUIRE(d.drop);
+    SX_REQUIRE(d.clear_outputs);
+    SX_REQUIRE(d.unbuilt);
+    SX_REQUIRE(d.generation == 0u);
+    counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.drops == 1u);
+    SX_REQUIRE(counters.clears == 1u);
+    SX_REQUIRE(counters.unsubmitted_refusals == 1u);
+    SX_REQUIRE(blackwall::RtVisibleBuildGeneration(0x4000, 202) == 0u);
+
+    // After list A is submitted the trace on list B binds the submitted version.
+    blackwall::MarkListSubmitted(101);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestOtherListTrace", 202);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(!d.unbuilt);
+    SX_REQUIRE(d.generation == 1u);
+    SX_REQUIRE(blackwall::RtVisibleBuildGeneration(0x4000, 202) == 1u);
+    counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.unsubmitted_refusals == 1u);
+    SX_REQUIRE(counters.earlier_version_binds == 0u);
+
+    // An in-place rebuild on list A is unsubmitted again; list B keeps binding
+    // the kept earlier version it was already bound to and counts the bind.
+    SX_REQUIRE(blackwall::RecordRtBuildGeneration(0x4000, 101) == 2u);
+    SX_REQUIRE(blackwall::RtBuildGeneration(0x4000) == 2u);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestOtherListTrace", 202);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(!d.unbuilt);
+    SX_REQUIRE(d.generation == 1u);
+    SX_REQUIRE(blackwall::RtVisibleBuildGeneration(0x4000, 202) == 1u);
+    counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.earlier_version_binds == 1u);
+    SX_REQUIRE(counters.unsubmitted_refusals == 1u);
+
+    // A trace on the rebuilding list A binds the new generation at once.
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestSameListTrace", 101);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(d.generation == 2u);
+
+    // Once list A submits again, list B binds generation 2.
+    blackwall::MarkListSubmitted(101);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, drop, "TestOtherListTrace", 202);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(d.generation == 2u);
+    counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.earlier_version_binds == 1u);
+    SX_REQUIRE(counters.unsubmitted_refusals == 1u);
+
+    // A device-level build (list token 0) is visible at once to every list.
+    SX_REQUIRE(blackwall::RecordRtBuildGeneration(0x4100) == 1u);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4100, false, drop, "TestDeviceTrace", 303);
+    SX_REQUIRE(!d.drop);
+    SX_REQUIRE(!d.unbuilt);
+    SX_REQUIRE(d.generation == 1u);
+    SX_REQUIRE(blackwall::RtVisibleBuildGeneration(0x4100, 303) == 1u);
+
+    // Forward counts neither new counter: the facts are answered but the
+    // switch keeps the forward path.
+    const blackwall::RtUnbuiltPolicy forward = blackwall::ResolveRtUnbuiltPolicy(nullptr);
+    d = blackwall::ConsultRtUnbuiltPolicy(0x4000, false, forward, "TestForwardOtherList", 404);
+    SX_REQUIRE(!d.drop);
+    counters = blackwall::RtUnbuiltPolicyCounters();
+    SX_REQUIRE(counters.earlier_version_binds == 1u);
+    SX_REQUIRE(counters.unsubmitted_refusals == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -348,6 +442,7 @@ int main() {
     TestBuildGenerationRecord();
     TestConsultCountersAndLogLine();
     TestTableEvictsOldestGeneration();
+    TestPerListVisibility();
     ResetAll();
     std::fprintf(stdout, "[test_i751_rt_unbuilt_policy] PASSED\n");
     return 0;

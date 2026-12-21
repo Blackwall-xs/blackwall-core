@@ -436,6 +436,9 @@ typedef struct D3D12XBOX_RT_UNBUILT_COUNTERS {
     uint64_t Drops;
     uint64_t Clears;
     uint64_t BuildsSeen;
+    // Issue #929: per-command-list visibility counters.
+    uint64_t EarlierVersionBinds;
+    uint64_t UnsubmittedRefusals;
 } D3D12XBOX_RT_UNBUILT_COUNTERS;
 BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
     D3D12XBOX_RT_UNBUILT_COUNTERS* out_counters);

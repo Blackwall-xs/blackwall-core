@@ -15567,11 +15567,12 @@ bool HostRangeReadable(const void* address, size_t bytes) {
     return true;
 }
 
-// i751: the first structure address a top-level build names that has no recorded
-// build generation, or 0 when the build names none (a bottom-level build over
-// geometry), when the instances are not readable here or when the count is past
-// the bound the check reads.
-uint64_t FirstUnbuiltRtBuildInput(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc) {
+// i751/i929: the first structure address a top-level build names that the
+// calling command list token would bind unbuilt, or 0 when the build names none
+// (a bottom-level build over geometry), when the instances are not readable here
+// or when the count is past the bound the check reads.
+uint64_t FirstUnbuiltRtBuildInput(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc,
+                                  uint64_t list_token) {
     if (desc == nullptr) return 0;
     if (desc->Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) return 0;
     if (desc->Inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY) return 0;
@@ -15583,7 +15584,7 @@ uint64_t FirstUnbuiltRtBuildInput(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRU
     const auto* descs = static_cast<const D3D12_RAYTRACING_INSTANCE_DESC*>(instances);
     for (UINT i = 0; i < count; ++i) {
         const uint64_t blas = descs[i].AccelerationStructure;
-        if (blas != 0 && blackwall::RtBuildGeneration(blas) == 0) return blas;
+        if (blas != 0 && blackwall::RtVisibleBuildGeneration(blas, list_token) == 0) return blas;
     }
     return 0;
 }
@@ -15604,15 +15605,19 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
     }
     const auto* desc =
         reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc);
+    // i929: the list token this build is recorded under, so a trace on the same
+    // list binds it at once and another list binds it after this list submits.
+    const uint64_t list_token = static_cast<uint64_t>(obj->command_list_id);
     // i751: with the policy armed, a build that names a structure nothing has
     // built is dropped: the host build is never recorded and the destination
     // keeps its unbuilt generation, so a dispatch naming it is dropped too.
     const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
     if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop) {
-        const uint64_t unbuilt = FirstUnbuiltRtBuildInput(desc);
+        const uint64_t unbuilt = FirstUnbuiltRtBuildInput(desc, list_token);
         if (unbuilt != 0 &&
             blackwall::ConsultRtUnbuiltPolicy(unbuilt, true, rt_policy,
-                                              "CmdListBuildRaytracingAccelerationStructure")
+                                              "CmdListBuildRaytracingAccelerationStructure",
+                                              list_token)
                 .drop) {
             list->Release();
             return 0;
@@ -15624,7 +15629,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
             pPostbuild));
     // The build is recorded whether or not the policy is armed: the record is
     // the bookkeeping a later armed dispatch consults.
-    blackwall::RecordRtBuildGeneration(desc->DestAccelerationStructureData);
+    blackwall::RecordRtBuildGeneration(desc->DestAccelerationStructureData, list_token);
     obj->rt_structure_address = desc->DestAccelerationStructureData;
     list->Release();
     return 0;
@@ -15669,12 +15674,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // i929: the list token the copy is recorded under.
+    const uint64_t list_token = static_cast<uint64_t>(obj->command_list_id);
     // i751: with the policy armed, a copy whose source nothing has built is
     // dropped rather than handed the host driver as an empty source structure.
     const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
     if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
         blackwall::ConsultRtUnbuiltPolicy(static_cast<uint64_t>(src), true, rt_policy,
-                                          "CmdListCopyRaytracingAccelerationStructure")
+                                          "CmdListCopyRaytracingAccelerationStructure", list_token)
             .drop) {
         list->Release();
         return 0;
@@ -15683,7 +15690,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(dst),
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(src),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
-    blackwall::RecordRtBuildGeneration(static_cast<uint64_t>(dst));
+    blackwall::RecordRtBuildGeneration(static_cast<uint64_t>(dst), list_token);
     obj->rt_structure_address = static_cast<uint64_t>(dst);
     list->Release();
     return 0;
@@ -15735,12 +15742,16 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchRays(
         if (list) list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
-    // i751: with the policy armed, a dispatch naming a structure the list has
-    // no build generation for is dropped: no host DispatchRays is recorded.
+    // i751/i929: with the policy armed, a dispatch naming a structure the list
+    // has no visible build generation for is dropped: no host DispatchRays is
+    // recorded. The consult passes the list token so a build on this list binds
+    // at once, an unsubmitted build on another list is refused, and a submitted
+    // build or kept earlier version is bound.
     const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
     if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
         blackwall::ConsultRtUnbuiltPolicy(obj->rt_structure_address, false, rt_policy,
-                                          "CmdListDispatchRays")
+                                          "CmdListDispatchRays",
+                                          static_cast<uint64_t>(obj->command_list_id))
             .drop) {
         list->Release();
         return 0;
@@ -16896,6 +16907,11 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         if (!prepared) {
             prepare_gpu_side();
             prepared = true;
+        }
+        // i929: this command list is being submitted, so the acceleration
+        // structure versions it built become visible to traces on other lists.
+        if (guest->command_list_id != 0) {
+            blackwall::MarkListSubmitted(static_cast<uint64_t>(guest->command_list_id));
         }
         pc_lists.push_back(guest->pc_list);
         if (split_active && ExtendedSlotsEnabled() && i < list_plans.size()) {
@@ -27785,6 +27801,8 @@ extern "C" BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
     out_counters->Drops = counters.drops;
     out_counters->Clears = counters.clears;
     out_counters->BuildsSeen = counters.builds_seen;
+    out_counters->EarlierVersionBinds = counters.earlier_version_binds;
+    out_counters->UnsubmittedRefusals = counters.unsubmitted_refusals;
     return 0;
 }
 
@@ -28743,7 +28761,9 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         desc->Inputs.Type == D3D12XBOX_AS_TYPE_TOP_LEVEL && desc->BlasHandles) {
         for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
             const uint64_t blas = desc->BlasHandles[i];
-            const bool unbuilt = blas == 0 || blackwall::RtBuildGeneration(blas) == 0;
+            // i929: a device-level build (token 0) binds only a device-level,
+            // same-token or submitted version of its bottom level.
+            const bool unbuilt = blas == 0 || blackwall::RtVisibleBuildGeneration(blas, 0) == 0;
             if (unbuilt &&
                 blackwall::ConsultRtUnbuiltPolicy(blas, true, rt_policy,
                                                   "D3D12XboxBuildRaytracingAccelerationStructure")

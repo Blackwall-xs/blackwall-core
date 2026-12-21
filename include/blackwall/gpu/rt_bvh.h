@@ -171,11 +171,15 @@ RtUnbuiltDecision EvaluateRtUnbuiltStructure(const RtUnbuiltPolicy& policy, bool
                                              uint32_t frames_since_build) noexcept;
 
 // The policy's counters: every dropped call, every dropped call whose written
-// outputs were cleared, and every build generation recorded.
+// outputs were cleared, every build generation recorded, and, for issue #929,
+// every trace that bound a kept earlier version of a rebuilt structure and
+// every trace refused an unsubmitted build on another command list.
 struct RtUnbuiltCounters {
     uint64_t drops = 0;
     uint64_t clears = 0;
     uint64_t builds_seen = 0;
+    uint64_t earlier_version_binds = 0;
+    uint64_t unsubmitted_refusals = 0;
 };
 
 // The empty, valid root: the root bounds of an acceleration structure with no
@@ -196,7 +200,26 @@ std::string FormatRtUnbuiltDropLine(const char* entry_point, uint64_t structure_
 // the builder shim's builds from the ray entry points), and the Windows build
 // maps that page by process id. Address 0 and ~0 are reserved: 0 means no
 // structure address and is never recorded.
+//
+// Issue #929: each record also carries the command list token that built its
+// current version, whether that version has been submitted, and one earlier
+// version kept while an unsubmitted trace may still name it. A list token of 0
+// is a device-level call (a build outside any command list): its version is
+// visible at once to every list. A build on the same list binds at once. A
+// build on another list that has not submitted is not visible to a trace on
+// another list and takes the unbuilt treatment while the policy is armed; once
+// its list is submitted the trace binds the submitted version. An in-place
+// rebuild keeps the earlier version for a trace already bound to it.
 uint32_t RecordRtBuildGeneration(uint64_t structure_address) noexcept;
+uint32_t RecordRtBuildGeneration(uint64_t structure_address, uint64_t list_token) noexcept;
+// Marks every recorded version built on `list_token` as submitted. Called at
+// the queue execute site for each command list in the submission.
+void MarkListSubmitted(uint64_t list_token) noexcept;
+// The build generation of `structure_address` a call on `list_token` would
+// bind: the current version when it was built on the same list, is
+// device-level, or its build list has submitted; otherwise the kept earlier
+// version when that version is visible; otherwise 0 (unbuilt).
+uint32_t RtVisibleBuildGeneration(uint64_t structure_address, uint64_t list_token) noexcept;
 bool ForgetRtBuildGeneration(uint64_t structure_address) noexcept;
 uint32_t RtBuildGeneration(uint64_t structure_address) noexcept;
 uint32_t RtBuildFramesSinceBuild(uint64_t structure_address) noexcept;
@@ -206,10 +229,15 @@ uint64_t RtBuildFrame() noexcept;
 // Consults the record for one structure address and accounts the outcome. A
 // drop increments the drops counter, and the clears counter when the policy
 // clears written outputs; the first drop of the process logs one line through
-// the log sink (stderr by default).
+// the log sink (stderr by default). The list overload selects the version the
+// calling command list token binds; the four-argument form is the device-level
+// call with token 0.
 RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
                                          const RtUnbuiltPolicy& policy,
                                          const char* entry_point);
+RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
+                                         const RtUnbuiltPolicy& policy,
+                                         const char* entry_point, uint64_t list_token);
 
 RtUnbuiltCounters RtUnbuiltPolicyCounters() noexcept;
 // Zeroes every counter, every generation and the one-time log flag. For tests.
