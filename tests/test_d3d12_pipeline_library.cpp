@@ -204,6 +204,7 @@ NativeProgram MakeComputeProgram(uint8_t source_vgpr) {
 struct EntryFile {
     LiftCacheEntryHeader header{};
     std::vector<uint8_t> payload;
+    std::vector<uint8_t> report_section;
     bool valid = false;
 };
 
@@ -222,34 +223,53 @@ EntryFile ReadEntryFile(const std::string& path) {
         out.payload.clear();
         return out;
     }
+    out.report_section.resize(static_cast<size_t>(out.header.report_bytes));
+    if (!out.report_section.empty() &&
+        std::fread(out.report_section.data(), 1, out.report_section.size(), file) !=
+            out.report_section.size()) {
+        std::fclose(file);
+        out.report_section.clear();
+        return out;
+    }
     std::fclose(file);
     out.valid = true;
     return out;
 }
 
 bool WriteEntryFileRaw(const std::string& path, const LiftCacheEntryHeader& header,
-                       const std::vector<uint8_t>& payload) {
+                       const std::vector<uint8_t>& payload,
+                       const std::vector<uint8_t>& report_section = {}) {
     std::FILE* file = std::fopen(path.c_str(), "wb");
     if (!file) return false;
     bool ok = std::fwrite(&header, 1, sizeof(header), file) == sizeof(header);
     if (ok && !payload.empty()) {
         ok = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
     }
+    if (ok && !report_section.empty()) {
+        ok = std::fwrite(report_section.data(), 1, report_section.size(), file) ==
+             report_section.size();
+    }
     std::fclose(file);
     return ok;
 }
 
-// Recomputes both checksums, which is what makes a mutation valid: the file then
+// Recomputes every checksum, which is what makes a mutation valid: the file then
 // passes every check there is and the bytes it holds are the only thing that is
-// wrong.
+// wrong. The report section is carried along untouched.
 bool RewriteEntryConsistently(const std::string& path, EntryFile& entry) {
     entry.header.payload_bytes = entry.payload.size();
     entry.header.payload_checksum =
         blackwall::rdna2::LiftCacheChecksum(entry.payload.data(), entry.payload.size());
+    entry.header.report_bytes = entry.report_section.size();
+    entry.header.report_checksum =
+        entry.report_section.empty()
+            ? 0
+            : blackwall::rdna2::LiftCacheChecksum(entry.report_section.data(),
+                                                  entry.report_section.size());
     entry.header.header_checksum = 0;
     entry.header.header_checksum =
         blackwall::rdna2::LiftCacheChecksum(&entry.header, sizeof(entry.header));
-    return WriteEntryFileRaw(path, entry.header, entry.payload);
+    return WriteEntryFileRaw(path, entry.header, entry.payload, entry.report_section);
 }
 
 // Reads the report section bytes out of an entry file on disk.
@@ -418,7 +438,7 @@ int TestLiftCache() {
         EntryFile entry = ReadEntryFile(entry_path);
         SX_CHECK(entry.valid);
         entry.payload[40] ^= 0x01u;  // the checksum now disagrees with the bytes
-        SX_CHECK(WriteEntryFileRaw(entry_path, entry.header, entry.payload));
+        SX_CHECK(WriteEntryFileRaw(entry_path, entry.header, entry.payload, entry.report_section));
         LiftCache healing(temp.path());
         std::vector<uint8_t> healed;
         SX_CHECK(healing.Lift(program, plain, healed).ok());
@@ -444,7 +464,7 @@ int TestLiftCache() {
         SX_CHECK(entry.valid);
         LiftCacheEntryHeader broken = entry.header;
         broken.payload_bytes ^= 0x100u;  // the length changes, the checksum does not
-        SX_CHECK(WriteEntryFileRaw(entry_path, broken, entry.payload));
+        SX_CHECK(WriteEntryFileRaw(entry_path, broken, entry.payload, entry.report_section));
         LiftCache rejected(temp.path());
         std::vector<uint8_t> out;
         SX_CHECK(rejected.Lift(program, plain, out).ok());

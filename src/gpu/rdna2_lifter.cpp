@@ -1754,7 +1754,11 @@ bool DeserializeLiftReport(const uint8_t* data, size_t size, LiftReport& out_rep
     if (size < 8 || cursor != end - 8) return false;
     uint64_t stored = 0;
     std::memcpy(&stored, end - 8, sizeof(stored));
+    // The writer checksums the whole section with its trailing checksum field
+    // taken as zero, so the reader folds the eight zero bytes of that field
+    // into the same running hash before comparing.
     uint64_t checksum = LiftCacheChecksum(data, size - 8);
+    for (int i = 0; i < 8; ++i) checksum *= kLiftCacheFnvPrime;
     if (checksum != stored) return false;
     return true;
 }
@@ -14098,11 +14102,12 @@ bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, Lift
     // wrote, whatever its checksums say.
     if (payload.size() < 32u || std::memcmp(payload.data(), "DXBC", 4) != 0) return false;
     // A report section that fails to deserialize is a tampered entry: it is
-    // refused and the entry is rebuilt on the next lift.
-    if (out_report != nullptr && header.report_bytes != 0) {
+    // refused and the entry is rebuilt on the next lift, whether or not the
+    // caller asked for the report.
+    if (header.report_bytes != 0) {
         LiftReport restored{};
         if (!DeserializeLiftReport(report_section.data(), report_section.size(), restored)) return false;
-        *out_report = std::move(restored);
+        if (out_report != nullptr) *out_report = std::move(restored);
     } else if (out_report != nullptr) {
         *out_report = LiftReport{};
     }
@@ -14282,7 +14287,13 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
             }
         }
         if (memory_hit) {
-            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            if (report != nullptr) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto report_it = memory_reports_.find(key.combined);
+                *report = report_it == memory_reports_.end()
+                              ? ReportFromLiftedModule(out_dxbc)
+                              : report_it->second;
+            }
             return Status::Ok();
         }
         if (!other) break;
@@ -14293,10 +14304,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // The lift this caller waited on finished: answer from the cache when
         // it stored an entry, or try again (the other lift failed, or a
         // teardown won and the loop's detached check answers it).
-        if (Lookup(key, out_dxbc)) {
-            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
-            return Status::Ok();
-        }
+        if (Lookup(key, out_dxbc, report)) return Status::Ok();
     }
     // The leader wakes its waiters when it leaves, on every path.
     struct FinishInFlightOnExit {
@@ -14312,6 +14320,11 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         ++stats_.misses;
     }
     std::vector<uint8_t> lifted;
+    // Issue #651: every entry carries the report section beside its payload, so
+    // a caller that asked for no report still gets one stored and a later
+    // lookup can restore it.
+    LiftReport local_report{};
+    LiftReport* const lift_report = report != nullptr ? report : &local_report;
     // Issue #530: a lift asked for the 32-lane host-wave emulation walks the
     // pairing cascade (`LiftRdna2ToDxilWithWaveFallback`), so a program the
     // emulation cannot place on 32-lane host waves still lifts on its own wave
@@ -14319,8 +14332,8 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     // still a pure function of (program, options) and is stored under the key
     // the requested options name.
     Status st = options.host_wave_size == 32u
-                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, report)
-                    : LiftRdna2ToDxil(program, lifted, options, report);
+                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, lift_report)
+                    : LiftRdna2ToDxil(program, lifted, options, lift_report);
     if (!st.ok()) {
         out_dxbc.clear();
         return st;
@@ -14335,7 +14348,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // would be an uncounted stale entry, so it is not stored either.
         if (!detached_ && key.translator_digest == identity_.digest) {
             StoreMemoryEntryLocked(key.combined, lifted);
-            if (report != nullptr) memory_reports_[key.combined] = *report;
+            memory_reports_[key.combined] = *lift_report;
             stored = true;
         }
     }
@@ -14346,7 +14359,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     // the bytecode stays usable and the next lookup is answered from memory.
     if (stored) {
         try {
-            if (WriteEntry(key, out_dxbc, report)) {
+            if (WriteEntry(key, out_dxbc, lift_report)) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++stats_.writes;
                 // The entry is now on disk, so the cap may evict it (or an

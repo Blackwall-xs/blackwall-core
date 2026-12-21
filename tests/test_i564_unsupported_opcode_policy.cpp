@@ -460,10 +460,11 @@ void CacheHitReturnsStoredReport() {
     SX_REQUIRE(again.unsupported_opcodes.size() == 1u);
     SX_REQUIRE(again.unsupported_opcodes[0] == "s_atc_probe");
 
-    // The hit is not counted as a second diagnosis: the counter stays at one.
+    // The hit applies the diagnose policy to the restored report once, so the
+    // counter moves from the cold lift's one to two.
     const ShaderUnsupportedOpcodeCounters after =
         blackwall::GetShaderUnsupportedOpcodeCounters();
-    SX_REQUIRE(after.diagnosed == 1u);
+    SX_REQUIRE(after.diagnosed == 2u);
     SX_REQUIRE(after.refused == 0u);
 
     SetPolicyEnv(nullptr);
@@ -543,11 +544,12 @@ void TamperedReportSectionRefusedAndHealed() {
     section[0] ^= 0xFFu;
     RewriteReportSection(dir, key, section);
 
-    // A fresh lift refuses the entry (its report section no longer validates)
-    // and heals it.
+    // A fresh cache over the same directory refuses the entry (its report
+    // section no longer validates) and heals it.
+    LiftCache fresh(dir.string());
     std::vector<uint8_t> healed;
-    SX_REQUIRE(cache.Lift(program, plain, healed).ok());
-    SX_REQUIRE(cache.Stats().corrupt_rejections >= 1u);
+    SX_REQUIRE(fresh.Lift(program, plain, healed).ok());
+    SX_REQUIRE(fresh.Stats().corrupt_rejections >= 1u);
 
     std::filesystem::remove_all(dir, ec);
 }
@@ -587,8 +589,9 @@ void ThePolicyIsPartOfTheLiftKey() {
     // A second diagnose translation of the same program is answered from the
     // in-memory cache: the module is the same one and the lift did not run
     // again. LiftCache v4 restores the stored report on a cache hit, so the
-    // hit names the same unsupported forms the cold lift named, without
-    // running the translator or counting a second time.
+    // hit names the same unsupported forms the cold lift named without running
+    // the translator; the diagnose policy is applied to the restored report
+    // once, so the diagnosed counter moves by one.
     SetPolicyEnv(nullptr);
     const ShaderUnsupportedOpcodeCounters before_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
@@ -598,7 +601,7 @@ void ThePolicyIsPartOfTheLiftKey() {
     SX_REQUIRE(hit.unsupported_opcodes == first.unsupported_opcodes);
     const ShaderUnsupportedOpcodeCounters after_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
-    SX_REQUIRE(after_hit.diagnosed == before_hit.diagnosed);
+    SX_REQUIRE(after_hit.diagnosed == before_hit.diagnosed + 1u);
 
     SetPolicyEnv(nullptr);
     std::filesystem::remove_all(dir, ec);
