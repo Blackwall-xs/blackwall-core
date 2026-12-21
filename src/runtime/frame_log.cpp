@@ -570,6 +570,70 @@ bool ParseFrameLogSessionMetadata(const std::string& line,
     return true;
 }
 
+// Issue #934: "#session_update schema=1 resolution=1920x1080 adapter=Gen9".
+// A `#` comment line, so an older reader skips it and an older log without it
+// parses and compares exactly as before.
+std::string FrameLogSessionUpdateLine(const FrameLogSessionUpdate& update) {
+    if (!update.present) return std::string();
+    if (update.schema_version != kFrameLogSessionMetadataVersion) return std::string();
+    if (update.resolution.empty() || !IsValidSessionValue(update.resolution)) {
+        return std::string();
+    }
+    if (update.adapter.empty() || !IsValidSessionValue(update.adapter)) return std::string();
+    std::string line = kFrameLogSessionUpdatePrefix;
+    line += " schema=" + std::to_string(update.schema_version);
+    line += " resolution=" + update.resolution;
+    line += " adapter=" + update.adapter;
+    return line;
+}
+
+bool ParseFrameLogSessionUpdate(const std::string& line, FrameLogSessionUpdate* out) {
+    if (!out) return false;
+    const std::string prefix = kFrameLogSessionUpdatePrefix;
+    if (line.rfind(prefix, 0) != 0) return false;
+    // The prefix must be the whole keyword: "#session_update_extra" is an
+    // ordinary comment, not a malformed update line.
+    if (line.size() > prefix.size() && line[prefix.size()] != ' ') return false;
+    if (line.size() == prefix.size()) return false;
+    size_t token_start = prefix.size();
+    while (token_start < line.size() && line[token_start] == ' ') ++token_start;
+    if (token_start >= line.size()) return false;
+    FrameLogSessionUpdate parsed{};
+    parsed.present = true;
+    bool seen_schema = false;
+    bool seen_resolution = false;
+    bool seen_adapter = false;
+    for (const std::string& token : SplitTokens(line.substr(token_start))) {
+        const size_t equals = token.find('=');
+        if (equals == std::string::npos || equals == 0) return false;
+        const std::string key = token.substr(0, equals);
+        const std::string value = token.substr(equals + 1);
+        if (key == "schema") {
+            if (seen_schema) return false;
+            uint64_t number = 0;
+            if (!ParseU64(value, &number) || number > UINT32_MAX) return false;
+            parsed.schema_version = static_cast<uint32_t>(number);
+            seen_schema = true;
+        } else if (key == "resolution") {
+            if (seen_resolution) return false;
+            if (value.empty() || !IsValidSessionValue(value)) return false;
+            parsed.resolution = value;
+            seen_resolution = true;
+        } else if (key == "adapter") {
+            if (seen_adapter) return false;
+            if (value.empty() || !IsValidSessionValue(value)) return false;
+            parsed.adapter = value;
+            seen_adapter = true;
+        } else {
+            return false;
+        }
+    }
+    if (!seen_schema || !seen_resolution || !seen_adapter) return false;
+    if (parsed.schema_version != kFrameLogSessionMetadataVersion) return false;
+    *out = parsed;
+    return true;
+}
+
 void WriteStatisticsJson(std::string& out, const char* name, const FrameLogStatistics& stats) {
     out += "  \"";
     out += name;
@@ -1068,8 +1132,10 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
     uint32_t version = 0;
     bool seen_session = false;
     bool seen_verdict = false;
+    bool seen_update = false;
     FramePeriodStatistics session{};
     BottleneckVerdict parsed_verdict{};
+    FrameLogSessionUpdate parsed_update{};
     std::vector<FrameLogSample> parsed;
     size_t start = 0;
     while (start <= text.size()) {
@@ -1091,6 +1157,27 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
                     return false;
                 }
                 if (metadata) *metadata = parsed_meta;
+                continue;
+            }
+            // Issue #934: the late session update comment line sits beside the
+            // session line. A malformed or repeated update line is refused
+            // instead of skipped as an ordinary comment, so a broken update is
+            // never silently dropped from the comparison.
+            const std::string update_prefix = kFrameLogSessionUpdatePrefix;
+            if (line.rfind(update_prefix, 0) == 0 &&
+                (line.size() == update_prefix.size() ||
+                 line[update_prefix.size()] == ' ')) {
+                if (seen_update) {
+                    if (error) *error = "duplicate session update record";
+                    return false;
+                }
+                FrameLogSessionUpdate update{};
+                if (!ParseFrameLogSessionUpdate(line, &update)) {
+                    if (error) *error = "malformed session update line '" + line + "'";
+                    return false;
+                }
+                parsed_update = update;
+                seen_update = true;
                 continue;
             }
             continue;
@@ -1196,6 +1283,16 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         summary->period = session;
     }
     if (verdict) *verdict = parsed_verdict;
+    if (metadata && seen_update) {
+        // Issue #934: the late update takes precedence over the boot session
+        // line's adapter and resolution (which records `unknown` for a render
+        // size boot cannot know). Applied after the whole pass so line order
+        // does not matter; a boot whose swap chain never existed carries no
+        // update line and keeps its session values, `unknown` included.
+        metadata->late_update = parsed_update;
+        if (!parsed_update.resolution.empty()) metadata->resolution = parsed_update.resolution;
+        if (!parsed_update.adapter.empty()) metadata->adapter = parsed_update.adapter;
+    }
     return true;
 }
 
@@ -1292,6 +1389,8 @@ FrameLogWriter::FrameLogWriter(const std::string& path,
         return;
     }
     opened_ = true;
+    has_session_line_ = metadata.present;
+    EmitSessionUpdateIfPending();
 }
 
 FrameLogWriter::~FrameLogWriter() {
@@ -1301,6 +1400,10 @@ FrameLogWriter::~FrameLogWriter() {
 void FrameLogWriter::Finish() {
     if (finished_) return;
     finished_ = true;
+    if (!file_ || failed_) return;
+    // Issue #934: an update that arrived after the last record still lands
+    // before the verdict and summary records.
+    EmitSessionUpdateIfPending();
     if (!file_ || failed_) return;
     std::vector<uint64_t> periods;
     periods.reserve(samples_.size());
@@ -1339,6 +1442,10 @@ void FrameLogWriter::Fail() {
 
 void FrameLogWriter::Record(const FrameLogSample& sample) {
     if (!file_ || failed_) return;
+    // Issue #934: emit the late session update once, before the first frame
+    // record that follows the swap-chain creation.
+    EmitSessionUpdateIfPending();
+    if (!file_ || failed_) return;
     const std::string line = FormatFrameLogSample(sample) + "\n";
     // One flush per frame, so a run that dies keeps every frame it closed. A
     // short write or a failed flush closes the log and reports once instead of
@@ -1355,7 +1462,30 @@ void FrameLogWriter::Record(const FrameLogSample& sample) {
 
 void FrameLogWriter::Flush() {
     if (!file_ || failed_) return;
+    EmitSessionUpdateIfPending();
+    if (!file_ || failed_) return;
     if (std::fflush(file_) != 0) Fail();
+}
+
+// Issue #934: writes the one late session update comment line when the hook
+// recorded one and the log carries a session metadata line to sit beside. The
+// pending update is taken once; a log without a session line discards it and
+// keeps the exact byte shape it had before, so a gate-off boot writes no update
+// line either.
+void FrameLogWriter::EmitSessionUpdateIfPending() {
+    if (!file_ || failed_ || update_written_) return;
+    const FrameLogSessionUpdate update = TakePendingFrameLogSessionUpdate();
+    if (!update.present) return;
+    if (!has_session_line_) return;
+    const std::string line = FrameLogSessionUpdateLine(update);
+    if (line.empty()) return;
+    const std::string terminated = line + "\n";
+    if (std::fwrite(terminated.data(), 1, terminated.size(), file_) != terminated.size() ||
+        std::fflush(file_) != 0) {
+        Fail();
+        return;
+    }
+    update_written_ = true;
 }
 
 // Clears the internal session transport variable from this process after the
@@ -1468,19 +1598,41 @@ std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
     const FrameLogSessionMetadata& baseline,
     const FrameLogSessionMetadata& candidate) {
     std::vector<FrameLogSessionMismatch> mismatches;
+    // Issue #934: the late session update takes precedence over the boot
+    // session values in the comparability verdict. The parser already applies
+    // it to the metadata fields; the preference is repeated here so metadata
+    // assembled by a caller with a late update follows the same rule.
+    const auto effective_adapter = [](const FrameLogSessionMetadata& metadata)
+        -> const std::string& {
+        if (metadata.late_update.present && !metadata.late_update.adapter.empty()) {
+            return metadata.late_update.adapter;
+        }
+        return metadata.adapter;
+    };
+    const auto effective_resolution = [](const FrameLogSessionMetadata& metadata)
+        -> const std::string& {
+        if (metadata.late_update.present && !metadata.late_update.resolution.empty()) {
+            return metadata.late_update.resolution;
+        }
+        return metadata.resolution;
+    };
+    const std::string& baseline_adapter = effective_adapter(baseline);
+    const std::string& candidate_adapter = effective_adapter(candidate);
+    const std::string& baseline_resolution = effective_resolution(baseline);
+    const std::string& candidate_resolution = effective_resolution(candidate);
     // Fields absent on either side are older logs without metadata and are not
     // mismatches: nothing can be said about a field one log never recorded.
     if (!baseline.build_id.empty() && !candidate.build_id.empty() &&
         baseline.build_id != candidate.build_id) {
         mismatches.push_back({"build_id", baseline.build_id, candidate.build_id});
     }
-    if (!baseline.adapter.empty() && !candidate.adapter.empty() &&
-        baseline.adapter != candidate.adapter) {
-        mismatches.push_back({"adapter", baseline.adapter, candidate.adapter});
+    if (!baseline_adapter.empty() && !candidate_adapter.empty() &&
+        baseline_adapter != candidate_adapter) {
+        mismatches.push_back({"adapter", baseline_adapter, candidate_adapter});
     }
-    if (!baseline.resolution.empty() && !candidate.resolution.empty() &&
-        baseline.resolution != candidate.resolution) {
-        mismatches.push_back({"resolution", baseline.resolution, candidate.resolution});
+    if (!baseline_resolution.empty() && !candidate_resolution.empty() &&
+        baseline_resolution != candidate_resolution) {
+        mismatches.push_back({"resolution", baseline_resolution, candidate_resolution});
     }
     if (!baseline.switches.empty() && !candidate.switches.empty() &&
         baseline.switches != candidate.switches) {

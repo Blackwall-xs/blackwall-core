@@ -1328,6 +1328,276 @@ void TestSessionMetadata() {
     CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
 }
 
+// Issue #934: the late session update hook records the swap-chain extent and
+// the selected device description once, the writer emits one `#session_update`
+// line beside the session line, the parser prefers its values and the compare
+// tool agrees on them. A boot whose swap chain never exists keeps `unknown`,
+// and older schema logs without the line still parse and compare as before.
+void TestSessionSwapchainUpdate() {
+    using blackwall::CompareFrameLogSessionMetadata;
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::FrameLogSessionUpdate;
+    using blackwall::FrameLogSessionUpdateLine;
+    using blackwall::FrameLogWriter;
+    using blackwall::ParseFrameLogSessionUpdate;
+    using blackwall::ReadFrameLogFile;
+    using blackwall::TakePendingFrameLogSessionUpdate;
+    using blackwall::UpdateFrameLogSessionSwapchain;
+
+    // The late update line formats and parses back, and malformed, future,
+    // incomplete or unknown-key lines are refused without touching the output.
+    FrameLogSessionUpdate update{};
+    update.present = true;
+    update.resolution = "1280x720";
+    update.adapter = "Gen9_Device";
+    const std::string update_line = FrameLogSessionUpdateLine(update);
+    CHECK(update_line == "#session_update schema=1 resolution=1280x720 adapter=Gen9_Device");
+    FrameLogSessionUpdate parsed_update{};
+    CHECK(ParseFrameLogSessionUpdate(update_line, &parsed_update));
+    CHECK(parsed_update.present);
+    CHECK(parsed_update.schema_version == 1);
+    CHECK(parsed_update.resolution == "1280x720");
+    CHECK(parsed_update.adapter == "Gen9_Device");
+    const FrameLogSessionUpdate unchanged = parsed_update;
+    CHECK(!ParseFrameLogSessionUpdate(
+        "#session_update schema=2 resolution=1280x720 adapter=Gen9_Device", &parsed_update));
+    CHECK(parsed_update.resolution == unchanged.resolution);
+    CHECK(!ParseFrameLogSessionUpdate("#session_update schema=1 resolution=1280x720",
+                                     &parsed_update));
+    CHECK(!ParseFrameLogSessionUpdate(
+        "#session_update schema=1 resolution=1280x720 adapter=Gen9_Device extra=1",
+        &parsed_update));
+    CHECK(!ParseFrameLogSessionUpdate("#session_update schema=1 resolution=1280 720 adapter=Gen9",
+                                     &parsed_update));
+    CHECK(!ParseFrameLogSessionUpdate("#session_update schema=1 resolution=1280x720 adapter=a b",
+                                     &parsed_update));
+    CHECK(parsed_update.resolution == unchanged.resolution);
+
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "BootAdapter";
+    metadata.resolution = "unknown";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+
+    // Synthetic swap-chain update: the hook records the first known extent and
+    // selected adapter once (sanitizing the adapter like the boot session
+    // values), and the writer emits the late update line carrying them beside
+    // the session line.
+    const std::string path = TempPath("test_frame_log_session_update.txt");
+    std::remove(path.c_str());
+    ResetPendingSessionMetadataForTests();
+    UpdateFrameLogSessionSwapchain(1280, 720, "Gen 9 Device");
+    // A later call is ignored: the update is recorded once when first known.
+    UpdateFrameLogSessionSwapchain(3840, 2160, "Other Device");
+    {
+        FrameLogWriter writer(path, metadata);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        writer.Record(MakeSample(1, 600));
+        writer.Finish();
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const std::string expected_update =
+        "#session_update schema=1 resolution=1280x720 adapter=Gen_9_Device\n";
+    const size_t update_pos = text.find(expected_update);
+    CHECK(update_pos != std::string::npos);
+    CHECK(text.find(expected_update, update_pos + 1) == std::string::npos);
+    const size_t session_pos = text.find("# blackwall-frame-log session");
+    const size_t frame0_pos = text.find("frame=0 ");
+    CHECK(session_pos != std::string::npos);
+    CHECK(update_pos > session_pos);
+    CHECK(frame0_pos != std::string::npos);
+    CHECK(frame0_pos > update_pos);
+    // The boot session line still carries its own boot values.
+    CHECK(text.find("resolution=unknown") != std::string::npos);
+    CHECK(text.find("adapter=BootAdapter") != std::string::npos);
+
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionMetadata out{};
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.present);
+    CHECK(out.build_id == "cl-1234");
+    CHECK(out.late_update.present);
+    CHECK(out.late_update.resolution == "1280x720");
+    CHECK(out.late_update.adapter == "Gen_9_Device");
+    // The parser and the comparison prefer the late values over the boot ones.
+    CHECK(out.resolution == "1280x720");
+    CHECK(out.adapter == "Gen_9_Device");
+    CHECK(samples.size() == 2 && samples[0].frame == 0);
+    // The one-time take is spent after the writer emitted the update.
+    CHECK(!TakePendingFrameLogSessionUpdate().present);
+    std::remove(path.c_str());
+
+    // A malformed or repeated late update line is a read error, not skipped.
+    {
+        std::vector<FrameLogSample> dup_samples;
+        FrameLogSessionMetadata dup_meta{};
+        std::string dup_error;
+        const std::string duplicated =
+            FrameLogHeaderLine() + "\n" + blackwall::FrameLogSessionHeaderLine(metadata) + "\n" +
+            update_line + "\n" + update_line + "\n" + FormatFrameLogSample(MakeSample(0, 500)) + "\n";
+        CHECK(!ParseFrameLogText(duplicated, &dup_samples, &dup_meta, &dup_error));
+        CHECK(dup_error.find("duplicate session update") != std::string::npos);
+        const std::string malformed =
+            FrameLogHeaderLine() + "\n" + blackwall::FrameLogSessionHeaderLine(metadata) + "\n" +
+            "#session_update schema=1 resolution=1280x720\n" +
+            FormatFrameLogSample(MakeSample(0, 500)) + "\n";
+        CHECK(!ParseFrameLogText(malformed, &dup_samples, &dup_meta, &dup_error));
+    }
+
+    // A boot whose swap chain never exists records no update: the session
+    // line keeps `unknown` and the log carries no late update line.
+    ResetPendingSessionMetadataForTests();
+    const std::string no_swap_path = TempPath("test_frame_log_session_no_swapchain.txt");
+    std::remove(no_swap_path.c_str());
+    {
+        FrameLogWriter writer(no_swap_path, metadata);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        writer.Finish();
+    }
+    std::ifstream no_swap_in(no_swap_path, std::ios::binary);
+    const std::string no_swap_text((std::istreambuf_iterator<char>(no_swap_in)),
+                                   std::istreambuf_iterator<char>());
+    CHECK(no_swap_text.find("#session_update") == std::string::npos);
+    samples.clear();
+    out = FrameLogSessionMetadata{};
+    error.clear();
+    CHECK(ReadFrameLogFile(no_swap_path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.present);
+    CHECK(!out.late_update.present);
+    CHECK(out.resolution == "unknown");
+    CHECK(out.adapter == "BootAdapter");
+    std::remove(no_swap_path.c_str());
+
+    // An update that arrives after the writer opened (between frame records)
+    // is still emitted once, before the next frame record.
+    ResetPendingSessionMetadataForTests();
+    const std::string late_path = TempPath("test_frame_log_session_update_late.txt");
+    std::remove(late_path.c_str());
+    {
+        FrameLogWriter writer(late_path, metadata);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        UpdateFrameLogSessionSwapchain(1920, 1080, "Late Adapter");
+        writer.Record(MakeSample(1, 600));
+        writer.Finish();
+    }
+    std::ifstream late_in(late_path, std::ios::binary);
+    const std::string late_text((std::istreambuf_iterator<char>(late_in)),
+                                std::istreambuf_iterator<char>());
+    const std::string late_update =
+        "#session_update schema=1 resolution=1920x1080 adapter=Late_Adapter\n";
+    const size_t late_update_pos = late_text.find(late_update);
+    CHECK(late_update_pos != std::string::npos);
+    CHECK(late_update_pos > late_text.find("frame=0 "));
+    CHECK(late_update_pos < late_text.find("frame=1 "));
+    CHECK(late_text.find(late_update, late_update_pos + 1) == std::string::npos);
+    samples.clear();
+    out = FrameLogSessionMetadata{};
+    error.clear();
+    CHECK(ReadFrameLogFile(late_path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.late_update.present);
+    CHECK(out.resolution == "1920x1080");
+    CHECK(out.adapter == "Late_Adapter");
+    std::remove(late_path.c_str());
+
+    // Compare tool agreement: two logs with the same boot session line (both
+    // resolution=unknown) whose late updates differ are reported as a
+    // resolution mismatch (exit 3); matching late updates pass.
+    const std::string baseline_path = TempPath("test_frame_log_session_update_base.txt");
+    const std::string candidate_path = TempPath("test_frame_log_session_update_cand.txt");
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+    const auto write_updated_log = [&metadata](const std::string& log_path, uint32_t width,
+                                               uint32_t height, const char* adapter) {
+        ResetPendingSessionMetadataForTests();
+        UpdateFrameLogSessionSwapchain(width, height, adapter);
+        FrameLogWriter writer(log_path, metadata);
+        if (!writer.ok()) return false;
+        writer.Record(MakeSample(0, 500));
+        writer.Finish();
+        return true;
+    };
+    CHECK(write_updated_log(baseline_path, 1280, 720, "Gen 9 Device"));
+    CHECK(write_updated_log(candidate_path, 1280, 720, "Gen 9 Device"));
+    const std::string tool = ToolPath();
+    const std::vector<std::string> common = {"--baseline", baseline_path, "--candidate",
+                                             candidate_path};
+    CHECK(RunTool(tool, common) == 0);
+    // Same boot line, different late resolution: compare prefers the late value.
+    CHECK(write_updated_log(candidate_path, 1920, 1080, "Gen 9 Device"));
+    CHECK(RunTool(tool, common) == 3);
+    // The metadata comparison itself names the late resolution mismatch.
+    samples.clear();
+    out = FrameLogSessionMetadata{};
+    error.clear();
+    CHECK(ReadFrameLogFile(baseline_path, &samples, &out, &error));
+    FrameLogSessionMetadata candidate_meta{};
+    CHECK(ReadFrameLogFile(candidate_path, &samples, &candidate_meta, &error));
+    bool named_resolution = false;
+    bool named_adapter = false;
+    for (const blackwall::FrameLogSessionMismatch& mismatch :
+         CompareFrameLogSessionMetadata(out, candidate_meta)) {
+        if (mismatch.field == "resolution" && mismatch.baseline_value == "1280x720" &&
+            mismatch.candidate_value == "1920x1080") {
+            named_resolution = true;
+        }
+    }
+    CHECK(named_resolution);
+    // Same boot line, different late adapter: compare prefers the late value.
+    CHECK(write_updated_log(candidate_path, 1280, 720, "Other Device"));
+    CHECK(RunTool(tool, common) == 3);
+    candidate_meta = FrameLogSessionMetadata{};
+    error.clear();
+    CHECK(ReadFrameLogFile(candidate_path, &samples, &candidate_meta, &error));
+    for (const blackwall::FrameLogSessionMismatch& mismatch :
+         CompareFrameLogSessionMetadata(out, candidate_meta)) {
+        if (mismatch.field == "adapter" && mismatch.baseline_value == "Gen_9_Device" &&
+            mismatch.candidate_value == "Other_Device") {
+            named_adapter = true;
+        }
+    }
+    CHECK(named_adapter);
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+
+    // Older schema logs still parse: a v1 log with no session metadata and a
+    // v3 log with the session line but no late update.
+    std::vector<FrameLogSample> old_samples;
+    FrameLogSessionMetadata old_meta{};
+    std::string old_error;
+    const std::string old_v1 =
+        "blackwall-frame-log v1\n"
+        "frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none\n";
+    CHECK(ParseFrameLogText(old_v1, &old_samples, &old_meta, &old_error));
+    CHECK(old_samples.size() == 1);
+    CHECK(!old_meta.present);
+    CHECK(!old_meta.late_update.present);
+    CHECK(old_meta.resolution.empty());
+    const std::string old_v3 =
+        "blackwall-frame-log v3\n"
+        "# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 "
+        "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+        "session_start_utc=2026-12-17T12:00:00Z\n"
+        "frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none\n";
+    CHECK(ParseFrameLogText(old_v3, &old_samples, &old_meta, &old_error));
+    CHECK(old_meta.present);
+    CHECK(!old_meta.late_update.present);
+    CHECK(old_meta.adapter == "Gen9");
+    CHECK(old_meta.resolution == "1920x1080");
+    ResetPendingSessionMetadataForTests();
+}
+
 // Issue #757: the schema v3 optional gpu_us field, its session summary block,
 // the refusals and the GPU duration summarized beside the frame period.
 void TestGpuUsRecordAndSummary() {
@@ -2703,6 +2973,7 @@ int main(int argc, char** argv) {
     TestFrameGpuTickAdapterThroughPacer();
     TestFrameGpuTickAdapterUnsupported();
     TestSessionMetadata();
+    TestSessionSwapchainUpdate();
     TestSummary();
     TestFramePeriodStatistics();
     TestSessionSummaryRecord();

@@ -92,8 +92,26 @@ void PublishBootSessionMetadata(bool enabled, const FrameLogSessionBootInput& in
 void SetSessionMetadata(const FrameLogSessionMetadata& metadata) noexcept;
 FrameLogSessionMetadata TakePendingSessionMetadata() noexcept;
 
-// Test-only: clears the pending metadata and the consumed flag so tests start
-// from a clean state. Not for production use.
+// Test-only: clears the pending metadata, the late session update and the
+// consumed flags so tests start from a clean state. Not for production use.
 void ResetPendingSessionMetadataForTests() noexcept;
+
+// Issue #934: the one process-wide late session-metadata update hook. The boot
+// session line cannot know the render size (the guest creates its swap chain
+// after boot) or the adapter the title selected, so the shim calls this once
+// when the swap chain exists and its back-buffer extent is first known. The
+// values are sanitized like the boot session values (adapter through
+// SanitizeSessionValue, resolution built as "WxH"); the first call with a
+// non-zero width and height records the update once and later calls are
+// ignored. The frame log writer takes the pending update once and emits one
+// `#session_update` comment line; a boot whose swap chain never exists records
+// nothing, so its `unknown` resolution stays as the session line wrote it.
+void UpdateFrameLogSessionSwapchain(uint32_t width, uint32_t height,
+                                    const std::string& adapter) noexcept;
+
+// Takes the pending late session update once, clearing it, so the writer can
+// emit at most one `#session_update` line. Returns empty metadata (present ==
+// false) when the hook never ran or the update was already taken.
+FrameLogSessionUpdate TakePendingFrameLogSessionUpdate() noexcept;
 
 }  // namespace blackwall

@@ -14,6 +14,9 @@
 // Issue #855: the comparison takes a GPU p95 delta budget and an optional GPU
 // hitch threshold over `gpu_us`, and reports the GPU rows as not compared with
 // a named reason when either log carries no GPU time.
+// Issue #934: the late session update comment line carries the render size and
+// the selected device description once the title's swap chain exists, and the
+// comparison prefers those values over the boot session line's `unknown`.
 //
 // The log is a header line, one line per presented frame and (in schema v2 and
 // later) one session summary line when the writer closes, written only when the
@@ -61,12 +64,33 @@ inline constexpr char kFrameLogGpuUsSwitchName[] = "BLACKWALL_FRAME_LOG_GPU_US";
 // and before a child process is spawned; FrameLogWriter::FromEnvironment
 // reads it once and consumes it, and a malformed value opens no log.
 inline constexpr char kFrameLogSessionEnvName[] = "BLACKWALL_FRAME_LOG_SESSION";
+// Issue #934: prefix of the late session update comment line. The line is a
+// `#` comment, so an older reader skips it as it skips any other comment; the
+// prefix does not start with the session metadata comment prefix, so an older
+// reader never tries to parse it as a session line.
+inline constexpr char kFrameLogSessionUpdatePrefix[] = "#session_update";
 
 // Default frame-period threshold above which a frame counts as a hitch: 50 ms,
 // the 20 frames-per-second line. The comparison tool and the statistics
 // functions take the threshold as a parameter; this is the value they use when
 // a caller sets none, and the value the writer records in the session summary.
 inline constexpr uint64_t kFrameLogHitchThresholdUs = 50000;
+
+// Issue #934: the late session update, written once the title's swap chain
+// exists and its back-buffer extent and the selected device description are
+// known. The boot session line cannot know the render size (it records
+// `unknown`), and the adapter the title selected can differ from the boot
+// device probe. The update line (`#session_update schema=1 resolution=WxH
+// adapter=Name`) is a `#` comment, so older readers skip it and older logs
+// without it parse and compare as before. Values use the same no-space charset
+// as the session line, and nothing here names a title, a package, a capture or
+// a user path.
+struct FrameLogSessionUpdate {
+    uint32_t schema_version = kFrameLogSessionMetadataVersion;
+    std::string resolution;  // "WxH", e.g. "1920x1080"
+    std::string adapter;     // selected device adapter description
+    bool present = false;    // true when the log carried an update line
+};
 
 // Optional session metadata comment line, written right after the version
 // header (issue #589). It is a `#` comment line, distinct from the schema v2
@@ -77,12 +101,16 @@ inline constexpr uint64_t kFrameLogHitchThresholdUs = 50000;
 struct FrameLogSessionMetadata {
     uint32_t schema_version = kFrameLogSessionMetadataVersion;
     std::string build_id;          // e.g. the build changelist / content hash
-    std::string adapter;           // e.g. the adapter the run used
-    std::string resolution;        // e.g. "1920x1080"
+    std::string adapter;           // late update when present, else the boot value
+    std::string resolution;        // late update when present, else the boot value
     uint32_t target_fps = 0;       // 0 when not paced to a fixed frame rate
     std::string switches;          // the title/run switches that shaped the log
     std::string session_start_utc; // ISO-8601 UTC, e.g. "2026-12-17T12:00:00Z"
     bool present = false;          // true when the log carried a session line
+    // Issue #934: the late session update the log carried, when one did. The
+    // parser applies its adapter and resolution to the fields above, so a
+    // comparison prefers the values the run actually used.
+    FrameLogSessionUpdate late_update{};
 };
 
 // How the frame reached its slot, as the pacer's PacingPath names it.
@@ -274,6 +302,17 @@ std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata);
 // may not contain a space.
 bool ParseFrameLogSessionMetadata(const std::string& line,
                                   FrameLogSessionMetadata* out);
+// Issue #934: the late session update comment line, or empty when
+// `update.present` is false or a value breaks the no-space charset encoding.
+// Written once by the writer when the swap chain update arrives, after the
+// session line and before the frame records (or before the close records when
+// the swap chain is created later).
+std::string FrameLogSessionUpdateLine(const FrameLogSessionUpdate& update);
+// Parses one late session update comment line. Returns false (leaving *out
+// unchanged) when the line is not an update line, carries an unknown key, a
+// future schema, a missing key, a repeated key or a value that breaks the
+// value encoding.
+bool ParseFrameLogSessionUpdate(const std::string& line, FrameLogSessionUpdate* out);
 // One record line, without its newline.
 std::string FormatFrameLogSample(const FrameLogSample& sample);
 // Reads a whole log written in any schema version from kFrameLogMinReadVersion
@@ -339,6 +378,13 @@ bool FrameLogSwitchOn(const char* value) noexcept;
 // v2), so a process that exits normally ends its log with the session totals.
 class FrameLogWriter {
 public:
+    // Issue #934: when the late session update hook (frame_log_session.h) has
+    // recorded the swap-chain extent and selected adapter, the writer emits one
+    // `#session_update` comment line beside the session metadata line: right
+    // after the session line when the update is already known at open, or
+    // before the next frame record or the close records when it arrives later.
+    // A log written without a session metadata line carries no update line, so
+    // a gate-off boot stays byte-identical.
     explicit FrameLogWriter(const std::string& path,
                             const FrameLogSessionMetadata& metadata = FrameLogSessionMetadata{});
     ~FrameLogWriter();
@@ -360,11 +406,14 @@ public:
 
 private:
     void Fail();
+    void EmitSessionUpdateIfPending();
 
     std::FILE* file_ = nullptr;
     bool opened_ = false;
     bool failed_ = false;
     bool finished_ = false;
+    bool has_session_line_ = false;
+    bool update_written_ = false;
     // Records written, for the session summary and the verdict the close
     // appends.
     std::vector<FrameLogSample> samples_;

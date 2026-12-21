@@ -97,6 +97,7 @@
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/frame_log_session.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
@@ -132,6 +133,46 @@ namespace {
 struct ChildRunStateModuleReady {
     ChildRunStateModuleReady() { blackwall::runtime::ChildRunStateMarkReady(); }
 } g_child_run_state_module_ready;
+
+#if defined(_WIN32)
+// Issue #934: the selected device adapter description, remembered when the
+// device is created so the frame log's late session update can carry the
+// adapter the title selected when its swap chain is created. Narrowed to UTF-8
+// without the trailing NUL; the session value sanitizer maps any byte outside
+// the no-space charset to '_'.
+std::mutex g_selected_adapter_mutex;
+std::string g_selected_adapter_description;
+
+void RememberSelectedAdapterDescription(const wchar_t* description) {
+    if (!description || !description[0]) return;
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, description, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return;
+    std::string narrow(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, description, -1, narrow.data(), needed, nullptr, nullptr);
+    std::lock_guard<std::mutex> lock(g_selected_adapter_mutex);
+    g_selected_adapter_description = std::move(narrow);
+}
+
+void RememberSelectedAdapterDescriptionFromAdapter(void* adapter) {
+    if (!adapter) return;
+    IDXGIAdapter1* dxgi = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(adapter)->QueryInterface(
+            __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&dxgi))) &&
+        dxgi) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(dxgi->GetDesc1(&desc))) {
+            RememberSelectedAdapterDescription(desc.Description);
+        }
+        dxgi->Release();
+    }
+}
+
+std::string SelectedAdapterDescription() {
+    std::lock_guard<std::mutex> lock(g_selected_adapter_mutex);
+    return g_selected_adapter_description;
+}
+#endif
 
 }  // namespace
 
@@ -17804,6 +17845,8 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     // the HDR10 colour space (PQ over Rec.2020), which the chain below is also
     // told with SetColorSpace1.
     obj->swap_hdr10 = Hdr10Requested() && obj->swap_fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+    // (Issue #934: the late frame-log session update is reported below, once
+    // the swap chain exists and its back-buffer extent is final.)
 
     IDXGISwapChain1* sc1 = nullptr;
     HRESULT hr = factory->CreateSwapChainForHwnd(
@@ -17828,6 +17871,17 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
             std::cerr << "[Blackwall][d3d12_xs] SetColorSpace1(HDR10) failed hr=0x" << std::hex
                       << static_cast<uint32_t>(cs_hr) << std::dec << "; presenting in sRGB\n";
         }
+    }
+
+    if (obj->swapchain != nullptr) {
+        // Issue #934: the boot session line records the render size as
+        // `unknown` because the guest creates its swap chain after boot. The
+        // title's swap chain now exists and its back-buffer extent is known,
+        // so report the extent and the selected device adapter description to
+        // the frame log's late session update hook once.
+        blackwall::UpdateFrameLogSessionSwapchain(
+            static_cast<uint32_t>(obj->swap_w), static_cast<uint32_t>(obj->swap_h),
+            SelectedAdapterDescription());
     }
 
     // F21: the chain's own output is the display's clock. Naming it here is what
@@ -27298,6 +27352,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
                          (chosen.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (WARP/software)"
                                                                      : " (hardware)");
             std::fflush(stderr);
+            // Issue #934: remember the selected adapter's description for the
+            // frame log's late session update when the swap chain is created.
+            RememberSelectedAdapterDescription(chosen.Description);
             // Issue #582: state the selected adapter's dedicated VRAM before
             // the first present so the live evidence record's memory budget
             // band reflects it (no-op while the evidence writer is off).
@@ -27423,6 +27480,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // device this path creates.
     blackwall::runtime::EnsureLow4gCushionBeforeDevice();
     const IID target_iid = *reinterpret_cast<const IID*>(riid);
+    // Issue #934: remember the selected adapter's description for the frame
+    // log's late session update when the swap chain is created.
+    RememberSelectedAdapterDescriptionFromAdapter(pAdapter);
     const int32_t created = static_cast<int32_t>(CallSystemD3D12CreateDevice(
         static_cast<IUnknown*>(pAdapter),
         static_cast<D3D_FEATURE_LEVEL>(minimumFeatureLevel),
