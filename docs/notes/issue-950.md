@@ -6,7 +6,7 @@ doc = docs/AAA_READINESS.md
 section = aaa-readiness/phase-e
 order = 950
 text <<BLACKWALL_TEXT
-- [x] **CI: RDNA2 GPU conformance triage on the shared Windows runner ([Issue #950](https://github.com/Blackwall-xs/blackwall-core/issues/950), `n/ci-conformance-triage`):** the `build-and-test` job now runs `ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and `BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`, captures the `[blackwall-conformance-findings]` line to `conformance-findings.json` and uploads it as the `conformance-findings` artifact. Triage exits non-zero on a new finding; `BLACKWALL_CONFORMANCE_ALLOW_NEW` is not set in CI. The live half's whole-test and partial skip lines stay intact, so the CTest skip budget still matches `EXPECTED_SKIPS`. Discrete-adapter …
+- [x] **CI: RDNA2 GPU conformance triage on the shared Windows runner ([Issue #950](https://github.com/Blackwall-xs/blackwall-core/issues/950), `n/ci-conformance-triage`):** the `build-and-test` job now runs `ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and `BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`, captures the `[blackwall-conformance-findings]` line to `conformance-findings.json` and uploads it as the `conformance-findings` artifact. Triage exits non-zero on a new finding; `BLACKWALL_CONFORMANCE_ALLOW_NEW` is not set in CI. The live half's whole-test and partial skip lines stay intact, so the CTest skip budget still matches `EXPECTED_SKIPS`. Discrete-adapter …
 BLACKWALL_TEXT
 
 [[entry]]
@@ -15,7 +15,7 @@ doc = docs/TIER3_PROGRESS.md
 section = tier3-progress/track-9
 order = 950
 text <<BLACKWALL_TEXT
-- **2026-12-21 (Session, `n/ci-conformance-triage` - CI conformance triage step, issue `#950`):** the shared Windows runner (`build-and-test`) now runs `ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and `BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`, captures the `[blackwall-conformance-findings]` line to `conformance-findings.json` and uploads it as the `conformance-findings` artifact. Triage exits non-zero on a new finding. Discrete-adapter triage stays manual on `live-gpu-windows`.
+- **2026-12-21 (Session, `n/ci-conformance-triage` - CI conformance triage step, issue `#950`):** the shared Windows runner (`build-and-test`) now runs `ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and `BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`, captures the `[blackwall-conformance-findings]` line to `conformance-findings.json` and uploads it as the `conformance-findings` artifact. Triage exits non-zero on a new finding. Discrete-adapter triage stays manual on `live-gpu-windows`.
 BLACKWALL_TEXT
 
 [[entry]]

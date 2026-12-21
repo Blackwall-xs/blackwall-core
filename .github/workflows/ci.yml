@@ -259,7 +259,7 @@ jobs:
           BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
         run: |
           set -o pipefail
-          ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure \
+          ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
             | tee conformance-triage.log
           grep '^\[blackwall-conformance-findings\] ' conformance-triage.log \
             | sed 's/^\[blackwall-conformance-findings\] //' \
@@ -835,7 +835,7 @@ jobs:
           BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
         run: |
           set -o pipefail
-          ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure \
+          ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
             | tee conformance-triage.log
           grep '^\[blackwall-conformance-findings\] ' conformance-triage.log \
             | sed 's/^\[blackwall-conformance-findings\] //' \

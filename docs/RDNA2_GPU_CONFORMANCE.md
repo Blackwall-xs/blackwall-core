@@ -160,11 +160,13 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
 
 CI runs conformance triage of the conformance runner against the checked-in
 baseline on every push and pull request. The shared Windows runner
-(`build-and-test` in `.github/workflows/ci.yml`) runs `ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure`
+(`build-and-test` in `.github/workflows/ci.yml`) runs `ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure`
 with `BLACKWALL_CONFORMANCE_TRIAGE=1` and
 `BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`,
 captures the `[blackwall-conformance-findings]` line to `conformance-findings.json`
-and uploads it as the `conformance-findings` artifact. Triage exits non-zero on
+and uploads it as the `conformance-findings` artifact. The `-V` flag makes CTest
+print the test's stdout even when it passes, so the findings line reaches the log
+and the captured file. Triage exits non-zero on
 a new finding; `BLACKWALL_CONFORMANCE_ALLOW_NEW` is not set in CI. The live
 half's whole-test and partial skip lines are left intact, so the CTest skip
 budget still matches `EXPECTED_SKIPS`.
