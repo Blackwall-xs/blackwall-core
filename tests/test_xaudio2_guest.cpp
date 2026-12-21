@@ -6,10 +6,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/audio/xaudio2_abi.h"
 
 #if defined(_WIN32)
@@ -1666,9 +1669,95 @@ int RunXma2FlushCallbackHostCall() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #933: the guest XAudio2 output path feeds the live AV-sync recorder.
+// With BLACKWALL_AV_SYNC_EVIDENCE armed for this process, a guest source voice
+// that queues frames reports them once to the shared live accumulator, whether
+// the engine's host is the real output engine or it fell back to the silent
+// output engine that feeds the same accumulator itself.
+// ---------------------------------------------------------------------------
+std::string ReadEvidenceText(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+int RunGuestAvSyncFeed(const std::string& evidence_path) {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "0");
+    blackwall::audio::AvSyncLiveRecorder* recorder =
+        blackwall::audio::AvSyncLiveRecorder::FromEnvironment();
+    SX_CHECK(recorder != nullptr);
+    const blackwall::audio::SyncRunResult before = recorder->Result();
+
+    void* engine = nullptr;
+    SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+    void* mastering = nullptr;
+    SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                 engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+    const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+    VoiceCallback cb{kVoiceCallbackVtbl};
+    void* source = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                 engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);
+
+    // Ten 10 ms buffers, 4800 frames, queued at the guest submission boundary.
+    const std::vector<uint8_t> pcm(480 * 4, 0);
+    Buffer buffer{};
+    buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+    buffer.audio_data = pcm.data();
+    for (uintptr_t i = 0; i < 10; ++i) {
+        buffer.context = reinterpret_cast<void*>(i + 1);
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+    }
+    SX_CHECK(WaitFor([&] { return cb.buffer_end == 10; }));
+    // One more host processing pass reports the frames queued since the last
+    // one, whichever output path owns the live feed.
+    SX_CHECK(WaitFor([&] {
+        return recorder->Result().samples_produced - before.samples_produced >= 4800;
+    }));
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);
+    VCall<void>(source, 18);
+    VCall<void>(mastering, 18);
+    SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+    // The frames reached the live accumulator exactly once: the guest path and
+    // the silent output engine never record the same pass twice.
+    const blackwall::audio::SyncRunResult after = recorder->Result();
+    SX_CHECK(after.audio_callbacks > before.audio_callbacks);
+    SX_CHECK(after.samples_produced - before.samples_produced == 4800);
+    SX_CHECK(after.frames_presented == before.frames_presented);
+    SX_CHECK(after.config.sample_rate == 48000);
+    SX_CHECK(after.config.frames_per_audio_block == 480);
+
+    // The run-end write puts one blackwall.av-sync.evidence/1 document at the
+    // armed path.
+    SX_CHECK(blackwall::audio::FinishAvSyncEvidenceFromEnvironment());
+    const std::string text = ReadEvidenceText(evidence_path);
+    SX_CHECK(!text.empty());
+    SX_CHECK(text.find("blackwall.av-sync.evidence/1") != std::string::npos);
+    SX_CHECK(text.find("\"present\": true") != std::string::npos);
+    SX_CHECK(text.find("\"audio_callbacks\": 0") == std::string::npos);
+    std::remove(evidence_path.c_str());
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
+    std::cout << "[test_xaudio2_guest] guest AV-sync feed: "
+              << (after.audio_callbacks - before.audio_callbacks) << " audio callback(s), "
+              << (after.samples_produced - before.samples_produced)
+              << " frame(s) counted once, evidence document written\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    // Issue #933: the evidence switch is read once per process, so the guest
+    // AV-sync feed check runs first with the switch armed for this process.
+    const std::string evidence_path =
+        std::string(BLACKWALL_BINARY_DIR) + "\\test_xaudio2_guest_av_sync.json";
+    std::remove(evidence_path.c_str());
+    _putenv_s("BLACKWALL_AV_SYNC_EVIDENCE", evidence_path.c_str());
+    if (RunGuestAvSyncFeed(evidence_path) != 0) return 1;
+    _putenv_s("BLACKWALL_AV_SYNC_EVIDENCE", "");
     if (RunSilentQueue() != 0) return 1;
     if (RunXma2VoiceAndEffects() != 0) return 1;
     if (RunXma2CallbackResubmit() != 0) return 1;

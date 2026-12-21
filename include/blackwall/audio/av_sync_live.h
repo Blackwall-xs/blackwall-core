@@ -25,6 +25,7 @@
 #ifndef BLACKWALL_AUDIO_AV_SYNC_LIVE_H
 #define BLACKWALL_AUDIO_AV_SYNC_LIVE_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -40,6 +41,16 @@ inline constexpr char kAvSyncEvidenceSwitchName[] = "BLACKWALL_AV_SYNC_EVIDENCE"
 
 // How far apart periodic checkpoints are on the shared clock, in microseconds.
 inline constexpr int64_t kAvSyncEvidenceCheckpointIntervalUs = 1000000;
+
+// Issue #933: which output path feeds the live accumulator. The null XAudio2
+// output engine reports its own 10 ms passes and the guest XAudio2 output path
+// reports the guest source voices' queued frames; one run is fed by one path,
+// whichever reports a pass first, so the same pass is never recorded twice.
+enum class AvSyncFeedOwner : uint8_t {
+    kNone = 0,
+    kNullOutput = 1,
+    kGuestOutput = 2,
+};
 
 // The live accumulator: the same drift, underrun and overrun bookkeeping as
 // AudioVideoSyncHarness, driven by live frame and audio-pass events on one
@@ -66,6 +77,12 @@ public:
     // callback was asked for requested_samples and produced produced_samples.
     void RecordAudioPass(int64_t timestamp_us, uint32_t requested_samples,
                          uint32_t produced_samples);
+    // Issue #933: one pass of the named output path. The first path that
+    // reports a pass owns the shared feed for the rest of the run, so a process
+    // that runs both the null output engine and the guest output path never
+    // records the same pass twice. Answers false when the other path owns it.
+    bool RecordOutputPass(AvSyncFeedOwner owner, int64_t timestamp_us,
+                          uint32_t requested_samples, uint32_t produced_samples);
     SyncRunResult Result() const;
     std::string EvidenceJson() const;
 
@@ -97,6 +114,10 @@ public:
     void RecordFrame(int64_t timestamp_us, uint64_t frame_index, bool presented);
     void RecordAudioPass(int64_t timestamp_us, uint32_t requested_samples,
                          uint32_t produced_samples);
+    // Issue #933: one pass of the named output path, refused (false) once the
+    // other path owns the feed.
+    bool RecordOutputPass(AvSyncFeedOwner owner, int64_t timestamp_us,
+                          uint32_t requested_samples, uint32_t produced_samples);
     // Writes the final evidence document to the output path. Idempotent.
     bool Finish();
     SyncRunResult Result() const;
@@ -124,9 +145,63 @@ float LiveAudioBufferHealthPercent();
 
 // One 10 ms pass of the null output engine expressed for the live feed. The
 // output engine calls it once per pass; a test drives the same function with
-// a fake callback to replay the null-output timeline deterministically.
+// a fake callback to replay the null-output timeline deterministically. The
+// first null-output pass claims the shared feed for the null path.
 void NullOutputStep(AvSyncLiveRecorder& recorder, int64_t timestamp_us,
                     uint32_t requested_samples, uint32_t produced_samples);
+
+// The steady clock every live pass timestamp is read from, the same
+// std::chrono::steady_clock the present pacer reads by default. The guest
+// output path reads it once per host processing pass and never per sample.
+int64_t AvSyncSteadyNowUs();
+
+// Issue #933: one guest XAudio2 engine's production into the live feed, the
+// guest output path's counterpart of the null output's 10 ms pass. The guest
+// shim owns one per engine while BLACKWALL_AV_SYNC_EVIDENCE names a path: the
+// source voices report their format once, each source buffer the host voice
+// accepts adds its frames at the guest submission boundary, and each host
+// processing pass reports the frames queued since the previous pass as one
+// live audio pass on the shared steady clock. Frames queued past the live queue
+// ceiling are dropped and counted as an overrun on the pass that reports them,
+// the same accounting the null output engine's queue has. Device consumption is
+// modelled by the live accumulator from the pass timestamps, so the guest path
+// reads no extra clock per sample. With the switch off the recorder is null and
+// every call is one null check that reads no clock; a test drives the same
+// object with a scripted submission sequence, so the guest accounting is unit
+// tested with no audio device.
+class GuestAvSyncFeed {
+public:
+    GuestAvSyncFeed() = default;
+    explicit GuestAvSyncFeed(AvSyncLiveRecorder* recorder) noexcept;
+    GuestAvSyncFeed(const GuestAvSyncFeed&) = delete;
+    GuestAvSyncFeed& operator=(const GuestAvSyncFeed&) = delete;
+
+    // True when a recorder is behind the feed (the evidence switch is on).
+    bool Armed() const noexcept { return recorder_ != nullptr; }
+    // The active source voice format, reported once: the live feed keeps the
+    // first rate pair it is given and ignores a later change. The pass block is
+    // the voice's 10 ms quantum at that rate (480 samples at 48 kHz).
+    void NoteVoiceFormat(uint32_t sample_rate) noexcept;
+    // Submission boundary: the frames of one buffer the host voice accepted.
+    void NoteFramesQueued(uint32_t frames) noexcept;
+    // One host processing pass at timestamp_us: reports the frames queued since
+    // the previous pass against the voice's 10 ms block. Answers whether a pass
+    // reached the recorder: false with the switch off, before a voice format is
+    // noted, or when the null output engine owns the shared feed.
+    bool Step(int64_t timestamp_us) noexcept;
+
+    uint32_t sample_rate() const noexcept { return sample_rate_.load(std::memory_order_relaxed); }
+    uint32_t frames_per_block() const noexcept {
+        return frames_per_block_.load(std::memory_order_relaxed);
+    }
+    uint64_t queued_frames() const noexcept { return queued_frames_.load(std::memory_order_relaxed); }
+
+private:
+    AvSyncLiveRecorder* recorder_ = nullptr;
+    std::atomic<uint32_t> sample_rate_{0};
+    std::atomic<uint32_t> frames_per_block_{0};
+    std::atomic<uint64_t> queued_frames_{0};
+};
 
 // Writes the process-wide document to the path BLACKWALL_AV_SYNC_EVIDENCE
 // names at run end, when at least one frame or audio pass was observed.
