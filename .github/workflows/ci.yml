@@ -250,7 +250,9 @@ jobs:
       # prints one machine-readable [blackwall-conformance-findings] line; this
       # step captures it to conformance-findings.json and uploads it as an
       # artifact. The whole-test and partial skip lines the live half prints
-      # are left intact, so the CTest skip budget still matches.
+      # are left intact, so the CTest skip budget still matches. CTest -V
+      # prefixes every test output line with the test number, so the capture
+      # strips whatever precedes the findings marker on the line.
       - name: Triage RDNA2 GPU conformance against the checked-in baseline
         if: steps.changes.outputs.docs_only != 'true'
         shell: bash
@@ -261,8 +263,7 @@ jobs:
           set -o pipefail
           ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
             | tee conformance-triage.log
-          grep '^\[blackwall-conformance-findings\] ' conformance-triage.log \
-            | sed 's/^\[blackwall-conformance-findings\] //' \
+          sed -n 's/^.*\[blackwall-conformance-findings\] //p' conformance-triage.log \
             > conformance-findings.json
           test -s conformance-findings.json
 
@@ -837,8 +838,7 @@ jobs:
           set -o pipefail
           ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
             | tee conformance-triage.log
-          grep '^\[blackwall-conformance-findings\] ' conformance-triage.log \
-            | sed 's/^\[blackwall-conformance-findings\] //' \
+          sed -n 's/^.*\[blackwall-conformance-findings\] //p' conformance-triage.log \
             > conformance-findings.json
           test -s conformance-findings.json
 

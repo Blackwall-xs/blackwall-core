@@ -1876,6 +1876,9 @@ class TestConformanceCiLane(unittest.TestCase):
 
     WORKFLOW = ".github/workflows/ci.yml"
     BASELINE = "${{ github.workspace }}/tests/fixtures/conformance/baseline.json"
+    TRIAGE_CAPTURE = (
+        "sed -n 's/^.*\\[blackwall-conformance-findings\\] //p' conformance-triage.log"
+    )
 
     @staticmethod
     def _workflow_block(job_name):
@@ -1905,6 +1908,8 @@ class TestConformanceCiLane(unittest.TestCase):
         self.assertIn("BLACKWALL_CONFORMANCE_TRIAGE: \"1\"", step)
         self.assertIn("BLACKWALL_CONFORMANCE_BASELINE: " + self.BASELINE, step)
         self.assertIn("ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure", step)
+        self.assertIn(self.TRIAGE_CAPTURE, step)
+        self.assertNotIn("grep '^\\[blackwall-conformance-findings\\]", step)
         self.assertIn("conformance-triage.log", step)
         self.assertIn("conformance-findings.json", step)
         upload = self._step_block(block, "Keep the conformance triage findings")
@@ -1920,6 +1925,8 @@ class TestConformanceCiLane(unittest.TestCase):
         self.assertIn("BLACKWALL_CONFORMANCE_TRIAGE: \"1\"", step)
         self.assertIn("BLACKWALL_CONFORMANCE_BASELINE: " + self.BASELINE, step)
         self.assertIn("ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure", step)
+        self.assertIn(self.TRIAGE_CAPTURE, step)
+        self.assertNotIn("grep '^\\[blackwall-conformance-findings\\]", step)
         self.assertIn("conformance-findings.json", step)
         self.assertIn("conformance-triage.log", step)
         upload = self._step_block(block, "Keep the Windows GPU evidence")
