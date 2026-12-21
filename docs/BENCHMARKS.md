@@ -898,6 +898,19 @@ the same report file, so the uploaded artifact is the accepted attempt or the
 last attempt when all fail, and every attempt's report path, verdict and
 failing gate lines are in the job log.
 
+**Frame-log Stage 4 gate (issue #951).** After the frame-log comparison gate,
+the same job judges the probe log through the Stage 4 bridge:
+`./build/blackwall_bench.exe --from-frame-log frame-log-probe.log --budget-tier
+60fps --json stage4-frame-log.json`. A frame-log report leaves the five rows it
+cannot measure unmeasured (section 6.8), so `blackwall_bench` exits `2` on its
+measured-per-title gate while still writing the report; the step accepts exit
+`0` or `2` and stops on any other status. It then runs `python
+tools/stage4_perf_gate.py --report stage4-frame-log.json --baseline
+tools/stage4_baseline.json --expect-budget-tier 60fps` and uploads
+`stage4-frame-log.json` beside the probe log as the `stage4-frame-log-report`
+artifact even when the gate fails. The frame-log comparison gate above is
+unchanged beside this step.
+
 The job gates the measured-per-title gate and reports the thresholds without
 enforcing them, which is the division section 6.2 describes, and then runs the
 runner-class regression gate (`tools/stage4_perf_gate.py` against
@@ -1004,6 +1017,41 @@ hits 59, misses 1, entries 1, and that spread is recorded in the baseline
 `source` beside the frame-time spread. The floors are 1 so they reject a warm
 report with zero cache hits and a cold report with no translation without
 pinning the recorded frame count.
+
+**Frame-log reports (issue #951).** The gate recognises a report built from a
+run frame log by two markers: every `adapters[]` row carries `source =
+frame_log`, and the report carries a report-level source marker (`arms` names
+`frame-log`, or a top-level `source` field carries `frame_log`). A harness
+report carries `source = workload` and no such marker, so it never takes this
+path. A frame-log adapter row carries an empty `cache_mode` and a zero `cache`
+block because no translation cache was exercised; the gate accepts the empty
+`cache_mode` as undeclared, skips the cache counts for a frame-log row as not
+applicable, and still refuses an empty `cache_mode` on a harness row. A
+frame-log report is judged by the baseline's `frame_log` profile instead
+of by adapter pattern host-class selection, because its one adapter row is
+described as `frame log` and names no host adapter. The shipped profile carries
+the two frame-time rows with the same ceilings and tolerances as the runner
+class row (`frame_time_mean_ms` target `27.0` ms at `50%`, `frame_time_p99_ms`
+target `45.0` ms at `75%`) and both rate rows as floors (`rendered_fps` and
+`presented_fps` target `60.0` fps at `50%`, a 30 fps floor). A cost regresses
+above `target * (1 + tolerance / 100)` and a rate regresses below `target * (1
+- tolerance / 100)`, the mirror rule of section 6.1; the gate prints both
+frame-time rows and both rate rows with the same value, target, tolerance,
+status and delta form it prints for a harness row.
+
+A frame log carries no copy traffic, no process memory and no resolution ladder,
+so the five rows `bytes_copied_per_frame`, `peak_rss_bytes`,
+`peak_commit_bytes`, `ladder_rungs` and `ladder_scaled_rungs` are reported
+unmeasured in the report. In the tier assertion the gate treats those five rows
+as not applicable to a frame-log report and prints one line naming them with
+the reason `the frame log carries no copy traffic, no process memory and no
+resolution ladder`; it also accepts a `measured_per_title` of false with the
+same printed reason, because those five unmeasured rows are what fail that
+gate. Every other row (the two frame-time rows, both rate rows and the two GPU
+time rows when the report carries them) must still be measured and carry a
+value, and a missing metric row still fails. A harness report keeps its full
+strictness: an unmeasured row fails the tier assertion with the `unmeasured
+metrics:` line and `measured_per_title` must be true.
 
 **Budget tier assertion.** With `--expect-budget-tier 30fps` the gate also
 reads the report's `stage4` verdict and asserts that `budget_tier` names the
@@ -1143,7 +1191,13 @@ enforce_targets)` in `targets.h` is the programmatic entry point:
   with a reason naming the missing `gpu_us` records.
 - The adapter row is marked `source = frame_log` (JSON, beside `cache_mode`)
   and a harness run is marked `workload`, so a stored report says where its
-  numbers came from. A frame log opens no adapter and stages nothing, so the
+  numbers came from. That adapter `source` beside the report-level source
+  marker (`arms` names `frame-log`, or a top-level `source` field) is what
+  `tools/stage4_perf_gate.py` recognises as a frame-log report (issue #951,
+  section 6.6): the gate then judges the frame-time rows and both rate rows
+  against the baseline's `frame_log` profile and treats the five rows the log
+  cannot measure as not applicable with a printed reason instead of a failure.
+  A frame log opens no adapter and stages nothing, so the
   adapter row's transport fields stay at their zero values and are not
   measurements: the `output_resolution` pair, `rendered_coalesced_presents`,
   `rendered_paced_presents`, `presented_coalesced_presents`,
