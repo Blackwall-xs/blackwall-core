@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -61,7 +62,9 @@ using blackwall::RunEvidenceWindow;
 using blackwall::RunRunEvidenceCli;
 using blackwall::RunEvidenceSession;
 using blackwall::FinalizeChildRunEvidenceRecord;
+using blackwall::FlushRunEvidenceOnExit;
 using blackwall::RunEvidenceExitClassForChildExit;
+using blackwall::RunEvidenceExitFlush;
 using blackwall::BuildRunEvidenceRecordFromDirectory;
 using blackwall::PrepareRunEvidenceDirectory;
 using blackwall::RunEvidenceDirectoryPath;
@@ -2141,9 +2144,156 @@ void TestChildRunStateGuestCounters() {
 #endif
 }
 
+#if defined(_WIN32)
+// Issue #925: the flush entry point child. It arms the process-wide evidence
+// session through the environment, feeds three pacer frames, then calls the
+// exported flush twice and the normal Finish once, proving the flush states the
+// supplied class, raises the frame count to the observed one without lowering
+// it, records the supplied memory sample, and writes one record and one
+// summary line across the repeated calls and the normal Finish.
+int RunFlushChildProcess(int argc, char** argv) {
+    if (argc < 7) return 2;
+    const std::string out_path = argv[2];
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", out_path.c_str());
+    SetEnvText("BLACKWALL_TITLE_ID", "synthetic-playable-run");
+    SetEnvText("BLACKWALL_EVIDENCE_TIER", "60fps");
+    blackwall::ResetRunEvidenceDeviceLost();
+    const std::string capture_path = argv[6];
+    ChildEvidenceStderrCapture capture(capture_path);
+    bool verdict = false;
+    bool finish_verdict = false;
+    {
+        RunEvidenceSession* session = RunEvidenceSession::FromEnvironment();
+        if (session == nullptr) return 5;
+        session->MarkRunStart(0);
+        for (int i = 0; i < 3; ++i) {
+            session->OnPresent(static_cast<int64_t>(i + 1) * 16667, true);
+        }
+        RunEvidenceExitFlush observation;
+        observation.exit_class = argv[3];
+        observation.observed_frames_presented = std::strtoull(argv[4], nullptr, 10);
+        observation.has_memory_sample = true;
+        observation.memory_sample.rss_bytes = 128ull * 1024ull * 1024ull;
+        observation.memory_sample.peak_rss_bytes = 128ull * 1024ull * 1024ull;
+        observation.memory_sample.commit_bytes = 1024ull * 1024ull * 1024ull;
+        observation.memory_sample.peak_commit_bytes = 1024ull * 1024ull * 1024ull;
+        if (std::string(argv[5]) == "crash-fault") {
+            observation.fault =
+                "crash ACCESS_VIOLATION (0xC0000005) phase=unhandled";
+        } else if (std::string(argv[5]) != "-") {
+            observation.fault = argv[5];
+        }
+        const bool first = FlushRunEvidenceOnExit(observation);
+        const bool repeated = FlushRunEvidenceOnExit(observation);
+        finish_verdict = session->Finish(blackwall::kRunEvidenceExitClean);
+        verdict = first && repeated;
+    }
+    const std::string logged = capture.Stop();
+    size_t summary_lines = 0;
+    for (size_t pos = logged.find("[Blackwall][run-evidence] wrote record");
+         pos != std::string::npos;
+         pos = logged.find("[Blackwall][run-evidence] wrote record", pos + 1)) {
+        ++summary_lines;
+    }
+    if (!verdict) return 3;
+    if (!finish_verdict) return 4;
+    if (summary_lines != 1) return 6;
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    return 0;
+}
+
+int RunSelfFlushChild(const std::vector<std::string>& args) {
+    std::vector<std::string> storage = args;
+    std::vector<const char*> argv;
+    argv.push_back("test_run_evidence");
+    for (std::string& arg : storage) {
+        argv.push_back(arg.c_str());
+    }
+    argv.push_back(nullptr);
+    char* executable = nullptr;
+    if (_get_pgmptr(&executable) != 0 || executable == nullptr) {
+        return -1;
+    }
+    return static_cast<int>(_spawnv(_P_WAIT, executable, argv.data()));
+}
+#endif
+
+// Issue #925: the exported flush entry point finalizes the live session from
+// the termination paths. Need the stall class with the observed shared page
+// frame count and supplied memory sample, the clean frame-cap class, and the
+// crash class naming the fault that fails no_fatal_fault; repeated flush and
+// the normal Finish after it write one record and one summary line.
+void TestFlushOnTerminatedExit() {
+#if defined(_WIN32)
+    TempDirectory temp("bw-run-evidence-flush");
+    const auto run_case = [&](const char* name, const char* exit_class, const char* frames,
+                              const char* fault) {
+        const std::string out_path =
+            temp.file((std::string(name) + ".json").c_str()).string();
+        const std::string capture_path =
+            temp.file((std::string(name) + ".err").c_str()).string();
+        const int code = RunSelfFlushChild({"--evidence-flush-child", out_path, exit_class,
+                                            frames, fault, capture_path});
+        SX_REQUIRE(code == 0);
+        return ReadFile(out_path);
+    };
+
+    // Stall watchdog exit: stall class, the observed frame count (7) replaces
+    // the pacer count (3), the fault stays absent and no_fatal_fault fails.
+    const std::string stall =
+        run_case("stall", blackwall::kRunEvidenceExitStall, "7", "-");
+    SX_REQUIRE(Contains(stall, "\"exit_class\":\"stall\""));
+    SX_REQUIRE(Contains(stall, "\"frames_presented\":7"));
+    SX_REQUIRE(Contains(stall, "\"peak_commit_bytes\":1073741824"));
+    SX_REQUIRE(Contains(stall, "\"fault\":null"));
+    const PlayabilityVerdict stall_verdict = VerifyPlayabilityEvidence(stall);
+    SX_REQUIRE(stall_verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(stall_verdict, PlayabilityCriterion::Boot));
+    SX_REQUIRE(!CriterionPassed(stall_verdict, PlayabilityCriterion::NoFatalFault));
+    const auto* stall_row = stall_verdict.Find(PlayabilityCriterion::NoFatalFault);
+    SX_REQUIRE(stall_row != nullptr);
+    SX_REQUIRE(Contains(stall_row->detail, "stall"));
+
+    // Frame-cap exit: clean class, observed capped frame count, passes
+    // no_fatal_fault and keeps the supplied memory sample.
+    const std::string cap =
+        run_case("cap", blackwall::kRunEvidenceExitClean, "3", "-");
+    SX_REQUIRE(Contains(cap, "\"exit_class\":\"clean\""));
+    SX_REQUIRE(Contains(cap, "\"frames_presented\":3"));
+    SX_REQUIRE(Contains(cap, "\"peak_commit_bytes\":1073741824"));
+    const PlayabilityVerdict cap_verdict = VerifyPlayabilityEvidence(cap);
+    SX_REQUIRE(cap_verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(cap_verdict, PlayabilityCriterion::NoFatalFault));
+
+    // Crash exit: crash class names the fault line, fails no_fatal_fault, and
+    // a lower supplied frame count (2) never lowers the pacer count (3).
+    const std::string crash =
+        run_case("crash", blackwall::kRunEvidenceExitCrash, "2", "crash-fault");
+    SX_REQUIRE(Contains(crash, "\"exit_class\":\"crash\""));
+    SX_REQUIRE(Contains(crash,
+                        "\"fault\":\"crash ACCESS_VIOLATION (0xC0000005) phase=unhandled\""));
+    SX_REQUIRE(Contains(crash, "\"frames_presented\":3"));
+    const PlayabilityVerdict crash_verdict = VerifyPlayabilityEvidence(crash);
+    SX_REQUIRE(crash_verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(crash_verdict, PlayabilityCriterion::Boot));
+    SX_REQUIRE(!CriterionPassed(crash_verdict, PlayabilityCriterion::NoFatalFault));
+    const auto* crash_row = crash_verdict.Find(PlayabilityCriterion::NoFatalFault);
+    SX_REQUIRE(crash_row != nullptr);
+    SX_REQUIRE(Contains(crash_row->detail, "crash"));
+#endif
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(_WIN32)
+    if (argc > 1 && std::string(argv[1]) == "--evidence-flush-child") {
+        return RunFlushChildProcess(argc, argv);
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     TestPassFixtureAcceptedAt60Fps();
     TestPacingDerivedFromFrameLog();
     TestSlowFixturePassesAt30FpsOnly();
@@ -2182,6 +2332,7 @@ int main() {
     TestExitClassForChildExit();
     TestFinalizeChildRunEvidenceRecord();
     TestChildRunStateGuestCounters();
+    TestFlushOnTerminatedExit();
     std::printf("test_run_evidence: all checks passed\n");
     return 0;
 }

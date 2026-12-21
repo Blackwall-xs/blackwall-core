@@ -2359,7 +2359,15 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
         // Child-process run: stamp the clean exit code a synthetic title's
         // return 0 produces. TerminateProcess, not ExitProcess, because the
         // shim's worker threads may still be alive and DLL detach would replace
-        // the code with a fast-fail; stdio is flushed first.
+        // the code with a fast-fail; stdio is flushed first. Issue #925: the
+        // termination runs no shim unload, so flush the live evidence session
+        // with the clean class, the capped frame count and one memory sample.
+        blackwall::RunEvidenceExitFlush evidence;
+        evidence.exit_class = blackwall::kRunEvidenceExitClean;
+        evidence.observed_frames_presented = stop.presented;
+        evidence.has_memory_sample = true;
+        evidence.memory_sample = blackwall::SampleMemoryTelemetry();
+        (void)blackwall::FlushRunEvidenceOnExit(evidence);
         std::fflush(nullptr);
         ::TerminateProcess(::GetCurrentProcess(), 0);
         ::ExitProcess(0);

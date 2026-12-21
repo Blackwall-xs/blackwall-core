@@ -648,6 +648,26 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             set_env(kRunEvidenceExitClassSwitchName, exit_class);
         }
     };
+    // Issue #925: a terminating path flushes the live evidence session with
+    // the exit class it states, the frame count it observed and one memory
+    // sample taken here, because the process ends before the runner entry
+    // point can finish the session. With --evidence-out unset it does nothing.
+    auto flush_evidence_exit = [&](const char* exit_class, uint64_t frames_presented,
+                                   const char* fault = nullptr) {
+        if (config_.evidence_out_path.empty()) {
+            return;
+        }
+        RunEvidenceExitFlush observation;
+        observation.exit_class = exit_class;
+        observation.observed_frames_presented = frames_presented;
+        observation.has_memory_sample = true;
+        observation.memory_sample = SampleMemoryTelemetry();
+        observation.device_lost = g_device_lost_observed.load(std::memory_order_acquire);
+        if (fault != nullptr) {
+            observation.fault = fault;
+        }
+        (void)FlushRunEvidenceOnExit(observation);
+    };
 
     if (!shim_dir.empty()) {
         std::string new_path = shim_dir;
@@ -1337,7 +1357,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 // vblank wait, so the hook would block and the process would
                 // never exit with code 86. The lock-free shared page already
                 // carries the presented count.
-                last_boot_report_.frames = runtime::FrameStallExitFrameCounts();
+                const runtime::BootFrameCounts stall_frames =
+                    runtime::FrameStallExitFrameCounts();
+                last_boot_report_.frames = stall_frames;
                 last_boot_report_.exit_class = runtime::BootExitClass::Stall;
                 if (boot_report_guard.wanted) {
                     runtime::DisarmBootReportForFault();
@@ -1345,6 +1367,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                         boot_report_guard.path, last_boot_report_);
                 }
                 publish_evidence_exit_class(kRunEvidenceExitStall);
+                flush_evidence_exit(kRunEvidenceExitStall, stall_frames.presented);
                 // Issue #759: the watchdog's controlled exit is a clean exit
                 // for the marker, so it deletes it.
                 unclean_end_guard.Clear("stall exit");
@@ -1442,6 +1465,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                 boot_report_guard.path, last_boot_report_);
                         }
                         publish_evidence_exit_class(kRunEvidenceExitClean);
+                        flush_evidence_exit(kRunEvidenceExitClean, stats.FramesPresented);
                         unclean_end_guard.Clear("clean exit");
                         std::cout.flush();
                         std::cerr.flush();
@@ -1699,6 +1723,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                     boot_report_guard.path, last_boot_report_);
             }
             publish_evidence_exit_class(kRunEvidenceExitStall);
+            flush_evidence_exit(kRunEvidenceExitStall,
+                                snapshot.present ? snapshot.frames_presented : 0);
             // Issue #759: the watchdog's controlled exit is a clean exit for
             // the marker, so it deletes it, matching the in-process hook.
             unclean_end_guard.Clear("stall exit");

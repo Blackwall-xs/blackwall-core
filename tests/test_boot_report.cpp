@@ -777,16 +777,19 @@ void TestFrameStallWatchdogThroughRunner() {
     // report block, the report file, the stall exit code and a boot report
     // whose exit class is `stall`.
     const std::string report_path = TempPath("blackwall_boot_report_runner_stall.json");
+    const std::string evidence_path = TempPath("blackwall_boot_report_runner_stall.evidence.json");
     const std::string stall_path = TempPath("blackwall_frame_stall_runner_report.txt");
     const std::string log_path = TempPath("blackwall_boot_report_runner_stall.log");
     std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
     std::remove(stall_path.c_str());
     _putenv_s("BLACKWALL_FRAME_STALL_MS", "200");
     _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
     _putenv_s("BLACKWALL_FRAME_STALL_REPORT", stall_path.c_str());
     const ProcessResult stalled = RunProcess(
         RunnerExe(),
-        {"boot", PackagePath("stall_probe"), "--headless", "--warp", "--report", report_path},
+        {"boot", PackagePath("stall_probe"), "--headless", "--warp", "--report", report_path,
+         "--evidence-out", evidence_path, "--evidence-tier", "30fps"},
         log_path);
     _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
     _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
@@ -832,6 +835,23 @@ void TestFrameStallWatchdogThroughRunner() {
     SX_REQUIRE(!report.device_lost);
     SX_REQUIRE(!Contains(text, "stall_probe"));
     SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    // Issue #925: the stall watchdog hook flushes the live evidence session
+    // before TerminateProcess with the stall class and the shared page frame
+    // count, so the record fails no_fatal_fault naming stall.
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"stall\""));
+        SX_REQUIRE(Contains(record, "\"frames_presented\":" +
+                                    std::to_string(report.frames.presented)));
+        const auto verdict = blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        const auto* row =
+            verdict.Find(blackwall::bench::PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr && !row->passed);
+        SX_REQUIRE(Contains(row->detail, "stall"));
+    }
+    std::remove(evidence_path.c_str());
     std::remove(report_path.c_str());
     std::remove(log_path.c_str());
 }
@@ -1068,6 +1088,7 @@ void TestChildEvidenceFinalizeThroughRunner() {
 // exception on the presenting thread.
 void TestFrameCapThroughRunner() {
     const std::string report_path = TempPath("blackwall_boot_report_frame_cap.json");
+    const std::string evidence_path = TempPath("blackwall_boot_report_frame_cap.evidence.json");
     const std::string log_path = TempPath("blackwall_boot_report_frame_cap.log");
     _putenv_s("BLACKWALL_MAX_FRAMES", "");
     _putenv_s("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD", "");
@@ -1106,11 +1127,16 @@ void TestFrameCapThroughRunner() {
     std::remove(report_path.c_str());
 
     // Child process: the shim's clean exit code 0 and the run-state page carry
-    // the same three frames and one cap stop.
+    // the same three frames and one cap stop. Issue #925: the child frame-cap
+    // stop flushes the live evidence session before TerminateProcess, so the
+    // record states the clean class and the capped frame count even though no
+    // shim unload runs.
+    std::remove(evidence_path.c_str());
     const ProcessResult child = RunProcess(
         RunnerExe(),
         {"boot", PackagePath("unbounded_probe"), "--mode", "child", "--headless", "--warp",
-         "--report", report_path, "--frames", "3"},
+         "--report", report_path, "--frames", "3", "--evidence-out", evidence_path,
+         "--evidence-tier", "30fps"},
         log_path);
     SX_REQUIRE(child.started);
     if (child.exit_code != 0) {
@@ -1132,6 +1158,17 @@ void TestFrameCapThroughRunner() {
         SX_REQUIRE(!report.device_lost);
         SX_REQUIRE(report.fault_class == "none");
     }
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"clean\""));
+        SX_REQUIRE(Contains(record, "\"frames_presented\":3"));
+        const auto verdict = blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        const auto* row = verdict.Find(blackwall::bench::PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr && row->passed);
+    }
+    std::remove(evidence_path.c_str());
     std::remove(report_path.c_str());
 
     // A diagnose bounded boot on the unbounded title completes well inside its
@@ -1186,10 +1223,12 @@ void TestFrameCapThroughRunner() {
     // the direct run and the bounded diagnose boot both still finish quickly.
     _putenv_s("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD", "1");
     std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
     const ProcessResult off_inproc = RunProcess(
         RunnerExe(),
         {"boot", PackagePath("unbounded_probe"), "--headless", "--warp", "--report",
-         report_path, "--frames", "3"},
+         report_path, "--frames", "3", "--evidence-out", evidence_path, "--evidence-tier",
+         "30fps"},
         log_path);
     SX_REQUIRE(off_inproc.started);
     if (off_inproc.exit_code != 0) {
@@ -1213,6 +1252,19 @@ void TestFrameCapThroughRunner() {
         SX_REQUIRE(!report.device_lost);
         SX_REQUIRE(report.fault_class == "none");
     }
+    // Issue #925: the off-thread monitor flushes the live evidence session
+    // before TerminateProcess with the clean class and the capped frame count.
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"clean\""));
+        SX_REQUIRE(Contains(record, "\"frames_presented\":3"));
+        const auto verdict = blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        const auto* row = verdict.Find(blackwall::bench::PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr && row->passed);
+    }
+    std::remove(evidence_path.c_str());
     std::remove(report_path.c_str());
 
     // Diagnose bounded boot of the off-thread presenting title: the in-process
@@ -1621,10 +1673,14 @@ void TestFaultedSyntheticGuestThroughRunner() {
     // In-process (interactive default): the guest faults, the crash observer
     // writes the report, and the runner process dies of the same exception.
     const std::string report_path = TempPath("blackwall_boot_report_runner_fault.json");
+    const std::string evidence_path =
+        TempPath("blackwall_boot_report_runner_fault.evidence.json");
     std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
     const ProcessResult in_process = RunProcess(
         RunnerExe(),
-        {"boot", PackagePath("fault_probe"), "--headless", "--warp", "--report", report_path},
+        {"boot", PackagePath("fault_probe"), "--headless", "--warp", "--report", report_path,
+         "--evidence-out", evidence_path, "--evidence-tier", "30fps"},
         log_path);
     SX_REQUIRE(in_process.started);
     SX_REQUIRE(in_process.exit_code != 0);
@@ -1648,6 +1704,26 @@ void TestFaultedSyntheticGuestThroughRunner() {
         if (stage.stage == "map") saw_map = true;
     }
     SX_REQUIRE(saw_map);
+    // Issue #925: the crash path flushes the live evidence session after the
+    // crash evidence record is written, naming the crash class and the fault
+    // line; the record fails no_fatal_fault naming the crash class.
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"crash\""));
+        SX_REQUIRE(Contains(record, "ACCESS_VIOLATION"));
+        SX_REQUIRE(Contains(record, "0xC0000005"));
+        SX_REQUIRE(!Contains(record, "fault_probe"));
+        SX_REQUIRE(!Contains(record, BLACKWALL_BINARY_DIR));
+        const auto verdict = blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        const auto* boot = verdict.Find(blackwall::bench::PlayabilityCriterion::Boot);
+        SX_REQUIRE(boot != nullptr && boot->passed);
+        const auto* row = verdict.Find(blackwall::bench::PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr && !row->passed);
+        SX_REQUIRE(Contains(row->detail, "crash"));
+    }
+    std::remove(evidence_path.c_str());
     std::remove(report_path.c_str());
 
     // Child-process path: the guest's exit code is the exception code and the

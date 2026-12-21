@@ -1032,7 +1032,9 @@ int main(int argc, char** argv) {
         // run's record is written by the shim module's own session, which reads
         // the class the runner published before the shim unloaded, and a
         // session that observed nothing writes nothing, so this does not
-        // overwrite it.
+        // overwrite it. Issue #925: a termination path that already flushed the
+        // session through FlushRunEvidenceOnExit leaves it finished, so this
+        // Finish is idempotent and writes no second record.
         if (blackwall::RunEvidenceSession* session =
                 blackwall::RunEvidenceSession::FromEnvironment()) {
             if (session->observed()) {

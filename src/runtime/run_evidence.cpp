@@ -761,6 +761,12 @@ void RunEvidenceAccumulator::MarkRunStart(int64_t timestamp_us) {
     run_start_us_ = timestamp_us;
 }
 
+void RunEvidenceAccumulator::NoteObservedFramesPresented(uint64_t frames_presented) noexcept {
+    if (frames_presented > frames_presented_) {
+        frames_presented_ = frames_presented;
+    }
+}
+
 void RunEvidenceAccumulator::SetExitClass(std::string exit_class) {
     exit_class_ = std::move(exit_class);
 }
@@ -1303,6 +1309,17 @@ void RunEvidenceSession::SampleMemoryIfDue(int64_t timestamp_us) {
 
 bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
                                 const std::string& fault) {
+    return FinishInternal(exit_class, device_lost, fault, nullptr, true);
+}
+
+// Issue #925: the shared finalization used by Finish and the termination flush.
+// `memory_sample` is folded when supplied; otherwise `take_live_memory_sample`
+// decides whether a live host reading is taken, so the terminating paths can
+// pass the reading they observed and the normal Finish keeps its sampling.
+bool RunEvidenceSession::FinishInternal(const std::string& exit_class, bool device_lost,
+                                        const std::string& fault,
+                                        const MemoryTelemetry* memory_sample,
+                                        bool take_live_memory_sample) {
     if (finished_) {
         return wrote_;
     }
@@ -1350,7 +1367,11 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
     RunEvidenceCurrentDateUtc(&date);
     accumulator_.SetDate(std::move(date));
     accumulator_.SetRunnerVersion(std::string(blackwall::kVersionBanner));
-    accumulator_.SampleMemory(SampleMemoryTelemetry());
+    if (memory_sample != nullptr) {
+        accumulator_.SampleMemory(*memory_sample);
+    } else if (take_live_memory_sample) {
+        accumulator_.SampleMemory(SampleMemoryTelemetry());
+    }
     const std::string json = accumulator_.RecordJson();
     std::ofstream file(output_path_, std::ios::binary | std::ios::trunc);
     bool wrote = false;
@@ -1375,6 +1396,34 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
                  static_cast<unsigned long long>(accumulator_.peak_private_commit_bytes()));
     std::fflush(stderr);
     return true;
+}
+
+// Issue #925: finalize the live session from a terminating path. The session
+// is idempotent with Finish, so a run writes one record whichever path reaches
+// it first. A second flush only answers whether the record reached the file.
+bool RunEvidenceSession::FlushOnExit(const RunEvidenceExitFlush& observation) {
+    if (finished_) {
+        return wrote_;
+    }
+    if (observation.observed_frames_presented > 0) {
+        accumulator_.NoteObservedFramesPresented(observation.observed_frames_presented);
+    }
+    const MemoryTelemetry* supplied =
+        observation.has_memory_sample ? &observation.memory_sample : nullptr;
+    return FinishInternal(observation.exit_class, observation.device_lost, observation.fault,
+                          supplied, false);
+}
+
+bool FlushRunEvidenceOnExit(const RunEvidenceExitFlush& observation) {
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return false;
+    }
+    RunEvidenceSession* session = RunEvidenceSession::FromEnvironment();
+    if (session == nullptr) {
+        return false;
+    }
+    return session->FlushOnExit(observation);
 }
 
 // ---------------------------------------------------------------------------
