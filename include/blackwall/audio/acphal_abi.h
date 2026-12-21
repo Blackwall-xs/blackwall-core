@@ -58,6 +58,9 @@ enum {
     // PCM at the device address the command id names. The flags' low 16 bits
     // carry the channel count (2 when zero).
     BLACKWALL_ACP_CMD_XMA2_DECODE = 2,
+    // Upper bound on the distinct unknown command families the shim records in
+    // its bounded last-seen table (stats.unknownFamilyTypes).
+    BLACKWALL_ACP_HAL_UNKNOWN_FAMILY_MAX = 8,
 };
 
 // The kind word a message from IAcpHal::PopMessage starts with. A command's
@@ -80,6 +83,9 @@ typedef struct BLACKWALL_ACP_HAL_STATS {
     uint32_t decodeFailures;
     uint32_t pcmBytesCopied;
     uint32_t framesDecoded;
+    uint32_t unknownFamilyCommands;
+    uint32_t unknownFamilyUniqueCount;
+    uint32_t unknownFamilyTypes[BLACKWALL_ACP_HAL_UNKNOWN_FAMILY_MAX];
 } BLACKWALL_ACP_HAL_STATS;
 
 // All 10 verified exports from EmbeddedXvd/Windows/System32/AcpHal.dll

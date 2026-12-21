@@ -421,6 +421,9 @@ int32_t BLACKWALL_ACP_CALL AcpSubmitCommand(
                 DispatchXma2Decode(id, flags, data, extra, &message.bytes_written, &frames);
             break;
         case BLACKWALL_ACP_CMD_NONE:
+            // No-op family: accepted and completed, no side effect.
+            message.status = kS_OK;
+            break;
         default:
             // A family this shim has no transfer for: the command is accepted and
             // completes, which is what keeps a title's command stream moving.
@@ -441,6 +444,36 @@ int32_t BLACKWALL_ACP_CALL AcpSubmitCommand(
                 obj->stats.pcmBytesCopied += message.bytes_written;
             } else if ((type & 0xFFu) == BLACKWALL_ACP_CMD_XMA2_DECODE) {
                 obj->stats.framesDecoded += frames;
+            }
+        }
+        // An unmodelled command family is accepted (S_OK) and counted rather than
+        // silently ignored: track its command count and a bounded last-seen table
+        // of the distinct types it carried.
+        const uint32_t family = type & 0xFFu;
+        if (family != BLACKWALL_ACP_CMD_PCM_COPY &&
+            family != BLACKWALL_ACP_CMD_XMA2_DECODE &&
+            family != BLACKWALL_ACP_CMD_NONE) {
+            ++obj->stats.unknownFamilyCommands;
+            bool found = false;
+            for (uint32_t i = 0; i < obj->stats.unknownFamilyUniqueCount; ++i) {
+                if (obj->stats.unknownFamilyTypes[i] == family) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (obj->stats.unknownFamilyUniqueCount < BLACKWALL_ACP_HAL_UNKNOWN_FAMILY_MAX) {
+                    obj->stats.unknownFamilyTypes[obj->stats.unknownFamilyUniqueCount++] = family;
+                } else {
+                    std::memmove(obj->stats.unknownFamilyTypes,
+                                 obj->stats.unknownFamilyTypes + 1,
+                                 (BLACKWALL_ACP_HAL_UNKNOWN_FAMILY_MAX - 1) * sizeof(uint32_t));
+                    obj->stats.unknownFamilyTypes[BLACKWALL_ACP_HAL_UNKNOWN_FAMILY_MAX - 1] = family;
+                }
+                // Log each new unknown type once: it is the first time this type
+                // is recorded into the bounded table (at most eight unique types).
+                std::cerr << "[Blackwall][AcpHal] IAcpHal::SubmitCommand unknown family type=0x"
+                          << std::hex << family << std::dec << " (completing with S_OK)\n";
             }
         }
         message.sequence = obj->next_sequence++;
@@ -494,7 +527,24 @@ uint8_t BLACKWALL_ACP_CALL AcpPopMessage(void* self, void* msg) {
 uint32_t BLACKWALL_ACP_CALL AcpRelease(void* self) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (rem == 0) delete obj;
+    if (rem == 0) {
+        BLACKWALL_ACP_HAL_STATS stats{};
+        {
+            std::lock_guard<std::mutex> lk(obj->queue_mutex);
+            stats = obj->stats;
+        }
+        if (TraceEnabled() || stats.unknownFamilyCommands > 0) {
+            std::cerr << "[Blackwall][AcpHal] stats: submitted=" << stats.commandsSubmitted
+                      << " completed=" << stats.commandsCompleted
+                      << " rejected=" << stats.commandsRejected
+                      << " dropped=" << stats.messagesDropped;
+            if (stats.unknownFamilyCommands > 0) {
+                std::cerr << " unknown_families=" << stats.unknownFamilyUniqueCount;
+            }
+            std::cerr << "\n";
+        }
+        delete obj;
+    }
     return rem;
 }
 
