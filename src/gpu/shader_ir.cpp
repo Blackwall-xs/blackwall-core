@@ -1074,13 +1074,16 @@ Status TranslateXboxShaderToPc(
         out_result.learned_quad_fallback =
             learned_options.quad_helper_lanes != options.quad_helper_lanes;
         options = learned_options;
+        bool hit = false;
         if (lift_cache != nullptr) {
             // A cache hit answers the module an earlier lift emitted, so a title
             // that asks for the same state twice does not pay for the lift twice.
             // The cache walks the wave cascade itself when the options ask for
-            // 32-lane host waves.
+            // 32-lane host waves.  A hit reports the stored summary instead of
+            // re-running the translator, so the diagnose line and the counters
+            // move only on the cold lift that named them.
             st = lift_cache->Lift(*chosen, options, out_result.pc_bytecode, contract_digest,
-                                   &report);
+                                   &report, &hit);
         } else if (options.host_wave_size == 32u) {
             // Issue #530: a 32-lane host default walks the wave cascade, so a
             // program the emulation cannot place keeps its own wave instead of
@@ -1089,6 +1092,11 @@ Status TranslateXboxShaderToPc(
                                                         &report);
         } else {
             st = rdna2::LiftRdna2ToDxil(*chosen, out_result.pc_bytecode, options, &report);
+        }
+        if (!hit && !out_result.unsupported_opcodes.empty()) {
+            g_unsupported_diagnosed.fetch_add(1, std::memory_order_relaxed);
+            LogUnsupportedOpcodeProgram(ProgramCodeDigest(*chosen), out_result.source_info.stage,
+                                        out_result.unsupported_opcodes, opcode_policy);
         }
         if (!st.ok()) {
             // A reject refusal names the forms it refused, so the caller's result

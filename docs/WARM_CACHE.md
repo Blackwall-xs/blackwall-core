@@ -186,6 +186,36 @@ lift key (`LiftKey::translator_digest`) and of every entry header
 format 4. A module lifted by another identity has another key and is never
 served for this one.
 
+### Format 4 report section
+
+Issue #651 appends a compact report section to every format 4 entry, right
+after the module payload. The entry header carries `report_bytes` and
+`report_checksum`, and a separate FNV checksum covers the section. The
+section layout, all little-endian:
+
+- `u32` magic `0x42574C52` (`"BWLR"`), `u8` version `1`;
+- scalar `LiftReport` fields: `uses_spill_arena`, `irreducible_splits`,
+  `wave_size_fallback`, `ray_query_traversals`, `ray_query_console_loops`,
+  `mask_branches_proven`, `mask_writes_elided`, `barriers_elided`,
+  `lds_fences_emitted`, `early_depth_stencil`, `coalesced_buffer_loads`,
+  `coalesced_buffer_load_ops`, `wave_reductions`, `loop_guards`,
+  `loop_counter_cap`, `loop_literal_exempt`, `view_index_clamps`;
+- a length-prefixed, sorted and deduplicated unsupported-form name list
+  (`LiftReport::unsupported_opcodes`), bounded to 64 names of at most 64 bytes
+  each;
+- `u64` checksum over everything above with the checksum field taken as zero.
+
+`LiftCache::Lift` fills the report from the stored summary on a hit and from
+the translator on a miss (`ReportFromLiftedModule` stays the fallback for
+containers without an entry), and `LiftCache::Lookup` fills it from the
+section via `out_report` with `out_hit` set so a caller cannot tell a hit from
+a miss by what the module says about itself. Format 3 entries and truncated or
+tampered report sections are refused and healed; the diagnose log line,
+`GetShaderUnsupportedOpcodeCounters` and warm-up summary count unsupported
+forms on warm hits through the restored report without double counting. No
+format change affects the key: the report is stored beside the module but is
+not part of what the key signs.
+
 ### Retirement and its counters
 
 `LiftCache::Stats()` exposes what was retired beside the existing counters:
