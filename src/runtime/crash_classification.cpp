@@ -206,6 +206,18 @@ bool MatchNoBoot(const CrashClassificationInput& input, std::string* evidence) {
     return false;
 }
 
+bool MatchUncleanEnd(const CrashClassificationInput& input, std::string* evidence) {
+    if (input.unclean_previous_end) {
+        if (input.unclean_previous_boot_id.empty()) {
+            *evidence = "unclean previous end marker (boot unset)";
+        } else {
+            *evidence = "unclean previous end marker (boot " + input.unclean_previous_boot_id + ")";
+        }
+        return true;
+    }
+    return false;
+}
+
 bool MatchCleanExit(const CrashClassificationInput& input, std::string* evidence) {
     if (input.boot_exit_class != "clean") return false;
     if (input.record_present || input.fault_code != 0 || input.exit_code != 0 ||
@@ -258,6 +270,8 @@ constexpr CrashRuleRow kRows[] = {
     {CrashClass::HangOrWatchdog, CrashConfidence::High, "boot exit class stall"},
     {CrashClass::HangOrWatchdog, CrashConfidence::Medium, "boot exit class timeout"},
     {CrashClass::NoBoot, CrashConfidence::High, "boot exit class boot-error"},
+    {CrashClass::OtherFault, CrashConfidence::Low,
+     "unclean previous end marker without a more specific fault"},
     {CrashClass::CleanExit, CrashConfidence::High,
      "boot exit class clean with no record, fault, code, device loss or memory class"},
     {CrashClass::OtherFault, CrashConfidence::Low,
@@ -269,7 +283,7 @@ constexpr Matcher kMatchers[] = {
     &MatchOutOfMemoryHigh,  &MatchOutOfMemoryMedium,
     &MatchAccessViolationHigh, &MatchAccessViolationMedium,
     &MatchWatchdogStall,    &MatchBootTimeout,      &MatchNoBoot,
-    &MatchCleanExit,        &MatchOtherFault,
+    &MatchUncleanEnd,       &MatchCleanExit,        &MatchOtherFault,
 };
 
 static_assert(sizeof(kRows) / sizeof(kRows[0]) == sizeof(kMatchers) / sizeof(kMatchers[0]),
