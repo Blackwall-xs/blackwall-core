@@ -1449,6 +1449,196 @@ void TestTextureUploadTiming() {
     SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
 }
 
+// --- Issue #944: copy shape compatibility ---------------------------------
+
+void TestCopyShapeCompatibility() {
+    auto texture2d = []() {
+        CopyShape shape;
+        shape.dimension = 3;  // Texture2D
+        shape.format = 28;    // R8G8B8A8_UNORM
+        shape.width = 64;
+        shape.height = 64;
+        shape.depth_or_array_size = 1;
+        shape.mip_levels = 1;
+        shape.sample_count = 1;
+        shape.subresource = 0;
+        return shape;
+    };
+    auto region = [&]() {
+        CopyCompatibilityRequest request;
+        request.region = true;
+        request.dst = texture2d();
+        request.src = texture2d();
+        return request;
+    };
+
+    // A matching whole-resource copy and a matching region copy are accepted.
+    {
+        CopyCompatibilityRequest request;
+        request.region = false;
+        request.dst = texture2d();
+        request.src = texture2d();
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::CopyResource);
+        SX_REQUIRE(plan.reason == CopyRefusalReason::None);
+        SX_REQUIRE(!plan.clipped);
+    }
+    {
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(region());
+        SX_REQUIRE(plan.kind == CopyPlanKind::CopyRegion);
+        SX_REQUIRE(plan.reason == CopyRefusalReason::None);
+        SX_REQUIRE(!plan.clipped);
+        SX_REQUIRE(plan.source_box.left == 0u);
+        SX_REQUIRE(plan.source_box.right == 64u);
+        SX_REQUIRE(plan.source_box.bottom == 64u);
+    }
+
+    // A region that runs past the destination origin is clipped inside both.
+    {
+        CopyCompatibilityRequest request = region();
+        request.dst_x = 32;
+        request.dst_y = 32;
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::CopyRegion);
+        SX_REQUIRE(plan.clipped);
+        SX_REQUIRE(plan.dst_x == 32u);
+        SX_REQUIRE(plan.source_box.right == 32u);
+        SX_REQUIRE(plan.source_box.bottom == 32u);
+        SX_REQUIRE(plan.source_box.back == 1u);
+    }
+    // A source box that runs past the source resource is clipped to it.
+    {
+        CopyCompatibilityRequest request = region();
+        request.has_source_box = true;
+        request.source_box = {0, 0, 0, 100, 80, 1};
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::CopyRegion);
+        SX_REQUIRE(plan.clipped);
+        SX_REQUIRE(plan.source_box.right == 64u);
+        SX_REQUIRE(plan.source_box.bottom == 64u);
+    }
+    // A region with no intersection is refused with its own reason.
+    {
+        CopyCompatibilityRequest request = region();
+        request.dst_x = 64;
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::Refuse);
+        SX_REQUIRE(plan.reason == CopyRefusalReason::EmptyRegion);
+        request = region();
+        request.has_source_box = true;
+        request.source_box = {10, 10, 0, 10, 20, 1};
+        SX_REQUIRE(PlanCopyCompatibility(request).reason == CopyRefusalReason::EmptyRegion);
+    }
+
+    // Whole-resource extents must match.
+    {
+        CopyCompatibilityRequest request;
+        request.region = false;
+        request.dst = texture2d();
+        request.src = texture2d();
+        request.src.width = 128;
+        SX_REQUIRE(PlanCopyCompatibility(request).reason == CopyRefusalReason::ExtentMismatch);
+    }
+
+    // Unequal sample count is refused.
+    {
+        CopyCompatibilityRequest request = region();
+        request.src.sample_count = 4;
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::Refuse);
+        SX_REQUIRE(plan.reason == CopyRefusalReason::SampleCountMismatch);
+    }
+
+    // A mip or array index past the resource is refused.
+    {
+        CopyCompatibilityRequest request = region();
+        request.dst.depth_or_array_size = 4;
+        request.dst.mip_levels = 3;
+        request.dst.subresource = 11;  // mip 2 of slice 3
+        request.src = request.dst;
+        SX_REQUIRE(PlanCopyCompatibility(request).kind == CopyPlanKind::CopyRegion);
+        request.dst.subresource = 12;
+        request.src.subresource = 12;
+        SX_REQUIRE(PlanCopyCompatibility(request).reason ==
+                   CopyRefusalReason::SubresourceOutOfRange);
+    }
+    {
+        CopyCompatibilityRequest request = region();
+        request.dst.subresource = 1;  // mip 1 of a one-mip texture
+        SX_REQUIRE(PlanCopyCompatibility(request).reason ==
+                   CopyRefusalReason::SubresourceOutOfRange);
+    }
+
+    // Block-compressed against uncompressed, and different uncompressed faces.
+    {
+        CopyCompatibilityRequest request = region();
+        request.src.format = 71;  // BC1_UNORM
+        SX_REQUIRE(PlanCopyCompatibility(request).reason ==
+                   CopyRefusalReason::BcUncompressedMismatch);
+        request.src.format = 10;  // R16G16B16A16_FLOAT
+        SX_REQUIRE(PlanCopyCompatibility(request).reason ==
+                   CopyRefusalReason::FormatFamilyMismatch);
+        request.src.format = 27;  // R8G8B8A8_TYPELESS
+        SX_REQUIRE(PlanCopyCompatibility(request).kind == CopyPlanKind::CopyRegion);
+        request.src.format = 29;  // R8G8B8A8_UNORM_SRGB
+        SX_REQUIRE(PlanCopyCompatibility(request).kind == CopyPlanKind::CopyRegion);
+    }
+
+    // A raw buffer against a texture, whole-resource and region alike.
+    CopyShape buffer;
+    buffer.dimension = 1;
+    buffer.format = 0;
+    buffer.width = 4096;
+    buffer.height = 1;
+    buffer.depth_or_array_size = 1;
+    {
+        CopyCompatibilityRequest request;
+        request.region = false;
+        request.dst = texture2d();
+        request.src = buffer;
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::Refuse);
+        SX_REQUIRE(plan.reason == CopyRefusalReason::BufferToTexture);
+        SX_REQUIRE(CopyRefusalReasonName(plan.reason) == "buffer-to-texture-copy");
+        std::swap(request.dst, request.src);
+        SX_REQUIRE(PlanCopyCompatibility(request).reason == CopyRefusalReason::TextureToBuffer);
+    }
+    {
+        CopyCompatibilityRequest request = region();
+        request.src = buffer;
+        SX_REQUIRE(PlanCopyCompatibility(request).reason == CopyRefusalReason::BufferToTexture);
+    }
+
+    // Dimensions must agree; a placed footprint takes the other side's shape.
+    {
+        CopyCompatibilityRequest request = region();
+        request.src.dimension = 4;  // Texture3D
+        SX_REQUIRE(PlanCopyCompatibility(request).reason == CopyRefusalReason::DimensionMismatch);
+        request = region();
+        request.src.footprint = true;
+        request.src.format = 28;
+        request.src.width = 64;
+        request.src.height = 64;
+        request.src.depth_or_array_size = 1;
+        const CopyCompatibilityPlan plan = PlanCopyCompatibility(request);
+        SX_REQUIRE(plan.kind == CopyPlanKind::CopyRegion);
+        SX_REQUIRE(!plan.clipped);
+    }
+
+    // Every outcome has its own name.
+    SX_REQUIRE(CopyPlanKindName(CopyPlanKind::CopyResource) == "copy-resource");
+    SX_REQUIRE(CopyPlanKindName(CopyPlanKind::CopyRegion) == "copy-region");
+    SX_REQUIRE(CopyPlanKindName(CopyPlanKind::Refuse) == "refuse");
+    SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::SampleCountMismatch) ==
+               "sample-count-mismatch");
+    SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::SubresourceOutOfRange) ==
+               "subresource-out-of-range");
+    SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::BcUncompressedMismatch) ==
+               "bc-vs-uncompressed");
+    SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::EmptyRegion) == "empty-region");
+    SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::ExtentMismatch) == "extent-mismatch");
+}
+
 int main() {
     TestDeviceRoleMapFollowsAnchors();
     TestDeviceRoleMapReportsASegmentThatDisagrees();
@@ -1491,6 +1681,7 @@ int main() {
     TestStencilPlaneSrvFormat();
     TestRenderTargetStandIn();
     TestTextureUploadTiming();
+    TestCopyShapeCompatibility();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

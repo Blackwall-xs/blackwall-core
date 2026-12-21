@@ -1620,6 +1620,256 @@ std::uint32_t EncodeSrvComponentMapping(const SrvComponentMapping (&mapping)[4])
 }
 
 // ---------------------------------------------------------------------------
+// Copy shape compatibility (issue #944)
+// ---------------------------------------------------------------------------
+
+std::string_view CopyPlanKindName(CopyPlanKind kind) {
+    switch (kind) {
+        case CopyPlanKind::CopyResource:
+            return "copy-resource";
+        case CopyPlanKind::CopyRegion:
+            return "copy-region";
+        case CopyPlanKind::Refuse:
+            return "refuse";
+    }
+    return "refuse";
+}
+
+std::string_view CopyRefusalReasonName(CopyRefusalReason reason) {
+    switch (reason) {
+        case CopyRefusalReason::None:
+            return "none";
+        case CopyRefusalReason::DimensionMismatch:
+            return "dimension-mismatch";
+        case CopyRefusalReason::BufferToTexture:
+            return "buffer-to-texture-copy";
+        case CopyRefusalReason::TextureToBuffer:
+            return "texture-to-buffer-copy";
+        case CopyRefusalReason::FormatFamilyMismatch:
+            return "format-family-mismatch";
+        case CopyRefusalReason::BcUncompressedMismatch:
+            return "bc-vs-uncompressed";
+        case CopyRefusalReason::SampleCountMismatch:
+            return "sample-count-mismatch";
+        case CopyRefusalReason::SubresourceOutOfRange:
+            return "subresource-out-of-range";
+        case CopyRefusalReason::ExtentMismatch:
+            return "extent-mismatch";
+        case CopyRefusalReason::EmptyRegion:
+            return "empty-region";
+    }
+    return "none";
+}
+
+namespace {
+
+// A format family groups the typeless format of a layout with its typed,
+// srgb and depth forms. Block-compressed families are their own groups so a
+// BC1 texture can never copy against an uncompressed RGBA8 one.
+std::uint32_t FormatFamilyOf(std::uint32_t format) {
+    if (format >= 70u && format <= 72u) return 1001u;  // BC1
+    if (format >= 73u && format <= 75u) return 1002u;  // BC2
+    if (format >= 76u && format <= 78u) return 1003u;  // BC3
+    if (format >= 79u && format <= 81u) return 1004u;  // BC4
+    if (format >= 82u && format <= 84u) return 1005u;  // BC5
+    if (format >= 94u && format <= 96u) return 1006u;  // BC6H
+    if (format >= 97u && format <= 99u) return 1007u;  // BC7
+    if (format >= 1u && format <= 4u) return 2001u;    // R32G32B32A32
+    if (format >= 5u && format <= 8u) return 2002u;    // R32G32B32
+    if (format >= 9u && format <= 14u) return 2003u;   // R16G16B16A16
+    if (format >= 15u && format <= 18u) return 2004u;  // R32G32
+    if (format >= 19u && format <= 22u) return 2005u;  // R32G8X24
+    if (format >= 23u && format <= 25u) return 2006u;  // R10G10B10A2
+    if (format == 26u) return 2007u;                   // R11G11B10_FLOAT
+    if (format >= 27u && format <= 32u) return 2008u;  // R8G8B8A8
+    if (format >= 33u && format <= 38u) return 2009u;  // R16G16
+    if (format >= 39u && format <= 43u) return 2010u;  // R32 and D32_FLOAT
+    if (format >= 44u && format <= 47u) return 2011u;  // R24G8 and D24S8
+    if (format >= 48u && format <= 52u) return 2012u;  // R8G8
+    if (format >= 53u && format <= 59u) return 2013u;  // R16 and D16_UNORM
+    if (format >= 60u && format <= 64u) return 2014u;  // R8
+    if (format == 65u) return 2015u;                   // A8
+    if (format == 66u) return 2016u;                   // R1
+    if (format == 67u) return 2017u;                   // R9G9B9E5
+    if (format == 68u) return 2018u;                   // R8G8_B8G8
+    if (format == 69u) return 2019u;                   // G8R8_G8B8
+    if (format == 85u) return 2020u;                   // B5G6R5
+    if (format == 86u) return 2021u;                   // B5G5R5A1
+    if (format == 87u || format == 90u || format == 91u) return 2022u;  // B8G8R8A8
+    if (format == 88u || format == 92u || format == 93u) return 2023u;  // B8G8R8X8
+    if (format == 89u) return 2024u;                   // XR_BIAS_A2
+    // Video and packed formats beyond the numbered table are exact matches only.
+    return format == 0u ? 0u : 3000u + format;
+}
+
+bool IsBcFamily(std::uint32_t family) {
+    return family >= 1001u && family <= 1007u;
+}
+
+bool FormatCompatible(std::uint32_t dst_format, std::uint32_t src_format,
+                      CopyRefusalReason* out_reason) {
+    if (dst_format == src_format) return true;
+    const std::uint32_t dst_family = FormatFamilyOf(dst_format);
+    const std::uint32_t src_family = FormatFamilyOf(src_format);
+    if (dst_family == 0u || src_family == 0u) {
+        *out_reason = CopyRefusalReason::FormatFamilyMismatch;
+        return false;
+    }
+    if (dst_family == src_family) return true;
+    *out_reason = (IsBcFamily(dst_family) != IsBcFamily(src_family))
+                      ? CopyRefusalReason::BcUncompressedMismatch
+                      : CopyRefusalReason::FormatFamilyMismatch;
+    return false;
+}
+
+bool SubresourceInRange(const CopyShape& shape, std::uint32_t* out_mip) {
+    *out_mip = 0;
+    if (shape.footprint) return true;
+    if (shape.dimension == static_cast<std::uint32_t>(ResourceDimension::Buffer)) {
+        return shape.subresource == 0;
+    }
+    const std::uint32_t mips = std::max(1u, shape.mip_levels);
+    const std::uint32_t slices =
+        shape.dimension == static_cast<std::uint32_t>(ResourceDimension::Texture3D)
+            ? 1u
+            : std::max(1u, shape.depth_or_array_size);
+    const std::uint64_t total = static_cast<std::uint64_t>(mips) * slices;
+    if (static_cast<std::uint64_t>(shape.subresource) >= total) return false;
+    *out_mip = shape.subresource % mips;
+    return true;
+}
+
+void MipExtent(const CopyShape& shape, std::uint32_t mip, std::uint32_t* out_w,
+               std::uint32_t* out_h, std::uint32_t* out_d) {
+    const std::uint32_t shift = std::min(mip, 31u);
+    *out_w = std::max(1u, shape.width >> shift);
+    *out_h = 1u;
+    *out_d = 1u;
+    if (shape.footprint || shape.dimension == static_cast<std::uint32_t>(ResourceDimension::Texture2D) ||
+        shape.dimension == static_cast<std::uint32_t>(ResourceDimension::Texture3D)) {
+        *out_h = std::max(1u, shape.height >> shift);
+    }
+    if (shape.dimension == static_cast<std::uint32_t>(ResourceDimension::Texture3D)) {
+        *out_d = std::max(1u, shape.depth_or_array_size >> shift);
+    }
+}
+
+CopyCompatibilityPlan RefuseCopy(CopyCompatibilityPlan plan, CopyRefusalReason reason) {
+    plan.kind = CopyPlanKind::Refuse;
+    plan.reason = reason;
+    plan.clipped = false;
+    return plan;
+}
+
+}  // namespace
+
+CopyCompatibilityPlan PlanCopyCompatibility(const CopyCompatibilityRequest& request) {
+    CopyCompatibilityPlan plan;
+    const CopyShape& dst = request.dst;
+    const CopyShape& src = request.src;
+
+    // A placed footprint states texture data over a buffer, so it takes the
+    // other side's dimension; a resource copy or a region whose two resources
+    // disagree is a dimension mismatch, and a raw buffer against a texture is
+    // the buffer-to-texture refusal.
+    std::uint32_t dst_dimension = dst.dimension;
+    std::uint32_t src_dimension = src.dimension;
+    if (dst.footprint && !src.footprint) {
+        dst_dimension = src_dimension;
+    } else if (!dst.footprint && src.footprint) {
+        src_dimension = dst_dimension;
+    }
+    if (dst_dimension == 0u || src_dimension == 0u || dst_dimension != src_dimension) {
+        if (src_dimension == static_cast<std::uint32_t>(ResourceDimension::Buffer) &&
+            dst_dimension != static_cast<std::uint32_t>(ResourceDimension::Buffer)) {
+            return RefuseCopy(plan, CopyRefusalReason::BufferToTexture);
+        }
+        if (dst_dimension == static_cast<std::uint32_t>(ResourceDimension::Buffer) &&
+            src_dimension != static_cast<std::uint32_t>(ResourceDimension::Buffer)) {
+            return RefuseCopy(plan, CopyRefusalReason::TextureToBuffer);
+        }
+        return RefuseCopy(plan, CopyRefusalReason::DimensionMismatch);
+    }
+
+    if (dst.sample_count != src.sample_count) {
+        return RefuseCopy(plan, CopyRefusalReason::SampleCountMismatch);
+    }
+
+    CopyRefusalReason format_reason = CopyRefusalReason::None;
+    if (!FormatCompatible(dst.format, src.format, &format_reason)) {
+        return RefuseCopy(plan, format_reason);
+    }
+
+    std::uint32_t dst_mip = 0;
+    std::uint32_t src_mip = 0;
+    if (!SubresourceInRange(dst, &dst_mip) || !SubresourceInRange(src, &src_mip)) {
+        return RefuseCopy(plan, CopyRefusalReason::SubresourceOutOfRange);
+    }
+
+    if (!request.region) {
+        if (dst.width != src.width || dst.height != src.height ||
+            dst.depth_or_array_size != src.depth_or_array_size) {
+            return RefuseCopy(plan, CopyRefusalReason::ExtentMismatch);
+        }
+        plan.kind = CopyPlanKind::CopyResource;
+        plan.reason = CopyRefusalReason::None;
+        return plan;
+    }
+
+    std::uint32_t src_w = 0;
+    std::uint32_t src_h = 0;
+    std::uint32_t src_d = 0;
+    MipExtent(src, src_mip, &src_w, &src_h, &src_d);
+    std::uint32_t dst_w = 0;
+    std::uint32_t dst_h = 0;
+    std::uint32_t dst_d = 0;
+    MipExtent(dst, dst_mip, &dst_w, &dst_h, &dst_d);
+
+    CopyBox box;
+    if (request.has_source_box) {
+        box = request.source_box;
+    } else {
+        box.left = 0;
+        box.top = 0;
+        box.front = 0;
+        box.right = src_w;
+        box.bottom = src_h;
+        box.back = src_d;
+    }
+    if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) {
+        return RefuseCopy(plan, CopyRefusalReason::EmptyRegion);
+    }
+    if (box.left >= src_w || box.top >= src_h || box.front >= src_d ||
+        request.dst_x >= dst_w || request.dst_y >= dst_h || request.dst_z >= dst_d) {
+        return RefuseCopy(plan, CopyRefusalReason::EmptyRegion);
+    }
+
+    const std::uint32_t box_w = box.right - box.left;
+    const std::uint32_t box_h = box.bottom - box.top;
+    const std::uint32_t box_d = box.back - box.front;
+    const std::uint32_t copy_w = std::min({box_w, src_w - box.left, dst_w - request.dst_x});
+    const std::uint32_t copy_h = std::min({box_h, src_h - box.top, dst_h - request.dst_y});
+    const std::uint32_t copy_d = std::min({box_d, src_d - box.front, dst_d - request.dst_z});
+    if (copy_w == 0u || copy_h == 0u || copy_d == 0u) {
+        return RefuseCopy(plan, CopyRefusalReason::EmptyRegion);
+    }
+
+    plan.kind = CopyPlanKind::CopyRegion;
+    plan.reason = CopyRefusalReason::None;
+    plan.clipped = copy_w != box_w || copy_h != box_h || copy_d != box_d;
+    plan.dst_x = request.dst_x;
+    plan.dst_y = request.dst_y;
+    plan.dst_z = request.dst_z;
+    plan.source_box.left = box.left;
+    plan.source_box.top = box.top;
+    plan.source_box.front = box.front;
+    plan.source_box.right = box.left + copy_w;
+    plan.source_box.bottom = box.top + copy_h;
+    plan.source_box.back = box.front + copy_d;
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
 // F71: the placed-texture upload debounce
 // ---------------------------------------------------------------------------
 

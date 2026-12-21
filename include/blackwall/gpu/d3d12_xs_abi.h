@@ -1367,6 +1367,24 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandAllocatorStats(
     D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats);
 BLACKWALL_D3D12_API int32_t D3D12XboxResetCommandAllocatorStats(void);
 
+// Issue #944: what the copy shape compatibility plan did with the copies the
+// console copy entry points recorded. `Accepted` counts compatible copies that
+// reached the host copy call, `Clipped` the region copies whose extents the
+// plan narrowed to the intersection of both resources, `Refused` the copies it
+// refused before the host call, and `LastRefusalReason` the CopyRefusalReason
+// value of the latest refusal (0 before any).
+typedef struct D3D12XBOX_COPY_COMPAT_STATS {
+    uint64_t Accepted;
+    uint64_t Clipped;
+    uint64_t Refused;
+    uint32_t LastRefusalReason;
+    uint32_t Reserved;
+} D3D12XBOX_COPY_COMPAT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetCopyCompatStats(
+    D3D12XBOX_COPY_COMPAT_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetCopyCompatStats(void);
+
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
 // ---------------------------------------------------------------------------
