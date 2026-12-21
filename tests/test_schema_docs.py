@@ -86,7 +86,7 @@ TITLE_PROFILE_KEYS = (
     "capture_frames", "d3d12x_extended_slots", "d3d12x_format_parity",
     "d3d12x_translate", "deferred_cmd_lists", "deferred_release_queue",
     "descriptor_mirror", "frame_log_gpu_us", "gpu_state_shadow", "hud",
-    "input_device_slots", "mip_residency_guard", "net_host_sockets",
+    "input_device_slots", "memory_wait_watcher", "mip_residency_guard", "net_host_sockets",
     "pipeline_faulted_list", "pso_evict", "residency_priority_policy",
     "shader_heap_ceiling", "spill_arena", "split_submissions", "thread_placement",
     "trim_spare_heap", "vram_slabs", "xmem_filebacked", "xmem_open_heap",

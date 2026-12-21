@@ -798,6 +798,7 @@ int main() {
   "gpu_state_shadow": true,
   "hud": false,
   "input_device_slots": true,
+  "memory_wait_watcher": true,
   "mip_residency_guard": false,
   "net_host_sockets": true,
   "pipeline_faulted_list": false,
@@ -831,6 +832,7 @@ int main() {
         SX_REQUIRE(profile.gpu_state_shadow.has_value() && *profile.gpu_state_shadow == true);
         SX_REQUIRE(profile.hud.has_value() && *profile.hud == false);
         SX_REQUIRE(profile.input_device_slots.has_value() && *profile.input_device_slots == true);
+        SX_REQUIRE(profile.memory_wait_watcher.has_value() && *profile.memory_wait_watcher == true);
         SX_REQUIRE(profile.mip_residency_guard.has_value() && *profile.mip_residency_guard == false);
         SX_REQUIRE(profile.net_host_sockets.has_value() && *profile.net_host_sockets == true);
         SX_REQUIRE(profile.pipeline_faulted_list.has_value() &&
@@ -949,7 +951,7 @@ int main() {
     // --- Issue #750: every class B key publishes to its switch when the environment is unset ---
     {
         const std::vector<blackwall::ClassBProfileKey>& keys = blackwall::ClassBProfileKeys();
-        SX_REQUIRE(keys.size() == 25);
+        SX_REQUIRE(keys.size() == 26);
         for (const blackwall::ClassBProfileKey& key : keys) {
             SX_REQUIRE(std::string(key.env_switch).rfind("BLACKWALL_", 0) == 0);
             UnsetEnvVar(key.env_switch);

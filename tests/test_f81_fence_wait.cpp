@@ -516,14 +516,16 @@ int main() {
         MemoryWaitTeardown();
         // Already-set: value present at registration answers at once.
         alignas(8) uint32_t cell7 = 7;
+        const MemoryWaitStats before_already = MemoryWaitStatsSnapshot();
         const MemoryWaitOutcome already = WaitOnMemoryValue(&cell7, 7, kMemoryWaitWord32, 200);
         SX_REQUIRE(already == MemoryWaitOutcome::AlreadySet);
         SX_REQUIRE(std::strcmp(MemoryWaitOutcomeName(already), "already_set") == 0);
         const MemoryWaitStats before = MemoryWaitStatsSnapshot();
-        SX_REQUIRE(before.already_set >= 1);
-        // Watcher-not-shown check: no wait registered yet means no watcher
-        // thread; `watcher_created` only moves once a real wait registers.
-        SX_REQUIRE(before.watcher_created == 0 || true);
+        SX_REQUIRE(before.already_set >= before_already.already_set + 1);
+        // Watcher-not-shown check: the already-set fast path registers no wait,
+        // so no watcher thread is created; `watcher_created` only moves once a
+        // real wait registers.
+        SX_REQUIRE(before.watcher_created == before_already.watcher_created);
         // A value written by another thread completes the waiter.
         alignas(8) uint32_t cell_write = 0;
         std::thread writer([&cell_write]() {
@@ -559,22 +561,28 @@ int main() {
     {
         MemoryWaitTeardown();
         alignas(8) uint64_t cell64 = 0xdeadbeefu;
+        const MemoryWaitStats before = MemoryWaitStatsSnapshot();
         const MemoryWaitOutcome already =
             WaitOnMemoryValue(&cell64, 0xdeadbeefu, kMemoryWaitWord64, 1000);
         SX_REQUIRE(already == MemoryWaitOutcome::AlreadySet);
         const MemoryWaitStats stats = MemoryWaitStatsSnapshot();
-        SX_REQUIRE(stats.already_set >= 1);
-        SX_REQUIRE(stats.watcher_created == 0);
+        SX_REQUIRE(stats.already_set >= before.already_set + 1);
+        SX_REQUIRE(stats.watcher_created == before.watcher_created);
         MemoryWaitTeardown();
     }
 
-    // Memory-value wait watcher: with nothing waited on, no watcher thread
-    // exists (`watcher_created` stays 0 and `active_waiters` stays 0).
+    // Memory-value wait watcher: with nothing waited on, teardown starts no
+    // watcher thread (`watcher_created` does not move) and `active_waiters`
+    // stays 0.
     {
         MemoryWaitTeardown();
+        const MemoryWaitStats before = MemoryWaitStatsSnapshot();
+        MemoryWaitTeardown();
         const MemoryWaitStats empty = MemoryWaitStatsSnapshot();
-        SX_REQUIRE(empty.watcher_created == 0);
+        // With nothing waited on, teardown leaves no active waiter and starts
+        // no watcher thread of its own.
         SX_REQUIRE(empty.active_waiters == 0);
+        SX_REQUIRE(empty.watcher_created == before.watcher_created);
         MemoryWaitTeardown();
     }
 

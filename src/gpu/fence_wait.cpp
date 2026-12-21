@@ -210,6 +210,8 @@ void MemoryEnsureWatcher(MemoryWatchState& state) {
     state.watcher_created.fetch_add(1, std::memory_order_relaxed);
 }
 
+}  // namespace
+
 MemoryWaitOutcome WaitOnMemoryValue(void* address, uint64_t expected,
                                     uint32_t word_bytes, uint32_t timeout_ms) noexcept {
     MemoryWatchState& state = MemoryWatchStateGlobal();
@@ -306,6 +308,8 @@ const char* MemoryWaitOutcomeName(MemoryWaitOutcome outcome) noexcept {
     }
     return "timed_out";
 }
+
+namespace {
 
 uint32_t HeartbeatSliceFor(uint32_t remaining_ms, uint32_t slice_ms) {
     if (remaining_ms == 0) return 0;
