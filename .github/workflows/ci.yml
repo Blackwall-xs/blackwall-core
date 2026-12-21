@@ -245,6 +245,43 @@ jobs:
             frame-log-probe.log
           if-no-files-found: warn
 
+      # Issue #951: judge the same probe frame log through the Stage 4 bridge
+      # with a budget tier and gate the resulting report. A frame-log report
+      # leaves the copy, process memory and ladder rows unmeasured by design,
+      # so blackwall_bench exits 2 (the measured-per-title gate) while still
+      # writing the report; only a read or usage failure (exit 1) stops the
+      # step. The gate recognises the frame-log source marker, judges the
+      # frame-time rows and both rate rows against the baseline frame_log
+      # profile, and treats the five rows the log cannot measure as not
+      # applicable with a printed reason (docs/BENCHMARKS.md section 6.8).
+      - name: Gate the Stage 4 report built from the frame log
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          status=0
+          ./build/blackwall_bench.exe \
+            --from-frame-log frame-log-probe.log \
+            --budget-tier 60fps \
+            --json stage4-frame-log.json || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            exit "$status"
+          fi
+          test -s stage4-frame-log.json
+          python tools/stage4_perf_gate.py \
+            --report stage4-frame-log.json \
+            --baseline tools/stage4_baseline.json \
+            --expect-budget-tier 60fps
+
+      - name: Keep the frame-log Stage 4 report
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-frame-log-report
+          path: |
+            stage4-frame-log.json
+            frame-log-probe.log
+          if-no-files-found: warn
+
       # Issue #950: triage the RDNA2 GPU conformance runner on the shared
       # Windows runner against the checked-in findings baseline. The runner
       # prints one machine-readable [blackwall-conformance-findings] line; this
