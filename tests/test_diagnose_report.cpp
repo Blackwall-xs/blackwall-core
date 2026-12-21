@@ -1495,7 +1495,7 @@ void TestUncleanEndMarkerSwitchUnset() {
     SX_REQUIRE(!report.unclean_end.safe_mode);
     const std::string json = FormatDiagnoseJson(report);
     SX_REQUIRE(json.find("\"unclean_end\"") == std::string::npos);
-    SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\"}") != std::string::npos);
+    SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\",") != std::string::npos);
     const std::string markdown = FormatDiagnoseMarkdown(report);
     SX_REQUIRE(markdown.find("Unclean end") == std::string::npos);
     SX_REQUIRE(markdown.find("- Boot report: parsed") != std::string::npos);
