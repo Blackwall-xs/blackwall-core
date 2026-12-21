@@ -10,12 +10,14 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "blackwall/runtime/run_evidence.h"
+#include "blackwall/version.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -507,6 +509,22 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     out += ",\"seconds\":";
     out += Fixed3(record.sustained_seconds);
     out += "}";
+    if (record.has_host_class) {
+        out += ",\"host_class\":";
+        out += Quote(record.host_class);
+    }
+    if (record.has_adapter) {
+        out += ",\"adapter\":";
+        out += Quote(record.adapter);
+    }
+    if (record.has_date) {
+        out += ",\"date\":";
+        out += Quote(record.date);
+    }
+    if (record.has_runner_version) {
+        out += ",\"runner_version\":";
+        out += Quote(record.runner_version);
+    }
 
     if (record.has_pacing) {
         out += ",\"pacing\":{\"p95_us\":";
@@ -606,7 +624,7 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
 // ---------------------------------------------------------------------------
 
 RunEvidenceAccumulator::RunEvidenceAccumulator(RunEvidenceConfig config)
-    : config_(std::move(config)) {
+    : config_(std::move(config)), record_() {
     if (config_.max_window_samples == 0) {
         config_.max_window_samples = 1;
     }
@@ -736,6 +754,28 @@ void RunEvidenceAccumulator::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
     config_.dedicated_video_memory_bytes = bytes;
 }
 
+void RunEvidenceAccumulator::SetAdapter(std::string adapter) {
+    config_.adapter = std::move(adapter);
+    record_.adapter = config_.adapter;
+    record_.has_adapter = !config_.adapter.empty();
+}
+
+void RunEvidenceAccumulator::SetHostClass(std::string host_class) {
+    config_.host_class = std::move(host_class);
+    record_.host_class = config_.host_class;
+    record_.has_host_class = !config_.host_class.empty();
+}
+
+void RunEvidenceAccumulator::SetDate(std::string date) {
+    record_.has_date = !date.empty();
+    record_.date = std::move(date);
+}
+
+void RunEvidenceAccumulator::SetRunnerVersion(std::string runner_version) {
+    record_.has_runner_version = !runner_version.empty();
+    record_.runner_version = std::move(runner_version);
+}
+
 double RunEvidenceAccumulator::first_frame_ms() const noexcept {
     if (!first_frame_seen_ || !run_started_ || first_frame_us_ < run_start_us_) {
         return 0.0;
@@ -794,6 +834,14 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
     RunEvidenceRecord record;
     record.title_id = config_.title_id;
     record.tier = config_.tier;
+    record.host_class = config_.host_class;
+    record.adapter = config_.adapter;
+    record.has_host_class = !config_.host_class.empty();
+    record.has_adapter = !config_.adapter.empty();
+    record.has_date = !record_.date.empty();
+    record.date = record_.date;
+    record.has_runner_version = !record_.runner_version.empty();
+    record.runner_version = record_.runner_version;
     record.boot_has_exit_class = true;
     record.boot_exit_class = exit_class_;
     record.boot_has_frames_presented = true;
@@ -1011,6 +1059,20 @@ void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes) {
 #endif
 }
 
+std::string RunEvidenceCurrentDateUtc(std::string* out) {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#if defined(_WIN32)
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    char buffer[16];
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &utc);
+    *out = buffer;
+    return buffer;
+}
+
 void RunEvidenceSession::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
     accumulator_.SetDedicatedVideoMemoryBytes(bytes);
 }
@@ -1126,6 +1188,13 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
         accumulator_.SetAudioPresent(audio_present);
         accumulator_.SetAudioEvidenceJson(std::move(audio_json));
     }
+    // Issue #941: the live writer states host_class and adapter from config
+    // (set from the boot probe adapter description and Stage 4 classifier), the
+    // UTC date and the runner version banner. Each is emitted only when set.
+    std::string date;
+    RunEvidenceCurrentDateUtc(&date);
+    accumulator_.SetDate(std::move(date));
+    accumulator_.SetRunnerVersion(std::string(blackwall::kVersionBanner));
     accumulator_.SampleMemory(SampleMemoryTelemetry());
     const std::string json = accumulator_.RecordJson();
     std::ofstream file(output_path_, std::ios::binary | std::ios::trunc);
@@ -1225,6 +1294,21 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
                           ": boot_report.fault is neither null nor a string");
         }
         record.boot_fault = fault->text;
+    }
+    // Issue #941: the optional matrix key members the boot report may state.
+    // The boot-report reader tolerates unknown members, so these are read
+    // additively and left absent when the file does not carry them.
+    if (StringMember(&boot_doc, "runner_version", &record.runner_version)) {
+        record.has_runner_version = !record.runner_version.empty();
+    }
+    if (StringMember(&boot_doc, "host_class", &record.host_class)) {
+        record.has_host_class = !record.host_class.empty();
+    }
+    if (StringMember(&boot_doc, "adapter", &record.adapter)) {
+        record.has_adapter = !record.adapter.empty();
+    }
+    if (StringMember(&boot_doc, "date", &record.date)) {
+        record.has_date = !record.date.empty();
     }
 
     // 3. frame-log.txt: the sustained window, computed from the frame records

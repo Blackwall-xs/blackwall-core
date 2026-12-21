@@ -160,7 +160,7 @@ EMITTERS = (
             ("const", "include/blackwall/runtime/run_evidence.h", "kRunEvidenceSchema"),
             "src/runtime/run_evidence.cpp",
             ("title_id", "tier", "boot_report", "sustained", "input", "audio", "memory"),
-            ("pacing", "save"),
+            ("pacing", "save", "host_class", "adapter", "date", "runner_version"),
             fixture=("json", "tests/fixtures/playability-evidence-pass.json")),
     Emitter("playability_verdict",
             ("const", "include/blackwall/bench/playability.h", "kPlayabilityVerdictSchema"),

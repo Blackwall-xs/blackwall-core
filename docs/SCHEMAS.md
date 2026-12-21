@@ -235,7 +235,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.stage4-gate-summary/1` | `tools/stage4_perf_gate.py --json-summary <path>`, `build_summary` | [`BENCHMARKS.md`](BENCHMARKS.md) section 6.6 | `schema` first, then `title_id`, `host_class`, `legacy_baseline`, `passed`, `exit_code`, `lines`, optional `adapter_pattern`, optional `cpu_count`, optional `ram_class`, optional `known_classes`, optional `error`, optional `report_only`. |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`, optional `max_frames_stops` (written only when the maximum-frames cap stopped the run). |
 | `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`. |
-| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
+| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`, optional `host_class`, optional `adapter`, optional `date`, optional `runner_version`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
@@ -395,6 +395,32 @@ passes as no latency samples. A legacy record whose `input` object carries only
 the detail instead of failing, so older records keep parsing. The criterion
 never refuses the record for these latency fields, and unknown members are
 ignored.
+
+## 5.4 `blackwall.playability.evidence/1` matrix key members (issue #941)
+
+The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
+10.1 carries four optional top-level members the compatibility matrix tool of
+[`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) keys cells by. Each
+is emitted only when non-empty and known, so records without them remain valid
+for `VerifyPlayabilityEvidence`:
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `host_class` | string | The Stage 4 host class this run's adapter classifies into (for example `windows-warp`). Generic identifier only: never a title name, path or address. |
+| `adapter` | string | The adapter description the boot probe named (for example `warp-basic-render-driver`). Generic identifier only. |
+| `date` | string | The UTC date the record was filed under, as `YYYY-MM-DD`. |
+| `runner_version` | string | The runner version banner (`kVersionBanner`), read from `boot_report.runner_version` by the directory builder and stated by the live writer from `kVersionBanner`. |
+
+**Emission rule.** Each member's `has_*` flag (or an empty value) keeps it out
+of the document: a run that did not classify its adapter, state a date or name
+a runner version omits the member rather than inventing one. A record lacking
+any of them still parses and the verifier judges it on the members it carries.
+The directory builder derives `host_class`, `adapter` and `runner_version`
+from `boot_report.json` (additively, left absent when the file does not carry
+them) and `date` likewise when `boot-report.json` states one; it never
+zero-fills or guesses them. The live writer fills `host_class` and `adapter`
+from the boot probe adapter description and Stage 4 host-class classifier, the
+UTC date, and the runner version banner.
 
 ## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
 
