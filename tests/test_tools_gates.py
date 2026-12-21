@@ -1875,7 +1875,7 @@ class TestConformanceCiLane(unittest.TestCase):
     """Issue #950: the RDNA2 GPU conformance triage step in CI."""
 
     WORKFLOW = ".github/workflows/ci.yml"
-    BASELINE = "tests/fixtures/conformance/baseline.json"
+    BASELINE = "${{ github.workspace }}/tests/fixtures/conformance/baseline.json"
 
     @staticmethod
     def _workflow_block(job_name):

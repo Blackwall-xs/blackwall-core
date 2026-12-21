@@ -174,8 +174,8 @@ The shared Windows runner (`build-and-test`) also runs conformance triage of the
 RDNA2 GPU conformance runner against the checked-in baseline. After the `cpu` and `gpu` CTest label
 sets, the job runs `ctest --test-dir build -R test_rdna2_gpu_conformance
 --output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and
-`BLACKWALL_CONFORMANCE_BASELINE=tests/fixtures/conformance/baseline.json`. The
-runner prints one machine-readable `[blackwall-conformance-findings]` line,
+`BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`.
+The runner prints one machine-readable `[blackwall-conformance-findings]` line,
 which the step captures to `conformance-findings.json` and uploads as the
 `conformance-findings` artifact.
 The live half's whole-test and partial skip lines are left intact, so the CTest

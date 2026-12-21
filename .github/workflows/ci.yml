@@ -256,7 +256,7 @@ jobs:
         shell: bash
         env:
           BLACKWALL_CONFORMANCE_TRIAGE: "1"
-          BLACKWALL_CONFORMANCE_BASELINE: tests/fixtures/conformance/baseline.json
+          BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
         run: |
           set -o pipefail
           ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure \
@@ -832,7 +832,7 @@ jobs:
         shell: bash
         env:
           BLACKWALL_CONFORMANCE_TRIAGE: "1"
-          BLACKWALL_CONFORMANCE_BASELINE: tests/fixtures/conformance/baseline.json
+          BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
         run: |
           set -o pipefail
           ctest --test-dir build -R test_rdna2_gpu_conformance --output-on-failure \
