@@ -524,6 +524,11 @@ struct AdapterMeasurement {
     // One entry per internal render resolution, in ladder order. Empty when the
     // caller only ran the single M1 workload.
     std::vector<ResolutionRungMeasurement> rungs;
+    // Issue #952: the row's own per-frame GPU execution time reading. The
+    // synthetic workload fills it from each frame's observed GPU interval and
+    // the frame-log bridge from the log's `gpu_us` records; it feeds the two
+    // GPU time Stage 4 metric rows and never changes the frame period.
+    Stage4GpuTime gpu_time;
 };
 
 // ---------------------------------------------------------------------------
@@ -637,9 +642,11 @@ struct TitleMeasurement {
     // and the report then carries no verdict rather than a pass by default.
     Stage4Verdict stage4;
 
-    // Issue #757: the optional per-frame GPU execution time a frame log
-    // carries in `gpu_us`, filled by `Stage4ReportFromFrameLog` when the log
-    // measured it. Reported beside the Stage 4 rows, never in one of them.
+    // Issue #757 / issue #952: the optional per-frame GPU execution time a
+    // frame log carries in `gpu_us`, filled by `Stage4ReportFromFrameLog` when
+    // the log measured it. Reported in its own `gpu_time` field beside the
+    // Stage 4 rows; the adapter row carries the same reading for the two GPU
+    // time metric rows.
     Stage4GpuTime gpu_time;
 
     // The comparison the writer reports, computed from `adapters`.

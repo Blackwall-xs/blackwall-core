@@ -54,11 +54,13 @@ inline constexpr char kReportSourceFrameLog[] = "frame_log";
 // The title id a frame-log report is filed under when the caller names none.
 inline constexpr char kFrameLogReportTitleId[] = "frame-log";
 
-// Issue #757: the optional per-frame GPU execution time a frame log carries in
-// `gpu_us`, exposed by the Stage 4 frame-log bridge as an optional measured
-// field beside the metric rows. `measured` is false for a log without gpu_us (a
-// v1 or v2 log, or a v3 log written with the capture switch off). It never
-// enters a Stage 4 metric row and never changes the frame period.
+// Issue #757 / issue #952: the optional per-frame GPU execution time a run
+// reports. `Stage4ReportFromFrameLog` fills it from the frame log's `gpu_us`
+// records and the synthetic workload fills it from each frame's observed GPU
+// interval. `measured` is false for a log without gpu_us (a v1 or v2 log, or a
+// v3 log written with the capture switch off) or a workload frame that carried
+// no GPU work. It feeds the two GPU time metric rows when measured and never
+// changes the frame period.
 struct Stage4GpuTime {
     bool measured = false;
     size_t frames = 0;
@@ -91,12 +93,17 @@ enum class Stage4Metric : uint32_t {
     // filed as a ladder.
     LadderRungs,
     LadderScaledRungs,
+    // Issue #952: the per-frame GPU execution time, mean and p95 over the run,
+    // in milliseconds. Both are costs and both come from the run's GPU time
+    // reading (`Stage4GpuTime`).
+    GpuTimeMeanMs,
+    GpuTimeP95Ms,
 };
 
 // The stable name a report carries for `metric`: `frame_time_mean_ms`,
 // `frame_time_p95_ms`, `frame_time_p99_ms`, `rendered_fps`, `presented_fps`,
 // `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`,
-// `ladder_rungs`, `ladder_scaled_rungs`.
+// `ladder_rungs`, `ladder_scaled_rungs`, `gpu_time_mean_ms`, `gpu_time_p95_ms`.
 const char* Stage4MetricName(Stage4Metric metric) noexcept;
 
 // Whether the metric is a rate that must not fall below its target (`true`:
@@ -107,7 +114,7 @@ bool Stage4MetricAtLeast(Stage4Metric metric) noexcept;
 
 // The unit the metric's value and threshold are in: `ms`, `fps`, `bytes` or
 // `count`. A figure without its unit is a number two readers can disagree
-// about.
+// about. The two GPU time rows are in `ms`.
 const char* Stage4MetricUnit(Stage4Metric metric) noexcept;
 
 // One metric's reading and where it stands against the title's target.
@@ -259,6 +266,12 @@ struct Stage4TierBudget {
     double frame_time_p95_ms = 0.0;
     // Ceiling, in ms, for the p99 frame interval.
     double frame_time_p99_ms = 0.0;
+    // Issue #952: ceiling, in ms, for the mean per-frame GPU execution time:
+    // the frame budget, so the GPU alone cannot fill more than one frame.
+    double gpu_time_mean_ms = 0.0;
+    // Ceiling, in ms, for the p95 per-frame GPU execution time: 1.5x the frame
+    // budget, the same factor the frame-time p95 row uses.
+    double gpu_time_p95_ms = 0.0;
     // Floor, in count of rungs, for the resolution ladder.
     double ladder_rungs = 0.0;
     // Floor, in count of rungs, for the scaled rungs of the ladder.
@@ -312,7 +325,9 @@ struct Stage4Targets {
 // each metric: 107.6 rendered fps and 9.292 ms mean frame time at 2560x1440 on
 // WARP, 11.233 ms p99, 84.1 MiB observed peak commit. The floor is 60 fps
 // (16.7 ms) with the ladder at its three default rungs, so a regression that
-// halves the frame rate fails and a runner that is merely slow does not.
+// halves the frame rate fails and a runner that is merely slow does not. The
+// GPU time rows carry the same 60 fps frame-budget mean ceiling and 1.5x p95
+// ceiling (issue #952).
 //
 // Any other title id gets the generic profile: every Stage 4 metric must be
 // measured, no threshold is set, and the verdict says so. That is the state a
@@ -382,8 +397,10 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
 // synthetic run. An empty `title_id` files the report under
 // `kFrameLogReportTitleId`. Issue #757: when the log's records carry `gpu_us`,
 // the report's `gpu_time` field carries their mean, p95 and max in
-// milliseconds separately from the frame period; without `gpu_us` it stays
-// unmeasured.
+// milliseconds separately from the frame period; issue #952 fills the
+// `gpu_time_mean_ms` and `gpu_time_p95_ms` rows from the same reading. Without
+// `gpu_us` the field stays unmeasured and the two rows are left unmeasured with
+// a reason naming the missing `gpu_us` records.
 TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
                                           const std::string& title_id,
                                           const Stage4Targets& targets, bool enforce_targets);
