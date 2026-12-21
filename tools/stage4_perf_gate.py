@@ -69,6 +69,23 @@ never compared against a foreign ceiling. A legacy single-object baseline
 (no `host_classes` list) is still accepted and keeps its existing behaviour.
 `--json-summary PATH` writes the selected class and verdict as a JSON summary.
 
+Frame-log reports (issue #951): a report whose every adapter row carries
+`source = frame_log` beside a report-level source marker (`arms` names
+`frame-log`, or a top-level `source` field carrying `frame_log`) is a report
+built from a run frame log rather than from the harness. The gate recognises it
+by that marker and judges its two frame-time rows and both rate rows
+(`rendered_fps`, `presented_fps`) against the baseline's `frame_log` profile:
+the frame-time rows keep their ceiling rule (`value > target * (1 + tolerance
+/ 100)`) and the rate rows use the floor rule (`value < target * (1 - tolerance
+/ 100)`), the same ceilings and tolerances a harness row is compared with. The
+frame log carries no copy traffic, no process memory and no resolution ladder,
+so the five rows `bytes_copied_per_frame`, `peak_rss_bytes`,
+`peak_commit_bytes`, `ladder_rungs` and `ladder_scaled_rungs` are treated as not
+applicable in the tier assertion with a printed reason instead of a failure,
+and a `measured_per_title` of false is accepted for the same reason. A harness
+report keeps its strictness: an unmeasured row still fails the tier assertion
+and `measured_per_title` must still be true.
+
 Report-only mode (issue #743): the manual hardware GPU lane runs this gate
 against a hardware report before a hardware host-class baseline is recorded.
 With `--report-only` the gate prints the same delta lines and a REPORT-ONLY
@@ -121,6 +138,29 @@ REQUIRED_FRAME_TIME = ("mean_ms", "p99_ms")
 # Stage 4 metrics the gate compares, in the order docs/BENCHMARKS.md 6.1 lists them.
 # Both are costs: a larger value is worse, so the target is a ceiling.
 METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
+# Issue #951: the two rate rows a frame-log report carries beside its frame
+# times. A rate is a floor: it regresses when it falls below target * (1 -
+# tolerance / 100).
+RATE_METRICS = ("rendered_fps", "presented_fps")
+
+# Issue #951: how a frame-log report is recognised. Every adapter row carries
+# source = frame_log and the report carries a source marker: `arms` names
+# `frame-log`, or a top-level `source` field carries it.
+FRAME_LOG_SOURCE = "frame_log"
+FRAME_LOG_ARM = "frame-log"
+# The five Stage 4 rows a frame log cannot measure: the log carries no copy
+# traffic, no process memory and no resolution ladder. They are not applicable
+# to a frame-log report in the tier assertion, with this printed reason.
+FRAME_LOG_UNMEASURED_ROWS = (
+    "bytes_copied_per_frame",
+    "peak_rss_bytes",
+    "peak_commit_bytes",
+    "ladder_rungs",
+    "ladder_scaled_rungs",
+)
+FRAME_LOG_NA_REASON = (
+    "the frame log carries no copy traffic, no process memory and no resolution ladder"
+)
 
 # Cache modes the harness reports (docs/BENCHMARKS.md 1.4), and the floors used
 # when the baseline has no `cache` block for the host class.
@@ -315,12 +355,12 @@ def validate_report(report):
     return adapters
 
 
-def load_metric_rows(metrics, what):
+def load_metric_rows(metrics, what, metric_names=METRICS):
     """Validate one metrics object and return its target/tolerance table."""
     if not isinstance(metrics, dict):
         raise GateError("%s is missing or not an object" % what)
     targets = {}
-    for metric in METRICS:
+    for metric in metric_names:
         row = metrics.get(metric)
         if not isinstance(row, dict):
             raise GateError("%s.%s is missing or not an object" % (what, metric))
@@ -419,11 +459,13 @@ def load_baseline(path):
             "host_classes": resolved,
             "memory_bands": load_memory_bands(baseline),
             "warm_cache": load_warm_cache_floors(baseline),
+            "frame_log": load_frame_log_profile(baseline),
         }
     targets = load_metric_rows(baseline.get("metrics"), "baseline.metrics")
     targets["cache"] = load_cache_floors(baseline)
     targets["memory_bands"] = load_memory_bands(baseline)
     targets["warm_cache"] = load_warm_cache_floors(baseline)
+    targets["frame_log"] = load_frame_log_profile(baseline)
     host_class = baseline.get("host_class")
     if isinstance(host_class, str) and host_class:
         targets["host_class"] = host_class
@@ -459,6 +501,24 @@ def load_cache_floors(baseline):
             row.get(key), "baseline.cache[%r].%s" % (host_class, key)
         )
     return floors
+
+
+def load_frame_log_profile(baseline):
+    """Resolve the baseline's frame-log profile (issue #951), or None.
+
+    The `frame_log` block is optional for a harness report. When present it
+    holds a `metrics` object with the two frame-time rows and both rate rows,
+    using the same target/tolerance shape as every other metric row.
+    """
+    block = baseline.get("frame_log")
+    if block is None:
+        return None
+    require_mapping(block, "baseline.frame_log")
+    return {
+        "metrics": load_metric_rows(
+            block.get("metrics"), "baseline.frame_log.metrics", METRICS + RATE_METRICS
+        )
+    }
 
 
 def load_warm_cache_floors(baseline):
@@ -563,6 +623,49 @@ def adapter_pattern_matches(pattern, description):
     return fnmatch.fnmatchcase(description.casefold(), pattern.casefold())
 
 
+def has_frame_log_source_marker(report):
+    """Whether the report carries a report-level frame-log source marker."""
+    if not isinstance(report, dict):
+        return False
+    if report.get("source") == FRAME_LOG_SOURCE:
+        return True
+    arms = report.get("arms")
+    return isinstance(arms, list) and FRAME_LOG_ARM in arms
+
+
+def is_frame_log_report(report):
+    """Whether a report was built from a frame log (issue #951).
+
+    Every adapter row must carry `source = frame_log` and the report must carry
+    a report-level source marker. A harness report (source `workload`) or a
+    report without the marker is not recognised and keeps the strict path.
+    """
+    if not has_frame_log_source_marker(report):
+        return False
+    adapters = report.get("adapters")
+    if not isinstance(adapters, list) or not adapters:
+        return False
+    return all(
+        isinstance(adapter, dict) and adapter.get("source") == FRAME_LOG_SOURCE
+        for adapter in adapters
+    )
+
+
+def read_frame_log_rates(adapter, index):
+    """Validate and return the two rate readings of one frame-log adapter row."""
+    what = "report.adapters[%d]" % index
+    values = {}
+    for metric, group in (("rendered_fps", "rendered"), ("presented_fps", "presented")):
+        block = require_mapping(adapter.get(group), "%s.%s" % (what, group))
+        if "fps" not in block:
+            raise GateError("%s.%s is missing field(s): fps" % (what, group))
+        value = require_number(block.get("fps"), "%s.%s.fps" % (what, group))
+        if value < 0:
+            raise GateError("%s.%s.fps must not be negative: %s" % (what, group, value))
+        values[metric] = value
+    return values
+
+
 def select_host_class(report, targets):
     """Choose the baseline host class matching every adapter row (issue #842).
 
@@ -614,6 +717,23 @@ def is_regression(metric, value, target, tolerance_pct):
     """
     ceiling = target * (1.0 + tolerance_pct / 100.0)
     return value > ceiling
+
+
+def is_rate_regression(value, target, tolerance_pct):
+    """Whether a rate fell below its documented floor (issue #951).
+
+    A rate is a floor: it regresses when it falls below target * (1 -
+    tolerance / 100), the mirror of the cost ceiling rule.
+    """
+    floor = target * (1.0 - tolerance_pct / 100.0)
+    return value < floor
+
+
+def fmt_rate_delta(value, target):
+    delta = value - target
+    pct = (delta / target * 100.0) if target else 0.0
+    sign = "+" if delta >= 0 else "-"
+    return "%s%g fps (%s%g%%)" % (sign, abs(delta), sign, abs(pct))
 
 
 def fmt_delta(value, target):
@@ -713,13 +833,18 @@ def evaluate_cache(adapter, index, floors):
     return passed, lines
 
 
-def evaluate_budget_tier(report, expected_tier):
+def evaluate_budget_tier(report, expected_tier, frame_log=None):
     """Return (passed, lines) asserting the stage4 verdict names the tier and reports every metric.
 
     The tier thresholds stay reported and not enforced on the shared runner
     (docs/BENCHMARKS.md 6.5); this check only proves the verdict selected the
-    tier and that every Stage 4 metric has a reading in the document.
+    tier and that every Stage 4 metric has a reading in the document. For a
+    frame-log report (issue #951) the five rows the log cannot measure are not
+    applicable with a printed reason instead of a failure, and a
+    measured_per_title of false is accepted for the same reason.
     """
+    if frame_log is None:
+        frame_log = is_frame_log_report(report)
     stage4 = report.get("stage4")
     if not isinstance(stage4, dict):
         raise GateError("report has no stage4 verdict to check the budget tier against")
@@ -735,11 +860,19 @@ def evaluate_budget_tier(report, expected_tier):
     )
     measured_per_title = stage4.get("measured_per_title")
     if measured_per_title is not True:
-        passed = False
-    lines.append(
-        "stage4 measured_per_title: %r status=%s"
-        % (measured_per_title, "ok" if measured_per_title is True else "FAILED")
-    )
+        if frame_log:
+            lines.append(
+                "stage4 measured_per_title: %r status=NOT-APPLICABLE reason=%s"
+                % (measured_per_title, FRAME_LOG_NA_REASON)
+            )
+        else:
+            passed = False
+            lines.append(
+                "stage4 measured_per_title: %r status=FAILED"
+                % (measured_per_title,)
+            )
+    else:
+        lines.append("stage4 measured_per_title: True status=ok")
     metrics = stage4.get("metrics")
     if not isinstance(metrics, list):
         raise GateError("report.stage4.metrics is missing or not an array")
@@ -759,17 +892,27 @@ def evaluate_budget_tier(report, expected_tier):
         rows[name] = {"measured": measured, "value": value}
     missing = [name for name in STAGE4_METRICS if name not in rows]
     unmeasured = [name for name in STAGE4_METRICS if name in rows and not rows[name]["measured"]]
-    metrics_ok = not missing and not unmeasured
+    exempt = []
+    if frame_log:
+        exempt = [name for name in unmeasured if name in FRAME_LOG_UNMEASURED_ROWS]
+    failing_unmeasured = [name for name in unmeasured if name not in exempt]
+    metrics_ok = not missing and not failing_unmeasured
     if not metrics_ok:
         passed = False
-    lines.append(
-        "stage4 metrics: reported=%d expected=%d missing=%d unmeasured=%d status=%s"
-        % (len(rows), len(STAGE4_METRICS), len(missing), len(unmeasured), "ok" if metrics_ok else "FAILED")
+    line = (
+        "stage4 metrics: reported=%d expected=%d missing=%d unmeasured=%d"
+        % (len(rows), len(STAGE4_METRICS), len(missing), len(failing_unmeasured))
     )
+    if exempt:
+        line += " not_applicable=%d" % len(exempt)
+    line += " status=%s" % ("ok" if metrics_ok else "FAILED")
+    lines.append(line)
     if missing:
         lines.append("  missing metrics: %s" % ", ".join(missing))
-    if unmeasured:
-        lines.append("  unmeasured metrics: %s" % ", ".join(unmeasured))
+    if failing_unmeasured:
+        lines.append("  unmeasured metrics: %s" % ", ".join(failing_unmeasured))
+    if exempt:
+        lines.append("  not applicable (%s): %s" % (FRAME_LOG_NA_REASON, ", ".join(exempt)))
     return passed, lines
 
 
@@ -869,32 +1012,55 @@ def evaluate_memory_band(report, band_table):
 def evaluate_with_context(report, targets, expected_budget_tier=None):
     """Return (passed, lines, context) comparing every adapter against the baseline."""
     adapters = validate_report(report)
-    selected = select_host_class(report, targets)
-    if selected is not None:
-        active = selected["metrics"]
-        floors = selected["cache"]
+    frame_log = is_frame_log_report(report)
+    selected = None
+    if frame_log:
+        profile = targets.get("frame_log")
+        if profile is None:
+            raise GateError(
+                "baseline has no frame_log profile for a frame-log report"
+            )
+        active = profile["metrics"]
+        floors = dict(DEFAULT_CACHE_FLOORS)
         context = {
-            "host_class": selected["name"],
-            "adapter_pattern": selected["adapter_pattern"],
-            "cpu_count": selected["cpu_count"],
-            "ram_class": selected["ram_class"],
-            "legacy_baseline": False,
-        }
-    else:
-        active = targets
-        floors = cache_floors(targets)
-        context = {
-            "host_class": targets.get("host_class", "legacy"),
+            "host_class": "frame log",
             "adapter_pattern": None,
             "cpu_count": None,
             "ram_class": None,
-            "legacy_baseline": True,
+            "legacy_baseline": False,
+            "frame_log": True,
         }
+    else:
+        selected = select_host_class(report, targets)
+        if selected is not None:
+            active = selected["metrics"]
+            floors = selected["cache"]
+            context = {
+                "host_class": selected["name"],
+                "adapter_pattern": selected["adapter_pattern"],
+                "cpu_count": selected["cpu_count"],
+                "ram_class": selected["ram_class"],
+                "legacy_baseline": False,
+            }
+        else:
+            active = targets
+            floors = cache_floors(targets)
+            context = {
+                "host_class": targets.get("host_class", "legacy"),
+                "adapter_pattern": None,
+                "cpu_count": None,
+                "ram_class": None,
+                "legacy_baseline": True,
+            }
     lines = []
     passed = True
     title = report.get("title_id", "<unknown>")
     lines.append("Stage 4 performance gate for title %r" % title)
-    if selected is not None:
+    if frame_log:
+        lines.append(
+            "selected host class: frame log (frame-log report profile, source marker detected)"
+        )
+    elif selected is not None:
         lines.append(
             "selected host class: %s (adapter_pattern=%r cpu_count=%d ram_class=%s)"
             % (selected["name"], selected["adapter_pattern"],
@@ -909,11 +1075,19 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
                  % (active["frame_time_mean_ms"]["target"],
                     active["frame_time_p99_ms"]["target"],
                     active["frame_time_mean_ms"]["tolerance_pct"]))
+    if frame_log:
+        lines.append(
+            "frame-log rate targets: rendered_fps=%g presented_fps=%g (floor tolerance %g%%)"
+            % (active["rendered_fps"]["target"],
+               active["presented_fps"]["target"],
+               active["rendered_fps"]["tolerance_pct"])
+        )
     lines.append("cache floors: warm_hits_floor=%d cold_misses_floor=%d"
                  % (floors["warm_hits_floor"], floors["cold_misses_floor"]))
     for index, adapter in enumerate(adapters):
         description = adapter.get("description", "adapter %d" % index)
         frame_time = adapter["frame_time"]
+        rate_values = read_frame_log_rates(adapter, index) if frame_log else {}
         lines.append("adapter %d: %s" % (index, description))
         for metric in METRICS:
             key = metric_frame_time_key(metric)
@@ -928,6 +1102,21 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
                 "  %s: value=%g target=%g tolerance=%g%% status=%s delta=%s"
                 % (metric, value, target, tolerance, "REGRESSED" if regressed else "ok", fmt_delta(value, target))
             )
+        if frame_log:
+            for metric in RATE_METRICS:
+                target_row = active[metric]
+                target = target_row["target"]
+                tolerance = target_row["tolerance_pct"]
+                value = rate_values[metric]
+                regressed = is_rate_regression(value, target, tolerance)
+                if regressed:
+                    passed = False
+                lines.append(
+                    "  %s: value=%g target=%g tolerance=%g%% status=%s delta=%s"
+                    % (metric, value, target, tolerance,
+                       "REGRESSED" if regressed else "ok",
+                       fmt_rate_delta(value, target))
+                )
         cache_passed, cache_lines = evaluate_cache(adapter, index, floors)
         if not cache_passed:
             passed = False
@@ -939,7 +1128,9 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
         passed = False
     lines.extend(memory_lines)
     if expected_budget_tier is not None:
-        tier_passed, tier_lines = evaluate_budget_tier(report, expected_budget_tier)
+        tier_passed, tier_lines = evaluate_budget_tier(
+            report, expected_budget_tier, frame_log=frame_log
+        )
         if not tier_passed:
             passed = False
         lines.extend(tier_lines)

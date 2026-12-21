@@ -139,6 +139,56 @@ def tier_report(adapters, tier="30fps", measured_per_title=True, metrics=None):
     }
     return content
 
+def frame_log_adapter(mean_ms=10.0, p99_ms=12.0, rendered_fps=60.0, presented_fps=60.0,
+                      source="frame_log"):
+    return {
+        "description": "frame log",
+        "source": source,
+        "frame_time": {"mean_ms": mean_ms, "p99_ms": p99_ms},
+        "rendered": {"fps": rendered_fps},
+        "presented": {"fps": presented_fps},
+    }
+
+
+def frame_log_baseline(target_mean=16.667, target_p99=33.333, target_rate=60.0,
+                       tolerance=25.0):
+    content = baseline()
+    content["frame_log"] = {
+        "metrics": {
+            "frame_time_mean_ms": {"target": target_mean, "tolerance_pct": tolerance},
+            "frame_time_p99_ms": {"target": target_p99, "tolerance_pct": tolerance},
+            "rendered_fps": {"target": target_rate, "tolerance_pct": tolerance},
+            "presented_fps": {"target": target_rate, "tolerance_pct": tolerance},
+        }
+    }
+    return content
+
+
+def frame_log_rows(overrides=None):
+    exempt = set(stage4_perf_gate.FRAME_LOG_UNMEASURED_ROWS)
+    rows = stage4_rows(overrides)
+    for row in rows:
+        if row["metric"] in exempt and (overrides is None or row["metric"] not in overrides):
+            row["measured"] = False
+            row.pop("value", None)
+    return rows
+
+
+def frame_log_report(adapters=None, tier="60fps", measured_per_title=False,
+                     metrics=None, arms=("frame-log",)):
+    content = report(adapters if adapters is not None else [frame_log_adapter()])
+    content["title_id"] = "frame-log"
+    content["host"] = "frame log (offline)"
+    if arms is not None:
+        content["arms"] = list(arms)
+    content["stage4"] = {
+        "budget_tier": tier,
+        "measured_per_title": measured_per_title,
+        "metrics": frame_log_rows() if metrics is None else metrics,
+    }
+    return content
+
+
 def band_table():
     """The shipped memory_bands fixture of tools/stage4_baseline.json."""
     return read_json(stage4_perf_gate.baseline_path())["memory_bands"]
@@ -1184,6 +1234,138 @@ class TestStage4PerfGate(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL", result.stdout)
         self.assertIn("MISMATCH", result.stdout)
+
+    # --- frame-log report rule (issue #951) ---
+
+    def test_frame_log_report_passes_with_five_unmeasured_rows_not_applicable(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        rep = write_json(self.tmp, "report.json", frame_log_report([
+            frame_log_adapter(mean_ms=12.0, p99_ms=15.0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "selected host class: frame log (frame-log report profile" in line
+            for line in lines
+        ))
+        self.assertTrue(any(
+            "rendered_fps:" in line and "status=ok" in line for line in lines
+        ))
+        self.assertTrue(any(
+            "presented_fps:" in line and "status=ok" in line for line in lines
+        ))
+        self.assertTrue(any(
+            "not_applicable=5" in line and "status=ok" in line for line in lines
+        ))
+        self.assertTrue(any(
+            "not applicable (the frame log carries no copy traffic" in line
+            and "bytes_copied_per_frame" in line
+            and "ladder_scaled_rungs" in line
+            for line in lines
+        ))
+        self.assertTrue(any(
+            "measured_per_title: False status=NOT-APPLICABLE" in line
+            for line in lines
+        ))
+
+    def test_frame_log_report_cli_passes_with_tier_assertion(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        rep = write_json(self.tmp, "report.json", frame_log_report([
+            frame_log_adapter(mean_ms=12.0, p99_ms=15.0),
+        ]))
+        result = self.run_cli(rep, base, ["--expect-budget-tier", "60fps"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS", result.stdout)
+        self.assertIn("not applicable", result.stdout)
+
+    def test_frame_log_frame_time_regression_fails(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        # ceiling = 16.667 * 1.25 = 20.83375; 24.0 regresses.
+        rep = write_json(self.tmp, "report.json", frame_log_report([
+            frame_log_adapter(mean_ms=24.0, p99_ms=15.0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertFalse(passed)
+        self.assertTrue(any(
+            "REGRESSED" in line and "frame_time_mean_ms" in line for line in lines
+        ))
+
+    def test_frame_log_rate_row_below_its_floor_fails(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        # floor = 60 * (1 - 0.25) = 45 fps; 30 fps regresses.
+        for field in ("rendered_fps", "presented_fps"):
+            with self.subTest(field=field):
+                kwargs = {"mean_ms": 12.0, "p99_ms": 15.0, field: 30.0}
+                rep = write_json(self.tmp, "report-%s.json" % field,
+                                 frame_log_report([frame_log_adapter(**kwargs)]))
+                passed, lines = stage4_perf_gate.evaluate(
+                    read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+                self.assertFalse(passed)
+                self.assertTrue(any(
+                    "REGRESSED" in line and field in line for line in lines
+                ))
+
+    def test_frame_log_report_needs_the_source_marker(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        content = frame_log_report([frame_log_adapter(mean_ms=12.0, p99_ms=15.0)],
+                                   arms=None)
+        self.assertNotIn("arms", content)
+        rep = write_json(self.tmp, "report.json", content)
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertFalse(passed)
+        self.assertFalse(any("frame-log report profile" in line for line in lines))
+        self.assertFalse(any("rendered_fps:" in line for line in lines))
+
+    def test_harness_report_with_unmeasured_row_still_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rows = stage4_rows({"peak_rss_bytes": {"measured": False}})
+        for row in rows:
+            if row["metric"] == "peak_rss_bytes":
+                row.pop("value", None)
+        harness = adapter("Microsoft Basic Render Driver", 10.0, 10.0)
+        harness["source"] = "workload"
+        content = tier_report([harness], tier="60fps", metrics=rows)
+        content["arms"] = ["frame-loop"]
+        rep = write_json(self.tmp, "report.json", content)
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertFalse(passed)
+        self.assertTrue(any("unmeasured metrics: peak_rss_bytes" in line for line in lines))
+        self.assertFalse(any("not applicable" in line for line in lines))
+
+    def test_malformed_frame_log_frame_time_row_is_refused(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        cases = {
+            "missing_p99": {"mean_ms": 10.0},
+            "mean_string": {"mean_ms": "fast", "p99_ms": 12.0},
+            "negative_mean": {"mean_ms": -1.0, "p99_ms": 12.0},
+            "zero_p99": {"mean_ms": 10.0, "p99_ms": 0.0},
+        }
+        for name, frame_time in cases.items():
+            with self.subTest(case=name):
+                row = frame_log_adapter()
+                row["frame_time"] = frame_time
+                rep = write_json(self.tmp, "report-%s.json" % name,
+                                 frame_log_report([row]))
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.evaluate(
+                        read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        row = frame_log_adapter()
+        row["frame_time"] = {"mean_ms": 10.0}
+        rep = write_json(self.tmp, "report-cli.json", frame_log_report([row]))
+        result = self.run_cli(rep, base, ["--expect-budget-tier", "60fps"])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR", result.stdout)
+
+    def test_shipped_baseline_carries_the_frame_log_profile(self):
+        targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        profile = targets["frame_log"]
+        self.assertIsNotNone(profile)
+        self.assertEqual(sorted(profile["metrics"]),
+                         sorted(stage4_perf_gate.METRICS + stage4_perf_gate.RATE_METRICS))
 
     # --- Memory band ceilings and band-status gate input (issue #755) ---
 
