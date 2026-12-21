@@ -3,8 +3,10 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 
 #include <algorithm>
 #include <cctype>
@@ -584,6 +586,48 @@ void BuildFindings(DiagnoseReport* report) {
         finding.detail = Trim(detail);
         findings.push_back(std::move(finding));
     }
+    if (report->boot_exit_class == "stall") {
+        Finding finding;
+        finding.kind = "stall";
+        finding.score = 900;
+        finding.title = "frame stall watchdog exit";
+        finding.detail = "the run wrote the frame-stall report and exited with code " +
+                         std::to_string(runtime::kFrameStallExitCode) +
+                         " (exit class stall)";
+        findings.push_back(std::move(finding));
+    }
+    // Issue #768: a run whose XAudio2 mastering voice fell back to the silent
+    // null output engine looks healthy while every sample was discarded, so
+    // the fallback is its own ranked finding naming it.
+    if (report->silent_audio_fallbacks > 0) {
+        Finding finding;
+        finding.kind = "audio";
+        finding.score = 95;
+        finding.title = "silent XAudio2 output fallback: no host audio device";
+        finding.detail = std::to_string(report->silent_audio_fallbacks) +
+                         " silent output engine(s) created; every sample was discarded";
+        findings.push_back(std::move(finding));
+    }
+    // Issue #848: a requested boot report that is absent or refused is named
+    // as its own finding, so a reader sees the fallback to the log scrape
+    // instead of a missing artifact passing as a clean run.
+    if (report->boot_report.state == "missing") {
+        Finding finding;
+        finding.kind = "boot-report";
+        finding.score = 130;
+        finding.title = "boot report missing";
+        finding.detail =
+            "the bounded boot exited without writing the requested blackwall.boot-report/1 "
+            "document";
+        findings.push_back(std::move(finding));
+    } else if (report->boot_report.state == "malformed") {
+        Finding finding;
+        finding.kind = "boot-report";
+        finding.score = 135;
+        finding.title = "boot report malformed";
+        finding.detail = "the boot report was refused: " + report->boot_report.error;
+        findings.push_back(std::move(finding));
+    }
     for (const RefusalClass& refusal : report->refusals) {
         Finding finding;
         finding.kind = "refusal";
@@ -647,6 +691,9 @@ std::string BuildVerdict(const DiagnoseReport& report) {
     } else {
         out << "The boot could not be started.";
     }
+    if (report.boot_exit_class == "stall") {
+        out << " The frame stall watchdog ended the run (exit class stall).";
+    }
     if (report.fault.present) {
         out << " It terminated in " << ExceptionName(report.fault.code);
         if (!report.fault.address.empty()) out << " at " << report.fault.address;
@@ -663,6 +710,79 @@ std::string BuildVerdict(const DiagnoseReport& report) {
             << " with " << first.waiters << " parked thread(s).";
     }
     return out.str();
+}
+
+// ---------------------------------------------------------------------------
+// Crash evidence classification (issue #758)
+// ---------------------------------------------------------------------------
+
+// Folds the report's own evidence into the classifier input. The exit class
+// comes from the bounded outcome the same way #617 derives it, so the
+// classifier and the report agree about a stall. The device-lost state is the
+// trap's own log line or a DXGI removal code in the fault or exit code.
+// A run that ended clean with nothing to classify emits nothing new, so its
+// JSON and Markdown stay byte-identical to the pre-#758 report.
+runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& report,
+                                                     const BootOutcome& outcome,
+                                                     const std::string& memory_class,
+                                                     bool device_lost_observed) {
+    runtime::CrashClassificationInput input;
+    input.record_present = report.crash_evidence.present;
+    input.record_phase = report.crash_evidence.phase;
+    input.record_address_class = report.crash_evidence.address_class;
+    input.record_exception_code = report.crash_evidence.exception_code;
+    if (report.boot_report.present) {
+        // Issue #848: the bounded boot's own report is the preferred input,
+        // so its exit class, fault class, fault code and device-lost fields
+        // win over the bounded outcome and the log scrape.
+        input.boot_exit_class = report.boot_report.exit_class;
+        input.fault_class = report.boot_report.fault_class;
+        input.fault_code = report.boot_report.fault_code_value;
+        input.device_lost = report.boot_report.device_lost;
+        input.device_lost_reason = report.boot_report.device_lost_reason.empty()
+                                       ? std::string("none")
+                                       : report.boot_report.device_lost_reason;
+    } else {
+        if (!report.boot_exit_class.empty()) {
+            input.boot_exit_class = report.boot_exit_class;
+        } else if (!outcome.ran) {
+            input.boot_exit_class = "boot-error";
+        } else if (outcome.timed_out) {
+            input.boot_exit_class = "timeout";
+        } else {
+            input.boot_exit_class = runtime::BootExitClassName(
+                runtime::BootExitClassForProcessExit(outcome.timed_out, outcome.exit_code,
+                                                     runtime::FrameStallWantedByEnvironment()));
+        }
+        if (report.fault.present) {
+            input.fault_code = report.fault.code;
+            input.fault_class = runtime::BootFaultClassName(report.fault.code);
+        } else {
+            input.fault_class = "none";
+        }
+    }
+    if (outcome.ran && !outcome.timed_out) {
+        input.exit_code = static_cast<uint32_t>(outcome.exit_code);
+    }
+    input.memory_class = memory_class;
+    if (!report.boot_report.present) {
+        input.device_lost = device_lost_observed ||
+                            runtime::BootCodeNamesDeviceLost(input.fault_code) ||
+                            runtime::BootCodeNamesDeviceLost(input.exit_code);
+        if (input.device_lost) {
+            const uint32_t code = runtime::BootCodeNamesDeviceLost(input.fault_code)
+                                      ? input.fault_code
+                                      : input.exit_code;
+            input.device_lost_reason = runtime::BootCodeNamesDeviceLost(code)
+                                           ? runtime::BootDeviceLostReasonName(code)
+                                           : "unknown";
+        }
+    }
+    runtime::CrashClassification result = runtime::ClassifyCrashEvidence(input);
+    if (result.matched && result.crash_class == runtime::CrashClass::CleanExit) {
+        return runtime::CrashClassification{};
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +836,14 @@ std::string JsonStringMember(const blackwall::diag::Json& object, const char* ke
     return member->text;
 }
 
+bool JsonBoolMember(const blackwall::diag::Json& object, const char* key, bool fallback) {
+    const blackwall::diag::Json* member = object.Find(key);
+    if (member == nullptr || member->type != blackwall::diag::Json::Type::kBool) {
+        return fallback;
+    }
+    return member->boolean;
+}
+
 // Folds one `blackwall.crash-evidence/1` document into the report. A record
 // that is missing, malformed or tagged with another schema folds nothing.
 CrashEvidenceInfo ParseCrashEvidence(const std::string& text) {
@@ -760,6 +888,49 @@ CrashEvidenceInfo ParseCrashEvidence(const std::string& text) {
             }
         }
     }
+    // Issue #766: the additive `av_trace` object (bounded ring tail) and `dred`
+    // object (capture state). A member of another type folds nothing, and an
+    // entry of another shape is skipped rather than failing the record.
+    const blackwall::diag::Json* av_trace = document.Find("av_trace");
+    if (av_trace != nullptr && av_trace->type == blackwall::diag::Json::Type::kObject) {
+        info.av_trace.present = true;
+        info.av_trace.enabled = JsonBoolMember(*av_trace, "enabled", false);
+        info.av_trace.readable = JsonBoolMember(*av_trace, "readable", true);
+        const blackwall::diag::Json* recorded = av_trace->Find("recorded");
+        if (recorded != nullptr && recorded->type == blackwall::diag::Json::Type::kNumber &&
+            recorded->number >= 0.0) {
+            info.av_trace.recorded = static_cast<uint64_t>(recorded->number);
+        }
+        const blackwall::diag::Json* entries = av_trace->Find("entries");
+        if (entries != nullptr && entries->type == blackwall::diag::Json::Type::kArray) {
+            for (const blackwall::diag::Json& item : entries->array) {
+                if (info.av_trace.entries.size() >= kCrashEvidenceAvTraceMax) break;
+                if (item.type != blackwall::diag::Json::Type::kObject) continue;
+                AvTraceEvidenceEntry entry;
+                const blackwall::diag::Json* seq = item.Find("seq");
+                if (seq != nullptr && seq->type == blackwall::diag::Json::Type::kNumber &&
+                    seq->number >= 0.0) {
+                    entry.seq = static_cast<uint64_t>(seq->number);
+                }
+                entry.api = JsonStringMember(item, "api");
+                entry.detail = JsonStringMember(item, "detail");
+                entry.result = JsonStringMember(item, "result");
+                info.av_trace.entries.push_back(std::move(entry));
+            }
+        }
+    }
+    const blackwall::diag::Json* dred = document.Find("dred");
+    if (dred != nullptr && dred->type == blackwall::diag::Json::Type::kObject) {
+        info.dred.present = true;
+        info.dred.armed = JsonBoolMember(*dred, "armed", false);
+        info.dred.capture_requested = JsonBoolMember(*dred, "capture_requested", false);
+        info.dred.readable = JsonBoolMember(*dred, "readable", true);
+        info.dred.settings = JsonBoolMember(*dred, "settings", false);
+        info.dred.settings1 = JsonBoolMember(*dred, "settings1", false);
+        info.dred.auto_breadcrumbs = JsonBoolMember(*dred, "auto_breadcrumbs", false);
+        info.dred.page_fault = JsonBoolMember(*dred, "page_fault", false);
+        info.dred.breadcrumb_context = JsonBoolMember(*dred, "breadcrumb_context", false);
+    }
     return info;
 }
 
@@ -775,9 +946,62 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                                    const ArtifactSummary& artifacts) {
     DiagnoseReport report;
     report.package = options.package;
+    report.boot_flags.safe_mode = options.safe_mode;
+    report.boot_flags.profile = options.profile_path;
+    report.boot_flags.package_drive = options.package_drive;
+    report.boot_flags.frames = options.frames;
     report.boot = outcome;
+    // Issue #617: only a frame-stall exit names an exit class, so the JSON and
+    // Markdown of every other run stay byte-identical to the pre-#617 report.
+    // The class is emitted only while BLACKWALL_FRAME_STALL_MS is armed, the
+    // same gate the boot report applies to a child exit code 86; a host's own
+    // exit 86 with the switch off stays a plain non-zero exit.
+    if (outcome.ran && !outcome.timed_out &&
+        runtime::BootExitClassForProcessExit(outcome.timed_out, outcome.exit_code,
+                                             runtime::FrameStallWantedByEnvironment()) ==
+            runtime::BootExitClass::Stall) {
+        report.boot_exit_class = runtime::BootExitClassName(runtime::BootExitClass::Stall);
+    }
     report.artifacts = artifacts;
     report.crash_evidence = ParseCrashEvidence(artifacts.crash_evidence);
+    // Issue #848: the bounded boot's own report is folded before the findings
+    // and the classifier read it. A document the boot wrote is parsed; a
+    // request with no document beside the artifacts is named as missing, and
+    // a document the reader refuses is named as malformed. A caller that
+    // named no report path (an older fixture) keeps the prior report shape.
+    if (!artifacts.boot_report.empty()) {
+        runtime::BootReport parsed;
+        std::string parse_error;
+        if (runtime::ParseBootReportJson(artifacts.boot_report, &parsed, &parse_error)) {
+            report.boot_report.present = true;
+            report.boot_report.state = "parsed";
+            report.boot_report.exit_class = runtime::BootExitClassName(parsed.exit_class);
+            report.boot_report.fault_class = parsed.fault_class;
+            report.boot_report.fault_code = parsed.fault_code;
+            (void)runtime::ParseBootReportFaultCode(parsed.fault_code,
+                                                    &report.boot_report.fault_code_value);
+            report.boot_report.fault = parsed.fault;
+            report.boot_report.device_lost = parsed.device_lost;
+            report.boot_report.device_lost_reason = parsed.device_lost_reason;
+            // Issue #834: the capped boot's presented frame count and cap stop
+            // counter are carried only when the report states them.
+            if (parsed.frames.presented != 0) {
+                report.boot_report.has_frames_presented = true;
+                report.boot_report.frames_presented = parsed.frames.presented;
+            }
+            if (parsed.max_frames_stops != 0) {
+                report.boot_report.has_max_frames_stops = true;
+                report.boot_report.max_frames_stops = parsed.max_frames_stops;
+            }
+        } else {
+            report.boot_report.state = "malformed";
+            report.boot_report.error = parse_error.empty()
+                                           ? std::string("the boot report was refused")
+                                           : parse_error;
+        }
+    } else if (!options.report_path.empty()) {
+        report.boot_report.state = "missing";
+    }
 
     const std::vector<std::string> lines = SplitLines(log_text);
     std::map<std::string, uint64_t> stubs;
@@ -786,6 +1010,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     std::map<uint32_t, ThreadState> threads;
     FaultAccumulator fault_seen;
     FaultInfo fault;
+    // Issue #758: the memory class and the device-lost observation the run's
+    // own log lines name, fed to the crash classifier.
+    std::string memory_class;
+    bool device_lost_observed = false;
 
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string& line = lines[i];
@@ -808,6 +1036,23 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         if (Contains(line, "[Blackwall][pipeline] compile_stalled ")) {
             ++report.stalled_compiles;
         }
+        // Issue #768: one line per silent null engine the run fell back to.
+        if (Contains(line, "[Blackwall][xaudio2_9] silent output fallback:")) {
+            ++report.silent_audio_fallbacks;
+        }
+        // Issue #758: the commit classes the runner's own lines name. The
+        // commit valve at or over its ceiling is the commit limit; the F57
+        // shed names the commit-headroom floor.
+        if (Contains(line, "[Blackwall][commit-valve]") &&
+            (Contains(line, "state=at-limit") || Contains(line, "state=over-limit"))) {
+            memory_class = "commit-limit";
+        } else if (Contains(line, "commit-headroom shed") && memory_class.empty()) {
+            memory_class = "commit-headroom";
+        }
+        // Only the trap's removal observation counts, never its startup arming
+        // notice (`[Blackwall][device-lost] trap installed`), so a clean run
+        // with BLACKWALL_D3D_LOST_TRAP armed keeps its pre-#758 report.
+        if (Contains(line, "[Blackwall][device-lost] thread ")) device_lost_observed = true;
         if (fault_seen.seen && i > fault_seen.line_index) {
             if (Contains(line, "[Blackwall][av-trace] stack[")) {
                 ParseStackLine(line, &fault);
@@ -900,7 +1145,51 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     RankWaitGroups(threads, &report.wait_groups);
     BuildFindings(&report);
     report.verdict = BuildVerdict(report);
+    report.crash_classification =
+        ClassifyDiagnoseEvidence(report, outcome, memory_class, device_lost_observed);
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// The bounded boot's argument list (issue #769)
+// ---------------------------------------------------------------------------
+
+void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
+                           const std::string& package_drive,
+                           std::vector<std::string>* args) {
+    if (safe_mode) args->push_back("--safe-mode");
+    if (!profile_path.empty()) {
+        args->push_back("--profile");
+        args->push_back(profile_path);
+    }
+    if (!package_drive.empty()) {
+        args->push_back("--package-drive");
+        args->push_back(package_drive);
+    }
+}
+
+std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options) {
+    std::vector<std::string> args = {"boot",
+                                     options.package,
+                                     "--headless",
+                                     "--in-process",
+                                     options.prefer_warp ? "--warp" : "--gpu",
+                                     "--boot-trace",
+                                     "--import-routing",
+                                     "--tls-slot0-redirect",
+                                     "--trace",
+                                     "--frames",
+                                     std::to_string(options.frames)};
+    AppendBootLaunchFlags(options.safe_mode, options.profile_path, options.package_drive,
+                          &args);
+    // Issue #848: the bounded boot writes its own report at this path, the
+    // input the classifier prefers over the log scrape. An empty path appends
+    // nothing, so the argument list stays the one the command always built.
+    if (!options.report_path.empty()) {
+        args.push_back("--report");
+        args.push_back(options.report_path);
+    }
+    return args;
 }
 
 // ---------------------------------------------------------------------------
@@ -914,10 +1203,24 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     root.Set("package", Json::MakeString(report.package));
     root.Set("verdict", Json::MakeString(report.verdict));
 
+    // Issue #769: the launch flags the bounded boot ran with, always present
+    // with their defaults when no flag was given.
+    Json boot_flags = Json::MakeObject();
+    boot_flags.Set("safe_mode", Json::MakeBool(report.boot_flags.safe_mode));
+    boot_flags.Set("profile", Json::MakeString(report.boot_flags.profile));
+    boot_flags.Set("package_drive", Json::MakeString(report.boot_flags.package_drive));
+    boot_flags.Set("frames", Json::MakeNumber(static_cast<double>(report.boot_flags.frames)));
+    root.Set("boot_flags", std::move(boot_flags));
+
     Json boot = Json::MakeObject();
     boot.Set("ran", Json::MakeBool(report.boot.ran));
     boot.Set("timed_out", Json::MakeBool(report.boot.timed_out));
     boot.Set("exit_code", Json::MakeNumber(static_cast<double>(report.boot.exit_code)));
+    // Issue #617: the key is emitted only for a stall exit, so a non-stall
+    // diagnose JSON is byte-identical to the one before the watchdog existed.
+    if (!report.boot_exit_class.empty()) {
+        boot.Set("exit_class", Json::MakeString(report.boot_exit_class));
+    }
     boot.Set("wall_ms", Json::MakeNumber(static_cast<double>(report.boot.wall_ms)));
     boot.Set("log_path", Json::MakeString(report.boot.log_path));
     root.Set("boot", std::move(boot));
@@ -974,7 +1277,79 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         evidence_switches.Push(Json::MakeString(name));
     }
     evidence.Set("switches", std::move(evidence_switches));
+    // Issue #766: the additive objects are emitted only when the record carried
+    // them, so an older or malformed record keeps the pre-#766 JSON shape.
+    if (report.crash_evidence.av_trace.present) {
+        const AvTraceEvidence& av = report.crash_evidence.av_trace;
+        Json av_json = Json::MakeObject();
+        av_json.Set("enabled", Json::MakeBool(av.enabled));
+        av_json.Set("readable", Json::MakeBool(av.readable));
+        av_json.Set("recorded", Json::MakeNumber(static_cast<double>(av.recorded)));
+        Json av_entries = Json::MakeArray();
+        for (const AvTraceEvidenceEntry& entry : av.entries) {
+            Json row = Json::MakeObject();
+            row.Set("seq", Json::MakeNumber(static_cast<double>(entry.seq)));
+            row.Set("api", Json::MakeString(entry.api));
+            row.Set("detail", Json::MakeString(entry.detail));
+            row.Set("result", Json::MakeString(entry.result));
+            av_entries.Push(std::move(row));
+        }
+        av_json.Set("entries", std::move(av_entries));
+        evidence.Set("av_trace", std::move(av_json));
+    }
+    if (report.crash_evidence.dred.present) {
+        const DredEvidence& dred = report.crash_evidence.dred;
+        Json dred_json = Json::MakeObject();
+        dred_json.Set("armed", Json::MakeBool(dred.armed));
+        dred_json.Set("capture_requested", Json::MakeBool(dred.capture_requested));
+        dred_json.Set("readable", Json::MakeBool(dred.readable));
+        dred_json.Set("settings", Json::MakeBool(dred.settings));
+        dred_json.Set("settings1", Json::MakeBool(dred.settings1));
+        dred_json.Set("auto_breadcrumbs", Json::MakeBool(dred.auto_breadcrumbs));
+        dred_json.Set("page_fault", Json::MakeBool(dred.page_fault));
+        dred_json.Set("breadcrumb_context", Json::MakeBool(dred.breadcrumb_context));
+        evidence.Set("dred", std::move(dred_json));
+    }
     root.Set("crash_evidence", std::move(evidence));
+
+    // Issue #848: the bounded boot's own report, emitted only when a report
+    // was requested or found, so an older fixture keeps the pre-#848 JSON.
+    if (!report.boot_report.state.empty()) {
+        const BootReportInfo& boot_report = report.boot_report;
+        Json object = Json::MakeObject();
+        object.Set("state", Json::MakeString(boot_report.state));
+        if (!boot_report.error.empty()) object.Set("error", Json::MakeString(boot_report.error));
+        if (boot_report.present) {
+            object.Set("exit_class", Json::MakeString(boot_report.exit_class));
+            if (boot_report.has_frames_presented) {
+                object.Set("frames_presented",
+                           Json::MakeNumber(static_cast<double>(boot_report.frames_presented)));
+            }
+            if (boot_report.has_max_frames_stops) {
+                object.Set("max_frames_stops",
+                           Json::MakeNumber(static_cast<double>(boot_report.max_frames_stops)));
+            }
+            object.Set("fault_class", Json::MakeString(boot_report.fault_class));
+            object.Set("fault_code", Json::MakeString(boot_report.fault_code));
+            object.Set("device_lost", Json::MakeBool(boot_report.device_lost));
+            object.Set("device_lost_reason", Json::MakeString(boot_report.device_lost_reason));
+        }
+        root.Set("boot_report", std::move(object));
+    }
+
+    // Issue #758: the first-match crash classification, emitted only when a
+    // rule matched, so a clean run's JSON is unchanged.
+    if (report.crash_classification.matched) {
+        Json classification = Json::MakeObject();
+        classification.Set(
+            "class",
+            Json::MakeString(runtime::CrashClassName(report.crash_classification.crash_class)));
+        classification.Set(
+            "confidence",
+            Json::MakeString(runtime::CrashConfidenceName(report.crash_classification.confidence)));
+        classification.Set("evidence", Json::MakeString(report.crash_classification.evidence));
+        root.Set("crash_classification", std::move(classification));
+    }
 
     Json refusals = Json::MakeArray();
     for (const RefusalClass& refusal : report.refusals) {
@@ -1046,12 +1421,61 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     out << "- Boot: " << (report.boot.ran ? "ran" : "not started");
     if (report.boot.timed_out) out << ", timed out";
     else if (report.boot.ran) out << ", exit code " << report.boot.exit_code;
+    // Issue #617: appended only for a stall exit (empty for every other run),
+    // so non-stall Markdown is byte-identical to the pre-#617 report.
+    if (!report.boot_exit_class.empty()) out << ", exit class " << report.boot_exit_class;
     out << ", " << report.boot.wall_ms << " ms\n";
     if (!report.boot.log_path.empty()) out << "- Log: `" << report.boot.log_path << "`\n";
+    const std::string profile_text =
+        report.boot_flags.profile.empty()
+            ? std::string("-")
+            : "`" + CodeText(report.boot_flags.profile) + "`";
+    out << "- Boot flags: safe mode " << (report.boot_flags.safe_mode ? "on" : "off")
+        << ", profile " << profile_text << ", package drive "
+        << (report.boot_flags.package_drive.empty()
+                ? std::string("-")
+                : "`" + CodeText(report.boot_flags.package_drive) + "`")
+        << ", frames " << report.boot_flags.frames << "\n";
     out << "- Artifacts: " << report.artifacts.dxil_modules << " DXIL module(s), "
         << report.artifacts.pso_states << " refused PSO state(s), "
         << report.artifacts.minidumps << " minidump(s)\n";
+    // Issue #848: one line names the bounded boot's own report or why it is
+    // absent, printed only when a report was requested or found, so an older
+    // fixture keeps the pre-#848 Markdown.
+    if (!report.boot_report.state.empty()) {
+        out << "- Boot report: ";
+        if (report.boot_report.present) {
+            const std::string code_text = report.boot_report.fault_code.empty()
+                                              ? std::string("none")
+                                              : CodeText(report.boot_report.fault_code);
+            out << "parsed, exit class `" << CodeText(report.boot_report.exit_class) << "`";
+            if (report.boot_report.has_frames_presented) {
+                out << ", frames " << report.boot_report.frames_presented;
+            }
+            if (report.boot_report.has_max_frames_stops) {
+                out << ", max frames stops " << report.boot_report.max_frames_stops;
+            }
+            out << ", fault class `" << CodeText(report.boot_report.fault_class)
+                << "`, fault code `" << code_text << "`, device lost "
+                << (report.boot_report.device_lost ? "yes" : "no") << " ("
+                << CodeText(report.boot_report.device_lost_reason) << ")";
+        } else if (report.boot_report.state == "missing") {
+            out << "missing (the bounded boot wrote no report)";
+        } else {
+            out << "malformed (" << LineText(report.boot_report.error) << ")";
+        }
+        out << "\n";
+    }
     out << "\n**Verdict.** " << report.verdict << "\n";
+    // Issue #758: the crash class beside the verdict, printed only when a rule
+    // matched, so a clean run's Markdown is unchanged.
+    if (report.crash_classification.matched) {
+        out << "**Crash class.** `"
+            << runtime::CrashClassName(report.crash_classification.crash_class)
+            << "` (confidence "
+            << runtime::CrashConfidenceName(report.crash_classification.confidence) << "): "
+            << LineText(report.crash_classification.evidence) << "\n";
+    }
 
     out << "\n## Ranked findings\n\n";
     if (report.findings.empty()) {
@@ -1129,6 +1553,43 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
                 out << " `" << CodeText(name) << "`";
             }
             out << "\n";
+        }
+        // Issue #766: one line each for the AV trace ring tail and the DRED
+        // capture state, printed only when the record carried the object.
+        if (report.crash_evidence.av_trace.present) {
+            const AvTraceEvidence& av = report.crash_evidence.av_trace;
+            out << "- AV trace: ";
+            if (!av.enabled) {
+                out << "not armed\n";
+            } else if (!av.readable) {
+                out << "unreadable (ring lock held)\n";
+            } else if (av.entries.empty()) {
+                out << "armed, no entries of " << av.recorded << " recorded\n";
+            } else {
+                const AvTraceEvidenceEntry& newest = av.entries.back();
+                out << av.entries.size() << " entries of " << av.recorded << " recorded";
+                if (!newest.api.empty()) out << ", newest `" << CodeText(newest.api) << "`";
+                if (!newest.result.empty()) out << " -> `" << CodeText(newest.result) << "`";
+                if (!newest.detail.empty()) out << " (" << CodeText(newest.detail) << ")";
+                out << "\n";
+            }
+        }
+        if (report.crash_evidence.dred.present) {
+            const DredEvidence& dred = report.crash_evidence.dred;
+            out << "- DRED: ";
+            if (!dred.readable) {
+                out << "unreadable (state lock held)\n";
+            } else {
+                out << (dred.armed ? "armed" : "not armed") << ", "
+                    << (dred.capture_requested ? "capture requested" : "no capture requested");
+                if (dred.capture_requested) {
+                    out << " (settings " << (dred.settings ? "present" : "absent")
+                        << ", Settings1 " << (dred.settings1 ? "present" : "absent")
+                        << ", breadcrumb context " << (dred.breadcrumb_context ? "on" : "off")
+                        << ")";
+                }
+                out << "\n";
+            }
         }
     }
 

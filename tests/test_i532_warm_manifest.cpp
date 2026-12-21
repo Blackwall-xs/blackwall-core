@@ -18,7 +18,14 @@
 //  * one warm-start summary line carries the expected, loaded, mismatched and
 //    skipped counters, and a warm-up refreshes the manifest it just verified;
 //  * the cache classification of every runner switch matches the runner switch
-//    table in docs/ENV_SWITCHES.md, with no missing, extra or duplicate name.
+//    table in docs/ENV_SWITCHES.md, with no missing, extra or duplicate name;
+//  * issue #852: a hot set line whose manifest column names a recorded pipeline
+//    key is covered from that key, raises the key-mismatch count, and an old
+//    single-hash line of the same key answers as it did;
+//  * issue #577: the asynchronous blob writer (queue order, pending-bytes cap,
+//    bounded flush and its counters), the bounded read-ahead prefetch (byte
+//    budget, hits, misses, prefetched bytes and refusal of a corrupt entry)
+//    and the warm manifest read-ahead plan.
 
 #include "sx_check.h"
 
@@ -44,6 +51,7 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 
 using namespace blackwall::gpu;
@@ -167,6 +175,41 @@ void TheManifestListsOnlyBlackwallArtifacts() {
     SX_REQUIRE(verify.skipped == 0u);
 }
 
+// Issue #746: a compute book entry's one shader blob in the compute slot is a
+// manifest artifact and its pipeline record verifies; a compute record naming
+// an unowned blob is skipped like any other.
+void TheManifestCoversComputeBookEntries() {
+    TempDirectory temp("bw-warm-manifest-compute");
+    const std::string root = temp.path();
+    const std::vector<uint8_t> shader = {'c', 'o', 'm', 'p', 'u', 't', 'e'};
+    SX_REQUIRE(RecordComputePipelineBookEntry(
+        root, 0x8100ull, shader, blackwall::HashShaderBytes(shader.data(), shader.size()), 256u, 0x77ull));
+    SX_REQUIRE(BuildWarmManifest(root).ok);
+    const std::string manifest = ReadText(
+        (std::filesystem::path(root) / std::string(kWarmManifestFileName)).string());
+    SX_REQUIRE(manifest.find(" compute ") != std::string::npos);
+    SX_REQUIRE(manifest.find("shader-") != std::string::npos);
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.expected == 2u);  // the shader blob and the pipeline record
+    SX_REQUIRE(verify.loaded == 2u);
+    SX_REQUIRE(verify.mismatched == 0u);
+    SX_REQUIRE(verify.skipped == 0u);
+
+    // A compute record naming a blob Blackwall does not own is skipped.
+    PipelineBookEntry foreign;
+    foreign.key = 0x8200ull;
+    foreign.kind = "compute";
+    foreign.cs_blob = "foreign.txt";
+    SX_REQUIRE(AppendPipelineBook(
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string(), foreign));
+    const WarmManifestBuildResult rebuilt = BuildWarmManifest(root);
+    SX_REQUIRE(rebuilt.ok);
+    SX_REQUIRE(rebuilt.pipelines == 1u);
+    SX_REQUIRE(rebuilt.skipped_entries == 1u);
+}
+
 void VerifyReportsMismatchAndMissingWithoutDeleting() {
     TempDirectory temp("bw-warm-manifest-verify");
     const std::string root = MakePopulatedCache(temp);
@@ -254,6 +297,52 @@ void ADamagedManifestTrustsNothing() {
         std::filesystem::path(root) / PipelineBookShaderBlobName(0x1111ull)));
 }
 
+// Issue #852: the manifest pipeline key is what the manifest's p record is
+// keyed by, so a hot set line carrying it is covered even when its draw-time
+// digest is not in the manifest, while a single-hash line answers as before.
+void TheManifestKeyInTheHotSetResolvesTheRecordedPipeline() {
+    TempDirectory temp("bw-warm-manifest-hotset-key");
+    const std::string root = temp.path();
+    const std::string vs_blob = PipelineBookShaderBlobName(0x1111ull);
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / vs_blob).string(), "vs-bytes"));
+    WritePipeline(root, 0x7777ull, "graphics", vs_blob, "");
+    SX_REQUIRE(BuildWarmManifest(root).ok);
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 1u);
+    SX_REQUIRE(coverage.hit_count == 1u);
+
+    const std::string path =
+        (std::filesystem::path(root) / std::string(kDrawnPipelinesFileName)).string();
+    SX_REQUIRE(WriteBytes(path, "00000000deadbeef manifest 0000000000007777\n"));
+    std::vector<HotsetEntry> hotset;
+    uint64_t unparsed = 99;
+    SX_REQUIRE(LoadDrawnHotsetFile(path, &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 1u);
+    SX_REQUIRE(hotset[0].hash == 0xdeadbeefull);
+    SX_REQUIRE(hotset[0].manifest_key == 0x7777ull);
+    const HotsetCoverageReport covered = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(covered.drawn_states == 1u);
+    SX_REQUIRE(covered.covered_drawn_states == 1u);
+    SX_REQUIRE(covered.uncovered_drawn_states == 0u);
+    SX_REQUIRE(covered.absent_drawn_states == 0u);
+    SX_REQUIRE(covered.key_mismatch_drawn_states == 1u);
+    SX_REQUIRE(covered.coverage_pct == 100.0);
+
+    // The old single-hash line: the recorded pipeline key as the hash alone is
+    // still covered and raises no mismatch.
+    SX_REQUIRE(WriteBytes(path, "0000000000007777\n"));
+    SX_REQUIRE(LoadDrawnHotsetFile(path, &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 1u);
+    SX_REQUIRE(hotset[0].manifest_key == 0u);
+    const HotsetCoverageReport single = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(single.drawn_states == 1u);
+    SX_REQUIRE(single.covered_drawn_states == 1u);
+    SX_REQUIRE(single.key_mismatch_drawn_states == 0u);
+    SX_REQUIRE(single.coverage_pct == 100.0);
+}
+
 void TheWarmStartSummaryLineCarriesTheFourCounters() {
     WarmManifestVerify sample;
     sample.present = true;
@@ -287,6 +376,425 @@ void TheWarmStartSummaryLineCarriesTheFourCounters() {
     SX_REQUIRE(second.manifest.loaded == 2u);
     SX_REQUIRE(second.manifest.mismatched == 0u);
     SX_REQUIRE(second.manifest.skipped == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #577 - the asynchronous blob writer and the read-ahead prefetch
+// ---------------------------------------------------------------------------
+
+std::vector<uint8_t> PsoBlobBytes(size_t size, uint8_t seed) {
+    std::vector<uint8_t> blob(size);
+    for (size_t i = 0; i < size; ++i) {
+        blob[i] = static_cast<uint8_t>(seed + i * 13u);
+    }
+    return blob;
+}
+
+std::string BlobPath(const std::string& directory, uint64_t digest, const PsoBlobScope& scope) {
+    return (std::filesystem::path(directory) /
+            PsoBlobFileName(PsoBlobKey(digest, scope)))
+        .string();
+}
+
+std::string PsoBlobManifestLine(uint64_t identity, uint64_t digest, uint64_t size) {
+    char line[160] = {};
+    std::snprintf(line, sizeof(line),
+                  "b psoblob %016llx %016llx %llu psoblob-%016llx.bin\n",
+                  static_cast<unsigned long long>(identity),
+                  static_cast<unsigned long long>(digest),
+                  static_cast<unsigned long long>(size),
+                  static_cast<unsigned long long>(identity));
+    return line;
+}
+
+void TheBlobSwitchesRequireTheExactOneSpelling() {
+    SX_REQUIRE(PsoBlobSwitchFromValue("1"));
+    SX_REQUIRE(!PsoBlobSwitchFromValue(nullptr));
+    SX_REQUIRE(!PsoBlobSwitchFromValue(""));
+    SX_REQUIRE(!PsoBlobSwitchFromValue("0"));
+    SX_REQUIRE(!PsoBlobSwitchFromValue("true"));
+    SX_REQUIRE(!PsoBlobSwitchFromValue("on"));
+    SX_REQUIRE(!PsoBlobSwitchFromValue("10"));
+    SX_REQUIRE(!PsoBlobSwitchFromValue(" 1"));
+}
+
+void TheBlobWriterQueuesOrdersAndFlushes() {
+    TempDirectory temp("bw-pso-blob-writer");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x1122334455667788ull, 0xAABBCCDD00112233ull};
+    const uint64_t digests[4] = {0x101ull, 0x202ull, 0x303ull, 0x404ull};
+    std::vector<std::vector<uint8_t>> blobs;
+    for (size_t i = 0; i < 4; ++i) {
+        blobs.push_back(PsoBlobBytes(300 + i * 111, static_cast<uint8_t>(7 + i)));
+    }
+    // The same state queued twice: the queue is FIFO, so the later store is the
+    // last write and its bytes are the file the reader finds.
+    const std::vector<uint8_t> later = PsoBlobBytes(777, 99);
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        SX_REQUIRE(!cache.async_writer_enabled());
+        cache.EnableAsyncWriter(1ull << 20);
+        SX_REQUIRE(cache.async_writer_enabled());
+        for (size_t i = 0; i < 4; ++i) {
+            SX_REQUIRE(cache.Store(digests[i], blobs[i].data(), blobs[i].size()));
+        }
+        SX_REQUIRE(cache.Store(digests[1], later.data(), later.size()));
+        const PsoBlobFlushResult flush = cache.FlushPending(5000);
+        SX_REQUIRE(flush.complete);
+        SX_REQUIRE(flush.pending == 0u);
+        SX_REQUIRE(flush.pending_bytes == 0u);
+        SX_REQUIRE(flush.dropped == 0u);
+        const PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.stores == 5u);
+        SX_REQUIRE(stats.store_failures == 0u);
+        SX_REQUIRE(stats.pending == 0u);
+        SX_REQUIRE(stats.pending_bytes == 0u);
+        SX_REQUIRE(stats.dropped == 0u);
+        uint64_t payload_total = later.size();
+        for (const std::vector<uint8_t>& blob : blobs) payload_total += blob.size();
+        SX_REQUIRE(stats.bytes_written > payload_total);
+    }
+    // A fresh inline cache reads every stored file back byte for byte.
+    {
+        PsoBlobCache reader(directory);
+        reader.SetScope(scope);
+        for (size_t i = 0; i < 4; ++i) {
+            std::vector<uint8_t> loaded;
+            SX_REQUIRE(reader.Load(digests[i], loaded));
+            SX_REQUIRE(loaded == (i == 1 ? later : blobs[i]));
+        }
+    }
+}
+
+void TheBlobWriterCapDropsWithoutStalling() {
+    TempDirectory temp("bw-pso-blob-cap");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x0102030405060708ull, 0x1020304050607080ull};
+    const std::vector<uint8_t> blob = PsoBlobBytes(256, 5);
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        // A cap below the header plus any payload: every store is dropped and
+        // counted, answers false and never waits on the writer.
+        cache.EnableAsyncWriter(64);
+        SX_REQUIRE(!cache.Store(0x51ull, blob.data(), blob.size()));
+        PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.dropped == 1u);
+        SX_REQUIRE(stats.pending == 0u);
+        SX_REQUIRE(stats.pending_bytes == 0u);
+        SX_REQUIRE(stats.stores == 0u);
+        SX_REQUIRE(!std::filesystem::exists(BlobPath(directory, 0x51ull, scope)));
+        const PsoBlobFlushResult bound = cache.FlushPending(0);
+        SX_REQUIRE(bound.complete);
+        SX_REQUIRE(bound.pending == 0u);
+        SX_REQUIRE(bound.pending_bytes == 0u);
+        SX_REQUIRE(bound.dropped == 1u);
+        // Zero restores the default 64 MiB cap: the same store is then taken.
+        cache.EnableAsyncWriter(0);
+        SX_REQUIRE(cache.Store(0x51ull, blob.data(), blob.size()));
+        const PsoBlobFlushResult flushed = cache.FlushPending(5000);
+        SX_REQUIRE(flushed.complete);
+        SX_REQUIRE(flushed.pending == 0u);
+        SX_REQUIRE(flushed.dropped == 1u);
+        SX_REQUIRE(cache.Stats().stores == 1u);
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(cache.Load(0x51ull, loaded));
+        SX_REQUIRE(loaded == blob);
+    }
+    // A cache with no writer never waits and reports nothing pending.
+    {
+        PsoBlobCache inline_cache(directory);
+        inline_cache.SetScope(scope);
+        const PsoBlobFlushResult none = inline_cache.FlushPending(0);
+        SX_REQUIRE(none.complete);
+        SX_REQUIRE(none.pending == 0u);
+        SX_REQUIRE(none.pending_bytes == 0u);
+        SX_REQUIRE(none.dropped == 0u);
+    }
+}
+
+void TheBlobPrefetchReadsAheadAndCounts() {
+    TempDirectory temp("bw-pso-blob-prefetch");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x1111222233334444ull, 0x5555666677778888ull};
+    const uint64_t digests[3] = {0x61ull, 0x62ull, 0x63ull};
+    const size_t sizes[3] = {500, 900, 1300};
+    std::vector<std::vector<uint8_t>> blobs;
+    {
+        PsoBlobCache writer(directory);
+        writer.SetScope(scope);
+        for (size_t i = 0; i < 3; ++i) {
+            blobs.push_back(PsoBlobBytes(sizes[i], static_cast<uint8_t>(20 + i)));
+            SX_REQUIRE(writer.Store(digests[i], blobs[i].data(), blobs[i].size()));
+        }
+    }
+    SX_REQUIRE(BuildWarmManifest(directory).ok);
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        SX_REQUIRE(!cache.prefetch_enabled());
+        cache.EnablePrefetch(1ull << 20);
+        SX_REQUIRE(cache.prefetch_enabled());
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 3u);
+        PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.prefetched_bytes == uint64_t{500 + 900 + 1300});
+        SX_REQUIRE(stats.prefetch_refused == 0u);
+        SX_REQUIRE(stats.prefetch_hits == 0u);
+        SX_REQUIRE(stats.prefetch_misses == 0u);
+        // Remove every blob file: a buffered load answers without the disk.
+        for (size_t i = 0; i < 3; ++i) {
+            SX_REQUIRE(std::filesystem::remove(BlobPath(directory, digests[i], scope)));
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            std::vector<uint8_t> loaded;
+            SX_REQUIRE(cache.Load(digests[i], loaded));
+            SX_REQUIRE(loaded == blobs[i]);
+        }
+        stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_hits == 3u);
+        SX_REQUIRE(stats.prefetch_misses == 0u);
+        SX_REQUIRE(stats.loads == 3u);
+        SX_REQUIRE(stats.misses == 0u);
+        SX_REQUIRE(stats.bytes_read > uint64_t{500 + 900 + 1300});
+        // A state the buffer does not hold is a prefetch miss and falls to disk.
+        std::vector<uint8_t> absent;
+        SX_REQUIRE(!cache.Load(0x999ull, absent));
+        stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_misses == 1u);
+        SX_REQUIRE(stats.misses == 1u);
+        SX_REQUIRE(stats.prefetch_hits == 3u);
+    }
+}
+
+void TheBlobPrefetchRespectsItsByteBudget() {
+    TempDirectory temp("bw-pso-blob-prefetch-budget");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x0F0E0D0C0B0A0908ull, 0x0706050403020100ull};
+    const uint64_t digests[2] = {0x71ull, 0x72ull};
+    std::vector<std::vector<uint8_t>> blobs;
+    {
+        PsoBlobCache writer(directory);
+        writer.SetScope(scope);
+        for (size_t i = 0; i < 2; ++i) {
+            blobs.push_back(PsoBlobBytes(600, static_cast<uint8_t>(30 + i)));
+            SX_REQUIRE(writer.Store(digests[i], blobs[i].data(), blobs[i].size()));
+        }
+    }
+    SX_REQUIRE(BuildWarmManifest(directory).ok);
+    // A budget of exactly one recorded file takes one entry; the second is left
+    // out and a load of it misses the buffer and reads its own file.
+    const uint64_t one_file = static_cast<uint64_t>(
+        std::filesystem::file_size(BlobPath(directory, digests[0], scope)));
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        cache.EnablePrefetch(one_file);
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 1u);
+        PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.prefetched_bytes == 600u);
+        SX_REQUIRE(stats.prefetch_refused == 0u);
+        for (size_t i = 0; i < 2; ++i) {
+            std::vector<uint8_t> loaded;
+            SX_REQUIRE(cache.Load(digests[i], loaded));
+            SX_REQUIRE(loaded == blobs[i]);
+        }
+        stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_hits == 1u);
+        SX_REQUIRE(stats.prefetch_misses == 1u);
+        SX_REQUIRE(stats.loads == 2u);
+        SX_REQUIRE(stats.rejected == 0u);
+    }
+}
+
+void TheBlobPrefetchRefusesCorruptEntries() {
+    TempDirectory temp("bw-pso-blob-prefetch-corrupt");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0xABCDEF0123456789ull, 0x98876543210FEDCBull};
+    const uint64_t good_digest = 0x81ull;
+    const uint64_t bad_digest = 0x82ull;
+    const std::vector<uint8_t> good = PsoBlobBytes(400, 41);
+    const std::vector<uint8_t> bad = PsoBlobBytes(600, 42);
+    {
+        PsoBlobCache writer(directory);
+        writer.SetScope(scope);
+        SX_REQUIRE(writer.Store(good_digest, good.data(), good.size()));
+        SX_REQUIRE(writer.Store(bad_digest, bad.data(), bad.size()));
+    }
+    SX_REQUIRE(BuildWarmManifest(directory).ok);
+    // Flip one payload byte after the manifest recorded the file: the manifest's
+    // digest no longer holds for that entry.
+    const std::string bad_path = BlobPath(directory, bad_digest, scope);
+    std::vector<uint8_t> corrupt = PsoBlobBytes(1, 0);
+    {
+        std::ifstream in(bad_path, std::ios::binary);
+        corrupt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    SX_REQUIRE(corrupt.size() > 10u);
+    corrupt[corrupt.size() - 1] ^= 0xFFu;
+    SX_REQUIRE(WriteBytes(bad_path, std::string(corrupt.begin(), corrupt.end())));
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        cache.EnablePrefetch(1ull << 20);
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 1u);
+        PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_refused == 1u);
+        SX_REQUIRE(stats.prefetched_bytes == good.size());
+        SX_REQUIRE(stats.prefetch_hits == 0u);
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(cache.Load(good_digest, loaded));
+        SX_REQUIRE(loaded == good);
+        SX_REQUIRE(cache.Stats().prefetch_hits == 1u);
+    }
+    // Rebuild the manifest over the corrupted bytes: the manifest digest now
+    // holds, but the blob header's own payload checksum refuses the entry.
+    SX_REQUIRE(BuildWarmManifest(directory).ok);
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        cache.EnablePrefetch(1ull << 20);
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 1u);
+        SX_REQUIRE(cache.Stats().prefetch_refused == 1u);
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(!cache.Load(bad_digest, loaded));
+        const PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_misses == 1u);
+        SX_REQUIRE(stats.prefetch_refused == 1u);
+        SX_REQUIRE(stats.rejected == 1u);
+    }
+    // A file whose recorded size no longer matches is refused by the size check.
+    TempDirectory truncated("bw-pso-blob-prefetch-truncated");
+    const std::string short_dir = truncated.path();
+    {
+        PsoBlobCache writer(short_dir);
+        writer.SetScope(scope);
+        SX_REQUIRE(writer.Store(good_digest, good.data(), good.size()));
+    }
+    SX_REQUIRE(BuildWarmManifest(short_dir).ok);
+    const std::string short_path = BlobPath(short_dir, good_digest, scope);
+    std::error_code ec;
+    const uint64_t full = std::filesystem::file_size(short_path, ec);
+    SX_REQUIRE(!ec);
+    std::filesystem::resize_file(short_path, full / 2, ec);
+    SX_REQUIRE(!ec);
+    {
+        PsoBlobCache cache(short_dir);
+        cache.SetScope(scope);
+        cache.EnablePrefetch(1ull << 20);
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 0u);
+        const PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.prefetch_refused == 1u);
+        SX_REQUIRE(stats.prefetched_bytes == 0u);
+    }
+}
+
+void TheBlobStoreInvalidatesABufferedEntry() {
+    TempDirectory temp("bw-pso-blob-prefetch-invalidate");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x123456789ABCDEF0ull, 0x0FEDCBA987654321ull};
+    const uint64_t digest = 0x91ull;
+    const std::vector<uint8_t> first = PsoBlobBytes(300, 51);
+    const std::vector<uint8_t> second = PsoBlobBytes(450, 52);
+    {
+        PsoBlobCache writer(directory);
+        writer.SetScope(scope);
+        SX_REQUIRE(writer.Store(digest, first.data(), first.size()));
+    }
+    SX_REQUIRE(BuildWarmManifest(directory).ok);
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        cache.EnablePrefetch(1ull << 20);
+        cache.EnableAsyncWriter(1ull << 20);
+        SX_REQUIRE(cache.PrefetchFromWarmManifest() == 1u);
+        // A new store of the same state invalidates the buffered copy, so the
+        // next load answers with the bytes the writer wrote, not the old blob.
+        SX_REQUIRE(cache.Store(digest, second.data(), second.size()));
+        SX_REQUIRE(cache.FlushPending(5000).complete);
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(cache.Load(digest, loaded));
+        SX_REQUIRE(loaded == second);
+        SX_REQUIRE(cache.Stats().prefetch_hits == 0u);
+        SX_REQUIRE(cache.Stats().prefetch_misses == 1u);
+    }
+}
+
+void TheWarmBlobPlanIsBoundedAndOrdered() {
+    TempDirectory temp("bw-warm-blob-plan");
+    const std::string directory = temp.path();
+    {
+        const WarmPsoBlobPrefetchPlan missing = PlanWarmPsoBlobPrefetch(directory, 1000);
+        SX_REQUIRE(!missing.manifest_present);
+        SX_REQUIRE(!missing.manifest_damaged);
+        SX_REQUIRE(missing.selected == 0u);
+    }
+    std::string body;
+    body += PsoBlobManifestLine(0x11ull, 0xA1ull, 100);
+    body += PsoBlobManifestLine(0x22ull, 0xA2ull, 200);
+    body += PsoBlobManifestLine(0x33ull, 0xA3ull, 300);
+    WriteManifestWithBody(directory, body);
+    WarmPsoBlobPrefetchPlan plan = PlanWarmPsoBlobPrefetch(directory, 1000);
+    SX_REQUIRE(plan.manifest_present);
+    SX_REQUIRE(!plan.manifest_damaged);
+    SX_REQUIRE(plan.listed == 3u);
+    SX_REQUIRE(plan.selected == 3u);
+    SX_REQUIRE(plan.selected_bytes == 600u);
+    SX_REQUIRE(plan.left_out == 0u);
+    SX_REQUIRE(plan.entries.size() == 3u);
+    SX_REQUIRE(plan.entries[0].key == 0x11ull);
+    SX_REQUIRE(plan.entries[1].key == 0x22ull);
+    SX_REQUIRE(plan.entries[2].key == 0x33ull);
+    SX_REQUIRE(plan.entries[0].name == PsoBlobFileName(0x11ull));
+    SX_REQUIRE(plan.entries[1].size == 200u);
+    SX_REQUIRE(plan.entries[2].digest == 0xA3ull);
+    // The byte budget stops the selection at the entries whose recorded sizes
+    // fit, in manifest order.
+    plan = PlanWarmPsoBlobPrefetch(directory, 300);
+    SX_REQUIRE(plan.selected == 2u);
+    SX_REQUIRE(plan.selected_bytes == 300u);
+    SX_REQUIRE(plan.left_out == 1u);
+    SX_REQUIRE(plan.entries.size() == 2u);
+    SX_REQUIRE(plan.entries[0].key == 0x11ull);
+    SX_REQUIRE(plan.entries[1].key == 0x22ull);
+    plan = PlanWarmPsoBlobPrefetch(directory, 250);
+    SX_REQUIRE(plan.selected == 1u);
+    SX_REQUIRE(plan.selected_bytes == 100u);
+    SX_REQUIRE(plan.left_out == 2u);
+    // An entry count bound and a zero budget.
+    plan = PlanWarmPsoBlobPrefetch(directory, 1000, 2);
+    SX_REQUIRE(plan.selected == 2u);
+    SX_REQUIRE(plan.left_out == 1u);
+    plan = PlanWarmPsoBlobPrefetch(directory, 0);
+    SX_REQUIRE(plan.selected == 0u);
+    SX_REQUIRE(plan.left_out == 3u);
+    // A line naming a file that is not an owned psoblob name for its identity,
+    // a name of another identity and another kind are all ignored.
+    std::string bad_body;
+    bad_body += "b psoblob 0000000000000011 00000000000000a1 100 foreign.bin\n";
+    bad_body += "b psoblob 0000000000000011 00000000000000a1 100 ";
+    bad_body += PsoBlobFileName(0x22ull) + "\n";
+    bad_body += "b shader 0000000000000011 00000000000000a1 100 shader-0000000000000011.bin\n";
+    WriteManifestWithBody(directory, bad_body);
+    plan = PlanWarmPsoBlobPrefetch(directory, 1000);
+    SX_REQUIRE(plan.manifest_present);
+    SX_REQUIRE(!plan.manifest_damaged);
+    SX_REQUIRE(plan.listed == 0u);
+    SX_REQUIRE(plan.selected == 0u);
+    SX_REQUIRE(plan.left_out == 0u);
+    // A damaged manifest selects nothing.
+    WriteManifestWithBody(directory, body);
+    const std::string manifest_path =
+        (std::filesystem::path(directory) / std::string(kWarmManifestFileName)).string();
+    std::string text = ReadText(manifest_path);
+    const size_t line_end = text.find('\n');
+    SX_REQUIRE(line_end != std::string::npos);
+    text[line_end + 3] = text[line_end + 3] == '0' ? '1' : '0';
+    SX_REQUIRE(WriteBytes(manifest_path, text));
+    plan = PlanWarmPsoBlobPrefetch(directory, 1000);
+    SX_REQUIRE(plan.manifest_present);
+    SX_REQUIRE(plan.manifest_damaged);
+    SX_REQUIRE(plan.selected == 0u);
 }
 
 std::vector<std::string> ReadRunnerSwitchNames() {
@@ -357,11 +865,21 @@ void TheEnvClassificationStaysInSyncWithTheSwitchList() {
 
 int main() {
     TheManifestListsOnlyBlackwallArtifacts();
+    TheManifestCoversComputeBookEntries();
     VerifyReportsMismatchAndMissingWithoutDeleting();
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();
     TheWarmStartSummaryLineCarriesTheFourCounters();
+    TheManifestKeyInTheHotSetResolvesTheRecordedPipeline();
     TheEnvClassificationStaysInSyncWithTheSwitchList();
+    TheBlobSwitchesRequireTheExactOneSpelling();
+    TheBlobWriterQueuesOrdersAndFlushes();
+    TheBlobWriterCapDropsWithoutStalling();
+    TheBlobPrefetchReadsAheadAndCounts();
+    TheBlobPrefetchRespectsItsByteBudget();
+    TheBlobPrefetchRefusesCorruptEntries();
+    TheBlobStoreInvalidatesABufferedEntry();
+    TheWarmBlobPlanIsBoundedAndOrdered();
     std::cout << "[test_i532_warm_manifest] all checks passed\n";
     return 0;
 }

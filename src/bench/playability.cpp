@@ -5,11 +5,12 @@
 //
 // The record this reads is the `blackwall.playability.evidence/1` document of
 // docs/TITLE_BRINGUP.md: a run's own measurements (the boot report under the
-// `blackwall.boot-report/1` schema, a sustained frame-rate window, input and
-// audio evidence, and peak commit against a memory budget) filed under a title
-// id and one of the generic Stage 4 performance budget tiers. The verifier
-// names every field it needed and did not find, refuses an unknown schema tag
-// or tier id, and never reads game data or a user path.
+// `blackwall.boot-report/1` schema, a sustained frame-rate window, input,
+// audio and save evidence, peak commit against a memory budget, the VRAM band
+// budget status and the long-run memory growth report) filed under a title id
+// and one of the generic Stage 4 performance budget tiers.
+// The verifier names every field it needed and did not find, refuses an
+// unknown schema tag or tier id, and never reads game data or a user path.
 
 #include "blackwall/bench/playability.h"
 
@@ -20,9 +21,15 @@
 #include <sstream>
 #include <utility>
 
+#include "blackwall/bench/targets.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/memory_telemetry.h"
 
 namespace blackwall::bench {
+
+static_assert(kPlayabilityMemoryGrowthMinSamples ==
+                  static_cast<uint64_t>(blackwall::kMemoryGrowthMinSamples),
+              "the playability growth sample minimum must match the growth tracker");
 
 namespace {
 
@@ -121,6 +128,20 @@ public:
         return true;
     }
 
+    // A signed whole number: a finite JSON number with no fractional part. An
+    // AV-sync drift measured in samples is signed (audio ahead or behind the
+    // picture), so the non-negative Count rule does not fit it.
+    bool SignedWhole(const Json* object, const char* key, const char* path, double* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kNumber) || !std::isfinite(value->number) ||
+            std::floor(value->number) != value->number) {
+            Add(path);
+            return false;
+        }
+        *out = value->number;
+        return true;
+    }
+
 private:
     std::vector<std::string>* local_;
     std::vector<std::string>* all_;
@@ -203,9 +224,11 @@ const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept {
         case PlayabilityCriterion::Boot: return "boot";
         case PlayabilityCriterion::FirstFrame: return "first_frame";
         case PlayabilityCriterion::SustainedFrameRate: return "sustained_frame_rate";
+        case PlayabilityCriterion::FramePacing: return "frame_pacing";
         case PlayabilityCriterion::NoFatalFault: return "no_fatal_fault";
         case PlayabilityCriterion::InputPresent: return "input_present";
         case PlayabilityCriterion::AudioPresent: return "audio_present";
+        case PlayabilityCriterion::SavePresent: return "save_present";
         case PlayabilityCriterion::MemoryHeadroom: return "memory_headroom";
         case PlayabilityCriterion::EvidenceCompleteness: return "evidence_completeness";
     }
@@ -263,7 +286,9 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
     const Json* boot = Member(&doc, "boot_report");
     const Json* input = Member(&doc, "input");
     const Json* audio = Member(&doc, "audio");
+    const Json* save = Member(&doc, "save");
     const Json* sustained = Member(&doc, "sustained");
+    const Json* pacing = Member(&doc, "pacing");
     const Json* memory = Member(&doc, "memory");
 
     // The embedded boot report must carry the one schema tag this build reads.
@@ -363,6 +388,88 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
+    // frame_pacing: the pacing sample's p95 and p99 frame periods stayed inside
+    // the selected tier's ceilings and its hitch count stayed inside the hitch
+    // budget. The ceilings come from Stage4TierBudgetFor (issue #567,
+    // docs/BENCHMARKS.md section 6.3.1); the hitch budget is at most 1 percent
+    // of the sampled frames, rounded down. A record without the optional
+    // `pacing` member still parses and fails this criterion naming every field
+    // it needed.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::FramePacing);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        double p95_us = 0.0;
+        double p99_us = 0.0;
+        double hitches = 0.0;
+        double frames = 0.0;
+        double seconds = 0.0;
+        bool has_p95 = sink.Count(pacing, "p95_us", "pacing.p95_us", &p95_us);
+        bool has_p99 = sink.Count(pacing, "p99_us", "pacing.p99_us", &p99_us);
+        bool has_hitches = sink.Count(pacing, "hitches", "pacing.hitches", &hitches);
+        bool has_frames = sink.Count(pacing, "frames", "pacing.frames", &frames);
+        bool has_seconds = sink.Number(pacing, "seconds", "pacing.seconds", &seconds);
+        if (has_frames && frames < 1.0) {
+            sink.Add("pacing.frames");
+            has_frames = false;
+        }
+        if (has_seconds && seconds <= 0.0) {
+            sink.Add("pacing.seconds");
+            has_seconds = false;
+        }
+        if (has_hitches && has_frames && hitches > frames) {
+            sink.Add("pacing.hitches");
+            has_hitches = false;
+        }
+        if (!has_p95 || !has_p99 || !has_hitches || !has_frames || !has_seconds) {
+            row.detail = "the frame-pacing statistics are missing or invalid";
+        } else {
+            const Stage4BudgetTier budget_tier =
+                tier == PlayabilityTier::k30Fps ? Stage4BudgetTier::Fps30
+                                                : Stage4BudgetTier::Fps60;
+            const Stage4TierBudget budget = Stage4TierBudgetFor(budget_tier);
+            const double p95_ceiling_us = budget.frame_time_p95_ms * 1000.0;
+            const double p99_ceiling_us = budget.frame_time_p99_ms * 1000.0;
+            const uint64_t frame_count = static_cast<uint64_t>(frames);
+            const uint64_t hitch_budget =
+                frame_count / kPlayabilityHitchBudgetDenominator;
+            std::string why;
+            if (p95_us > p95_ceiling_us) {
+                why = "pacing.p95_us " + FormatBytes(p95_us) + " us exceeds the " +
+                      verdict.tier + " tier p95 ceiling of " +
+                      FormatNumber(p95_ceiling_us) + " us";
+            }
+            if (p99_us > p99_ceiling_us) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "pacing.p99_us " + FormatBytes(p99_us) + " us exceeds the " +
+                       verdict.tier + " tier p99 ceiling of " +
+                       FormatNumber(p99_ceiling_us) + " us";
+            }
+            if (static_cast<uint64_t>(hitches) > hitch_budget) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "pacing.hitches " + FormatBytes(hitches) +
+                       " exceeds the hitch budget of " + std::to_string(hitch_budget) +
+                       " over " + std::to_string(frame_count) +
+                       " frames (at most 1 percent)";
+            }
+            row.passed = why.empty();
+            row.detail =
+                row.passed
+                    ? "p95 " + FormatBytes(p95_us) + " us and p99 " +
+                          FormatBytes(p99_us) + " us within the " + verdict.tier +
+                          " tier ceilings (p95 " + FormatNumber(p95_ceiling_us) +
+                          " us, p99 " + FormatNumber(p99_ceiling_us) + " us), hitches " +
+                          FormatBytes(hitches) + " within budget " +
+                          std::to_string(hitch_budget) + " over " + std::to_string(frame_count) +
+                          " frames (" + FormatNumber(seconds) + " s)"
+                    : why;
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
     // 4. no_fatal_fault: clean exit, no device loss, no fault recorded. The
     //    exit-class vocabulary a record states is `clean` (the only class that
     //    passes this criterion), `guest_exit_nonzero`, `guest_timeout`,
@@ -409,27 +516,128 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 6. audio_present.
+    // 6. audio_present. Audio evidence is present. An audio object that also
+    //    carries the AV-sync quality members (`within_budget`, the failure
+    //    counters `failure_count`, `underrun_events` and `overrun_events`, and
+    //    the optional `worst_drift_samples`) is judged on alignment too: the
+    //    budget flag must be true and the failure count zero, and the detail
+    //    names the worst drift and the starvation counts. A legacy record that
+    //    carries only `present` keeps the old pass on presence and names the
+    //    absent quality fields in the detail instead of failing (issue #948).
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::AudioPresent);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         bool present = false;
-        if (sink.Bool(audio, "present", "audio.present", &present)) {
-            row.passed = present;
-            row.detail = present ? "audio evidence is present" : "the run recorded no audio";
-        } else {
+        if (!sink.Bool(audio, "present", "audio.present", &present)) {
             row.detail = "the record states no audio evidence";
+        } else if (!present) {
+            row.detail = "the run recorded no audio";
+        } else {
+            const bool has_budget = Member(audio, "within_budget") != nullptr;
+            const bool has_failures = Member(audio, "failure_count") != nullptr;
+            const bool has_underruns = Member(audio, "underrun_events") != nullptr;
+            const bool has_overruns = Member(audio, "overrun_events") != nullptr;
+            const bool has_drift = Member(audio, "worst_drift_samples") != nullptr;
+            if (!has_budget && !has_failures && !has_underruns && !has_overruns && !has_drift) {
+                row.passed = true;
+                row.detail =
+                    "audio evidence is present (legacy record: audio.within_budget, "
+                    "audio.failure_count, audio.underrun_events, audio.overrun_events and "
+                    "audio.worst_drift_samples absent; sync quality not judged)";
+            } else {
+                bool within_budget = false;
+                double failure_count = 0.0;
+                double underruns = 0.0;
+                double overruns = 0.0;
+                double drift = 0.0;
+                const bool budget_ok =
+                    sink.Bool(audio, "within_budget", "audio.within_budget", &within_budget);
+                const bool failures_ok =
+                    sink.Count(audio, "failure_count", "audio.failure_count", &failure_count);
+                const bool underruns_ok =
+                    sink.Count(audio, "underrun_events", "audio.underrun_events", &underruns);
+                const bool overruns_ok =
+                    sink.Count(audio, "overrun_events", "audio.overrun_events", &overruns);
+                const bool drift_ok =
+                    !has_drift ||
+                    sink.SignedWhole(audio, "worst_drift_samples",
+                                     "audio.worst_drift_samples", &drift);
+                if (!budget_ok || !failures_ok || !underruns_ok || !overruns_ok || !drift_ok) {
+                    row.passed = false;
+                    row.detail = "the audio sync quality members are missing or invalid: " +
+                                 Join(row.missing_fields, ", ");
+                } else {
+                    const std::string drift_text =
+                        has_drift ? FormatBytes(drift) + " samples" : std::string("not recorded");
+                    const std::string counts = "worst drift " + drift_text + ", underruns " +
+                                               FormatBytes(underruns) + ", overruns " +
+                                               FormatBytes(overruns);
+                    if (!within_budget || failure_count > 0.0) {
+                        row.passed = false;
+                        std::string why = "audio is outside its sync budget: ";
+                        if (!within_budget) {
+                            why += "within_budget=false";
+                        }
+                        if (failure_count > 0.0) {
+                            if (!within_budget) {
+                                why += ", ";
+                            }
+                            why += "failure_count=" + FormatBytes(failure_count);
+                        }
+                        row.detail = why + "; " + counts;
+                    } else {
+                        row.passed = true;
+                        row.detail = "audio evidence is present within its sync budget: " +
+                                     counts + ", failure_count=0";
+                    }
+                }
+            }
         }
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 7. memory_headroom: measured peak commit inside the run's memory budget.
+    // 7. save_present: save evidence is present and both the read-back and the
+    //    restart round-trip checks passed. An absent `save` member or one of
+    //    the wrong type fails this criterion naming every field it needed.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::SavePresent);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        bool present = false;
+        bool readback_ok = false;
+        bool restart_ok = false;
+        const bool has_present = sink.Bool(save, "present", "save.present", &present);
+        const bool has_readback = sink.Bool(save, "readback_ok", "save.readback_ok", &readback_ok);
+        const bool has_restart = sink.Bool(save, "restart_ok", "save.restart_ok", &restart_ok);
+        if (!has_present || !has_readback || !has_restart) {
+            row.detail = "the save evidence is missing or invalid";
+        } else if (!present) {
+            row.detail = "the run recorded no save activity";
+        } else if (!readback_ok && !restart_ok) {
+            row.detail = "no written save was read back identically";
+        } else if (!readback_ok) {
+            row.detail = "the save was not read back identically";
+        } else if (!restart_ok) {
+            row.detail = "a fresh provider on the same root did not read the save back identically";
+        } else {
+            row.passed = true;
+            row.detail = "save written and read back identically, restart round trip passed";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 8. memory_headroom: measured peak commit inside the run's memory budget,
+    // the VRAM band `budget_status` is not `fail`, a `memory.growth` report at
+    // or above the documented minimum sample count does not flag growth, and a
+    // run longer than kPlayabilityMemoryGrowthRequiredSeconds carries the
+    // growth object. The frame-pacing criterion slice of issue #741 landed
+    // before this memory slice in this source.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::MemoryHeadroom);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         bool measured = false;
         double peak = 0.0;
         double budget = 0.0;
+        std::string budget_status;
         const bool has_measured =
             sink.Bool(memory, "measured", "memory.measured", &measured);
         bool has_peak =
@@ -444,23 +652,110 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
             sink.Add("memory.budget_bytes");
             has_budget = false;
         }
+        bool has_status =
+            sink.String(memory, "budget_status", "memory.budget_status", &budget_status);
+        if (has_status && budget_status != "pass" && budget_status != "warn" &&
+            budget_status != "fail") {
+            sink.Add("memory.budget_status");
+            has_status = false;
+        }
+
+        // The run is long when its sustained window exceeds the documented
+        // threshold. A missing or non-numeric sustained.seconds is already
+        // named by sustained_frame_rate; here it means the run is not known to
+        // be long.
+        double sustained_seconds = 0.0;
+        const Json* const sustained_seconds_value = Member(sustained, "seconds");
+        const bool has_sustained_seconds =
+            IsType(sustained_seconds_value, Json::Type::kNumber) &&
+            std::isfinite(sustained_seconds_value->number);
+        if (has_sustained_seconds) {
+            sustained_seconds = sustained_seconds_value->number;
+        }
+        const bool long_run =
+            has_sustained_seconds && sustained_seconds > kPlayabilityMemoryGrowthRequiredSeconds;
+
+        std::string why;
+        auto append_reason = [&why](const std::string& reason) {
+            if (!why.empty()) {
+                why += "; ";
+            }
+            why += reason;
+        };
         if (!has_measured || !has_peak || !has_budget) {
-            row.detail = "the memory section is missing a measured peak or budget";
-        } else if (!measured) {
-            row.detail = "memory was not measured on this run";
-        } else if (peak > budget) {
-            row.detail = "peak commit " + FormatBytes(peak) + " bytes exceeds the memory budget " +
-                         FormatBytes(budget) + " bytes by " + FormatBytes(peak - budget) + " bytes";
+            append_reason("the memory section is missing a measured peak or budget");
+        }
+        if (!has_status) {
+            append_reason("memory.budget_status is missing or invalid");
+        }
+        if (has_measured && !measured) {
+            append_reason("memory was not measured on this run");
+        }
+        if (has_peak && has_budget && peak > budget) {
+            append_reason("peak commit " + FormatBytes(peak) + " bytes exceeds the memory budget " +
+                          FormatBytes(budget) + " bytes by " + FormatBytes(peak - budget) +
+                          " bytes");
+        }
+        if (has_status && budget_status == "fail") {
+            append_reason("memory.budget_status is fail");
+        }
+
+        bool growth_ok = true;
+        double growth_samples = 0.0;
+        bool growth_detected = false;
+        const Json* const growth = Member(memory, "growth");
+        if (IsType(growth, Json::Type::kObject)) {
+            const bool has_samples =
+                sink.Count(growth, "samples", "memory.growth.samples", &growth_samples);
+            const bool has_detected = sink.Bool(growth, "growth_detected",
+                                               "memory.growth.growth_detected", &growth_detected);
+            if (!has_samples || !has_detected) {
+                growth_ok = false;
+                append_reason("memory.growth is missing valid samples or growth_detected");
+            } else if (growth_samples >= static_cast<double>(kPlayabilityMemoryGrowthMinSamples) &&
+                       growth_detected) {
+                growth_ok = false;
+                append_reason("memory.growth.growth_detected is true at memory.growth.samples=" +
+                              FormatBytes(growth_samples) + " (minimum " +
+                              FormatBytes(static_cast<double>(kPlayabilityMemoryGrowthMinSamples)) +
+                              " samples)");
+            }
+        } else if (IsType(memory, Json::Type::kObject) && memory->Find("growth") != nullptr) {
+            growth_ok = false;
+            sink.Add("memory.growth");
+            sink.Add("memory.growth.samples");
+            sink.Add("memory.growth.growth_detected");
+            append_reason("memory.growth is not an object");
+        } else if (long_run) {
+            growth_ok = false;
+            sink.Add("memory.growth");
+            sink.Add("memory.growth.samples");
+            sink.Add("memory.growth.growth_detected");
+            append_reason("a run longer than " +
+                          FormatNumber(kPlayabilityMemoryGrowthRequiredSeconds) +
+                          " s requires memory.growth");
+        }
+
+        if (!why.empty() || !growth_ok || !row.missing_fields.empty()) {
+            if (why.empty()) {
+                why = "the memory evidence is incomplete";
+            }
+            row.passed = false;
+            row.detail = why;
         } else {
             row.passed = true;
             row.detail = "peak commit " + FormatBytes(peak) + " bytes within budget " +
                          FormatBytes(budget) + " bytes (headroom " + FormatBytes(budget - peak) +
-                         " bytes)";
+                         " bytes); memory.budget_status=" + budget_status +
+                         (IsType(growth, Json::Type::kObject)
+                              ? "; memory.growth samples=" + FormatBytes(growth_samples) +
+                                    ", growth_detected=" + (growth_detected ? "true" : "false")
+                              : "; memory.growth absent");
         }
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 8. evidence_completeness: every required field was present and valid.
+    // 9. evidence_completeness: every required field was present and valid.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::EvidenceCompleteness);
         if (!title_ok) {

@@ -80,4 +80,30 @@ CrashSymbol SymbolizeCrash(uint32_t code, uint64_t fault_address,
 // `exception_pointers` is a const EXCEPTION_POINTERS*.
 CrashSymbol SymbolizeException(const void* exception_pointers);
 
+// Issue #774: the allocation-free counterparts the crash report's fixed path
+// uses. Same fields as CrashSymbol, written into fixed arrays with no heap use,
+// so a fault the heap cannot survive still produces a symbolized report.
+struct FixedSymbolizedFrame {
+    uint64_t address = 0;
+    char module[64] = {};
+    uint64_t module_offset = 0;
+    bool guest_module = false;
+    char symbol[128] = {};
+    uint64_t symbol_offset = 0;
+};
+
+struct FixedCrashSymbol {
+    char code_name[64] = {};
+    uint64_t fault_address = 0;
+    FixedSymbolizedFrame frames[16];
+    size_t frame_count = 0;
+};
+
+// Symbolizes the exception into `out` without allocating. `out` may not be null.
+void SymbolizeExceptionFixed(const void* exception_pointers, FixedCrashSymbol* out);
+
+// Formats `symbol` as CrashSymbol::Text does into `out`, NUL-terminated, and
+// returns the length written (never more than `cap - 1`). No heap use.
+size_t FormatCrashSymbolText(const FixedCrashSymbol& symbol, char* out, size_t cap);
+
 }  // namespace blackwall

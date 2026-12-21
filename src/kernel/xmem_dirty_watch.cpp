@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -24,6 +26,19 @@
 namespace blackwall {
 
 namespace {
+
+// The ranges a guest allocator armed the watch for (issue #847), keyed by base
+// and size. Portable bookkeeping: the table is the same on every host because
+// it holds no host page and is never protected.
+struct RegisteredRangeTable {
+    std::mutex mutex;
+    std::set<std::pair<uint64_t, uint64_t>> ranges;
+};
+
+RegisteredRangeTable& RegisteredRanges() {
+    static RegisteredRangeTable table;
+    return table;
+}
 
 #if defined(_WIN32)
 
@@ -273,6 +288,10 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                     WatchShards()[locked_shard].mutex.unlock();
                 }
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
+                // Issue #697: this call changed page protections and rolled them
+                // back (or failed to), so a cached region answer is stale either
+                // way and the permission epoch moves before the error returns.
+                blackwall::console_insn::InvalidatePermissionCache();
                 return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
             }
             bool inserted = false;
@@ -435,6 +454,35 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
 #else
     (void)token;
 #endif
+}
+
+Status XMemDirtyPageWatch::RegisterRange(uint64_t base, uint64_t size) {
+    if (base == 0 || size == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A registered watch range needs a base and a size");
+    }
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    table.ranges.emplace(base, size);
+    return Status::Ok();
+}
+
+void XMemDirtyPageWatch::UnregisterRange(uint64_t base, uint64_t size) noexcept {
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    table.ranges.erase(std::make_pair(base, size));
+}
+
+bool XMemDirtyPageWatch::IsRangeRegistered(uint64_t base, uint64_t size) const {
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    return table.ranges.find(std::make_pair(base, size)) != table.ranges.end();
+}
+
+size_t XMemDirtyPageWatch::RegisteredRangeCount() const {
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    return table.ranges.size();
 }
 
 size_t XMemDirtyPageWatch::WatchedPageCount() const {

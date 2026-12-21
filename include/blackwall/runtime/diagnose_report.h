@@ -18,11 +18,13 @@
 // guest offset: the ranges and classes come from the lines the runner itself
 // wrote.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "blackwall/runtime/bounded_boot.h"
+#include "blackwall/runtime/crash_classification.h"
 
 namespace blackwall::diagnose {
 
@@ -35,6 +37,24 @@ struct DiagnoseOptions {
     unsigned sample_interval_ms = 1000;
     unsigned frames = 1;
     bool prefer_warp = false;
+    // Issue #769: the boot's own launch flags, passed through to the bounded
+    // boot. All unset by default, so a run without them is unchanged.
+    bool safe_mode = false;
+    std::string profile_path;
+    std::string package_drive;
+    // Issue #848: the path the bounded boot writes its `blackwall.boot-report/1`
+    // document to, passed as `--report <path>`. Empty means no report is
+    // requested, so the boot argument list is the one it always built.
+    std::string report_path;
+};
+
+// Issue #769: the launch flags the bounded boot ran with, resolved from the
+// command line. Defaults mean no flag was given and the boot is unchanged.
+struct BootFlags {
+    bool safe_mode = false;
+    std::string profile;        // title profile path, empty when unset
+    std::string package_drive;  // one uppercase letter A-Z, empty when unset
+    unsigned frames = 1;
 };
 
 // The bounded boot's own outcome, as the runner observed it. It is the shared
@@ -51,12 +71,81 @@ struct ArtifactSummary {
     // The text of the newest `blackwall.crash-evidence/1` record beside the
     // dumps (issue #624), empty when the run left none.
     std::string crash_evidence;
+    // Issue #848: the text of the `blackwall.boot-report/1` document the
+    // bounded boot wrote at the path its `--report` argument named, empty when
+    // the run left none.
+    std::string boot_report;
 };
 
 // The newest crash evidence record the fault path wrote, folded into the
 // diagnose document. `present` is true only when the text parsed as a
 // `blackwall.crash-evidence/1` object; a malformed or missing record folds
 // nothing and never fails the report.
+// Issue #766: one entry of the evidence record's `av_trace` object, the tail
+// of the AV trace ring the fault path copied: the call token (`api`), its short
+// detail and the result it returned.
+struct AvTraceEvidenceEntry {
+    uint64_t seq = 0;
+    std::string api;
+    std::string detail;
+    std::string result;
+};
+
+// The evidence record's `av_trace` object. `present` is true only when the
+// record carried an object; an older record without the member keeps the
+// diagnose output unchanged. `entries` is bounded to `kCrashEvidenceAvTraceMax`.
+struct AvTraceEvidence {
+    bool present = false;
+    bool enabled = false;
+    bool readable = true;
+    uint64_t recorded = 0;
+    std::vector<AvTraceEvidenceEntry> entries;
+};
+
+// The evidence record's `dred` object: the deep capture switch and whether a
+// device creation asked the runtime for the capture.
+struct DredEvidence {
+    bool present = false;
+    bool armed = false;
+    bool capture_requested = false;
+    bool readable = true;
+    bool settings = false;
+    bool settings1 = false;
+    bool auto_breadcrumbs = false;
+    bool page_fault = false;
+    bool breadcrumb_context = false;
+};
+
+// Issue #848: the bounded boot's own `blackwall.boot-report/1` document folded
+// into the diagnose report. `state` is "parsed" when the artifact parsed,
+// "missing" when the run requested a report and none was written, "malformed"
+// when the reader refused the document, and empty when no report was
+// requested, so an older fixture keeps the prior output shape. `present` is
+// true only in the parsed state. The fields below are the ones the crash
+// classifier reads from the report in preference to the log scrape.
+struct BootReportInfo {
+    bool present = false;
+    std::string state;              // "parsed", "missing" or "malformed"
+    std::string error;              // refusal reason, malformed only
+    std::string exit_class;         // BootExitClassName
+    std::string fault_class;        // BootFaultClassName
+    std::string fault_code;         // the report's own "0x%08X" text or empty
+    uint32_t fault_code_value = 0;  // the same code as a number, 0 when none
+    std::string fault;              // the first fault line, empty when none
+    bool device_lost = false;
+    std::string device_lost_reason;
+    // Issue #834: the boot report's presented frame count and maximum-frames
+    // cap stop count, set only when the document carried a non-zero value so
+    // an older fixture keeps its shape.
+    bool has_frames_presented = false;
+    uint64_t frames_presented = 0;
+    bool has_max_frames_stops = false;
+    uint64_t max_frames_stops = 0;
+};
+
+// The number of `av_trace` entries a diagnose report keeps from one record.
+inline constexpr size_t kCrashEvidenceAvTraceMax = 16;
+
 struct CrashEvidenceInfo {
     bool present = false;
     std::string schema;
@@ -69,6 +158,8 @@ struct CrashEvidenceInfo {
     bool dump_written = false;
     std::vector<std::string> frames;
     std::vector<std::string> switches;
+    AvTraceEvidence av_trace;
+    DredEvidence dred;
 };
 
 // One stub thunk that ran, keyed by `dll!symbol`, with its highest hit count.
@@ -128,7 +219,7 @@ struct FaultInfo {
 // hand: the fault first, then the refusals that fed it, then the objects and
 // threads it left behind, then the stubs that ran.
 struct Finding {
-    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub"
+    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub", "stall", "audio", "boot-report"
     int64_t score = 0;
     std::string title;
     std::string detail;
@@ -136,7 +227,14 @@ struct Finding {
 
 struct DiagnoseReport {
     std::string package;
+    // Issue #769: the launch flags the bounded boot ran with, emitted as a
+    // `boot_flags` object in JSON and on the Markdown header.
+    BootFlags boot_flags;
     BootOutcome boot;
+    // Issue #617: the boot's exit class from the bounded outcome's exit code
+    // (`clean`, `guest-fault`, ..., `stall`); a frame-stall exit names `stall`
+    // and adds a ranked finding.
+    std::string boot_exit_class;
     ArtifactSummary artifacts;
     // The runner's periodic pipeline-cache totals line (a snapshot every 256
     // records, not the final tally), when it printed one.
@@ -145,8 +243,21 @@ struct DiagnoseReport {
     // from the shim's `[Blackwall][pipeline] compile_stalled` lines. Each line
     // is one compile whose caller stopped waiting at `BLACKWALL_PIPELINE_STALL_MS`.
     uint64_t stalled_compiles = 0;
+    // Issue #768: silent XAudio2 output engines the run fell back to, counted
+    // from the shim's `[Blackwall][xaudio2_9] silent output fallback:` lines.
+    // Every sample of such a run was discarded; a positive count adds one
+    // ranked `audio` finding.
+    uint64_t silent_audio_fallbacks = 0;
     FaultInfo fault;
     CrashEvidenceInfo crash_evidence;
+    // Issue #848: the bounded boot's own report, folded when the run wrote one
+    // and the caller named a report path; an empty state keeps the prior shape.
+    BootReportInfo boot_report;
+    // Issue #758: the crash evidence classified by the first-match rule table
+    // over the evidence record, the boot fields and the device-lost state.
+    // `matched` is false on a run that ended clean with nothing to classify,
+    // where the JSON and Markdown emit nothing new.
+    runtime::CrashClassification crash_classification;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first
     std::vector<WaitGroup> wait_groups;  // ranked, most threads first
@@ -162,6 +273,18 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                                    const BootOutcome& outcome,
                                    const ArtifactSummary& artifacts);
 
+// Issue #769: appends the launch flags a bounded boot may carry (safe mode,
+// title profile, package drive) to an argument list that already ends with the
+// frame budget. Absent flags append nothing, so the list is unchanged.
+void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
+                           const std::string& package_drive,
+                           std::vector<std::string>* args);
+
+// Issue #769: the bounded boot's argument list (after the executable) for one
+// diagnose run, including the launch flags the options set. Issue #848: a
+// report path appends `--report <path>`; empty appends nothing.
+std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
+
 // The report as one JSON document (no trailing newline).
 std::string FormatDiagnoseJson(const DiagnoseReport& report);
 
@@ -170,9 +293,10 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report);
 std::string FormatDiagnoseMarkdown(const DiagnoseReport& report);
 
 // The command: `blackwall diagnose <package> [--timeout S] [--out DIR]
-// [--warp] [--sample-ms N] [--frames N]`. Runs the bounded headless boot with
-// the forensics armed, aggregates what it left, and writes the two reports and
-// the artifacts. Answers the process exit code.
+// [--warp] [--sample-ms N] [--frames N] [--safe-mode] [--profile PATH]
+// [--package-drive LETTER]`. Runs the bounded headless boot with the forensics
+// armed, aggregates what it left, and writes the two reports and the artifacts.
+// Answers the process exit code.
 int RunDiagnoseCommand(int argc, char** argv);
 
 }  // namespace blackwall::diagnose

@@ -13,7 +13,8 @@
 //  - the in-flight driver compile job cap: eight by default (a single digit),
 //    with an override switch;
 //  - the warm-start preload ceiling: six tenths of the card memory budget,
-//    with RAM and commit headroom floors, with override switches.
+//    with RAM and commit headroom floors, with override switches. The offline
+//    warm-up and the in-run preload of issue #576 share the same ceiling.
 //
 // Every default and every environment switch name lives here. The parsers and
 // the components that apply them live beside the thresholds they read, so a

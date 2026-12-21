@@ -1,12 +1,22 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <thread>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#endif
 
 #include "blackwall/input/gameinput_abi.h"
 
@@ -83,7 +93,23 @@ void GI_CALL OnDevice(uint64_t token, void* context, void* device, uint64_t time
 }
 
 constexpr int kGiGetCurrentReading = 4;
+constexpr int kGiGetNextReading = 5;
+constexpr int kGiGetPreviousReading = 6;
+constexpr int kGiGetTemporalReading = 7;
+constexpr int kGiRegisterReadingCallback = 8;
 constexpr int kGiRegisterDeviceCallback = 9;
+constexpr int kGiRegisterSystemButtonCallback = 10;
+constexpr int kGiRegisterKeyboardLayoutCallback = 11;
+constexpr int kGiStopCallback = 12;
+constexpr int kGiUnregisterCallback = 13;
+constexpr int kGiCreateDispatcher = 14;
+constexpr int kGiCreateAggregateDevice = 15;
+constexpr int kGiFindDeviceFromId = 16;
+constexpr int kGiFindDeviceFromObject = 17;
+constexpr int kGiFindDeviceFromPlatformHandle = 18;
+constexpr int kGiFindDeviceFromPlatformString = 19;
+constexpr int kGiEnableOemDeviceSupport = 20;
+constexpr int kGiSetFocusPolicy = 21;
 constexpr int kDevGetDeviceInfo = 3;
 constexpr int kDevGetDeviceStatus = 4;
 constexpr int kDevSetRumbleState = 10;
@@ -98,10 +124,315 @@ constexpr int kReadGetGamepadState = 22;
 constexpr uint32_t kKindGamepad = 0x00040000u;  // the bit the test title checks
 constexpr uint32_t kKindKeyboard = 0x00000010u;
 constexpr uint32_t kKindMouse = 0x00000020u;
-constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
+constexpr uint32_t kKindControllerAxis = 0x00000002u;
+constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0003u));
+constexpr intptr_t kReferenceTooOld = static_cast<intptr_t>(static_cast<int32_t>(0x838A0004u));
 constexpr intptr_t kNoInterface = static_cast<intptr_t>(static_cast<int32_t>(0x80004002u));
+constexpr intptr_t kNotImpl = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+constexpr intptr_t kInvalidArg = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
+constexpr intptr_t kDeviceNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
+
+// Issue #845: the keyboard layout callback shape. Nothing changes the layout in
+// the offline model, so the callback is registered and unregistered, never run.
+void GI_CALL OnKeyboardLayout(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {}
+
+void SetDeviceSlotsSwitch(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_INPUT_DEVICE_SLOTS", value);
+#else
+    if (value && value[0] != '\0') {
+        setenv("BLACKWALL_INPUT_DEVICE_SLOTS", value, 1);
+    } else {
+        unsetenv("BLACKWALL_INPUT_DEVICE_SLOTS");
+    }
+#endif
+}
+
+// Captures what the shim writes to stderr for the duration of one call, so a
+// refused slot can be checked for its name and count. Windows CRT descriptor
+// only; the non-Windows build captures nothing.
+template <typename Fn>
+std::string CaptureStderr(Fn&& run) {
+#if defined(_WIN32)
+    std::fflush(stderr);
+    const int saved_fd = _dup(_fileno(stderr));
+    char path[64];
+    std::snprintf(path, sizeof(path), "bw_gi_stderr_%ld.txt", static_cast<long>(_getpid()));
+    std::FILE* file = nullptr;
+    if (fopen_s(&file, path, "w+") != 0) file = nullptr;
+    if (saved_fd < 0 || file == nullptr) return {};
+    _dup2(_fileno(file), _fileno(stderr));
+    run();
+    std::fflush(stderr);
+    _dup2(saved_fd, _fileno(stderr));
+    _close(saved_fd);
+    std::string out;
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    if (size > 0) {
+        out.resize(static_cast<size_t>(size));
+        std::fseek(file, 0, SEEK_SET);
+        out.resize(std::fread(&out[0], 1, out.size(), file));
+    }
+    std::fclose(file);
+    std::remove(path);
+    return out;
+#else
+    run();
+    return {};
+#endif
+}
+
+// The refusal count in one captured trace line of the named IGameInput method,
+// or -1 when the line is missing.
+int RefusalCountIn(const std::string& text, const char* method) {
+    const size_t at = text.find(std::string("IGameInput::") + method + " (slot ");
+    const size_t hash = at == std::string::npos ? at : text.find("(#", at);
+    if (hash == std::string::npos) return -1;
+    int count = 0;
+    for (size_t i = hash + 2; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+        count = count * 10 + (text[i] - '0');
+    }
+    return count;
+}
+
+// One IGameInput slot with no offline answer keeps the named counted E_NOTIMPL
+// refusal: it prints its name and slot, and a second call moves the count.
+template <typename Fn>
+bool CheckGiRefusal(int slot, const char* method, Fn&& call) {
+    intptr_t answer = 0;
+    const std::string first = CaptureStderr([&] { answer = call(); });
+    if (answer != kNotImpl) return false;
+    const std::string second = CaptureStderr([&] { answer = call(); });
+    if (answer != kNotImpl) return false;
+#if defined(_WIN32)
+    if (first.find(std::string("IGameInput::") + method + " (slot " + std::to_string(slot) + ",") ==
+            std::string::npos ||
+        first.find(") -> E_NOTIMPL (#") == std::string::npos) {
+        return false;
+    }
+    const int n1 = RefusalCountIn(first, method);
+    if (n1 <= 0 || RefusalCountIn(second, method) != n1 + 1) return false;
+#else
+    (void)slot;
+    (void)method;
+#endif
+    return true;
+}
+
+struct ReadingEvents {
+    int count = 0;
+    uint64_t token = 0;
+    uint32_t buttons = 0;
+    uint64_t sequence = 0;
+    bool has_overrun = true;
+};
+
+void GI_CALL OnReading(uint64_t token, void* context, void* reading, bool has_overrun) {
+    auto* events = static_cast<ReadingEvents*>(context);
+    ++events->count;
+    events->token = token;
+    events->has_overrun = has_overrun;
+    if (reading) {
+        GAMEINPUT_GAMEPAD_STATE state{};
+        const intptr_t ok = Call(reading, kReadGetGamepadState, &state);
+        if ((ok & 0xFF) != 0) events->buttons = state.Buttons;
+        events->sequence = static_cast<uint64_t>(Call(reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad}));
+    }
+}
+
+struct SystemButtonEvents {
+    int count = 0;
+};
+
+void GI_CALL OnSystemButton(uint64_t, void* context, void*, uint64_t, uint32_t, uint32_t) {
+    ++static_cast<SystemButtonEvents*>(context)->count;
+}
+
+struct PollReadingEvents {
+    std::atomic<int> count{0};
+    std::atomic<uint32_t> buttons{0};
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<uint64_t> thread_token{0};
+    std::atomic<uint64_t> main_token{0};
+    std::atomic<bool> on_poll_thread{false};
+};
+
+void GI_CALL OnPollReading(uint64_t, void* context, void* reading, bool) {
+    auto* events = static_cast<PollReadingEvents*>(context);
+    const uint64_t token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    events->thread_token.store(token);
+    if (token != events->main_token.load()) events->on_poll_thread.store(true);
+    if (reading) {
+        GAMEINPUT_GAMEPAD_STATE state{};
+        if ((Call(reading, kReadGetGamepadState, &state) & 0xFF) != 0) {
+            events->buttons.store(state.Buttons);
+        }
+        events->sequence.store(
+            static_cast<uint64_t>(Call(reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad})));
+    }
+    ++events->count;
+}
+
+void SetPollCadence(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_INPUT_POLL_MS", value);
+#else
+    if (value && value[0] != '\0') {
+        setenv("BLACKWALL_INPUT_POLL_MS", value, 1);
+    } else {
+        unsetenv("BLACKWALL_INPUT_POLL_MS");
+    }
+#endif
+}
+
+void WaitForPollCount(const std::atomic<int>& counter, int expected, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (counter.load() < expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void WaitPollTicks(int milliseconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+// Issue #850: one background poll thread starts on the first reading callback
+// when the cadence switch is positive, samples the virtual device state,
+// records into the shared ring and fires active reading callbacks on that
+// thread. A zero cadence leaves the synchronous path unchanged.
+int RunPollPumpChecks() {
+    const uint64_t main_token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    SetPollCadence("5");
+    uint64_t gi = 0;
+    SX_CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+    GAMEINPUT_GAMEPAD_STATE neutral{};
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &neutral), 0);
+
+    void* r0 = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &r0),
+                intptr_t{0});
+    SX_CHECK(r0 != nullptr);
+    const intptr_t seq0 = Call(r0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+
+    PollReadingEvents events;
+    events.main_token.store(main_token);
+    uint64_t token = 0;
+    SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.0f, static_cast<void*>(&events), &OnPollReading, &token),
+                intptr_t{0});
+    SX_CHECK(token != 0);
+    SX_CHECK_EQ(events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step1{};
+    step1.Buttons = GAMEINPUT_GAMEPAD_A;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step1), 0);
+    WaitForPollCount(events.count, 1, 2000);
+    SX_CHECK_EQ(events.count.load(), 1);
+    SX_CHECK_EQ(events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    SX_CHECK_EQ(events.sequence.load(), static_cast<uint64_t>(seq0 + 1));
+    SX_CHECK(events.on_poll_thread.load());
+
+    // Repeated polls with no state change neither re-fire nor append a ring entry.
+    WaitPollTicks(150);
+    SX_CHECK_EQ(events.count.load(), 1);
+    void* r1 = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &r1),
+                intptr_t{0});
+    SX_CHECK(r1 != nullptr);
+    SX_CHECK_EQ(Call(r1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq0 + 1);
+    void* extra = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetNextReading, r1, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &extra),
+                kReadingNotFound);
+    SX_CHECK(extra == nullptr);
+
+    // A second registration shares the one poll thread; a threshold above the
+    // analog delta holds its callback back until an axis change meets it.
+    PollReadingEvents threshold_events;
+    threshold_events.main_token.store(main_token);
+    uint64_t threshold_token = 0;
+    SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.25f, static_cast<void*>(&threshold_events), &OnPollReading,
+                     &threshold_token),
+                intptr_t{0});
+    SX_CHECK(threshold_token != 0 && threshold_token != token);
+    WaitPollTicks(100);
+    SX_CHECK_EQ(threshold_events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step2 = step1;
+    step2.LeftThumbstickX = 0.1f;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step2), 0);
+    WaitForPollCount(events.count, 2, 2000);
+    SX_CHECK_EQ(events.count.load(), 2);
+    WaitPollTicks(150);
+    SX_CHECK_EQ(threshold_events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step3 = step2;
+    step3.LeftThumbstickX = 0.6f;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step3), 0);
+    WaitForPollCount(threshold_events.count, 1, 2000);
+    SX_CHECK_EQ(threshold_events.count.load(), 1);
+    SX_CHECK_EQ(events.count.load(), 3);
+    SX_CHECK(threshold_events.on_poll_thread.load());
+    SX_CHECK_EQ(threshold_events.thread_token.load(), events.thread_token.load());
+    SX_CHECK_EQ(threshold_events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    Call(r0, 2);
+    Call(r1, 2);
+    SX_CHECK_EQ(GameInputDestroy(gi), 0);
+
+    // Cadence zero disables the thread: no callback or ring entry appears
+    // without the synchronous reading call, which keeps firing the callback.
+    SetPollCadence("0");
+    uint64_t gi_zero = 0;
+    SX_CHECK_EQ(GameInputCreate(&gi_zero), 0);
+    void* input_zero = reinterpret_cast<void*>(gi_zero);
+    GAMEINPUT_GAMEPAD_STATE zero_neutral{};
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &zero_neutral), 0);
+    void* z0 = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &z0),
+                intptr_t{0});
+    SX_CHECK(z0 != nullptr);
+    const intptr_t zseq0 = Call(z0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+    PollReadingEvents zero_events;
+    zero_events.main_token.store(main_token);
+    uint64_t zero_token = 0;
+    SX_CHECK_EQ(Call(input_zero, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.0f, static_cast<void*>(&zero_events), &OnPollReading,
+                     &zero_token),
+                intptr_t{0});
+    SX_CHECK(zero_token != 0);
+    GAMEINPUT_GAMEPAD_STATE z_step{};
+    z_step.Buttons = GAMEINPUT_GAMEPAD_B;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &z_step), 0);
+    WaitPollTicks(150);
+    SX_CHECK_EQ(zero_events.count.load(), 0);
+    void* z_next = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetNextReading, z0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                     &z_next),
+                kReadingNotFound);
+    SX_CHECK(z_next == nullptr);
+    void* z1 = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &z1),
+                intptr_t{0});
+    SX_CHECK(z1 != nullptr);
+    SX_CHECK_EQ(zero_events.count.load(), 1);
+    SX_CHECK(!zero_events.on_poll_thread.load());
+    SX_CHECK_EQ(Call(z1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), zseq0 + 1);
+    Call(z0, 2);
+    Call(z1, 2);
+    SX_CHECK_EQ(GameInputDestroy(gi_zero), 0);
+    SetPollCadence("");
+    return 0;
+}
 
 int main() {
+#if defined(_WIN32)
+    // Issue #845: arm the shim trace so a refused slot's printed name and count
+    // can be read from captured stderr. The flag is cached on first use.
+    _putenv_s("BLACKWALL_TRACE", "1");
+#endif
+    SX_CHECK_EQ(RunPollPumpChecks(), 0);
     uint64_t gi = 0;
     SX_CHECK_EQ(GameInputCreate(&gi), 0);
     SX_CHECK(gi != 0);
@@ -357,6 +688,417 @@ int main() {
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, device, &reading), kReadingNotFound);
         SX_CHECK(reading == nullptr);
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, input, &reading), kReadingNotFound);
+    }
+
+    // 8. Issue #749: COM reading history, the reading callback and every
+    //    IGameInput slot the public GameInput.h table declares.
+    {
+        void* input = reinterpret_cast<void*>(gi);
+        SX_CHECK_EQ(Call(input, kGiSetFocusPolicy, uintptr_t{1}), intptr_t{0});
+
+        // A non-enumerating device callback only registers; StopCallback and
+        // UnregisterCallback reach it through the shared callback table.
+        DeviceEvents quiet;
+        uint64_t device_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterDeviceCallback, static_cast<void*>(nullptr), uintptr_t{0x0FFFFFFF},
+                         uintptr_t{0x00FFFFFF}, uintptr_t{0}, static_cast<void*>(&quiet), &OnDevice,
+                         &device_token),
+                    intptr_t{0});
+        SX_CHECK(device_token != 0);
+        SX_CHECK_EQ(quiet.count, 0);
+
+        // RegisterReadingCallback (slot 8) with an axis filter and a zero
+        // threshold: a gamepad reading carries the controller axis kind. It
+        // does not fire at registration.
+        ReadingEvents reading_events;
+        uint64_t reading_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                         uintptr_t{kKindControllerAxis}, 0.0f, static_cast<void*>(&reading_events), &OnReading,
+                         &reading_token),
+                    intptr_t{0});
+        SX_CHECK(reading_token != 0);
+        SX_CHECK_EQ(reading_events.count, 0);
+        uint64_t rejected_token = 123;
+        SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                         uintptr_t{kKindGamepad}, 0.0f, static_cast<void*>(&reading_events),
+                         static_cast<void (*)(uint64_t, void*, void*, bool)>(nullptr), &rejected_token),
+                    kInvalidArg);
+        SX_CHECK_EQ(rejected_token, uint64_t{0});
+
+        // A system button callback registers on the same table; the virtual pad
+        // has no Guide or Share button so it never fires.
+        SystemButtonEvents system_events;
+        uint64_t system_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterSystemButtonCallback, static_cast<void*>(nullptr),
+                         uintptr_t{GAMEINPUT_SYSTEM_BUTTON_GUIDE}, static_cast<void*>(&system_events),
+                         &OnSystemButton, &system_token),
+                    intptr_t{0});
+        SX_CHECK(system_token != 0);
+        SX_CHECK(system_token != reading_token && system_token != device_token);
+
+        // A neutral starting snapshot, then two injected state changes polled
+        // through GetCurrentReading.
+        void* r0 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r0),
+                    intptr_t{0});
+        SX_CHECK(r0 != nullptr);
+        const intptr_t seq0 = Call(r0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+
+        GAMEINPUT_GAMEPAD_STATE step1{};
+        step1.Buttons = GAMEINPUT_GAMEPAD_A;
+        step1.LeftThumbstickX = 0.5f;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step1), 0);
+        void* r1 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r1),
+                    intptr_t{0});
+        const intptr_t seq1 = Call(r1, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+        SX_CHECK_EQ(seq1, seq0 + 1);
+        SX_CHECK_EQ(reading_events.count, 1);
+        SX_CHECK_EQ(reading_events.token, reading_token);
+        SX_CHECK_EQ(reading_events.buttons, static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+        SX_CHECK_EQ(reading_events.sequence, static_cast<uint64_t>(seq1));
+        SX_CHECK(!reading_events.has_overrun);
+        // Polling without a state change fires no callback.
+        void* r1_again = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r1_again),
+                    intptr_t{0});
+        SX_CHECK_EQ(reading_events.count, 1);
+        Call(r1_again, 2);
+
+        GAMEINPUT_GAMEPAD_STATE step2{};
+        step2.Buttons = GAMEINPUT_GAMEPAD_B;
+        step2.RightTrigger = 0.75f;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step2), 0);
+        void* r2 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r2),
+                    intptr_t{0});
+        SX_CHECK_EQ(reading_events.count, 2);
+        SX_CHECK_EQ(reading_events.buttons, static_cast<uint32_t>(GAMEINPUT_GAMEPAD_B));
+        SX_CHECK_EQ(Call(r2, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1 + 1);
+
+        // GetNextReading (slot 5) and GetPreviousReading (slot 6) walk the
+        // bounded ring of snapshots.
+        void* next1 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &next1),
+                    intptr_t{0});
+        SX_CHECK(next1 != nullptr);
+        GAMEINPUT_GAMEPAD_STATE got_next{};
+        SX_CHECK_EQ(Call(next1, kReadGetGamepadState, &got_next) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(got_next.Buttons, step1.Buttons);
+        SX_CHECK_EQ(Call(next1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1);
+        void* next2 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, next1, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &next2),
+                    intptr_t{0});
+        SX_CHECK(next2 != nullptr);
+        SX_CHECK_EQ(Call(next2, kReadGetGamepadState, &got_next) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(got_next.Buttons, step2.Buttons);
+        void* previous1 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetPreviousReading, r2, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &previous1),
+                    intptr_t{0});
+        SX_CHECK(previous1 != nullptr);
+        SX_CHECK_EQ(Call(previous1, kReadGetGamepadState, &got_next) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(got_next.Buttons, step1.Buttons);
+        SX_CHECK_EQ(Call(previous1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1);
+        void* none = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &none),
+                    kReadingNotFound);
+        SX_CHECK(none == nullptr);
+        // A device pointer filter that names another device finds no gamepad
+        // reading, and a reference that is not a reading pointer is invalid.
+        void* pad_device = nullptr;
+        Call(r0, kReadGetDevice, &pad_device);
+        SX_CHECK(pad_device != nullptr);
+        void* keyboard_reading = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
+                         &keyboard_reading),
+                    intptr_t{0});
+        void* keyboard_device = nullptr;
+        if (keyboard_reading) {
+            Call(keyboard_reading, kReadGetDevice, &keyboard_device);
+            Call(keyboard_reading, 2);
+        }
+        SX_CHECK(keyboard_device != nullptr && keyboard_device != pad_device);
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, keyboard_device, &none),
+                    kReadingNotFound);
+        void* pad_next = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, pad_device, &pad_next),
+                    intptr_t{0});
+        SX_CHECK(pad_next != nullptr);
+        Call(pad_next, 2);
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
+                         &none),
+                    kReadingNotFound);
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, uintptr_t{1}, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &none),
+                    kInvalidArg);
+        if (pad_device) Call(pad_device, 2);
+        if (keyboard_device) Call(keyboard_device, 2);
+
+        // StopCallback (slot 12) stops delivery; the registration stays until
+        // UnregisterCallback (slot 13) removes it.
+        SX_CHECK_EQ(Call(input, kGiStopCallback, reading_token), intptr_t{0});
+        GAMEINPUT_GAMEPAD_STATE step3{};
+        step3.Buttons = GAMEINPUT_GAMEPAD_X;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step3), 0);
+        void* r3 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r3),
+                    intptr_t{0});
+        SX_CHECK_EQ(reading_events.count, 2);
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, reading_token, uint64_t{0}), intptr_t{1});
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, reading_token, uint64_t{0}), intptr_t{0});
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, system_token, uint64_t{0}), intptr_t{1});
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, device_token, uint64_t{0}), intptr_t{1});
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, uint64_t{999999}, uint64_t{0}), intptr_t{0});
+
+        // The analog threshold holds back an axis-only change below it and
+        // lets a change at or above it through.
+        ReadingEvents threshold_events;
+        uint64_t threshold_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                         uintptr_t{kKindGamepad}, 0.25f, static_cast<void*>(&threshold_events), &OnReading,
+                         &threshold_token),
+                    intptr_t{0});
+        GAMEINPUT_GAMEPAD_STATE step4{};
+        step4.Buttons = GAMEINPUT_GAMEPAD_X;
+        step4.LeftThumbstickX = 0.1f;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step4), 0);
+        void* r4 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r4),
+                    intptr_t{0});
+        SX_CHECK_EQ(threshold_events.count, 0);
+        GAMEINPUT_GAMEPAD_STATE step5 = step4;
+        step5.LeftThumbstickX = 0.5f;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step5), 0);
+        void* r5 = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &r5),
+                    intptr_t{0});
+        SX_CHECK_EQ(threshold_events.count, 1);
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, threshold_token, uint64_t{0}), intptr_t{1});
+        Call(r0, 2);
+        Call(r1, 2);
+        Call(r2, 2);
+        Call(r3, 2);
+        Call(r4, 2);
+        Call(r5, 2);
+        Call(next1, 2);
+        Call(next2, 2);
+        Call(previous1, 2);
+
+        // Every IGameInput slot that stays unimplemented answers the named
+        // counted E_NOTIMPL refusal.
+        void* object_out = nullptr;
+        alignas(8) uint8_t device_id_value[32] = {};
+        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, uint64_t{1}, static_cast<void*>(nullptr), &object_out),
+                    kNotImpl);
+        SX_CHECK_EQ(Call(input, kGiRegisterKeyboardLayoutCallback, static_cast<void*>(nullptr),
+                         static_cast<void*>(nullptr), &OnReading, &system_token),
+                    kNotImpl);
+        // Issue #943: with the switch off both slots keep the named counted
+        // E_NOTIMPL refusal, printed and counted per call.
+        SX_CHECK(CheckGiRefusal(kGiCreateDispatcher, "CreateDispatcher",
+                                [&] { return Call(input, kGiCreateDispatcher, &object_out); }));
+        SX_CHECK(CheckGiRefusal(kGiCreateAggregateDevice, "CreateAggregateDevice", [&] {
+            return Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad}, &object_out);
+        }));
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(device_id_value), &object_out),
+                    kNotImpl);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, static_cast<void*>(nullptr), &object_out), kNotImpl);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformHandle, uintptr_t{0}, &object_out), kNotImpl);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformString, static_cast<void*>(nullptr), &object_out),
+                    kNotImpl);
+        SX_CHECK_EQ(Call(input, kGiEnableOemDeviceSupport, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
+                    kNotImpl);
+
+        // The ring is bounded: after 70 further state changes the reference
+        // taken before them has fallen out and answers REFERENCE_READING_TOO_OLD.
+        void* oldest = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                         &oldest),
+                    intptr_t{0});
+        for (int i = 0; i < 70; ++i) {
+            GAMEINPUT_GAMEPAD_STATE spin{};
+            spin.Buttons = (i & 1) != 0 ? GAMEINPUT_GAMEPAD_A : GAMEINPUT_GAMEPAD_B;
+            spin.LeftThumbstickY = static_cast<float>(i) / 100.0f;
+            SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &spin), 0);
+            void* current = nullptr;
+            SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                             static_cast<void*>(nullptr), &current),
+                        intptr_t{0});
+            Call(current, 2);
+        }
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, oldest, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &none),
+                    kReferenceTooOld);
+        Call(oldest, 2);
+    }
+
+    // 9. Issue #845: with BLACKWALL_INPUT_DEVICE_SLOTS=1 the remaining offline
+    //    IGameInput slots answer from the virtual device model; the switch off
+    //    already refused them above. Issue #943: the dispatcher and aggregate
+    //    device slots answer under the same switch.
+    {
+        SetDeviceSlotsSwitch("1");
+        void* input = reinterpret_cast<void*>(gi);
+        void* pad_reading = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &pad_reading),
+                    intptr_t{0});
+        void* pad_device = nullptr;
+        Call(pad_reading, kReadGetDevice, &pad_device);
+        SX_CHECK(pad_device != nullptr);
+
+        // FindDeviceFromObject answers the virtual gamepad's own COM object.
+        void* found = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, pad_device, &found), intptr_t{0});
+        SX_CHECK(found == pad_device);
+        if (found) Call(found, 2);
+        found = reinterpret_cast<void*>(0x1);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, input, &found), kDeviceNotFound);
+        SX_CHECK(found == nullptr);
+
+        // FindDeviceFromId matches the 32-byte device id at +0x20 of the device
+        // information block and refuses an id no virtual device carries.
+        const auto* info = reinterpret_cast<const uint8_t*>(Call(pad_device, kDevGetDeviceInfo));
+        SX_CHECK(info != nullptr);
+        alignas(8) uint8_t id_bytes[32] = {};
+        std::memcpy(id_bytes, info + 0x20, sizeof(id_bytes));
+        found = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(id_bytes), &found), intptr_t{0});
+        SX_CHECK(found == pad_device);
+        if (found) Call(found, 2);
+        uint8_t unknown_id[32] = {};
+        found = reinterpret_cast<void*>(0x1);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(unknown_id), &found),
+                    kDeviceNotFound);
+        SX_CHECK(found == nullptr);
+
+        // FindDeviceFromPlatformString matches the display name (and a device
+        // id string) in UTF-16.
+        found = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformString, L"Blackwall Virtual Gamepad", &found),
+                    intptr_t{0});
+        SX_CHECK(found == pad_device);
+        if (found) Call(found, 2);
+        found = reinterpret_cast<void*>(0x1);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformString, L"Blackwall No Such Device", &found),
+                    kDeviceNotFound);
+        SX_CHECK(found == nullptr);
+
+        // FindDeviceFromPlatformHandle answers the virtual gamepad for the null
+        // handle and refuses any other handle by name.
+        found = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformHandle, uintptr_t{0}, &found), intptr_t{0});
+        SX_CHECK(found == pad_device);
+        if (found) Call(found, 2);
+        found = reinterpret_cast<void*>(0x1);
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformHandle, uintptr_t{0x1234}, &found),
+                    kDeviceNotFound);
+        SX_CHECK(found == nullptr);
+
+        // EnableOemDeviceSupport records its flag and returns success.
+        SX_CHECK_EQ(Call(input, kGiEnableOemDeviceSupport, uint16_t{0x045Eu}, uint16_t{0x0B12u},
+                         uint8_t{0}, uint8_t{0}, uint32_t{kKindGamepad}),
+                    intptr_t{0});
+
+        // RegisterKeyboardLayoutCallback answers a token the shared callback
+        // table unregisters once.
+        uint64_t layout_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterKeyboardLayoutCallback, static_cast<void*>(nullptr),
+                         static_cast<void*>(nullptr), &OnKeyboardLayout, &layout_token),
+                    intptr_t{0});
+        SX_CHECK(layout_token != 0);
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, layout_token, uint64_t{0}), intptr_t{1});
+        SX_CHECK_EQ(Call(input, kGiUnregisterCallback, layout_token, uint64_t{0}), intptr_t{0});
+
+        // GetTemporalReading answers the previous retained reading at or before
+        // the timestamp, and a timestamp older than the retained ring refuses.
+        GAMEINPUT_GAMEPAD_STATE early{};
+        early.Buttons = GAMEINPUT_GAMEPAD_Y;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &early), 0);
+        void* r_early = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &r_early),
+                    intptr_t{0});
+        const intptr_t t_early = Call(r_early, kReadGetTimestamp);
+        GAMEINPUT_GAMEPAD_STATE late{};
+        late.Buttons = GAMEINPUT_GAMEPAD_X;
+        SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &late), 0);
+        void* r_late = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &r_late),
+                    intptr_t{0});
+        const intptr_t t_late = Call(r_late, kReadGetTimestamp);
+        SX_CHECK(t_late > t_early);
+        GAMEINPUT_GAMEPAD_STATE got_temporal{};
+        void* temporal = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, static_cast<uint64_t>(t_early),
+                         static_cast<void*>(nullptr), &temporal),
+                    intptr_t{0});
+        SX_CHECK(temporal != nullptr);
+        SX_CHECK_EQ(Call(temporal, kReadGetGamepadState, &got_temporal) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(got_temporal.Buttons, early.Buttons);
+        SX_CHECK_EQ(Call(temporal, kReadGetTimestamp), t_early);
+        Call(temporal, 2);
+        // Filtered by the pad's device, the later timestamp answers the later
+        // reading.
+        temporal = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, static_cast<uint64_t>(t_late), pad_device, &temporal),
+                    intptr_t{0});
+        SX_CHECK(temporal != nullptr);
+        SX_CHECK_EQ(Call(temporal, kReadGetGamepadState, &got_temporal) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(got_temporal.Buttons, late.Buttons);
+        Call(temporal, 2);
+        // 70 further state changes evict the earlier snapshot from the bounded
+        // ring, so a temporal reading at its timestamp is beyond the window.
+        for (int i = 0; i < 70; ++i) {
+            GAMEINPUT_GAMEPAD_STATE spin{};
+            spin.Buttons = (i & 1) != 0 ? GAMEINPUT_GAMEPAD_A : GAMEINPUT_GAMEPAD_B;
+            spin.LeftThumbstickY = static_cast<float>(i + 1) / 100.0f;
+            SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &spin), 0);
+            void* current = nullptr;
+            SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                             static_cast<void*>(nullptr), &current),
+                        intptr_t{0});
+            Call(current, 2);
+        }
+        temporal = reinterpret_cast<void*>(0x1);
+        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, static_cast<uint64_t>(t_early),
+                         static_cast<void*>(nullptr), &temporal),
+                    kReferenceTooOld);
+        SX_CHECK(temporal == nullptr);
+        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, static_cast<uint64_t>(t_late),
+                         uintptr_t{0x1234}, &temporal),
+                    kDeviceNotFound);
+        Call(r_early, 2);
+        Call(r_late, 2);
+        Call(pad_reading, 2);
+
+        // Issue #943: with the switch armed CreateDispatcher returns a
+        // dispatcher object and CreateAggregateDevice returns an aggregate
+        // device, each released through its own Release.
+        void* dispatcher = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateDispatcher, &dispatcher), intptr_t{0});
+        SX_CHECK(dispatcher != nullptr);
+        if (dispatcher) Call(dispatcher, 2);
+        void* aggregate = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateAggregateDevice,
+                         uintptr_t{kKindGamepad | kKindKeyboard | kKindMouse}, &aggregate),
+                    intptr_t{0});
+        SX_CHECK(aggregate != nullptr);
+        if (aggregate) Call(aggregate, 2);
+        if (pad_device) Call(pad_device, 2);
+        SetDeviceSlotsSwitch("");
     }
 
     SX_CHECK_EQ(GameInputDestroy(gi), 0);

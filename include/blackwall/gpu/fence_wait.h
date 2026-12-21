@@ -30,6 +30,12 @@ constexpr uint32_t kDefaultFenceWaitTimeoutMs = 30000;
 /// The interval the wait is sliced into.
 constexpr uint32_t kFenceWaitSliceMs = 1000;
 
+/// The completed value a fence reads when the device behind it is gone or
+/// the fence is no longer usable: every bit set. No submission is ever
+/// signalled to this value, so it is never completion and never a reason to
+/// keep waiting.
+inline constexpr uint64_t kFenceInvalidValue = ~uint64_t{0};
+
 /// How one sliced wait ended.
 enum class FenceWaitOutcome {
     /// The fence reached the value.
@@ -42,6 +48,10 @@ enum class FenceWaitOutcome {
     /// The device was removed while waiting; `removed_reason` names the
     /// `HRESULT` the device reports.
     DeviceRemoved,
+    /// The completed value read all ones, which no submission can reach: the
+    /// device behind the fence is gone or the fence is unusable. Returned at
+    /// once, with nothing waited, instead of blocking out the bound.
+    InvalidValue,
     /// The wait could not be armed at all (the completion event was refused).
     WaitFailed,
 };
@@ -93,6 +103,30 @@ uint32_t FenceWaitTimeoutMs();
 /// left when that is shorter.
 uint32_t NextFenceSliceMs(uint32_t remaining_ms);
 
+/// What one read of a fence's completed value says about a wait.
+enum class FenceCompletedState {
+    /// The completed value is still below the value the wait awaits.
+    Pending,
+    /// The completed value reached or passed the value the wait awaits.
+    Reached,
+    /// The completed value read all ones, which no submission can reach.
+    Invalid,
+};
+
+/// Classifies one completed value read against the value a wait awaits. All
+/// ones is Invalid whatever the awaited value is; at or past the awaited
+/// value is Reached; anything less is Pending.
+inline constexpr FenceCompletedState ClassifyFenceCompletedValue(
+    uint64_t completed, uint64_t awaited) noexcept {
+    if (completed == kFenceInvalidValue) return FenceCompletedState::Invalid;
+    return completed >= awaited ? FenceCompletedState::Reached
+                                : FenceCompletedState::Pending;
+}
+
+/// The fence's completed value, read at the wait's checkpoints. A wait reads
+/// it once before the first slice and after every slice that came back empty.
+using FenceCompletedFn = FenceCompletedState (*)(void* context);
+
 /// How one wait slice answered.
 enum class FenceSliceResult {
     /// The fence reached the value within this slice.
@@ -115,36 +149,66 @@ using FenceRemovedReasonFn = int32_t (*)(void* context);
 /// The sliced wait over injected callbacks. The removal reason is polled
 /// once before the first slice and after every slice that came back empty,
 /// so a device removed at any point of the wait is caught on the next wake
-/// instead of at the end of the bound.
+/// instead of at the end of the bound. An optional `completed` probe lets the
+/// wait answer from the fence's own completed value before spending any
+/// slice: Invalid is the all-ones reading (named `InvalidValue` at once, with
+/// nothing waited and the removal reason not polled), Reached is completion
+/// (`Signalled`, nothing waited), and Pending slices exactly as before.
+/// Without a probe the wait behaves as it always has.
 FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
                                 FenceRemovedReasonFn removed_reason,
-                                uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs);
+                                uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs,
+                                FenceCompletedFn completed = nullptr);
 
 /// The same sliced wait with an explicit slice interval, and the heartbeat
 /// form that uses the switch and interval above. With the heartbeat switch
 /// off the heartbeat form is exactly `WaitFenceSliced`; with it on every slice
 /// is one heartbeat, device removal is still polled between slices, and a
-/// spent bound answers `HeartbeatTimeout` instead of an unbounded block.
+/// spent bound answers `HeartbeatTimeout` instead of an unbounded block. Both
+/// take the same optional completed-value probe as `WaitFenceSliced`; a wait
+/// that reads the all-ones value answers `InvalidValue` even with the
+/// heartbeat switch on.
 FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait_slice,
                                             FenceRemovedReasonFn removed_reason,
-                                            uint32_t timeout_ms, uint32_t slice_ms);
+                                            uint32_t timeout_ms, uint32_t slice_ms,
+                                            FenceCompletedFn completed = nullptr);
 FenceWaitReport WaitResidencyHeartbeat(void* context, FenceWaitSliceFn wait_slice,
                                        FenceRemovedReasonFn removed_reason,
-                                       uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs);
+                                       uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs,
+                                       FenceCompletedFn completed = nullptr);
 
 /// One bounded summary line for a timeout or device removal, and the helper
 /// that prints it no more than a fixed number of times per process.
 std::string FenceWaitSummaryLine(const FenceWaitReport& report, uint32_t timeout_ms);
 
+/// How many waits in this process returned the invalid-value outcome. The
+/// counter moves on every such wait; `ResetFenceWaitInvalidValueCount` clears
+/// it for a test in its own process.
+uint64_t FenceWaitInvalidValueCount() noexcept;
+void ResetFenceWaitInvalidValueCount() noexcept;
+
+/// The one report line for an invalid-value wait: the summary fields with the
+/// outcome named `invalid_value` and the process's invalid-value count so
+/// far. A wait that reads the all-ones value prints one such line to stderr,
+/// no more than a fixed number of times per process (the counter keeps
+/// counting past that cap).
+std::string FenceWaitInvalidValueReportLine(const FenceWaitReport& report,
+                                            uint32_t timeout_ms);
+
 #if defined(_WIN32)
 
-/// The sliced wait on a real fence: arms the completion event, then runs the
-/// same loop against `WaitForSingleObject` and the device's
-/// `ID3D12Device::GetDeviceRemovedReason()`. The upper bound is
+/// The sliced wait on a real fence: reads the fence's completed value once
+/// (an all-ones value returns `InvalidValue` at once, with nothing waited and
+/// the event never armed), arms the completion event, then runs the same loop
+/// against `WaitForSingleObject`, the fence's completed value and the
+/// device's `ID3D12Device::GetDeviceRemovedReason()`. The upper bound is
 /// `FenceWaitTimeoutMs()`. The `device` is the `ID3D12Device*` the fence
 /// belongs to and the `fence` an `ID3D12Fence*`, both passed untyped so this
 /// header stays free of the `d3d12.h` include; the `event` must be an
-/// auto-reset event the caller owns and closes.
+/// auto-reset event the caller owns and closes. The wait clears the event
+/// before arming it and before returning, and it answers Signalled only once
+/// the fence reads at or past the awaited value, so a stale signal from an
+/// earlier arming is never read as completion.
 FenceWaitReport WaitGpuFenceSliced(void* device, void* fence, uint64_t value,
                                    void* event);
 

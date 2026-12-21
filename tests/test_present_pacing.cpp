@@ -10,13 +10,20 @@
 #include "blackwall/gpu/present_pacing.h"
 #include "sx_check.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
 
 using blackwall::gpu::AveragePresentLatencyUs;
+using blackwall::gpu::FrameWaitResult;
 using blackwall::gpu::PacingConfig;
 using blackwall::gpu::PacingMode;
 using blackwall::gpu::PacingPath;
@@ -25,12 +32,31 @@ using blackwall::gpu::PresentPacer;
 
 constexpr int64_t kInterval = 16667;
 
+// Issue #851: the pacer's frame-event timer and bounded vblank waiter read the
+// injected clock from their own threads, so the hand-moved clock is atomic and
+// every read is one load. The arithmetic and comparison spellings the tests
+// already use go through the conversions below.
+struct SharedClock {
+    std::atomic<int64_t> value{0};
+    SharedClock() = default;
+    operator int64_t() const { return value.load(std::memory_order_acquire); }
+    SharedClock& operator=(int64_t v) {
+        value.store(v, std::memory_order_release);
+        return *this;
+    }
+    SharedClock& operator+=(int64_t v) {
+        value.fetch_add(v, std::memory_order_acq_rel);
+        return *this;
+    }
+    int64_t load() const { return value.load(std::memory_order_acquire); }
+};
+
 // A clock the test moves by hand, and the waits that move it: a timer wait
 // jumps to its sleep deadline (the slot less the spin margin), the spin wait
 // jumps to the slot itself, and a vblank wait jumps to the next slot one
 // refresh away.
 struct FakeHost {
-    int64_t now_us = 0;
+    SharedClock now_us;
     std::vector<int64_t> timer_deadlines;
     std::vector<int64_t> spin_deadlines;
     int vblank_calls = 0;
@@ -40,7 +66,7 @@ struct FakeHost {
 
     PresentPacer MakePacer(const PacingConfig& config) {
         PresentPacer pacer;
-        pacer.SetClock([this] { return now_us; });
+        pacer.SetClock([this] { return now_us.load(); });
         pacer.SetTimerWait([this](int64_t deadline_us) {
             timer_deadlines.push_back(deadline_us);
             if (deadline_us > now_us) now_us = deadline_us;
@@ -604,6 +630,325 @@ void TestPercentileHysteresis() {
     std::printf("[test_present_pacing] percentile hysteresis and the fixed interval hold\n");
 }
 
+// ---------------------------------------------------------------------------
+// Issue #762: the interval period and flags round-trip into the pacer config,
+// and the scheduled frame event carries its handle, kind, offset and flags.
+// ---------------------------------------------------------------------------
+void TestFrameEventConfigRoundTrip() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.max_latency_intervals = 3;
+    config.interval_flags = 0x5u;
+    config.refresh_hz = 60;
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+    SX_REQUIRE(pacer.Config().interval_us == static_cast<uint32_t>(kInterval));
+    SX_REQUIRE(pacer.Config().max_latency_intervals == 3u);
+    SX_REQUIRE(pacer.Config().interval_flags == 0x5u);
+
+    pacer.ScheduleFrameEvent(1u, 2500u, 0x1234u, 0x7u);
+    const auto& event = pacer.FrameEvent();
+    SX_REQUIRE(event.armed);
+    SX_REQUIRE(event.event_kind == 1u);
+    SX_REQUIRE(event.offset_us == 2500u);
+    SX_REQUIRE(event.event_handle == 0x1234u);
+    SX_REQUIRE(event.flags == 0x7u);
+    std::printf("[test_present_pacing] frame interval period, flags and event schedule round-trip\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #762: a synthetic loop of frame-event waits and presents paces at the
+// configured interval without waiting past the slot.
+// ---------------------------------------------------------------------------
+void TestFrameEventWaitPresentLoop() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    constexpr int kFrames = 12;
+    for (int i = 0; i < kFrames; ++i) {
+        PacingPath path = PacingPath::Unpaced;
+        SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+        SX_REQUIRE(path == PacingPath::SoftwareTimer);
+        pacer.EndFrame(true);
+    }
+    const PacingTelemetry telemetry = pacer.Snapshot();
+    SX_REQUIRE(telemetry.frames_presented == static_cast<uint64_t>(kFrames));
+    SX_REQUIRE(telemetry.software_waits == static_cast<uint64_t>(kFrames - 1));
+    SX_REQUIRE(telemetry.missed_frames == 0u);
+    SX_REQUIRE(telemetry.late_frames == 0u);
+    SX_REQUIRE(host.now_us == static_cast<int64_t>(kFrames - 1) * kInterval);
+    SX_REQUIRE(host.spin_deadlines.size() == static_cast<size_t>(kFrames - 1));
+    for (size_t i = 0; i < host.spin_deadlines.size(); ++i) {
+        SX_REQUIRE(host.spin_deadlines[i] == static_cast<int64_t>(i + 1) * kInterval);
+        SX_REQUIRE(host.spin_deadlines[i] <= host.now_us);
+    }
+    std::printf("[test_present_pacing] wait+present loop paces one slot per interval\n");
+}
+
+// Issue #851: a signal hook that runs on the pacer's timer thread, so the
+// records it takes are guarded and the test waits for them with a bound.
+struct SignalLog {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int signals = 0;
+    uintptr_t handle = 0;
+    int64_t at_us = -1;
+    std::thread::id thread;
+
+    void Install(PresentPacer& pacer, const SharedClock& clock) {
+        pacer.SetFrameEventSignal([this, &clock](uintptr_t signaled_handle) {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++signals;
+            handle = signaled_handle;
+            at_us = clock.load();
+            thread = std::this_thread::get_id();
+            cv.notify_all();
+        });
+    }
+
+    bool WaitFor(int expected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(5),
+                           [this, expected] { return signals >= expected; });
+    }
+
+    int Count() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return signals;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Issue #762: a scheduled event fires the configured offset after the origin,
+// delivered by the pacer's timer (issue #851), and a wait whose timeout is
+// shorter than the slot returns TimedOut without advancing the schedule, the
+// telemetry or the event signal.
+// ---------------------------------------------------------------------------
+void TestFrameEventOffsetAndTimeout() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    SignalLog log;
+    log.Install(pacer, host.now_us);
+    constexpr uint64_t kOffsetUs = 3000;
+    pacer.ScheduleFrameEvent(0u, kOffsetUs, 0xE1u, 0u);
+
+    PacingPath path = PacingPath::Unpaced;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    // Issue #851: the frame-event wait no longer sleeps to the offset inside
+    // itself; the timer thread signals the event once the clock reaches it.
+    SX_REQUIRE(host.now_us == 0);
+    SX_REQUIRE(log.Count() == 0);
+    host.now_us = static_cast<int64_t>(kOffsetUs);
+    SX_REQUIRE(log.WaitFor(1));
+    {
+        std::lock_guard<std::mutex> lock(log.mutex);
+        SX_REQUIRE(log.signals == 1);
+        SX_REQUIRE(log.handle == 0xE1u);
+        SX_REQUIRE(log.at_us == static_cast<int64_t>(kOffsetUs));
+    }
+    SX_REQUIRE(pacer.OriginUs() == 0);
+    pacer.EndFrame(true);
+
+    const PacingTelemetry before_timeout = pacer.Snapshot();
+    const int64_t before_deadline = host.now_us;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(5u, &path) == FrameWaitResult::TimedOut);
+    SX_REQUIRE(host.now_us == before_deadline + 5000);
+    SX_REQUIRE(log.Count() == 1);
+    const PacingTelemetry after_timeout = pacer.Snapshot();
+    SX_REQUIRE(after_timeout.frames_presented == before_timeout.frames_presented);
+    SX_REQUIRE(after_timeout.software_waits == before_timeout.software_waits);
+    SX_REQUIRE(after_timeout.missed_frames == before_timeout.missed_frames);
+    SX_REQUIRE(after_timeout.late_frames == before_timeout.late_frames);
+    SX_REQUIRE(after_timeout.timed_out_frames == before_timeout.timed_out_frames);
+
+    // A zero timeout before the slot is also a timeout and does not wait or
+    // move the clock.
+    const int64_t zero_start = host.now_us;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0u, &path) == FrameWaitResult::TimedOut);
+    SX_REQUIRE(host.now_us == zero_start);
+    SX_REQUIRE(log.Count() == 1);
+
+    // The next infinite wait still takes the original slot one interval after
+    // the origin, and the pacer's timer delivers the scheduled event at the
+    // offset after that slot.
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    SX_REQUIRE(pacer.LastSlotUs() == kInterval);
+    SX_REQUIRE(log.Count() == 1);
+    host.now_us = kInterval + static_cast<int64_t>(kOffsetUs);
+    SX_REQUIRE(log.WaitFor(2));
+    {
+        std::lock_guard<std::mutex> lock(log.mutex);
+        SX_REQUIRE(log.signals == 2);
+        SX_REQUIRE(log.at_us == kInterval + static_cast<int64_t>(kOffsetUs));
+    }
+    pacer.EndFrame(true);
+    const PacingTelemetry final_stats = pacer.Snapshot();
+    SX_REQUIRE(final_stats.frames_presented == 2u);
+    SX_REQUIRE(final_stats.software_waits == 1u);
+    SX_REQUIRE(final_stats.missed_frames == 0u);
+    SX_REQUIRE(final_stats.late_frames == 0u);
+    std::printf("[test_present_pacing] scheduled event fires at its offset and a short wait times out\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #851: one pacer-owned timer delivers the scheduled event at origin plus
+// offset. The frame-event wait call returns at the origin without sleeping to
+// the offset and without signalling the event inside itself, and the event is
+// signalled on the timer thread, so a worker waiting on it is released while
+// the title thread is elsewhere. A second origin reuses the same one timer.
+// ---------------------------------------------------------------------------
+void TestFrameEventTimerDeliversOffTheWaitCall() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    SignalLog log;
+    log.Install(pacer, host.now_us);
+    constexpr uint64_t kOffsetUs = 4000;
+    pacer.ScheduleFrameEvent(0u, kOffsetUs, 0xE1u, 0u);
+    const std::thread::id caller_thread = std::this_thread::get_id();
+
+    PacingPath path = PacingPath::Unpaced;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    SX_REQUIRE(path == PacingPath::SoftwareTimer);
+    // No clock moved and no event fired inside the frame-event wait call.
+    SX_REQUIRE(host.now_us == 0);
+    SX_REQUIRE(log.Count() == 0);
+    pacer.EndFrame(true);
+
+    // Move the injected clock to the offset: the timer thread observes the
+    // deadline and signals the event on its own thread.
+    host.now_us = static_cast<int64_t>(kOffsetUs);
+    SX_REQUIRE(log.WaitFor(1));
+    {
+        std::lock_guard<std::mutex> lock(log.mutex);
+        SX_REQUIRE(log.signals == 1);
+        SX_REQUIRE(log.handle == 0xE1u);
+        SX_REQUIRE(log.at_us == static_cast<int64_t>(kOffsetUs));
+        SX_REQUIRE(log.thread != caller_thread);
+        log.thread = std::thread::id{};
+    }
+
+    // A second origin replaces the one pending slot and the same one timer
+    // thread delivers it one interval plus the offset later.
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    SX_REQUIRE(pacer.LastSlotUs() == kInterval);
+    SX_REQUIRE(host.now_us == kInterval);
+    SX_REQUIRE(log.Count() == 1);
+    pacer.EndFrame(true);
+    host.now_us = kInterval + static_cast<int64_t>(kOffsetUs);
+    SX_REQUIRE(log.WaitFor(2));
+    {
+        std::lock_guard<std::mutex> lock(log.mutex);
+        SX_REQUIRE(log.signals == 2);
+        SX_REQUIRE(log.at_us == kInterval + static_cast<int64_t>(kOffsetUs));
+        SX_REQUIRE(log.thread != caller_thread);
+    }
+    std::printf("[test_present_pacing] one pacer-owned timer signals the frame event at the offset off the wait call\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #851: a hardware vblank wait is given a deadline. An injected hook that
+// never answers is abandoned at the bound, the present opens on the timer path
+// within that bound and the timeout is counted (a subset of the vblank
+// failures). A watchdog releases the hook after five seconds so the unbounded
+// path this test guards against fails cleanly instead of hanging the suite.
+// ---------------------------------------------------------------------------
+void TestVblankTimeoutFallsBackToTimer() {
+    struct BlockedVblank {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool release = false;
+        int calls = 0;
+        int returns = 0;
+    };
+    auto blocked = std::make_shared<BlockedVblank>();
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = 4000;
+    config.hardware_vblank = true;
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+    pacer.SetVblankWait([blocked] {
+        std::unique_lock<std::mutex> lock(blocked->mutex);
+        ++blocked->calls;
+        blocked->cv.wait(lock, [&] { return blocked->release; });
+        ++blocked->returns;
+        blocked->cv.notify_all();
+        return true;
+    });
+    std::thread watchdog([blocked] {
+        std::unique_lock<std::mutex> lock(blocked->mutex);
+        if (!blocked->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&] { return blocked->release; })) {
+            blocked->release = true;
+            blocked->cv.notify_all();
+        }
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    const PacingPath first_path = pacer.BeginFrame();
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const PacingTelemetry telemetry = pacer.Snapshot();
+    SX_REQUIRE(first_path == PacingPath::SoftwareTimer);
+    SX_REQUIRE(elapsed_ms < 2000.0);
+    SX_REQUIRE(telemetry.vblank_waits == 1);
+    SX_REQUIRE(telemetry.vblank_timeouts == 1);
+    SX_REQUIRE(telemetry.vblank_failures == 1);
+    SX_REQUIRE(!telemetry.hardware_vblank);
+    SX_REQUIRE(telemetry.last_path == PacingPath::SoftwareTimer);
+    {
+        std::lock_guard<std::mutex> lock(blocked->mutex);
+        SX_REQUIRE(blocked->calls == 1);
+    }
+    pacer.EndFrame(true);
+
+    // The output is not asked a second time for this schedule: the next frame
+    // opens on the timer path and the blocked hook keeps its one call.
+    const int64_t before = host.now_us;
+    SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
+    SX_REQUIRE(host.now_us > before);
+    SX_REQUIRE(pacer.Snapshot().vblank_waits == 1);
+    SX_REQUIRE(pacer.Snapshot().vblank_timeouts == 1);
+    {
+        std::lock_guard<std::mutex> lock(blocked->mutex);
+        SX_REQUIRE(blocked->calls == 1);
+    }
+    pacer.EndFrame(true);
+
+    // Release the stuck hook and let both helper threads finish before the
+    // host state goes away.
+    {
+        std::lock_guard<std::mutex> lock(blocked->mutex);
+        blocked->release = true;
+        blocked->cv.notify_all();
+    }
+    watchdog.join();
+    for (int i = 0; i < 2000; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(blocked->mutex);
+            if (blocked->returns >= 1) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+        std::lock_guard<std::mutex> lock(blocked->mutex);
+        SX_REQUIRE(blocked->returns == 1);
+    }
+    std::printf("[test_present_pacing] a silent vblank times out to the timer path within the bound\n");
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +965,11 @@ int main() {
     TestAccumulatedWakeErrorDoesNotDrift();
     TestTimeoutExclusion();
     TestPercentileHysteresis();
+    TestFrameEventConfigRoundTrip();
+    TestFrameEventWaitPresentLoop();
+    TestFrameEventOffsetAndTimeout();
+    TestFrameEventTimerDeliversOffTheWaitCall();
+    TestVblankTimeoutFallsBackToTimer();
     std::printf("[test_present_pacing] OK\n");
     return 0;
 }

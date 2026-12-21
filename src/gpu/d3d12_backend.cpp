@@ -142,7 +142,17 @@ struct D3D12Backend::Impl {
         if (FAILED(hr)) {
             return Status::Error(StatusCode::DeviceError, "ID3D12CommandQueue::Signal failed");
         }
-        if (fence->GetCompletedValue() < target) {
+        // A removed device reads the all-ones completed value, which is not
+        // completion: it is named here instead of being taken as a finished
+        // frame or sent into the wait.
+        const uint64_t completed = fence->GetCompletedValue();
+        if (blackwall::gpu::ClassifyFenceCompletedValue(completed, target) ==
+            blackwall::gpu::FenceCompletedState::Invalid) {
+            return Status::Error(
+                StatusCode::DeviceError,
+                "GPU fence read the all-ones completed value (device removed)");
+        }
+        if (completed < target) {
             // F81: the wait is sliced and bounded, and every slice asks the
             // device for its removal reason, so a TDR or a hang is named by
             // this wait instead of by an external watchdog that would
@@ -152,6 +162,11 @@ struct D3D12Backend::Impl {
                 blackwall::gpu::WaitGpuFenceSliced(device, fence, target, fence_event);
             if (report.outcome == blackwall::gpu::FenceWaitOutcome::WaitFailed) {
                 return Status::Error(StatusCode::DeviceError, "SetEventOnCompletion failed");
+            }
+            if (report.outcome == blackwall::gpu::FenceWaitOutcome::InvalidValue) {
+                return Status::Error(
+                    StatusCode::DeviceError,
+                    "GPU fence read the all-ones completed value during the wait (device removed)");
             }
             if (report.outcome == blackwall::gpu::FenceWaitOutcome::DeviceRemoved) {
                 char reason[64];
@@ -180,10 +195,15 @@ D3D12Backend::~D3D12Backend() { Shutdown(); }
 rdna2::LiftCache& D3D12Backend::LiftCache() {
     if (!lift_cache_) {
         if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
-        lift_cache_ = std::make_unique<rdna2::LiftCache>();
+        lift_cache_ = std::make_shared<rdna2::LiftCache>();
         lift_cache_->BindDevice(lift_device_token_);
     }
     return *lift_cache_;
+}
+
+std::shared_ptr<rdna2::LiftCache> D3D12Backend::LiftCacheShared() {
+    LiftCache();
+    return lift_cache_;
 }
 
 const rdna2::LiftCache* D3D12Backend::LiftCacheIfCreated() const noexcept {
@@ -840,10 +860,15 @@ D3D12Backend::~D3D12Backend() { Shutdown(); }
 rdna2::LiftCache& D3D12Backend::LiftCache() {
     if (!lift_cache_) {
         if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
-        lift_cache_ = std::make_unique<rdna2::LiftCache>();
+        lift_cache_ = std::make_shared<rdna2::LiftCache>();
         lift_cache_->BindDevice(lift_device_token_);
     }
     return *lift_cache_;
+}
+
+std::shared_ptr<rdna2::LiftCache> D3D12Backend::LiftCacheShared() {
+    LiftCache();
+    return lift_cache_;
 }
 
 const rdna2::LiftCache* D3D12Backend::LiftCacheIfCreated() const noexcept {

@@ -1,6 +1,10 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// std::getenv is the switch reader the rest of the tree uses; MSVC marks it
+// deprecated without this, which this file's warning policy turns into an error.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/pipeline_pool.h"
 
 #include "blackwall/core/atomic_write.h"
@@ -15,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <system_error>
@@ -24,6 +29,8 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/gpu/warm_manifest.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -34,6 +41,15 @@ namespace blackwall::gpu {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// Issue #642: a family pre-request lift job is queued in its own job-key
+// namespace, salted apart from the manifest pipeline key it pre-requests. The
+// sibling's own pooled compile later submits under the manifest key itself, so
+// a lift job that had taken that key would refuse that submission and leave the
+// caller to compile on the title thread. A failure of a lift job is booked
+// against its salted key too, never against the manifest key the real compile
+// uses.
+constexpr uint64_t kFamilyPrefetchJobSalt = 0xCBF29CE484222325ull;
 
 // Issue #616: the per-thread marker set by the pool's own worker threads.
 thread_local bool t_pipeline_worker = false;
@@ -99,6 +115,130 @@ std::string HexKey(uint64_t key) {
     return std::string(text);
 }
 
+// Issue #753: the faulted-pipeline list text helpers. A key is exactly sixteen
+// lower-case hex digits, and the checksum is the warm manifest's own 64-bit
+// FNV-1a digest over the body between the header and the checksum line.
+constexpr std::string_view kFaultedListHeader = "# Blackwall faulted pipeline list v1";
+constexpr std::string_view kFaultedListChecksumPrefix = "checksum ";
+
+bool ParseFaultedHex16(std::string_view text, uint64_t* out) {
+    if (text.size() != 16) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        uint64_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<uint64_t>(c - 'a' + 10);
+        } else {
+            return false;
+        }
+        value = (value << 4) | digit;
+    }
+    if (out != nullptr) *out = value;
+    return true;
+}
+
+bool ParseFaultedDecimal(std::string_view text, uint64_t* out) {
+    if (text.empty() || text.size() > 20) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u) return false;
+        value = value * 10u + digit;
+    }
+    if (out != nullptr) *out = value;
+    return true;
+}
+
+// The largest file a list of `cap` keys can occupy, so an oversized or over-cap
+// file on disk is refused before it is parsed.
+size_t MaxFaultedListFileBytes(uint32_t cap) {
+    return 160u + static_cast<size_t>(cap) * 17u;
+}
+
+// The keys of a valid list text under `expected_identity`, or false when the
+// file is torn, truncated, over-cap, mis-checksummed or another identity.
+bool ParseFaultedListText(std::string_view text, uint64_t expected_identity, uint32_t cap,
+                          std::vector<uint64_t>* out) {
+    out->clear();
+    if (text.size() < kFaultedListHeader.size() + 2) return false;
+    if (text.compare(0, kFaultedListHeader.size(), kFaultedListHeader) != 0) return false;
+    if (text[kFaultedListHeader.size()] != '\n') return false;
+    if (text.back() != '\n') return false;
+    const size_t trailer_end = text.size() - 1;
+    const size_t trailer_at = text.rfind('\n', trailer_end - 1);
+    if (trailer_at == std::string_view::npos) return false;
+    const std::string_view trailer = text.substr(trailer_at + 1, trailer_end - trailer_at - 1);
+    if (trailer.size() != kFaultedListChecksumPrefix.size() + 16) return false;
+    if (trailer.compare(0, kFaultedListChecksumPrefix.size(), kFaultedListChecksumPrefix) != 0) {
+        return false;
+    }
+    uint64_t recorded = 0;
+    if (!ParseFaultedHex16(trailer.substr(kFaultedListChecksumPrefix.size()), &recorded)) {
+        return false;
+    }
+    const size_t body_start = kFaultedListHeader.size() + 1;
+    if (trailer_at < body_start) return false;
+    const std::string_view body = text.substr(body_start, trailer_at + 1 - body_start);
+    if (WarmManifestDigest64(body.data(), body.size()) != recorded) return false;
+
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t newline = body.find('\n', pos);
+        if (newline == std::string_view::npos) return false;
+        lines.push_back(body.substr(pos, newline - pos));
+        pos = newline + 1;
+    }
+    if (lines.size() < 2) return false;
+    constexpr std::string_view kIdentityPrefix = "identity ";
+    if (lines[0].size() != kIdentityPrefix.size() + 16 ||
+        lines[0].compare(0, kIdentityPrefix.size(), kIdentityPrefix) != 0) {
+        return false;
+    }
+    uint64_t identity = 0;
+    if (!ParseFaultedHex16(lines[0].substr(kIdentityPrefix.size()), &identity)) return false;
+    if (identity != expected_identity) return false;
+
+    constexpr std::string_view kEntriesPrefix = "entries ";
+    if (lines[1].size() <= kEntriesPrefix.size() ||
+        lines[1].compare(0, kEntriesPrefix.size(), kEntriesPrefix) != 0) {
+        return false;
+    }
+    const std::string_view counts = lines[1].substr(kEntriesPrefix.size());
+    const size_t space = counts.find(' ');
+    if (space == std::string_view::npos) return false;
+    uint64_t count = 0;
+    uint64_t key_bytes = 0;
+    if (!ParseFaultedDecimal(counts.substr(0, space), &count)) return false;
+    if (!ParseFaultedDecimal(counts.substr(space + 1), &key_bytes)) return false;
+    if (count > cap) return false;
+    if (lines.size() != 2 + static_cast<size_t>(count)) return false;
+    uint64_t actual_bytes = 0;
+    for (size_t i = 2; i < lines.size(); ++i) {
+        uint64_t key = 0;
+        if (!ParseFaultedHex16(lines[i], &key)) {
+            out->clear();
+            return false;
+        }
+        actual_bytes += lines[i].size() + 1;
+        for (uint64_t seen : *out) {
+            if (seen == key) {
+                out->clear();
+                return false;
+            }
+        }
+        out->push_back(key);
+    }
+    if (actual_bytes != key_bytes) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool OnPipelineWorkerThread() noexcept { return t_pipeline_worker; }
@@ -130,6 +270,193 @@ std::string PipelineBookFromValue(const char* value) {
     if (value == nullptr || value[0] == '\0') return {};
     return std::string(value);
 }
+
+bool PipelineWarmupFromValue(const char* value) {
+    // Exact spelling only: the switch is off unless the run asked for it with 1.
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool PipelineFamilyPrefetchFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #753: the faulted-pipeline store
+// ---------------------------------------------------------------------------
+
+bool PipelineFaultedListArmedFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #575: compute compile fault containment
+// ---------------------------------------------------------------------------
+
+bool ComputeFaultContainmentFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+PsoRefusalRecord MakePsoRefusalRecord(uint64_t key, const BwPsoCompileFault& fault) {
+    PsoRefusalRecord record;
+    record.key = key;
+    record.state_digest = fault.state_digest;
+    record.shader_hash = fault.shader_hash;
+    record.fault_address = fault.fault_address;
+    record.module_base = fault.module_base;
+    record.module_rva = fault.module_rva;
+    record.fault_code = fault.code;
+    record.compute_shape = fault.compute_shape;
+    std::memcpy(record.what, fault.what, sizeof(record.what));
+    record.what[sizeof(record.what) - 1] = '\0';
+    std::memcpy(record.module, fault.module, sizeof(record.module));
+    record.module[sizeof(record.module) - 1] = '\0';
+    return record;
+}
+
+PsoRefusalTable::PsoRefusalTable(uint32_t cap) : cap_(cap == 0 ? kDefaultPsoRefusalCap : cap) {}
+
+bool PsoRefusalTable::Record(uint64_t key, const PsoRefusalRecord& record) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key == key) return false;
+    }
+    if (entries_.size() >= cap_) {
+        entries_.erase(entries_.begin());
+        ++stats_.evicted;
+    }
+    PsoRefusalRecord stored = record;
+    stored.key = key;
+    entries_.push_back(stored);
+    ++stats_.recorded;
+    return true;
+}
+
+bool PsoRefusalTable::Find(uint64_t key, PsoRefusalRecord* out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key != key) continue;
+        ++stats_.hits;
+        if (out != nullptr) *out = existing;
+        return true;
+    }
+    return false;
+}
+
+uint32_t PsoRefusalTable::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(entries_.size());
+}
+
+PsoRefusalTableStats PsoRefusalTable::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void PsoRefusalTable::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+    stats_ = PsoRefusalTableStats{};
+}
+
+// Issue #838: a failed compile is a pipeline fault unless the compile's own
+// device-lost query says the device is gone. A successful compile never asks
+// the query, so the clean path does no device work and keeps its old answer.
+PipelineCompileFailure ClassifyPipelineCompileFailure(const Status& status,
+                                                      const PipelineDeviceLostQuery& device_lost) {
+    if (status.ok()) return PipelineCompileFailure::kNone;
+    if (!device_lost) return PipelineCompileFailure::kPipelineFault;
+    bool lost = false;
+    try {
+        lost = device_lost();
+    } catch (...) {
+        // A query that cannot answer leaves the failure on the pipeline, which
+        // is the accounting the pool had before device-lost awareness.
+        lost = false;
+    }
+    return lost ? PipelineCompileFailure::kDeviceLost : PipelineCompileFailure::kPipelineFault;
+}
+
+FaultedPipelineStore::FaultedPipelineStore(std::string path, uint64_t identity, uint32_t cap)
+    : path_(std::move(path)),
+      identity_(identity),
+      cap_(cap == 0 ? kMaxFaultedPipelineKeys : cap) {}
+
+bool FaultedPipelineStore::Load() {
+    keys_.clear();
+    if (path_.empty()) return false;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return false;  // absent: not a refused file
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0 || static_cast<uint64_t>(size) > MaxFaultedListFileBytes(cap_)) {
+        ++stats_.skipped;
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::string text(static_cast<size_t>(size), '\0');
+    if (size > 0 && !in.read(text.data(), static_cast<std::streamsize>(size))) {
+        ++stats_.skipped;
+        return false;
+    }
+    std::vector<uint64_t> keys;
+    if (!ParseFaultedListText(text, identity_, cap_, &keys)) {
+        ++stats_.skipped;
+        return false;
+    }
+    keys_ = std::move(keys);
+    stats_.loaded += static_cast<uint64_t>(keys_.size());
+    return true;
+}
+
+bool FaultedPipelineStore::Add(uint64_t key) {
+    if (path_.empty()) return false;
+    if (std::find(keys_.begin(), keys_.end(), key) != keys_.end()) return false;
+    if (keys_.size() >= cap_) {
+        keys_.erase(keys_.begin());
+        ++stats_.evicted;
+    }
+    keys_.push_back(key);
+    return Save();
+}
+
+bool FaultedPipelineStore::Save() {
+    if (path_.empty()) return false;
+    std::string key_lines;
+    for (uint64_t key : keys_) {
+        key_lines += HexKey(key);
+        key_lines.push_back('\n');
+    }
+    std::string body;
+    body += "identity ";
+    body += HexKey(identity_);
+    body.push_back('\n');
+    body += "entries ";
+    body += std::to_string(keys_.size());
+    body.push_back(' ');
+    body += std::to_string(key_lines.size());
+    body.push_back('\n');
+    body += key_lines;
+    std::string text;
+    text += kFaultedListHeader;
+    text.push_back('\n');
+    text += body;
+    text += kFaultedListChecksumPrefix;
+    text += HexKey(WarmManifestDigest64(body.data(), body.size()));
+    text.push_back('\n');
+    const AtomicWriteOutcome outcome = WriteFileAtomicWithRetry(path_, text.data(), text.size());
+    if (!outcome.ok) {
+        ++stats_.write_failures;
+        return false;
+    }
+    ++stats_.written;
+    return true;
+}
+
+bool FaultedPipelineStore::Contains(uint64_t key) const {
+    return std::find(keys_.begin(), keys_.end(), key) != keys_.end();
+}
+
+std::vector<uint64_t> FaultedPipelineStore::Keys() const { return keys_; }
 
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
@@ -257,9 +584,18 @@ void PipelineCompileJobGate::Acquire() {
     std::unique_lock<std::mutex> lock(mutex_);
     if (in_flight_ >= cap_) {
         ++contended_;
+        // Issue #617: name the compile-gate wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompileGateWait, 0, "compile gate slot");
+        (void)frame_stall_wait;
+#endif
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+#if defined(_WIN32)
+    runtime::FrameStallNoteCompileInFlight(1);
+#endif
     ++acquisitions_;
     if (in_flight_ > peak_) peak_ = in_flight_;
     // An unnumbered holder owns an index too, kept here so Release hands back
@@ -275,7 +611,12 @@ void PipelineCompileJobGate::Release() {
         unnamed_slots_.pop_back();
         if (slot < slot_used_.size() && slot_used_[slot]) {
             slot_used_[slot] = false;
-            if (in_flight_ != 0) --in_flight_;
+            if (in_flight_ != 0) {
+                --in_flight_;
+#if defined(_WIN32)
+                runtime::FrameStallNoteCompileInFlight(-1);
+#endif
+            }
         }
     }
     slots_cv_.notify_one();
@@ -285,9 +626,18 @@ uint32_t PipelineCompileJobGate::AcquireSlot() {
     std::unique_lock<std::mutex> lock(mutex_);
     if (in_flight_ >= cap_) {
         ++contended_;
+        // Issue #617: name the compile-gate wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompileGateWait, 0, "compile gate slot");
+        (void)frame_stall_wait;
+#endif
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+#if defined(_WIN32)
+    runtime::FrameStallNoteCompileInFlight(1);
+#endif
     ++acquisitions_;
     if (in_flight_ > peak_) peak_ = in_flight_;
     return TakeFreeSlotLocked();
@@ -297,7 +647,12 @@ void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (slot < slot_used_.size() && slot_used_[slot]) {
         slot_used_[slot] = false;
-        if (in_flight_ != 0) --in_flight_;
+        if (in_flight_ != 0) {
+            --in_flight_;
+#if defined(_WIN32)
+            runtime::FrameStallNoteCompileInFlight(-1);
+#endif
+        }
     }
     slots_cv_.notify_one();
 }
@@ -350,6 +705,7 @@ const char* PreloadStopReasonName(PreloadStopReason reason) noexcept {
         case PreloadStopReason::kCardBudget: return "card-budget";
         case PreloadStopReason::kRamHeadroom: return "ram-headroom";
         case PreloadStopReason::kCommitHeadroom: return "commit-headroom";
+        case PreloadStopReason::kMemoryReserve: return "memory-reserve";
         case PreloadStopReason::kNone: break;
     }
     return "none";
@@ -500,6 +856,235 @@ std::string WarmStartPreloadCeiling::Describe() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A plain decimal in [0, ceiling], or zero when the value is unset, empty, an
+// unparsable word or zero itself. A value past the ceiling saturates it. The
+// switches default to off, so zero is the off answer for every one of them.
+uint64_t ParseGateDecimal(const char* value, uint64_t ceiling) {
+    if (value == nullptr || value[0] == '\0') return 0;
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, ceiling, &parsed)) return 0;
+    return parsed;
+}
+
+}  // namespace
+
+const char* CompileGateReasonName(CompileGateReason reason) noexcept {
+    switch (reason) {
+        case CompileGateReason::kWaitBudget: return "wait-budget";
+        case CompileGateReason::kMemoryReserve: return "memory-reserve";
+        case CompileGateReason::kNone: break;
+    }
+    return "none";
+}
+
+uint32_t PipelineFrameBudgetMsFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineFrameBudgetMs));
+}
+
+uint32_t PipelineMemoryReserveMbFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineMemoryReserveMb));
+}
+
+uint64_t PipelineLargeCompileBytesFromValue(const char* value) {
+    const uint64_t parsed = ParseGateDecimal(value, kMaxPipelineLargeCompileKb);
+    if (parsed == 0) return kDefaultLargeCompileBytes;
+    return parsed * 1024ull;
+}
+
+CompileGateReason EvaluateCompileMemoryGate(uint64_t compile_bytes,
+                                            uint64_t free_memory_bytes,
+                                            uint64_t large_compile_bytes,
+                                            uint64_t memory_reserve_bytes) noexcept {
+    if (memory_reserve_bytes == 0) return CompileGateReason::kNone;
+    if (large_compile_bytes == 0) large_compile_bytes = kDefaultLargeCompileBytes;
+    if (compile_bytes < large_compile_bytes) return CompileGateReason::kNone;
+    // An unknown free figure never refuses, and free memory exactly at the
+    // reserve passes: the gate refuses only below it.
+    if (free_memory_bytes == 0 || free_memory_bytes >= memory_reserve_bytes) {
+        return CompileGateReason::kNone;
+    }
+    return CompileGateReason::kMemoryReserve;
+}
+
+uint64_t QueryHostPipelineFreeMemoryBytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        return static_cast<uint64_t>(status.ullAvailPhys);
+    }
+#endif
+    return 0;
+}
+
+PipelineFrameGate::PipelineFrameGate(PipelineFrameGateLimits limits,
+                                     PipelineFreeMemoryQuery free_memory) {
+    budget_us_ = static_cast<uint64_t>(limits.frame_budget_ms) * 1000ull;
+    memory_reserve_bytes_ = limits.memory_reserve_bytes;
+    large_compile_bytes_ = limits.large_compile_bytes == 0 ? kDefaultLargeCompileBytes
+                                                          : limits.large_compile_bytes;
+    free_memory_ = free_memory ? std::move(free_memory) : PipelineFreeMemoryQuery();
+}
+
+void PipelineFrameGate::BeginFrame() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waited_this_frame_us_ = 0;
+    deferred_keys_.clear();
+    ++stats_.frames;
+}
+
+CompileGateReason PipelineFrameGate::AdmitCompile(uint64_t compile_bytes) {
+    uint64_t free_bytes = 0;
+    if (free_memory_) {
+        try {
+            free_bytes = free_memory_();
+        } catch (...) {
+            free_bytes = 0;
+        }
+    }
+    return AdmitCompileWithFreeMemory(compile_bytes, free_bytes);
+}
+
+CompileGateReason PipelineFrameGate::AdmitCompileWithFreeMemory(uint64_t compile_bytes,
+                                                                uint64_t free_memory_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_.gate_checks;
+    const CompileGateReason reason = EvaluateCompileMemoryGate(
+        compile_bytes, free_memory_bytes, large_compile_bytes_, memory_reserve_bytes_);
+    if (reason == CompileGateReason::kNone) {
+        ++stats_.gate_passes;
+    } else {
+        ++stats_.gate_refusals;
+    }
+    return reason;
+}
+
+uint64_t PipelineFrameGate::RemainingWaitBudgetMicros() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (budget_us_ == 0) return std::numeric_limits<uint64_t>::max();
+    return waited_this_frame_us_ >= budget_us_ ? 0ull : budget_us_ - waited_this_frame_us_;
+}
+
+uint64_t PipelineFrameGate::waited_this_frame_us() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return waited_this_frame_us_;
+}
+
+void PipelineFrameGate::NoteWait(uint64_t waited_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waited_this_frame_us_ += waited_us;
+    ++stats_.waits;
+    stats_.wait_micros += waited_us;
+}
+
+void PipelineFrameGate::NoteDeferral(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    deferred_keys_.push_back(key);
+    ++stats_.deferrals;
+}
+
+std::vector<uint64_t> PipelineFrameGate::DeferredKeys() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return deferred_keys_;
+}
+
+PipelineFrameGateStats PipelineFrameGate::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #932: the deferred builds of a pooled compile
+// ---------------------------------------------------------------------------
+
+PipelineDeferredBuilds::PipelineDeferredBuilds(uint32_t cap)
+    : cap_(cap == 0 ? kDefaultDeferredBuildsCap : cap) {}
+
+std::shared_ptr<void> PipelineDeferredBuilds::Find(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = holders_.find(key);
+    return it == holders_.end() ? std::shared_ptr<void>() : it->second;
+}
+
+void PipelineDeferredBuilds::Keep(uint64_t key, std::shared_ptr<void> holder) {
+    if (!holder) return;
+    // A dropped holder is released after the lock is let go, so a holder's
+    // destructor never runs under the store's mutex.
+    std::shared_ptr<void> dropped;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto existing = holders_.find(key);
+        if (existing != holders_.end()) {
+            // Replacing a holder keeps the key's place in the eviction order.
+            dropped = std::move(existing->second);
+            existing->second = std::move(holder);
+            ++kept_;
+            return;
+        }
+        while (holders_.size() >= cap_ && !order_.empty()) {
+            const uint64_t oldest = order_.front();
+            order_.pop_front();
+            const auto it = holders_.find(oldest);
+            if (it == holders_.end()) continue;
+            dropped = std::move(it->second);
+            holders_.erase(it);
+            ++evicted_;
+        }
+        holders_.emplace(key, std::move(holder));
+        order_.push_back(key);
+        ++kept_;
+    }
+}
+
+std::shared_ptr<void> PipelineDeferredBuilds::Take(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = holders_.find(key);
+    if (it == holders_.end()) return std::shared_ptr<void>();
+    std::shared_ptr<void> holder = std::move(it->second);
+    holders_.erase(it);
+    order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
+    ++taken_;
+    return holder;
+}
+
+void PipelineDeferredBuilds::Forget(uint64_t key) {
+    std::shared_ptr<void> dropped;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = holders_.find(key);
+        if (it == holders_.end()) return;
+        dropped = std::move(it->second);
+        holders_.erase(it);
+        order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
+    }
+}
+
+uint32_t PipelineDeferredBuilds::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(holders_.size());
+}
+
+uint64_t PipelineDeferredBuilds::kept() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return kept_;
+}
+
+uint64_t PipelineDeferredBuilds::taken() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return taken_;
+}
+
+uint64_t PipelineDeferredBuilds::evicted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return evicted_;
+}
+
+// ---------------------------------------------------------------------------
 // PipelineWorkerPool
 // ---------------------------------------------------------------------------
 
@@ -508,12 +1093,26 @@ struct PipelineWorkerPool::Impl {
 
     struct Job {
         Compile compile;
+        PipelineDeviceLostQuery device_lost;
         State state = State::kQueued;
         Status status;
     };
 
-    Impl(uint32_t workers, uint32_t wait, uint64_t slow, uint32_t strikes)
+    Impl(uint32_t workers, uint32_t wait, uint64_t slow, uint32_t strikes,
+         const std::string& faulted_directory, uint64_t faulted_identity)
         : wait_ms(wait), slow_micros(slow), bad_strikes(strikes == 0 ? 1u : strikes) {
+        // Issue #753: the faulted-pipeline list is read at pool construction,
+        // before any worker can run, and its keys join the bad set, so the
+        // first wait for a key another run found faulted answers bad with no
+        // compile. The 256-key default cap is the store's own.
+        if (!faulted_directory.empty()) {
+            const uint64_t identity =
+                faulted_identity == 0 ? WarmCacheIdentity() : faulted_identity;
+            faulted = FaultedPipelineStore(WarmCacheFaultedListPath(faulted_directory), identity);
+            if (faulted.Load()) {
+                for (uint64_t key : faulted.Keys()) bad.insert(key);
+            }
+        }
         const uint32_t count = std::min(std::max(workers, 1u), kMaxPipelineWorkers);
         // F52: the pool's workers are the runner's own long-lived threads, so the
         // placement switch has a production consumer here. With placement off
@@ -558,27 +1157,45 @@ struct PipelineWorkerPool::Impl {
         ++count;
         if (count >= bad_strikes && bad.insert(key).second) {
             bad_marks.fetch_add(1, std::memory_order_relaxed);
+            // Issue #753: a key that becomes bad is a faulted pipeline for this
+            // warm identity, so it is appended to the store and the list is
+            // replaced atomically. A clean compile never reaches this path.
+            if (faulted.armed()) faulted.Add(key);
         }
     }
 
-    void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us) {
+    void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us,
+                      PipelineCompileFailure failure) {
         job.state = status.ok() ? State::kDone : State::kFailed;
         job.status = status;
         job.compile = nullptr;
+        job.device_lost = nullptr;
         build_micros.fetch_add(elapsed_us, std::memory_order_relaxed);
         if (status.ok()) {
             compiled.fetch_add(1, std::memory_order_relaxed);
         } else {
             failed.fetch_add(1, std::memory_order_relaxed);
-            NoteFailureLocked(key);
+            if (failure == PipelineCompileFailure::kDeviceLost) {
+                // Issue #838: a lost device is not the pipeline's fault. Record
+                // no strike, keep the key out of the bad set and write nothing
+                // to the faulted store; mark it excluded for this run only, so
+                // the next run under the same warm identity retries it once.
+                device_lost_failures.fetch_add(1, std::memory_order_relaxed);
+                if (device_lost_excluded_keys.insert(key).second) {
+                    device_lost_excluded.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                pipeline_faults.fetch_add(1, std::memory_order_relaxed);
+                NoteFailureLocked(key);
+            }
         }
-        if (elapsed_us >= slow_micros) {
+        if (failure != PipelineCompileFailure::kDeviceLost && elapsed_us >= slow_micros) {
             if (slow.insert(key).second) slow_marks.fetch_add(1, std::memory_order_relaxed);
         }
         done_cv.notify_all();
     }
 
-    void DoCompile(uint64_t key, Compile compile) {
+    void DoCompile(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost) {
         const Clock::time_point start = Clock::now();
         Status status;
         try {
@@ -588,16 +1205,20 @@ struct PipelineWorkerPool::Impl {
             status = Status::Error(StatusCode::NotImplemented, "pipeline compile threw");
         }
         const uint64_t elapsed = MicrosSince(start);
+        // The query runs outside the lock: it asks the device object, not the
+        // pool, and a device query that blocks must not hold the pool's mutex.
+        const PipelineCompileFailure failure = ClassifyPipelineCompileFailure(status, device_lost);
         std::lock_guard<std::mutex> lock(mutex);
         auto it = jobs.find(key);
         if (it == jobs.end()) return;
-        FinishLocked(key, it->second, status, elapsed);
+        FinishLocked(key, it->second, status, elapsed, failure);
     }
 
     void WorkerLoop() {
         for (;;) {
             uint64_t key = 0;
             Compile compile;
+            PipelineDeviceLostQuery device_lost;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 queue_cv.wait(lock, [this]() { return stopping || !queue.empty(); });
@@ -635,8 +1256,9 @@ struct PipelineWorkerPool::Impl {
                 }
                 it->second.state = State::kRunning;
                 compile = it->second.compile;
+                device_lost = it->second.device_lost;
             }
-            DoCompile(key, std::move(compile));
+            DoCompile(key, std::move(compile), std::move(device_lost));
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 --active;
@@ -654,6 +1276,9 @@ struct PipelineWorkerPool::Impl {
     std::set<uint64_t> bad;
     std::set<uint64_t> slow;
     std::set<uint64_t> waited;
+    // Issue #838: keys excluded for this run because their compile failed by
+    // device loss. Never loaded from or written to the faulted store.
+    std::set<uint64_t> device_lost_excluded_keys;
     std::vector<std::thread> threads;
     uint64_t active = 0;
     bool stopping = false;
@@ -671,23 +1296,73 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> build_micros{0};
     std::atomic<uint64_t> slow_marks{0};
     std::atomic<uint64_t> bad_marks{0};
+    std::atomic<uint64_t> pipeline_faults{0};
+    std::atomic<uint64_t> device_lost_failures{0};
+    std::atomic<uint64_t> device_lost_excluded{0};
+    std::atomic<uint64_t> device_lost_skips{0};
+    // Issue #839: bumped under `mutex` each time a wait's device-removed poll
+    // answers true, so every waiter parked at that moment wakes with the
+    // device-removed status. An await that starts later captures the epoch it
+    // starts under and is not answered by an earlier removal.
+    uint64_t removal_epoch = 0;
+    std::atomic<uint64_t> removal_wakes{0};
+    std::atomic<uint64_t> poll_iterations{0};
+    // Issue #593: total parked wait time in microseconds and the awaits the
+    // frame wait budget deferred.
+    std::atomic<uint64_t> wait_micros{0};
+    std::atomic<uint64_t> deferred{0};
+    FaultedPipelineStore faulted;
+    // Issue #642: the shader-family pre-request. The index is its own lock;
+    // the armed flag and the families already pre-requested sit under `mutex`.
+    PipelineFamilyIndex families;
+    std::set<uint64_t> family_prefetched;
+    bool family_prefetch_armed = false;
+    std::atomic<uint64_t> family_hits{0};
+    std::atomic<uint64_t> family_queued{0};
+    std::atomic<uint64_t> family_queue_refused{0};
+    std::atomic<uint64_t> family_cap_spilled{0};
 };
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
-                                       uint32_t bad_strikes)
-    : impl_(std::make_unique<Impl>(workers, wait_ms, slow_micros, bad_strikes)), wait_ms_(wait_ms) {}
+                                       uint32_t bad_strikes, const std::string& faulted_directory,
+                                       uint64_t faulted_identity, bool faulted_store_enabled)
+    : wait_ms_(wait_ms) {
+    // Issue #753: the store is armed by the switch and sits beside the warm
+    // manifest, in the book directory. The explicit directory a warm-up passes
+    // wins over BLACKWALL_PIPELINE_BOOK; with the switch off nothing is read
+    // and nothing is written. Issue #576: a pool built with the store disabled
+    // (the preload pool) reads and writes nothing even when the switch is on.
+    std::string directory;
+    const std::string armed_name(kPipelineFaultedListEnvVar);
+    if (faulted_store_enabled &&
+        PipelineFaultedListArmedFromValue(std::getenv(armed_name.c_str()))) {
+        directory = faulted_directory;
+        if (directory.empty()) {
+            const std::string book_name(kPipelineBookEnvVar);
+            directory = PipelineBookFromValue(std::getenv(book_name.c_str()));
+        }
+    }
+    impl_ = std::make_unique<Impl>(workers, wait_ms, slow_micros, bad_strikes, directory,
+                                   faulted_identity);
+}
 
 PipelineWorkerPool::~PipelineWorkerPool() = default;
 
-bool PipelineWorkerPool::Submit(uint64_t key, Compile compile) {
+bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
+                                PipelineDeviceLostQuery device_lost) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->bad.count(key) != 0) {
         impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    if (impl_->device_lost_excluded_keys.count(key) != 0) {
+        impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (impl_->jobs.count(key) != 0) return false;
     Impl::Job job;
     job.compile = std::move(compile);
+    job.device_lost = std::move(device_lost);
     impl_->jobs.emplace(key, std::move(job));
     impl_->queue.push_back(key);
     impl_->submitted.fetch_add(1, std::memory_order_relaxed);
@@ -695,7 +1370,137 @@ bool PipelineWorkerPool::Submit(uint64_t key, Compile compile) {
     return true;
 }
 
-PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
+bool PipelineWorkerPool::RecordFamily(const PipelineFamilyKey& key) {
+    bool spilled = false;
+    const bool added = impl_->families.Record(key, &spilled);
+    if (spilled) impl_->family_cap_spilled.fetch_add(1, std::memory_order_relaxed);
+    return added;
+}
+
+uint64_t PipelineWorkerPool::RecordFamilyBook(const std::vector<PipelineBookEntry>& book) {
+    uint64_t added = 0;
+    for (const PipelineBookEntry& entry : book) {
+        if (!entry.kind.empty() && entry.kind != "graphics") continue;
+        if (RecordFamily(PipelineFamilyKey{entry.key, entry.vs_digest})) ++added;
+    }
+    return added;
+}
+
+void PipelineWorkerPool::SetFamilyPrefetchArmed(bool armed) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->family_prefetch_armed = armed;
+}
+
+bool PipelineWorkerPool::FamilyPrefetchArmed() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->family_prefetch_armed;
+}
+
+bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
+                                          const FamilyCompileFactory& sibling_compile,
+                                          PipelineDeviceLostQuery device_lost, uint64_t family_key) {
+    // Off is Submit exactly: no family lookup, no counter, no sibling.
+    if (!FamilyPrefetchArmed()) {
+        return Submit(key, std::move(compile), std::move(device_lost));
+    }
+    std::vector<uint64_t> siblings;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->bad.count(key) != 0) {
+            impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (impl_->device_lost_excluded_keys.count(key) != 0) {
+            impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (impl_->jobs.count(key) != 0) return false;
+        Impl::Job job;
+        job.compile = std::move(compile);
+        job.device_lost = std::move(device_lost);
+        impl_->jobs.emplace(key, std::move(job));
+        impl_->queue.push_back(key);
+        impl_->submitted.fetch_add(1, std::memory_order_relaxed);
+        impl_->queue_cv.notify_one();
+        // The first accepted submission of a shader family pre-requests the
+        // siblings recorded for it. The family is marked looked at either way,
+        // so a later submission does not queue the same siblings again.
+        // The family record is named by `family_key` when the caller keeps a
+        // pool key separate from the manifest pipeline key (the COM proxy
+        // path does); zero falls back to the pool key.
+        const uint64_t lookup_key = family_key == 0 ? key : family_key;
+        const uint64_t shader = impl_->families.ShaderOf(lookup_key);
+        if (shader != 0 && impl_->family_prefetched.insert(shader).second) {
+            const std::vector<uint64_t> recorded = impl_->families.Siblings(shader, lookup_key);
+            for (uint64_t sibling : recorded) {
+                if (impl_->bad.count(sibling) != 0 ||
+                    impl_->device_lost_excluded_keys.count(sibling) != 0 ||
+                    impl_->jobs.count(sibling) != 0) {
+                    impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                siblings.push_back(sibling);
+            }
+            if (!siblings.empty()) {
+                impl_->family_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (siblings.empty()) return true;
+    // Build each sibling compile outside the pool lock: the factory may take
+    // its own lock or touch its own state, and no pool work waits on it.
+    std::vector<std::pair<uint64_t, Compile>> ready;
+    ready.reserve(siblings.size());
+    for (uint64_t sibling : siblings) {
+        Compile built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        if (!built) {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        ready.emplace_back(sibling, std::move(built));
+    }
+    if (ready.empty()) return true;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        for (auto& pending : ready) {
+            const uint64_t sibling = pending.first;
+            const uint64_t job_key = sibling ^ kFamilyPrefetchJobSalt;
+            if (impl_->bad.count(sibling) != 0 ||
+                impl_->device_lost_excluded_keys.count(sibling) != 0 ||
+                impl_->jobs.count(sibling) != 0 || impl_->jobs.count(job_key) != 0) {
+                impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            Impl::Job sibling_job;
+            sibling_job.compile = std::move(pending.second);
+            impl_->jobs.emplace(job_key, std::move(sibling_job));
+            impl_->queue.push_back(job_key);
+            impl_->submitted.fetch_add(1, std::memory_order_relaxed);
+            impl_->family_queued.fetch_add(1, std::memory_order_relaxed);
+            queued = true;
+        }
+    }
+    if (queued) impl_->queue_cv.notify_all();
+    return true;
+}
+
+PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
+                                              PipelineDeviceRemovedPredicate device_removed,
+                                              uint32_t poll_ms) {
+    return AwaitGated(key, std::move(device_removed), poll_ms, nullptr);
+}
+
+PipelineAwaitResult PipelineWorkerPool::AwaitInFrame(uint64_t key, PipelineFrameGate& gate,
+                                                     PipelineDeviceRemovedPredicate device_removed,
+                                                     uint32_t poll_ms) {
+    return AwaitGated(key, std::move(device_removed), poll_ms, &gate);
+}
+
+PipelineAwaitResult PipelineWorkerPool::AwaitGated(uint64_t key,
+                                                   PipelineDeviceRemovedPredicate device_removed,
+                                                   uint32_t poll_ms, PipelineFrameGate* gate) {
     PipelineAwaitResult result;
     std::unique_lock<std::mutex> lock(impl_->mutex);
     impl_->awaits.fetch_add(1, std::memory_order_relaxed);
@@ -724,38 +1529,156 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
         result.waited_before = true;
         return result;
     }
+    // Issue #593: a frame whose wait budget is already spent defers a state
+    // that is still compiling without parking at all, and leaves the key's one
+    // wait unspent so a later frame may wait for it. The deferral is recorded
+    // in the gate in the order it happened.
+    const bool budget_armed = gate != nullptr && gate->wait_budget_armed();
+    if (budget_armed && gate->RemainingWaitBudgetMicros() == 0) {
+        impl_->deferred.fetch_add(1, std::memory_order_relaxed);
+        gate->NoteDeferral(key);
+        result.outcome = PipelineWait::kDeferred;
+        return result;
+    }
     impl_->waited.insert(key);
     impl_->waits.fetch_add(1, std::memory_order_relaxed);
     const Clock::time_point start = Clock::now();
-    const auto deadline = start + std::chrono::milliseconds(impl_->wait_ms);
-    const bool finished = impl_->done_cv.wait_until(lock, deadline, [&job]() {
+    const auto pool_deadline = start + std::chrono::milliseconds(impl_->wait_ms);
+    auto deadline = pool_deadline;
+    // True when the frame's remaining wait budget, not the pool's own wait
+    // bound, is what ends this wait: the expiry is then a deferral, not a
+    // timeout, and the key keeps its one wait for the next frame.
+    bool budget_limited = false;
+    if (budget_armed) {
+        const uint64_t remaining_us = gate->RemainingWaitBudgetMicros();
+        const auto budget_deadline = start + std::chrono::microseconds(remaining_us);
+        if (budget_deadline < deadline) {
+            deadline = budget_deadline;
+            budget_limited = true;
+        }
+    }
+    // Issue #839: the removal epoch this wait starts under. A poll that answers
+    // true bumps it and wakes every waiter parked at that moment; an await that
+    // starts later captures the bumped epoch and waits on its own predicate.
+    const uint64_t entry_epoch = impl_->removal_epoch;
+    const auto settled = [&job]() {
         return job.state == Impl::State::kDone || job.state == Impl::State::kFailed;
-    });
+    };
+    const auto interrupted = [this, &settled, entry_epoch]() {
+        return settled() || impl_->removal_epoch != entry_epoch;
+    };
+    {
+        // Issue #617: name the pooled compile wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompilePoolWait, key, "pooled compile");
+        (void)frame_stall_wait;
+#endif
+        if (device_removed == nullptr) {
+            // No device-removed predicate: the one bounded wait the pool has
+            // always done. It still wakes early when another waiter's poll
+            // answers the device gone, because every parked waiter is woken.
+            impl_->done_cv.wait_until(lock, deadline, interrupted);
+        } else {
+            const uint32_t interval =
+                poll_ms == 0 ? kDefaultPipelineDevicePollMs : poll_ms;
+            for (;;) {
+                if (interrupted()) break;
+                const Clock::time_point now = Clock::now();
+                if (now >= deadline) break;
+                // Wake for the compile's completion, for a removal another waiter
+                // latched, or at the next poll, whichever comes first. The poll
+                // is bounded by the same deadline as the wait itself.
+                const Clock::time_point next =
+                    std::min(deadline, now + std::chrono::milliseconds(interval));
+                impl_->done_cv.wait_until(lock, next, interrupted);
+                if (interrupted()) break;
+                if (Clock::now() >= deadline) break;
+                // The predicate asks the device, not the pool: it runs with the
+                // lock released so a device query that blocks holds no waiter.
+                lock.unlock();
+                bool gone = false;
+                try {
+                    gone = device_removed();
+                } catch (...) {
+                    gone = false;
+                }
+                lock.lock();
+                impl_->poll_iterations.fetch_add(1, std::memory_order_relaxed);
+                if (gone) {
+                    ++impl_->removal_epoch;
+                    impl_->done_cv.notify_all();
+                    break;
+                }
+            }
+        }
+    }
     result.waited_us = MicrosSince(start);
+    impl_->wait_micros.fetch_add(result.waited_us, std::memory_order_relaxed);
+    if (budget_armed) gate->NoteWait(result.waited_us);
     if (job.state == Impl::State::kDone) {
         result.outcome = PipelineWait::kReady;
     } else if (job.state == Impl::State::kFailed) {
         result.outcome = PipelineWait::kBad;
+    } else if (impl_->removal_epoch != entry_epoch) {
+        // The device was removed while this call waited: answer at once and
+        // count the wake, and leave the timeout counter alone.
+        result.outcome = PipelineWait::kDeviceLost;
+        impl_->removal_wakes.fetch_add(1, std::memory_order_relaxed);
+    } else if (budget_limited) {
+        // Issue #593: the frame's wait budget ran out while the compile was
+        // still running. The state is deferred to a later frame, the key keeps
+        // its one wait for it, and the pool's own timeout counter stays put.
+        impl_->waited.erase(key);
+        impl_->deferred.fetch_add(1, std::memory_order_relaxed);
+        if (gate != nullptr) gate->NoteDeferral(key);
+        result.outcome = PipelineWait::kDeferred;
     } else {
         result.outcome = PipelineWait::kTimedOut;
         impl_->timeouts.fetch_add(1, std::memory_order_relaxed);
     }
-    (void)finished;
     return result;
 }
 
-Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile) {
+bool PipelineWorkerPool::SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
+                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost) {
+    // Issue #593: the free-memory gate is asked before anything is queued, so a
+    // refused large compile starts no work and is counted as a refusal. With the
+    // reserve switch off the gate is never asked and the submission is Submit.
+    if (gate.memory_gate_armed()) {
+        const CompileGateReason reason = gate.AdmitCompile(compile_bytes);
+        if (reason != CompileGateReason::kNone) return false;
+    }
+    return Submit(key, std::move(compile), std::move(device_lost));
+}
+
+Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
+                                      PipelineDeviceLostQuery device_lost) {
+    PipelineDeviceLostQuery query = std::move(device_lost);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->bad.count(key) != 0) {
             return Status::Error(StatusCode::UnsupportedFormat, "pipeline is remembered as bad");
         }
-        if (impl_->jobs.count(key) == 0) {
+        auto existing = impl_->jobs.find(key);
+        if (impl_->device_lost_excluded_keys.count(key) != 0) {
+            // Issue #838: the key is excluded for this run by device loss only;
+            // answer the failed compile's own status without running again.
+            impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+            if (existing != impl_->jobs.end()) return existing->second.status;
+            return Status::Error(StatusCode::DeviceError, "pipeline excluded by device loss");
+        }
+        if (existing == impl_->jobs.end()) {
             Impl::Job job;
+            job.device_lost = query;
             impl_->jobs.emplace(key, std::move(job));
+        } else if (!query && existing->second.device_lost) {
+            // A caller that times out a submitted compile and builds the key
+            // itself keeps the query the submission carried.
+            query = existing->second.device_lost;
         }
     }
-    impl_->DoCompile(key, compile);
+    impl_->DoCompile(key, compile, std::move(query));
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto it = impl_->jobs.find(key);
     if (it == impl_->jobs.end()) {
@@ -767,6 +1690,11 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile) {
 bool PipelineWorkerPool::IsBad(uint64_t key) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->bad.count(key) != 0;
+}
+
+bool PipelineWorkerPool::IsDeviceLostExcluded(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->device_lost_excluded_keys.count(key) != 0;
 }
 
 bool PipelineWorkerPool::IsDone(uint64_t key) const {
@@ -802,7 +1730,31 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.build_micros = impl_->build_micros.load(std::memory_order_relaxed);
     stats.slow_marks = impl_->slow_marks.load(std::memory_order_relaxed);
     stats.bad_marks = impl_->bad_marks.load(std::memory_order_relaxed);
+    stats.pipeline_faults = impl_->pipeline_faults.load(std::memory_order_relaxed);
+    stats.device_lost_failures = impl_->device_lost_failures.load(std::memory_order_relaxed);
+    stats.device_lost_excluded = impl_->device_lost_excluded.load(std::memory_order_relaxed);
+    stats.device_lost_skips = impl_->device_lost_skips.load(std::memory_order_relaxed);
+    stats.removal_wakes = impl_->removal_wakes.load(std::memory_order_relaxed);
+    stats.poll_iterations = impl_->poll_iterations.load(std::memory_order_relaxed);
+    stats.wait_micros = impl_->wait_micros.load(std::memory_order_relaxed);
+    stats.deferred = impl_->deferred.load(std::memory_order_relaxed);
+    stats.family_hits = impl_->family_hits.load(std::memory_order_relaxed);
+    stats.family_queued = impl_->family_queued.load(std::memory_order_relaxed);
+    stats.family_queue_refused = impl_->family_queue_refused.load(std::memory_order_relaxed);
+    stats.family_cap_spilled = impl_->family_cap_spilled.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        const PipelineFaultedListStats faulted = impl_->faulted.Stats();
+        stats.faulted_loaded = faulted.loaded;
+        stats.faulted_skipped = faulted.skipped;
+        stats.faulted_written = faulted.written;
+    }
     return stats;
+}
+
+PipelineFaultedListStats PipelineWorkerPool::FaultedListStats() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->faulted.Stats();
 }
 
 std::vector<uint64_t> PipelineWorkerPool::BadKeys() const {
@@ -813,6 +1765,12 @@ std::vector<uint64_t> PipelineWorkerPool::BadKeys() const {
 std::vector<uint64_t> PipelineWorkerPool::SlowKeys() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return std::vector<uint64_t>(impl_->slow.begin(), impl_->slow.end());
+}
+
+std::vector<uint64_t> PipelineWorkerPool::DeviceLostExcludedKeys() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return std::vector<uint64_t>(impl_->device_lost_excluded_keys.begin(),
+                                 impl_->device_lost_excluded_keys.end());
 }
 
 bool PipelineWorkerPool::SaveJournal(const std::string& path) const {
@@ -853,7 +1811,10 @@ bool PipelineWorkerPool::LoadJournal(const std::string& path) {
         }
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->bad = std::move(bad);
+    // Issue #753: the journal adds its records to what the pool already
+    // remembers, so a faulted list loaded at construction is not dropped when
+    // the shim or the warm-up loads the journal afterwards.
+    for (uint64_t key : bad) impl_->bad.insert(key);
     impl_->slow = std::move(slow);
     return true;
 }
@@ -879,8 +1840,15 @@ bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry)
         << ",\"rtv\":" << entry.rtv_format
         << ",\"samples\":" << entry.sample_count
         << ",\"vs_blob\":\"" << entry.vs_blob << "\""
-        << ",\"ps_blob\":\"" << entry.ps_blob << "\""
-        << "}\n";
+        << ",\"ps_blob\":\"" << entry.ps_blob << "\"";
+    // Issue #746: the compute shader slot is additive and written only when
+    // the record carries one, so a graphics line is byte for byte the line an
+    // older reader already reads.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        out << ",\"cs\":\"" << HexKey(entry.cs_digest) << "\""
+            << ",\"cs_blob\":\"" << entry.cs_blob << "\"";
+    }
+    out << "}\n";
     return out.good();
 }
 
@@ -904,10 +1872,140 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
         if (JsonUint(line, "samples", samples)) entry.sample_count = static_cast<uint32_t>(samples);
         JsonField(line, "vs_blob", entry.vs_blob);
         JsonField(line, "ps_blob", entry.ps_blob);
+        JsonHex(line, "cs", entry.cs_digest);
+        JsonField(line, "cs_blob", entry.cs_blob);
         if (entry.kind.empty()) entry.kind = "graphics";
         entries.push_back(std::move(entry));
     }
     return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #642: the shader-family index
+// ---------------------------------------------------------------------------
+
+PipelineFamilyIndex::PipelineFamilyIndex(uint32_t max_siblings)
+    : max_siblings_(max_siblings == 0 ? kMaxShaderFamilySiblings : max_siblings) {}
+
+bool PipelineFamilyIndex::Record(const PipelineFamilyKey& key, bool* spilled) {
+    if (spilled != nullptr) *spilled = false;
+    if (key.pipeline_key == 0 || key.shader_identity == 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shader_of_.count(key.pipeline_key) != 0) return false;
+    std::vector<uint64_t>& family = families_[key.shader_identity];
+    if (family.size() >= max_siblings_) {
+        ++cap_spilled_;
+        if (spilled != nullptr) *spilled = true;
+        return false;
+    }
+    family.push_back(key.pipeline_key);
+    shader_of_.emplace(key.pipeline_key, key.shader_identity);
+    return true;
+}
+
+uint64_t PipelineFamilyIndex::RecordBook(const std::vector<PipelineBookEntry>& book) {
+    uint64_t added = 0;
+    for (const PipelineBookEntry& entry : book) {
+        // Only a graphics state carries a vertex shader to share. A lift
+        // record or a compute record has no family in this slice.
+        if (!entry.kind.empty() && entry.kind != "graphics") continue;
+        if (Record(PipelineFamilyKey{entry.key, entry.vs_digest})) ++added;
+    }
+    return added;
+}
+
+std::vector<uint64_t> PipelineFamilyIndex::Siblings(uint64_t shader_identity,
+                                                    uint64_t exclude_key) const {
+    std::vector<uint64_t> siblings;
+    if (shader_identity == 0) return siblings;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = families_.find(shader_identity);
+    if (it == families_.end()) return siblings;
+    siblings.reserve(it->second.size());
+    for (uint64_t key : it->second) {
+        if (key == exclude_key) continue;
+        if (siblings.size() >= max_siblings_) break;
+        siblings.push_back(key);
+    }
+    return siblings;
+}
+
+uint64_t PipelineFamilyIndex::ShaderOf(uint64_t pipeline_key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = shader_of_.find(pipeline_key);
+    return it == shader_of_.end() ? 0 : it->second;
+}
+
+size_t PipelineFamilyIndex::FamilySize(uint64_t shader_identity) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = families_.find(shader_identity);
+    return it == families_.end() ? 0 : it->second.size();
+}
+
+size_t PipelineFamilyIndex::family_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return families_.size();
+}
+
+size_t PipelineFamilyIndex::pipeline_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return shader_of_.size();
+}
+
+uint64_t PipelineFamilyIndex::cap_spilled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cap_spilled_;
+}
+
+void PipelineFamilyIndex::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    families_.clear();
+    shader_of_.clear();
+    cap_spilled_ = 0;
+}
+
+// Issue #746: record one compute pipeline state in the book.
+bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
+                                    const std::vector<uint8_t>& console_shader,
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest) {
+    if (book_directory.empty() || digest == 0 || console_shader.empty() || shader_digest == 0) {
+        return false;
+    }
+    // One entry per distinct compute state and book directory in this process.
+    // The device lock the shim records under and this lock keep two creations
+    // of the same state from appending it twice.
+    static std::mutex record_mutex;
+    static std::set<std::string> recorded;
+    std::lock_guard<std::mutex> lock(record_mutex);
+    const std::string record_key = book_directory + "\n" + HexKey(digest);
+    if (recorded.find(record_key) != recorded.end()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(book_directory, ec);
+    if (!std::filesystem::is_directory(book_directory, ec)) return false;
+    PipelineBookEntry entry;
+    entry.key = digest;
+    entry.kind = "compute";
+    entry.cs_digest = shader_digest;
+    entry.root_signature_digest = root_signature_digest;
+    entry.shader_bytes = shader_bytes;
+    entry.sample_count = 1;
+    entry.cs_blob = PipelineBookShaderBlobName(entry.cs_digest);
+    const std::filesystem::path blob_path = std::filesystem::path(book_directory) / entry.cs_blob;
+    if (!std::filesystem::exists(blob_path, ec)) {
+        std::ofstream out(blob_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(console_shader.data()),
+                  static_cast<std::streamsize>(console_shader.size()));
+        if (!out.good()) return false;
+    }
+    if (!AppendPipelineBook(
+            (std::filesystem::path(book_directory) / std::string(kPipelineBookFileName)).string(),
+            entry)) {
+        return false;
+    }
+    recorded.insert(record_key);
+    return true;
 }
 
 std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>& entries,
@@ -926,7 +2024,8 @@ std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>&
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
-                               WarmStartPreloadCeiling* ceiling) {
+                               WarmStartPreloadCeiling* ceiling,
+                               PipelineFrameGate* frame_gate) {
     WarmupReport report;
     report.entries = shard.size();
     const Clock::time_point start = Clock::now();
@@ -944,6 +2043,15 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
         if (pool.IsDone(entry.key)) {
             // Built in this process already; no second compile is started.
             warmed.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        // Issue #932: the compile gate's free-memory admission, asked before
+        // the ceiling charges the state, so a state the gate refuses leaves the
+        // ceiling's room for the states that follow. With the reserve switch off
+        // the gate is never asked and this is the warm-up it was.
+        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+            frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
+            ++report.refused_by_memory_gate;
             continue;
         }
         // Issue #525: the preload ceiling. The first state the ceiling refuses
@@ -967,13 +2075,186 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     }
     pool.Drain();
     report.warmed = warmed.load(std::memory_order_relaxed);
-    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling;
+    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling -
+                     report.refused_by_memory_gate;
     if (ceiling != nullptr) report.preload_stop = ceiling->stop_reason();
+    if (report.preload_stop == PreloadStopReason::kNone && report.refused_by_memory_gate != 0) {
+        report.preload_stop = PreloadStopReason::kMemoryReserve;
+    }
     for (const PipelineBookEntry& entry : shard) {
         if (pool.IsSlow(entry.key)) ++report.slow;
     }
     report.elapsed_us = MicrosSince(start);
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #576: the in-run preload of recorded pipeline states
+// ---------------------------------------------------------------------------
+
+PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
+                                        const PipelineWorkerPool& known_bad,
+                                        WarmStartPreloadCeiling* ceiling,
+                                        const std::function<bool()>& cancelled,
+                                        PipelineFrameGate* frame_gate) {
+    PipelinePreloadPlan plan;
+    plan.stats.entries = book.size();
+    std::set<uint64_t> seen;
+    bool stopped_by_ceiling = false;
+    bool stopped_by_cancel = false;
+    bool refused_by_memory = false;
+    for (const PipelineBookEntry& entry : book) {
+        // The same key twice in the book is one state; the second record is not
+        // a second state and costs nothing.
+        if (!seen.insert(entry.key).second) continue;
+        ++plan.stats.unique;
+        if (stopped_by_ceiling) {
+            // The ceiling latched its first refusal: every state left is left
+            // for on-demand loading, as the offline warm-up leaves it.
+            ++plan.stats.deferred;
+            continue;
+        }
+        if (stopped_by_cancel) {
+            ++plan.stats.cancelled;
+            continue;
+        }
+        if (cancelled && cancelled()) {
+            stopped_by_cancel = true;
+            ++plan.stats.cancelled;
+            continue;
+        }
+        // A state the frame pool already remembers as bad is refused before the
+        // compile is ever reached, which is what keeps a state that cannot
+        // build from stalling every boot. The pool is read and never written.
+        if (known_bad.IsBad(entry.key)) {
+            ++plan.stats.refused;
+            continue;
+        }
+        // A lift record with no recorded shader blob is nothing this preload
+        // can translate; it loads on demand like any other unrecorded state.
+        if (entry.vs_blob.empty() && entry.ps_blob.empty() && entry.cs_blob.empty()) {
+            ++plan.stats.refused;
+            continue;
+        }
+        // Issue #932: the compile gate's free-memory admission, asked before
+        // the ceiling charges the state, so a state the gate refuses (a compile
+        // at or above the large-compile class while free memory is below the
+        // reserve) is refused under the named stop reason and loads on demand
+        // without spending the preload ceiling's room. With the reserve switch
+        // off the gate is never asked and the plan is the one it was.
+        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+            frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
+            ++plan.stats.refused;
+            ++plan.stats.refused_by_memory_gate;
+            refused_by_memory = true;
+            continue;
+        }
+        if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
+            stopped_by_ceiling = true;
+            ++plan.stats.deferred;
+            continue;
+        }
+        plan.stats.admitted_bytes += entry.shader_bytes;
+        ++plan.stats.admitted;
+        plan.admitted.push_back(entry);
+    }
+    if (ceiling != nullptr) plan.stats.stop = ceiling->stop_reason();
+    if (plan.stats.stop == PreloadStopReason::kNone && refused_by_memory) {
+        plan.stats.stop = PreloadStopReason::kMemoryReserve;
+    }
+    return plan;
+}
+
+namespace {
+
+// What the workers and the run share, free of the pool the run owns, so a
+// submitted job never keeps the run alive.
+struct PreloadCounters {
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint64_t> failed{0};
+    std::atomic<bool> cancel_requested{false};
+};
+
+}  // namespace
+
+struct PipelinePreloadRun::Impl {
+    PipelinePreloadStats base;
+    std::shared_ptr<PreloadCounters> counters;
+    // Issue #576: the preload's own pool. It is built with the faulted store
+    // disabled, so nothing the preload does reaches the frame's key space or
+    // the persistent faulted list.
+    std::unique_ptr<PipelineWorkerPool> pool;
+};
+
+std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
+    const std::vector<PipelineBookEntry>& book,
+    const PipelineWorkerPool& known_bad,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    WarmStartPreloadCeiling* ceiling,
+    const std::function<bool()>& cancelled,
+    uint32_t workers,
+    PipelineFrameGate* frame_gate) {
+    auto impl = std::make_shared<Impl>();
+    impl->counters = std::make_shared<PreloadCounters>();
+    const std::shared_ptr<PreloadCounters> counters = impl->counters;
+    const auto stop_requested = [counters, &cancelled]() {
+        return counters->cancel_requested.load(std::memory_order_relaxed) ||
+               (cancelled && cancelled());
+    };
+    PipelinePreloadPlan plan =
+        PlanPipelinePreload(book, known_bad, ceiling, stop_requested, frame_gate);
+    impl->base = plan.stats;
+    impl->pool = std::make_unique<PipelineWorkerPool>(
+        workers, kDefaultPipelineWaitMs, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes,
+        std::string(), 0ull, /*faulted_store_enabled=*/false);
+    for (const PipelineBookEntry& entry : plan.admitted) {
+        const uint64_t key = entry.key;
+        const bool submitted = impl->pool->Submit(key, [counters, compile, entry]() -> Status {
+            const Status status =
+                compile ? compile(entry)
+                        : Status::Error(StatusCode::NotImplemented,
+                                        "no preload compile sink was supplied");
+            if (status.ok()) {
+                counters->completed.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                counters->failed.fetch_add(1, std::memory_order_relaxed);
+            }
+            return status;
+        });
+        if (submitted) {
+            ++impl->base.submitted;
+        } else {
+            // The preload pool refused the key (a duplicate submission in this
+            // run): the plan does not hand out a second compile for it.
+            ++impl->base.refused;
+        }
+    }
+    auto run = std::make_shared<PipelinePreloadRun>();
+    run->impl_ = std::move(impl);
+    return run;
+}
+
+void PipelinePreloadRun::Cancel() {
+    if (impl_ && impl_->counters) {
+        impl_->counters->cancel_requested.store(true, std::memory_order_relaxed);
+    }
+}
+
+bool PipelinePreloadRun::cancelled() const {
+    return impl_ && impl_->counters &&
+           impl_->counters->cancel_requested.load(std::memory_order_relaxed);
+}
+
+PipelinePreloadStats PipelinePreloadRun::Stats() const {
+    if (!impl_) return {};
+    PipelinePreloadStats stats = impl_->base;
+    stats.preloaded += impl_->counters->completed.load(std::memory_order_relaxed);
+    stats.refused += impl_->counters->failed.load(std::memory_order_relaxed);
+    return stats;
+}
+
+void PipelinePreloadRun::Wait() {
+    if (impl_ && impl_->pool) impl_->pool->Drain();
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,7 +2338,105 @@ bool HasBlobName(const std::string& name, uint64_t* out_key) {
     return true;
 }
 
+// Issue #577: writes one blob file - header and payload to a temporary beside
+// the target, then the atomic replace - from the calling thread. Both the inline
+// store and the asynchronous writer end here, so the two paths write the same
+// bytes. The directory and scope are passed in, because the writer holds no lock
+// while it writes and a queued store carries the directory it was made for.
+bool WritePsoBlobBytes(const std::string& directory, const PsoBlobScope& scope,
+                       uint64_t state_digest, const void* blob, size_t size) {
+    if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!std::filesystem::is_directory(directory, ec)) return false;
+    const uint64_t key = PsoBlobKey(state_digest, scope);
+    PsoBlobFileHeader header{};
+    std::memcpy(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic));
+    header.format_version = kPsoBlobFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(PsoBlobFileHeader));
+    header.key = key;
+    header.state_digest = state_digest;
+    header.adapter_luid = scope.adapter_luid;
+    header.driver_version = scope.driver_version;
+    header.blob_bytes = size;
+    header.blob_checksum = DigestOfBytes(blob, size);
+    header.header_checksum = HeaderChecksum(header);
+    const std::string final_path =
+        (std::filesystem::path(directory) / PsoBlobFileName(key)).string();
+    const std::string temp_path =
+        final_path + ".tmp" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
+    out.flush();
+    const bool ok = static_cast<bool>(out);
+    out.close();
+    if (!ok || !ReplaceFileAtomically(temp_path, final_path)) {
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        return false;
+    }
+    return true;
+}
+
+// Reads one whole file, bounded by `limit` bytes so a corrupt recorded size
+// cannot make the read-ahead buffer grow past its budget.
+bool ReadWholeFileBounded(const std::filesystem::path& path, uint64_t limit,
+                          std::vector<uint8_t>& out) {
+    out.clear();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > limit) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) {
+        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+        if (!in) {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Issue #577: checks one read-ahead blob file on every fact the prefetch can
+// check without a driver: the manifest's recorded size and content digest, and
+// the blob's own header version, header checksum, key, state digest and scope.
+// Only a file that passes every check yields its payload.
+bool ValidatePrefetchedBlob(const std::filesystem::path& path, const PsoBlobScope& scope,
+                            const WarmPsoBlobRecord& record, uint64_t max_bytes,
+                            std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> content;
+    if (!ReadWholeFileBounded(path, max_bytes, content)) return false;
+    if (static_cast<uint64_t>(content.size()) != record.size) return false;
+    if (DigestOfBytes(content.data(), content.size()) != record.digest) return false;
+    if (content.size() <= sizeof(PsoBlobFileHeader)) return false;
+    PsoBlobFileHeader header{};
+    std::memcpy(&header, content.data(), sizeof(header));
+    const uint64_t payload_bytes = static_cast<uint64_t>(content.size()) - sizeof(PsoBlobFileHeader);
+    const bool ok =
+        std::memcmp(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic)) == 0 &&
+        header.format_version == kPsoBlobFormatVersion &&
+        header.header_bytes == sizeof(PsoBlobFileHeader) &&
+        header.header_checksum == HeaderChecksum(header) && header.key == record.key &&
+        header.adapter_luid == scope.adapter_luid &&
+        header.driver_version == scope.driver_version && header.blob_bytes == payload_bytes &&
+        header.blob_bytes != 0 && header.blob_bytes <= kPsoBlobMaxBytes &&
+        DigestOfBytes(content.data() + sizeof(PsoBlobFileHeader), static_cast<size_t>(payload_bytes)) ==
+            header.blob_checksum;
+    if (!ok) return false;
+    payload.assign(content.begin() + static_cast<std::ptrdiff_t>(sizeof(PsoBlobFileHeader)),
+                   content.end());
+    return true;
+}
+
 }  // namespace
+
+bool PsoBlobSwitchFromValue(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
 
 uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope) {
     uint64_t hash = 0xCBF29CE484222325ull;
@@ -1099,8 +2478,45 @@ uint32_t PsoResidentCeilingFromValue(const char* value) {
     return static_cast<uint32_t>(parsed);
 }
 
+PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
+
+PsoBlobCache::~PsoBlobCache() {
+    // Issue #577: wait out the bounded flush, drop and count whatever is still
+    // queued, then stop the writer thread. A cache whose writer never started is
+    // destroyed without waiting.
+    std::thread worker;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (writer_.joinable()) {
+            drained_cv_.wait_for(lock, std::chrono::milliseconds(kPsoBlobFlushBoundMs),
+                                 [this] { return stats_.pending == 0; });
+            if (!queue_.empty()) {
+                uint64_t discarded_bytes = 0;
+                for (const QueuedStore& job : queue_) discarded_bytes += job.bytes;
+                stats_.dropped += static_cast<uint64_t>(queue_.size());
+                stats_.pending =
+                    stats_.pending >= queue_.size() ? stats_.pending - queue_.size() : 0;
+                stats_.pending_bytes = stats_.pending_bytes >= discarded_bytes
+                                           ? stats_.pending_bytes - discarded_bytes
+                                           : 0;
+                queue_.clear();
+            }
+            writer_stop_ = true;
+            writer_cv_.notify_all();
+            worker = std::move(writer_);
+        }
+    }
+    if (worker.joinable()) worker.join();
+}
+
 void PsoBlobCache::SetDirectory(std::string directory) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Queued stores belong to the directory being left. They are dropped here and
+    // a write already running under the old generation is ignored when it
+    // finishes, so the fresh counters start clean.
+    ++generation_;
+    queue_.clear();
+    prefetched_.clear();
     directory_ = std::move(directory);
     scope_ = PsoBlobScope{};
     stats_ = PsoBlobCacheStats{};
@@ -1116,55 +2532,117 @@ std::string PsoBlobCache::PathOf(uint64_t key) const {
     return (std::filesystem::path(directory_) / PsoBlobFileName(key)).string();
 }
 
+void PsoBlobCache::EnableAsyncWriter(uint64_t pending_cap_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    async_enabled_ = true;
+    pending_cap_bytes_ =
+        pending_cap_bytes == 0 ? kDefaultPsoBlobPendingBytes : pending_cap_bytes;
+}
+
+bool PsoBlobCache::async_writer_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return async_enabled_;
+}
+
+PsoBlobFlushResult PsoBlobCache::FlushPending(int bound_ms) {
+    if (bound_ms < 0) bound_ms = 0;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (writer_.joinable()) {
+        drained_cv_.wait_for(lock, std::chrono::milliseconds(bound_ms),
+                             [this] { return stats_.pending == 0; });
+    }
+    PsoBlobFlushResult result;
+    result.pending = stats_.pending;
+    result.pending_bytes = stats_.pending_bytes;
+    result.dropped = stats_.dropped;
+    result.complete = stats_.pending == 0;
+    return result;
+}
+
+void PsoBlobCache::EnablePrefetch(uint64_t max_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    prefetch_enabled_ = true;
+    prefetch_max_bytes_ = max_bytes == 0 ? kDefaultPsoBlobPrefetchBytes : max_bytes;
+}
+
+bool PsoBlobCache::prefetch_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return prefetch_enabled_;
+}
+
+void PsoBlobCache::WriterLoop() {
+    for (;;) {
+        QueuedStore job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            writer_cv_.wait(lock, [this] { return !queue_.empty() || writer_stop_; });
+            if (queue_.empty()) {
+                if (writer_stop_) break;
+                continue;
+            }
+            job = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        const bool ok = WritePsoBlobBytes(job.directory, job.scope, job.state_digest,
+                                          job.blob.data(), job.blob.size());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (job.generation == generation_) {
+                if (stats_.pending > 0) --stats_.pending;
+                stats_.pending_bytes =
+                    stats_.pending_bytes >= job.bytes ? stats_.pending_bytes - job.bytes : 0;
+                if (ok) {
+                    ++stats_.stores;
+                    stats_.bytes_written += job.bytes;
+                } else {
+                    ++stats_.store_failures;
+                }
+            }
+            drained_cv_.notify_all();
+        }
+    }
+}
+
 bool PsoBlobCache::Store(uint64_t state_digest, const void* blob, size_t size) {
     if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (directory_.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(directory_, ec);
-    if (!std::filesystem::is_directory(directory_, ec)) {
-        ++stats_.store_failures;
+    const uint64_t cost = sizeof(PsoBlobFileHeader) + static_cast<uint64_t>(size);
+    if (!async_enabled_) {
+        // The inline path, unchanged: the write happens here under the lock.
+        if (!WritePsoBlobBytes(directory_, scope_, state_digest, blob, size)) {
+            ++stats_.store_failures;
+            return false;
+        }
+        ++stats_.stores;
+        stats_.bytes_written += cost;
+        return true;
+    }
+    // Issue #577: the bounded queue. A store the pending-bytes cap cannot hold is
+    // dropped and counted, and the caller gets false, so no run ever waits on the
+    // writer's disk I/O to make room.
+    if (cost > pending_cap_bytes_ || stats_.pending_bytes + cost > pending_cap_bytes_) {
+        ++stats_.dropped;
         return false;
     }
+    QueuedStore job;
+    job.generation = generation_;
+    job.directory = directory_;
+    job.scope = scope_;
+    job.state_digest = state_digest;
+    job.bytes = cost;
+    job.blob.assign(static_cast<const uint8_t*>(blob),
+                    static_cast<const uint8_t*>(blob) + size);
     const uint64_t key = PsoBlobKey(state_digest, scope_);
-    PsoBlobFileHeader header{};
-    std::memcpy(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic));
-    header.format_version = kPsoBlobFormatVersion;
-    header.header_bytes = static_cast<uint32_t>(sizeof(PsoBlobFileHeader));
-    header.key = key;
-    header.state_digest = state_digest;
-    header.adapter_luid = scope_.adapter_luid;
-    header.driver_version = scope_.driver_version;
-    header.blob_bytes = size;
-    header.blob_checksum = DigestOfBytes(blob, size);
-    header.header_checksum = HeaderChecksum(header);
-    const std::string final_path = PathOf(key);
-    const std::string temp_path =
-        final_path + ".tmp" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
-    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        ++stats_.store_failures;
-        return false;
+    // A buffered read-ahead copy of this key is stale once a new store is queued.
+    prefetched_.erase(key);
+    ++stats_.pending;
+    stats_.pending_bytes += cost;
+    queue_.push_back(std::move(job));
+    if (!writer_.joinable()) {
+        writer_ = std::thread(&PsoBlobCache::WriterLoop, this);
     }
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    out.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
-    out.flush();
-    bool ok = static_cast<bool>(out);
-    out.close();
-    if (!ok) ++stats_.store_failures;
-    if (!ok) {
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
-        return false;
-    }
-    if (!ok || !ReplaceFileAtomically(temp_path, final_path)) {
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
-        ++stats_.store_failures;
-        return false;
-    }
-    ++stats_.stores;
-    stats_.bytes_written += sizeof(header) + size;
+    writer_cv_.notify_one();
     return true;
 }
 
@@ -1173,6 +2651,17 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (directory_.empty()) return false;
     const uint64_t key = PsoBlobKey(state_digest, scope_);
+    if (prefetch_enabled_) {
+        const auto buffered = prefetched_.find(key);
+        if (buffered != prefetched_.end()) {
+            ++stats_.prefetch_hits;
+            ++stats_.loads;
+            stats_.bytes_read += sizeof(PsoBlobFileHeader) + buffered->second.size();
+            out = buffered->second;
+            return true;
+        }
+        ++stats_.prefetch_misses;
+    }
     const std::string path = PathOf(key);
     std::error_code exists_ec;
     if (!std::filesystem::exists(path, exists_ec)) {
@@ -1220,6 +2709,31 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
     stats_.bytes_read += sizeof(header) + bytes.size();
     out = std::move(bytes);
     return true;
+}
+
+uint64_t PsoBlobCache::PrefetchFromWarmManifest() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!prefetch_enabled_ || directory_.empty()) return 0;
+    prefetched_.clear();
+    const WarmPsoBlobPrefetchPlan plan =
+        PlanWarmPsoBlobPrefetch(directory_, prefetch_max_bytes_, 0);
+    uint64_t read_ahead = 0;
+    const std::filesystem::path dir(directory_);
+    for (const WarmPsoBlobRecord& record : plan.entries) {
+        std::vector<uint8_t> payload;
+        if (!ValidatePrefetchedBlob(dir / record.name, scope_, record, prefetch_max_bytes_,
+                                    payload)) {
+            // A corrupt, truncated or other-version entry is refused, counted and
+            // left out of the buffer. The file itself is left for Load's own
+            // refusal path, so the read-ahead never deletes a cache file.
+            ++stats_.prefetch_refused;
+            continue;
+        }
+        stats_.prefetched_bytes += static_cast<uint64_t>(payload.size());
+        prefetched_.emplace(record.key, std::move(payload));
+        ++read_ahead;
+    }
+    return read_ahead;
 }
 
 uint64_t PsoBlobCache::PruneToScope() {

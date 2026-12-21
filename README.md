@@ -13,28 +13,28 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (696 of 697 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `561` · **Tests:** `214/214` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `575` · **Tests:** `239/239` targets, `237` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `477 of 477` | `100%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (10 of 11 tracker stages landed): 468 of the 468 GFX10 opcodes the tracker counts + DXBC+XDAT (#139) & FSSM (#140) landed; stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index scalarization), F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its export kinds and its RDAT export record) and F41 (#171: the quad SAD family, the 2/pi reduction, the wave-mode and register-file scalars, the cube-map helpers and the 64-bit and _src2 group-shared forms) landed; missing: the payload/attribute signature of a hit or miss export and its per-export RDAT resource record |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `477 of 477` | `100%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (11 of 12 tracker stages landed): 468 of the 468 GFX10 opcodes the tracker counts + DXBC+XDAT (#139) & FSSM (#140) landed; stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index scalarization), F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its export kinds and its RDAT export record) and F41 (#171: the quad SAD family, the 2/pi reduction, the wave-mode and register-file scalars, the cube-map helpers and the 64-bit and _src2 group-shared forms) landed; missing: the payload/attribute signature of a hit or miss export and its per-export RDAT resource record |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **XGameSave (persistent)** | `xgameruntime` | `30 of 30` | `100%` | 30 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **Input (GameInput)** | `Input` | `27 of 27` | `100%` | 27 exports; virtual Xbox Series controller, keyboard and mouse, raw HID DualShock 4/DualSense reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding, and the pads' own haptics output reports: the console's four motors reach a DualSense over HID (two on a DualShock 4, two on XInput) through the same GameInput call |
 | **XTaskQueue & XAsync** | `xgameruntime` | `24 of 24` | `100%` | 16 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `20 of 20` | `100%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, device/queue/buffer round-trip, descriptor sets and barriers, live SPIR-V graphics & compute pipelines drawn into an offscreen target and read back, and a Win32 swapchain acquired and presented (`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `16 of 16` | `100%` | 109 exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; the device, command-list, queue V4 and resource COM vtable parity of #145 (stream PSO, DispatchMesh, CreateStateObject, ExecuteBundle, enhanced Barrier, DXR and render-pass slots) landed; the real host heap and CreatePlacedResource heapOffset aliasing (#147) and per-PSO blob cache/SEH (#146) landed |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `16 of 16` | `100%` | 123 exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; the device, command-list, queue V4 and resource COM vtable parity of #145 (stream PSO, DispatchMesh, CreateStateObject, ExecuteBundle, enhanced Barrier, DXR and render-pass slots) landed; the real host heap and CreatePlacedResource heapOffset aliasing (#147) and per-PSO blob cache/SEH (#146) landed |
 | **PE64 Loader, TLS & Zen 2 VEH** | `Core` | `13 of 13` | `100%` | PE32+ mapping, tls_slot0.cpp, api_set.cpp, load_config.cpp, FindExportInImage/GetProcAddress, side-by-side MappedPeImage, console_alloc.cpp (#150), Zen 2 VEH (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `11 of 11` | `100%` | 36 Bink2Scarlett + 22 FidelityFX exports; FSR 2/3 temporal history, Bink 2 bitstream frames whose skip packets keep the previous picture instead of failing the stream, intra/inter/skip macroblocks with half-pel motion compensation and dequantized DCT residuals written as planar YUV/alpha straight into the title's frame buffers (#172), slice-coded frames with the in-loop deblocking filter and the KB2 header revisions with declared track formats, the MDCT, block DCT-IV and lapped RDFT audio tracks decoded to PCM with track selection and audio/video timestamp sync (#215), and an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape beside the CPU RGBA path (#152) |
 | **XMem, Physical Pages & Coherence** | `xgameruntime` | `8 of 8` | `100%` | 28 exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), the pooled VRAM slabs and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168), and the GPU fault-logging UAV (u253) with per-frame directory backfill and pre-dispatch speculative page preparation resolve raw 64-bit pointer accesses (#222) |
+| **XSystem, XPackage & WinRT** | `xgameruntime` | `6 of 6` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, the install-chunk and uninstall slots answered from the offline package model (#636), every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **XVC/XVD Content Decryption** | `Storage` | `6 of 6` | `100%` | 6 of 6 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification, XVD header parsing, per-block hash-tree verification against the header's root hash and the mutable block table the reads resolve through; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **DirectStorage & XVD** | `Storage` | `5 of 5` | `100%` | 27 DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; SHA-256 hash tree over the stored XVD blocks checked block by block against the header's root hash (tampered pages refused), and the mutable logical-to-physical block table ReadUserData/ReadUserDataStreamed resolve through (#167) |
 | **Host Bring-up (Threads, Input Parity, HUD)** | `Platform` | `5 of 5` | `100%` | P-core/CCD thread placement with the plan it reports (render/RHI on primary P-core threads, workers on SMT siblings, one CCD when it fits, the spill stated when it does not) and the Windows affinity behind it; HID haptics parity, so the console's four rumble motors reach a DualShock 4 (two) and a DualSense (four) through the same GameInput call as XInput, over USB or Bluetooth; and a CPU-only diagnostic HUD that lays the frame, shader, thread and input counters out on a 5x7 bitmap font as an R8 coverage image (`test_thread_placement`, `test_gameinput_haptics`, `test_diagnostic_hud`) |
-| **XSystem, XPackage & WinRT** | `xgameruntime` | `5 of 5` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **PresentX / Display** | `Graphics` | `4 of 4` | `100%` | Single-plane PresentX -> DXGI FlipDiscard swapchain, multi-plane HUD composition with per-plane scaling drawn on the present list, and an HDR10 (PQ over Rec.2020) colour space on a 10-bit chain (#152) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `3 of 3` | `100%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb; a build carrying the title's own command list records onto it and submits nothing, so no frame waits on a private-queue fence (#152) |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
-| **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `5 of 6` | `83%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the title's effect chain kept on the voice and executed by the silent output engine on the quiet path (#626), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band envelope through an MDCT overlap-add (#152) |
+| **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `5 of 6` | `83%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the title's effect chain kept on the voice and executed by the silent output engine on the quiet path (#626), a per-engine FIFO XMA2 decode worker with in-order pass completion, the 256-block ceiling, queued/peak stats and the sync bisect switch (#627), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band envelope through an MDCT overlap-add (#152) |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
@@ -142,23 +142,35 @@ repository is public, so no invitation is needed.
    gate script, and it is the same one CI runs: `G1` hygiene (no personal absolute
    paths, no forbidden binaries or game assets in the tracked tree), `G2` docs (every
    relative markdown link resolves), `G3` scripts (every `tools/*.py` parses) and `G4`
-   status (the committed status artifacts are exactly what `python
+   status (the committed status artifacts and the generated shared baseline header
+   blocks are exactly what `python
    tools/generate_status.py` produces, every document quotes the opcode figure,
-   CTest baseline and AAA readiness total the Tier 3 tracker carries, and the
-   registered Windows CTest target count in `CMakeLists.txt` equals that baseline),
+   CTest baseline and AAA readiness total the Tier 3 tracker carries, the
+   registered Windows CTest target count in `CMakeLists.txt` equals that baseline,
+   the other current-state baseline and target-profile wordings outside the
+   generated block match the tracker and `CMakeLists.txt` (issue #709), and a
+   hand-edited shared baseline header line fails the gate),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
-   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
+   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10),
    `G6` test labels (every managed CTest target carries contract labels from `cpu`,
    `gpu`, `win32`, `linux-safe` and `vulkan`, and the Windows target count matches
-   the baseline; see [docs/TESTING.md](docs/TESTING.md)). After
+   the baseline; see [docs/TESTING.md](docs/TESTING.md)) and `G7` wording (no
+   user-facing string or document labels Blackwall as an emulator, and every runner
+   switch row in `docs/ENV_SWITCHES.md` names a reader site that exists; see
+   [CONTRIBUTING.md](CONTRIBUTING.md) section 10). After
    you open the pull request, `.github/workflows/ci.yml` runs `gates` (display name
-   `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
+   `Gates G1-G4`, the required check context; G1-G7 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
-   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
-   name `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests),
-   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
-   `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
+   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`, then the 120-frame
+   frame-log probe and baseline comparison of issue #652), `stage4-bench` (display
+   name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
+   with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
+   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`),
+   `vulkan-portable-linux` (the portable Vulkan host tests with no display) and
+   `sanitizers-linux` (issue #775: the portable Linux host targets in a
+   separate build tree with the address and undefined sanitizers, non-required
+   until one clean run is recorded). Two
    optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
    only on manual `workflow_dispatch` on self-hosted runners; their runner
    requirements and evidence artifacts are in [docs/TESTING.md](docs/TESTING.md).
@@ -217,7 +229,11 @@ ctest --test-dir build --output-on-failure
 
 To run one CTest label set instead of the whole suite (`ctest --test-dir build
 -L cpu`, `-L gpu`, `-L vulkan`, `-L win32`, or the Linux host sets), see
-[docs/TESTING.md](docs/TESTING.md).
+[docs/TESTING.md](docs/TESTING.md). A live-GPU target that cannot run on the
+host (a WARP software adapter, no adapter, or no D3D12 debug layer) exits 77
+and prints one `[blackwall-skip]` line, so CTest lists it as Skipped, not
+Passed, and the suite still exits 0; `python tools/generate_status.py
+--build-dir build` counts the skipped targets.
 
 `./build/blackwall --version` prints the project version and licence. The
 version lives in one place, `project(Blackwall VERSION x.y.z ...)` in
@@ -230,9 +246,14 @@ compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
 `./build/blackwall_bench` is the M1 measurement harness: it runs the synthetic
 frame loop once per adapter the host offers and prints the per-title report of
 frame time, page-op cost, bytes copied per frame and the integrated-against-
-discrete comparison (`--json PATH` stores the same numbers). It takes no title
-and no game data; the measured quantities, the arms and the honest limits are
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+discrete comparison (`--json PATH` stores the same numbers). The
+`--cache-mode cold|warm` option selects a cleared or warmed translation cache
+and `--budget-tier 30fps|60fps` judges the run against a generic performance
+budget tier; the
+`stage4-bench` CI job runs the default warm, cold cache and 30 fps invocations
+and gates all three reports (docs/BENCHMARKS.md sections 6.5 and 6.6). It takes
+no title and no game data; the measured quantities, the arms and the honest
+limits are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Repository gates
 
@@ -244,7 +265,13 @@ python tools/check_gates.py
 files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `G3 (scripts)` checks that `tools/*.py` parses, `G4 (status)` checks that
 `docs/status.svg`, `docs/status.html` and the status block below are exactly what
-`python tools/generate_status.py` renders, that every document quotes the same
+`python tools/generate_status.py` renders, that the generated shared baseline
+header blocks in `docs/AAA_READINESS.md`, `docs/HANDOFF.md` and
+`docs/TIER3_PROGRESS.md` match a fresh render (a hand-edited block or a
+branch-specific baseline line fails the gate, issue #670), that the other
+current-state baseline and target-profile wordings outside the generated block
+match the tracker and `CMakeLists.txt` (issue #709), that every document
+quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
 and `docs/AAA_READINESS.md`, and that the registered Windows CTest target count in
 `CMakeLists.txt` equals that CTest baseline, `G5 (asset policy)` rejects tracked files above
@@ -252,7 +279,11 @@ the 2 MiB size cap, files with binary magic or a NUL byte, and long encoded runs
 in text, with an explicit allowlist in `tools/check_gates.py` for documented
 fixtures and generated assets ([CONTRIBUTING.md](CONTRIBUTING.md) section 10), and
 `G6 (test labels)` checks the CTest label contract in `CMakeLists.txt`
-([docs/TESTING.md](docs/TESTING.md)). CI runs the same script on every push and
+([docs/TESTING.md](docs/TESTING.md)), and `G7 (wording)` rejects a user-facing
+string or document that labels Blackwall as an emulator, with an explicit
+allowlist for the files that state the rule, and fails when a runner switch row
+in `docs/ENV_SWITCHES.md` names a reader-site path that does not exist
+([CONTRIBUTING.md](CONTRIBUTING.md) section 10). CI runs the same script on every push and
 pull request.
 
 ## Running the Synthetic Test Titles

@@ -30,6 +30,8 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/placed_shadow_slab_allocator.h"
+#include "blackwall/gpu/streamed_buffer_range_pool.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 namespace blackwall {
@@ -388,6 +390,113 @@ GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, boo
 bool GpuUploadBackingEnabled();
 
 // ---------------------------------------------------------------------------
+// The opt-in shared-memory spill guard (issue #754)
+// ---------------------------------------------------------------------------
+//
+// When committed card memory reaches its budget the host driver pages the
+// working set into shared memory, and frame times fall with no named cause. A
+// counted, opt-in hold turns that invisible slow path into a named event
+// before a pool opens a new committed block or slab.
+//
+// `SharedMemorySpillGuard` is a value type over the card budget, the current
+// local usage reading, a hold trigger, a release mark and the opt-in switch.
+// Usage under the trigger never holds; usage at or past the trigger holds the
+// next committed allocation, counts the hold and the bytes held, and refuses
+// another allocation while the hold stands. When a later usage reading drops
+// below the release mark the hold is released, the release is counted and the
+// next allocation proceeds. An enabled guard with no usable card budget (zero)
+// or a zero-byte request refuses and counts the refusal rather than guessing.
+// With the switch off every call is a pure no-op and every counter stays zero.
+//
+// The trigger defaults to the card budget, so usage under the budget never
+// holds unless a lower trigger is configured explicitly. The release mark
+// defaults to 90 percent of the effective trigger. A pool attached to a guard
+// consults it only before a new committed block or slab; reusing an existing
+// block or slab is never held.
+
+inline constexpr const char* kSharedMemorySpillGuardEnvVar =
+    "BLACKWALL_SHARED_MEMORY_SPILL_GUARD";
+inline constexpr uint32_t kSharedMemorySpillReleasePermille = 900;
+
+enum class SharedMemorySpillDecision : uint32_t {
+    kAllow = 0,   // proceed with the new committed allocation
+    kHold = 1,    // held: local usage is at or past the hold trigger
+    kRefuse = 2,  // refused: no usable card budget or invalid request
+};
+
+const char* SharedMemorySpillDecisionName(SharedMemorySpillDecision decision) noexcept;
+
+// Exact "1" arms the guard; anything else, an unset variable included, leaves
+// it off.
+bool SharedMemorySpillGuardSwitchIsOn(const char* value) noexcept;
+
+struct SharedMemorySpillGuardConfig {
+    uint64_t card_budget_bytes = 0;
+    // Zero derives the trigger from the card budget. A trigger above the budget
+    // is clamped to the budget so usage under the budget never holds.
+    uint64_t hold_trigger_bytes = 0;
+    // Zero derives the release mark as 90 percent of the effective trigger. A
+    // mark above the trigger is clamped to the trigger.
+    uint64_t release_mark_bytes = 0;
+    bool enabled = false;
+};
+
+struct SharedMemorySpillGuardStats {
+    uint64_t holds = 0;
+    uint64_t refusals = 0;
+    // Cumulative bytes of the committed allocations held so far.
+    uint64_t bytes_held = 0;
+    uint64_t releases = 0;
+};
+
+// Thread-safe guard and accounting. The caller supplies the local usage reading
+// through SetLocalUsage; the guard never queries the host on its own.
+class SharedMemorySpillGuard {
+public:
+    explicit SharedMemorySpillGuard(SharedMemorySpillGuardConfig config = {});
+
+    void Configure(const SharedMemorySpillGuardConfig& config);
+    SharedMemorySpillGuardConfig GetConfig() const;
+
+    // Records the current local card usage in bytes. With the switch on and a
+    // hold standing, a reading below the release mark releases the hold and
+    // counts the release.
+    void SetLocalUsage(uint64_t usage_bytes);
+    uint64_t LocalUsage() const;
+
+    // Consulted before a new committed allocation of `bytes`. With the switch
+    // off this is a pure no-op answering kAllow and moving no counter.
+    SharedMemorySpillDecision ConsultNewCommit(uint64_t bytes);
+
+    // Releases a standing hold when the current reading is below the release
+    // mark and counts the release once. True when a hold was released here.
+    bool ReleaseIfBelowMark();
+
+    bool Holding() const;
+    // The bytes of the hold that is standing right now, or zero.
+    uint64_t HeldBytes() const;
+    uint64_t EffectiveHoldTriggerBytes() const;
+    uint64_t EffectiveReleaseMarkBytes() const;
+
+    SharedMemorySpillGuardStats GetStats() const;
+    void ResetCounters();
+
+private:
+    bool MaybeReleaseLocked();
+
+    mutable std::mutex mutex_;
+    SharedMemorySpillGuardConfig config_{};
+    uint64_t local_usage_bytes_ = 0;
+    bool holding_ = false;
+    uint64_t held_bytes_ = 0;
+    SharedMemorySpillGuardStats stats_{};
+};
+
+// The four counters as one stats-line fragment, pinned by tests:
+// "spillguard_holds=<n> spillguard_refusals=<n> spillguard_bytes_held=<n> spillguard_releases=<n>"
+std::string FormatSharedMemorySpillGuardStats(const SharedMemorySpillGuardStats& stats);
+
+// ---------------------------------------------------------------------------
 // Pooled VRAM slabs for small and transient buffers (stage F38)
 // ---------------------------------------------------------------------------
 //
@@ -498,6 +607,10 @@ public:
     void set_max_bytes(uint64_t max_bytes);
 
     VramSlabPoolStats GetStats() const;
+    // Attaches an optional shared-memory spill guard consulted before a new
+    // committed slab is made. Null (the default) leaves the pool unchanged.
+    void SetSpillGuard(SharedMemorySpillGuard* guard);
+    SharedMemorySpillGuard* GetSpillGuard() const;
     // The blocks a slab of `size_class` holds.
     uint32_t BlocksPerSlab(uint32_t size_class) const;
     // The slab slots the pool has made. A slot index is stable for the life of
@@ -540,6 +653,7 @@ private:
     uint64_t blocks_in_use_[kVramSlabClassCount]{};
     uint64_t bytes_in_use_[kVramSlabClassCount]{};
     VramSlabPoolStats stats_;
+    SharedMemorySpillGuard* spill_guard_ = nullptr;
     mutable std::mutex mutex_;
 };
 
@@ -642,6 +756,44 @@ struct HostSamplerDesc {
 // The host's sampler of the console's sampler description (the 27 words the
 // console's `CreateSamplerX` takes).
 Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, HostSamplerDesc& out);
+
+// Issue #833: the console sampler-create slot reads a 27-dword description
+// block. A block readable in full whose enumerated fields are in the console's
+// domains decodes into the host sampler; a short, unreadable or out-of-domain
+// block falls back to the linear-wrap stand-in and is counted.
+inline constexpr uint64_t kConsoleSamplerBlockBytes = 27u * 4u;
+
+// Process-wide counters: one block decoded, one block refused by the guard.
+struct ConsoleSamplerSlotCounters {
+    uint64_t decoded = 0;
+    uint64_t fallback = 0;
+};
+ConsoleSamplerSlotCounters GetConsoleSamplerSlotCounters();
+void ResetConsoleSamplerSlotCounters();
+void AddConsoleSamplerSlotDecoded();
+void AddConsoleSamplerSlotFallback();
+
+// Whether the filter, reduction-mode, address-mode and comparison-function
+// words are inside the console's domains. Float fields are not judged here;
+// the decoder clamps or falls back for each of them.
+bool ConsoleSamplerBlockValid(const uint32_t words[27]);
+
+// The linear-wrap stand-in the slot stages when a block does not decode.
+HostSamplerDesc ConsoleLinearWrapSampler();
+
+// The host sampler description the slot stages for a block with
+// `readable_bytes` readable behind `words`.
+struct ConsoleSamplerSlotPlan {
+    HostSamplerDesc desc;
+    bool decoded = false;  // false: the linear-wrap stand-in is staged
+};
+ConsoleSamplerSlotPlan PlanConsoleSamplerSlot(const uint32_t* words,
+                                               uint64_t readable_bytes,
+                                               bool aniso_point_mip);
+
+// The D3D12_STATIC_BORDER_COLOR number nearest a host sampler description's
+// border colour (0 transparent black, 1 opaque black, 2 opaque white).
+uint32_t StaticBorderColorOfHostSampler(const HostSamplerDesc& desc);
 
 // The buffer view a decoded console descriptor becomes: the element
 // arithmetic the host's buffer views take, which the console's raw size and
@@ -1224,6 +1376,10 @@ enum class TexturePoolOutcome : uint32_t {
     // with it is refused rather than shadowing the first: `Free` would name one
     // of the two and the other would hold its bytes until `Reset`.
     DuplicateId = 3,
+    // The shared-memory spill guard held the new block this request needed.
+    Held = 4,
+    // The shared-memory spill guard was armed without a usable card budget.
+    GuardRefused = 5,
 };
 
 const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept;
@@ -1290,6 +1446,10 @@ public:
     void Reset();
 
     const TexturePoolConfig& Config() const noexcept { return config_; }
+    // Attaches an optional shared-memory spill guard consulted before a new
+    // block is committed. Null (the default) leaves the pool unchanged.
+    void SetSpillGuard(SharedMemorySpillGuard* guard);
+    SharedMemorySpillGuard* GetSpillGuard() const;
     bool Contains(uint64_t id) const;
     size_t AllocationCount() const;
 
@@ -1371,6 +1531,7 @@ private:
     Pool pools_[static_cast<size_t>(TexturePoolClass::Count)];
     std::vector<Live> live_;
     Stats stats_{};
+    SharedMemorySpillGuard* spill_guard_ = nullptr;
     mutable std::mutex mutex_;
 };
 
@@ -1732,131 +1893,108 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 //
-// A small GPU-owned shadow buffer used to be a committed resource of its own,
-// and a committed resource is a kernel call the title's thread waits on. The
-// console keeps its shadow memory in a few large slabs; the host answers the
-// same with a placed resource inside a placed heap, and the pool below is the
-// decision layer that carves small shadow buffers out of 16 MiB heaps without
-// making one host call.
+// Two allocators landed unwired in this tree: PlacedShadowSlabAllocator (issue
+// #682, small GPU-owned shadow buffers) and StreamedBufferRangePool (issue
+// #685, transient sub-ranges over host resource slabs). The duplicate F80
+// ShadowSlabPool was removed when this became the first runtime call site, as
+// ADR 0005 binds. Issue #765 wires both behind the single class B switch
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR (exact `1`, off by default, read fresh on
+// every decision). With the switch off the shim takes the per-buffer committed
+// paths it always took and none of these counters move.
 //
-// The pool is bounded by a slack cap: the bytes the slabs keep are at most
-// `2 * live + 64 MiB`, where `live` is what the sub-allocations hold. A pool
-// whose slabs are mostly holes - fragmentation past the cap - stops opening
-// slabs and answers the request standalone, which is the committed resource
-// the title would have had anyway, and the pool's accounting does not move.
-// A `Trim` gives the whole-empty slabs back and the pool starts placing
-// again.
+// ShadowSlabWiring serializes one PlacedShadowSlabAllocator lane (the shim
+// keeps one lane per device) and counts the requests served from a slab and the
+// per-buffer fallbacks when a slab was refused or exhausted. A request over the
+// small-shadow threshold or one the retention cap turns into a standalone
+// answer is counted as a fallback and the caller keeps its per-buffer path.
+//
+// StreamedRangeWiring wraps a StreamedBufferRangePool with the same counting
+// contract for transient streamed ranges (the packed readback staging range): a
+// carved range is a slab carve, and a pool refusal (zero size, alignment
+// overflow, request larger than a slab, slab exhaustion or a slab factory that
+// refuses) is a per-buffer fallback. Slab creation and destruction go through
+// the callbacks the caller supplies; the wrapper counts the slabs and slab
+// bytes the callbacks created and released.
 
-inline constexpr uint64_t kShadowSlabBytes = 16ull * 1024ull * 1024ull;
-inline constexpr uint64_t kShadowSlabMaxBlockBytes = 1ull * 1024ull * 1024ull;
-inline constexpr uint64_t kShadowSlabPlacementAlignment = 64ull * 1024ull;
-inline constexpr uint64_t kShadowSlabSlackFloorBytes = 64ull * 1024ull * 1024ull;
+inline constexpr std::size_t kShadowSlabStagingAlignmentBytes = 64ull * 1024ull;
+inline constexpr std::size_t kShadowSlabStagingMaxBytes = kSmallShadowThresholdBytes;
+inline constexpr uint64_t kStreamedRangeSlabBytes = 4ull * 1024ull * 1024ull;
+inline constexpr uint64_t kStreamedRangeDefaultAlignment = 256;
 
-enum class ShadowSlabOutcome : uint32_t {
-    // Sub-allocated inside a slab heap: `slab` and `offset` name where.
-    Placed = 0,
-    // No slab had a hole, and opening one would pass the slack cap: the
-    // caller creates the buffer standalone and the pool counts it.
-    Standalone = 1,
-    // No bytes, or more than one block holds.
-    Refused = 2,
+bool ShadowSlabAllocatorEnabled() noexcept;
+
+struct ShadowSlabWiringStats {
+    uint64_t slabs = 0;          // slabs the allocator keeps
+    uint64_t slab_bytes = 0;     // bytes the kept slabs hold
+    uint64_t live_bytes = 0;     // bytes the live slab carves hold
+    uint64_t carves = 0;         // requests served from a slab
+    uint64_t fallbacks = 0;      // requests counted for the per-buffer path
 };
 
-const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept;
-
-// Where one shadow buffer sits. A `Standalone` answer carries no slab and no
-// offset: the caller owns the whole resource.
-struct ShadowSlabPlacement {
-    ShadowSlabOutcome outcome = ShadowSlabOutcome::Refused;
-    uint32_t slab = 0;      // the slab slot, stable for the pool's life
-    uint64_t offset = 0;    // bytes from the slab's start
-    uint64_t bytes = 0;     // the bytes reserved (the request rounded to alignment)
-};
-
-struct ShadowSlabStats {
-    uint64_t slabs = 0;              // slab heaps the pool keeps
-    uint64_t kept_bytes = 0;         // bytes the slabs hold
-    uint64_t live_bytes = 0;         // bytes the live placements hold
-    uint64_t peak_live_bytes = 0;
-    uint64_t allocations = 0;        // requests the slabs served
-    uint64_t reuses = 0;             // ones served from a hole a release made
-    uint64_t standalone = 0;         // requests the slack cap turned away
-    uint64_t refusals = 0;
-    uint64_t trimmed_slabs = 0;
-    uint64_t trimmed_bytes = 0;
-};
-
-class ShadowSlabPool {
+class ShadowSlabWiring {
 public:
-    explicit ShadowSlabPool(uint64_t slab_bytes = kShadowSlabBytes,
-                            uint64_t max_block_bytes = kShadowSlabMaxBlockBytes,
-                            uint64_t alignment = kShadowSlabPlacementAlignment,
-                            uint64_t slack_floor_bytes = kShadowSlabSlackFloorBytes);
-    ShadowSlabPool(const ShadowSlabPool&) = delete;
-    ShadowSlabPool& operator=(const ShadowSlabPool&) = delete;
+    explicit ShadowSlabWiring(std::size_t slab_bytes = kDefaultShadowSlabBytes,
+                              std::size_t alignment = kDefaultShadowAlignment);
+    ShadowSlabWiring(const ShadowSlabWiring&) = delete;
+    ShadowSlabWiring& operator=(const ShadowSlabWiring&) = delete;
 
-    // Places a shadow buffer of `bytes` bytes. The answer is `Placed` with the
-    // slot and offset filled, `Standalone` when the slack cap says the next
-    // slab is not worth it, or `Refused` for a request no slab can hold.
-    ShadowSlabOutcome Allocate(uint64_t bytes, ShadowSlabPlacement& out);
+    // Carves `bytes` from a slab. Returns true and fills `out` for a slab
+    // allocation; returns false (and counts a fallback) for an oversized
+    // request, an allocator refusal, or a standalone answer from the cap.
+    bool Allocate(std::size_t bytes, std::size_t alignment, SlabAllocation& out);
 
-    // Gives a placement back. False (and no accounting moved) when the
-    // placement is not the pool's, or one already given back.
-    bool Release(const ShadowSlabPlacement& placement);
+    // Returns a slab allocation to its slab. False when the allocator refused it.
+    bool Free(const SlabAllocation& alloc);
 
-    // Releases every slab whose blocks are all free, and answers the bytes
-    // that gave back. The slot a released slab held is never reused.
-    uint64_t Trim();
+    // Retires empty slabs and answers how many were retired.
+    std::size_t RetireUnusedSlabs();
 
-    // Drops every record. The caller releases the host heaps first.
-    void Reset();
+    // True while the slab id names a slab the allocator still keeps.
+    bool HasSlab(std::int64_t slab_id) const;
 
-    ShadowSlabStats GetStats() const;
-    // The slab slots the pool has made, trimmed ones included.
-    size_t SlabSlots() const;
-    uint64_t slab_bytes() const noexcept { return slab_bytes_; }
+    ShadowSlabWiringStats Stats() const noexcept;
 
 private:
-    struct Extent {
-        uint64_t offset = 0;
-        uint64_t bytes = 0;
-    };
-    struct Slab {
-        uint64_t bytes = 0;
-        std::vector<Extent> free;  // ascending, coalesced
-        bool trimmed = false;
-        // Whether a release ever gave this slab bytes back: a placement into
-        // such a slab is a reuse, not the slab being filled for the first
-        // time.
-        bool ever_released = false;
-        bool idle() const {
-            return free.size() == 1 && free[0].offset == 0 && free[0].bytes == bytes;
-        }
-    };
-    // One live sub-allocation, kept so a release is the pool's own and a
-    // double release is visible rather than a free list corrupted in place.
-    struct Live {
-        uint32_t slab = 0;
-        uint64_t offset = 0;
-        uint64_t bytes = 0;
-    };
+    PlacedShadowSlabAllocator allocator_;
+    uint64_t carves_ = 0;
+    uint64_t fallbacks_ = 0;
+};
 
-    const Slab* FindSlab(uint32_t slot) const;
-    bool PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset);
-    void ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes);
+struct StreamedRangeWiringStats {
+    uint64_t slabs = 0;          // slabs the pool currently keeps
+    uint64_t slab_bytes = 0;     // bytes those slabs hold
+    uint64_t carves = 0;         // ranges the pool carved
+    uint64_t fallbacks = 0;      // range requests that fell back per buffer
+    uint64_t slab_creates = 0;   // slabs the factory created
+    uint64_t slab_releases = 0;  // slabs destroyed
+};
 
-    uint64_t slab_bytes_ = kShadowSlabBytes;
-    uint64_t max_block_bytes_ = kShadowSlabMaxBlockBytes;
-    uint64_t alignment_ = kShadowSlabPlacementAlignment;
-    uint64_t slack_floor_bytes_ = kShadowSlabSlackFloorBytes;
-    std::vector<Slab> slabs_;
-    std::vector<Live> live_placements_;
-    uint64_t live_bytes_ = 0;
-    ShadowSlabStats stats_;
-    mutable std::mutex mutex_;
+class StreamedRangeWiring {
+public:
+    explicit StreamedRangeWiring(StreamedBufferPoolConfig config);
+    ~StreamedRangeWiring();
+    StreamedRangeWiring(const StreamedRangeWiring&) = delete;
+    StreamedRangeWiring& operator=(const StreamedRangeWiring&) = delete;
+
+    Status Allocate(uint64_t bytes, uint64_t alignment, StreamedBufferRange& out);
+    Status Free(const StreamedBufferRange& range, uint64_t fence_value = 0);
+    void RetireCompleted(uint64_t completed_fence);
+    StreamedRangeWiringStats Stats() const;
+
+private:
+    // The counters come before the pool: the pool's destructor invokes the
+    // destroy_slab callback this wrapper installed, and that callback updates
+    // these atomics, so the pool must be destroyed while they are still alive.
+    std::atomic<uint64_t> slabs_{0};
+    std::atomic<uint64_t> slab_bytes_{0};
+    std::atomic<uint64_t> carves_{0};
+    std::atomic<uint64_t> fallbacks_{0};
+    std::atomic<uint64_t> slab_creates_{0};
+    std::atomic<uint64_t> slab_releases_{0};
+    std::unique_ptr<StreamedBufferRangePool> pool_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1995,6 +2133,85 @@ private:
     DeferredReleaseStats stats_;
     mutable std::mutex mutex_;
 };
+
+// ---------------------------------------------------------------------------
+// The deferred release wiring (issue #581)
+// ---------------------------------------------------------------------------
+//
+// The queue above landed with no caller: a resource proxy the title released
+// to zero was destroyed on the spot, under whatever locks the thread that
+// called `Release` held, and on a title that churns resources the submitting
+// thread stalled behind the destruction. This wiring is the piece the D3D12.X
+// shim drives: it owns the queue, keeps the destroy action of each retired
+// resource under the id the queue holds, and runs those actions only after the
+// fence has passed and only when the caller says the submission lock is not
+// held.
+//
+// Behind `BLACKWALL_DEFERRED_RELEASE_QUEUE` (exact `1`, off by default, read
+// fresh on every retirement): with the switch off the shim takes the path it
+// took before this wiring existed - the destroy action runs inline and no
+// counter of the wiring moves.
+
+// The switch that arms the deferred release. Only the exact value "1" arms it.
+inline constexpr const char* kDeferredReleaseQueueEnvVar = "BLACKWALL_DEFERRED_RELEASE_QUEUE";
+
+// "1" arms the deferred release; anything else, unset or empty included,
+// leaves it off.
+bool DeferredReleaseSwitchIsOn(const char* value) noexcept;
+
+// The switch read fresh from the environment, so a test that flips the
+// variable in its own process sees the flip.
+bool DeferredReleaseQueueEnabled() noexcept;
+
+// Holds the retired resources of one process. `Retire` names a destroy action
+// under a fresh id and hands the id, the current fence value and the flights
+// in flight to the queue; `Poll` runs the destroy actions whose fence has run
+// past, in retirement order; `DrainAll` runs every action still held when no
+// fence will pass any more (device teardown).
+//
+// Lock rule: the destroy actions never run under a lock of this object, and
+// `Poll` and `DrainAll` run nothing while the caller names the submission lock
+// as held, so a destroy never lands inside the submission path's locked
+// section. The actions are user code: a destroy may retire another resource.
+class DeferredReleaseWiring {
+public:
+    using DestroyAction = std::function<void()>;
+
+    DeferredReleaseWiring() = default;
+    DeferredReleaseWiring(const DeferredReleaseWiring&) = delete;
+    DeferredReleaseWiring& operator=(const DeferredReleaseWiring&) = delete;
+
+    // Retires one resource. A null action retires nothing and answers 0. The
+    // answer is the retirement id, the handle the shim's own table can use.
+    uint64_t Retire(DestroyAction destroy, uint64_t current_fence_value, uint64_t flights);
+
+    // Runs the destroy actions whose fence the completed value has run past,
+    // in retirement order, with no lock of this object held. While
+    // `under_submission_lock` is true nothing runs and every action stays
+    // pending for a later poll. Returns how many actions ran.
+    size_t Poll(uint64_t completed_fence_value, bool under_submission_lock = false);
+
+    // Runs every destroy action still held, in retirement order, under the
+    // same lock rule as `Poll`. Returns how many actions ran.
+    size_t DrainAll(bool under_submission_lock = false);
+
+    // The resources the wiring still holds.
+    size_t PendingCount() const;
+    DeferredReleaseStats GetStats() const;
+
+private:
+    size_t RunActions(const std::vector<uint64_t>& ids);
+
+    std::atomic<uint64_t> next_id_{1};
+    DeferredReleaseQueue queue_;
+    mutable std::mutex actions_mutex_;
+    std::unordered_map<uint64_t, DestroyAction> actions_;
+};
+
+// The stats line of the wiring: "defrel_queued=<n> defrel_released=<n>
+// defrel_peak_pending=<n>" (the resources retired, the ones a poll released
+// and the most the wiring held at once).
+std::string FormatDeferredReleaseStats(const DeferredReleaseStats& stats);
 
 // ---------------------------------------------------------------------------
 // The commit-headroom valve and long-session memory smoother (issue #580)
@@ -2171,6 +2388,360 @@ private:
     CommitValveConfig config_{};
     LogSink sink_;
     CommitValveStats stats_{};
+};
+
+
+// ---------------------------------------------------------------------------
+// Memory budget metrics and generic VRAM-band budgets (issue #582)
+// ---------------------------------------------------------------------------
+//
+// A run reports its process memory (current and peak RSS and commit) and the
+// GPU allocation bytes the runner tracks. The generic budget policy turns a
+// device's dedicated VRAM into one of five bands and gives every band the same
+// three ceilings, so a report on a small card and a report on a large card are
+// read against the budget of the card they ran on instead of one fixed number.
+//
+// The band boundaries reuse the low-VRAM and console figures this tree already
+// names: under 4 GiB, 4 to 6 GiB, 6 to 10 GiB, 10 to 16 GiB and 16 GiB or
+// more. An unknown, UMA or software adapter reports no dedicated VRAM and
+// falls to the lowest band, so an absent figure never reads as the largest
+// card.
+//
+// Every ceiling has the same two thresholds: at or below warn_permille of the
+// ceiling (800, 80 percent) the status is pass, above it and at or below the
+// ceiling the status is warn, and above the ceiling the status is fail. A
+// measurement is evaluated at the larger of its current and peak reading, so a
+// peak that came back down still counts against the budget for the run.
+
+inline constexpr uint64_t kMemoryBudgetGiB = 1024ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMemoryBudgetBand4GiB = 4ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand6GiB = 6ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand10GiB = 10ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand16GiB = 16ull * kMemoryBudgetGiB;
+inline constexpr uint32_t kMemoryBudgetWarnPermille = 800;
+
+enum class VramBand : uint32_t {
+    kUnder4GiB = 0,
+    k4To6GiB = 1,
+    k6To10GiB = 2,
+    k10To16GiB = 3,
+    k16GiBPlus = 4,
+};
+
+// Stable band name: "under-4gib", "4to6gib", "6to10gib", "10to16gib" or
+// "16gib-plus".
+const char* VramBandName(VramBand band) noexcept;
+
+// The band for `dedicated_vram_bytes`. Zero (unknown, UMA or software) selects
+// the lowest band.
+VramBand ClassifyVramBand(uint64_t dedicated_vram_bytes) noexcept;
+
+enum class MemoryBudgetStatus : uint32_t {
+    kPass = 0,
+    kWarn = 1,
+    kFail = 2,
+};
+
+// Stable status name: "pass", "warn" or "fail".
+const char* MemoryBudgetStatusName(MemoryBudgetStatus status) noexcept;
+
+struct MemoryBudgetLimits {
+    uint64_t rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t gpu_bytes = 0;
+};
+
+struct MemoryBudgetPolicy {
+    VramBand band = VramBand::kUnder4GiB;
+    uint32_t warn_permille = kMemoryBudgetWarnPermille;
+    MemoryBudgetLimits limits{};
+};
+
+// The ceilings of one band:
+//   under-4gib   rss 2 GiB  commit 3 GiB  tracked GPU 1 GiB
+//   4to6gib      rss 3 GiB  commit 4 GiB  tracked GPU 2 GiB
+//   6to10gib     rss 4 GiB  commit 6 GiB  tracked GPU 4 GiB
+//   10to16gib    rss 6 GiB  commit 8 GiB  tracked GPU 8 GiB
+//   16gib-plus   rss 8 GiB  commit 12 GiB tracked GPU 12 GiB
+MemoryBudgetPolicy MemoryBudgetPolicyForBand(VramBand band) noexcept;
+MemoryBudgetPolicy MemoryBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept;
+
+// The status of `used_bytes` against `limit_bytes`: pass at or below 80
+// percent, warn above 80 percent up to the limit inclusive, fail above the
+// limit. A zero limit is an unset budget: zero usage passes and any usage
+// fails. A warn_permille above 1000 is clamped to 1000.
+MemoryBudgetStatus ClassifyMemoryBudget(
+    uint64_t used_bytes,
+    uint64_t limit_bytes,
+    uint32_t warn_permille = kMemoryBudgetWarnPermille) noexcept;
+
+struct MemoryBudgetUsage {
+    uint64_t rss_bytes = 0;
+    uint64_t peak_rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t peak_commit_bytes = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t peak_tracked_gpu_bytes = 0;
+};
+
+struct MemoryBudgetMeasurement {
+    VramBand band = VramBand::kUnder4GiB;
+    MemoryBudgetLimits limits{};
+    // The reading each status was evaluated at: the larger of current and peak.
+    uint64_t rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    MemoryBudgetStatus rss = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus commit = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus gpu = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus overall = MemoryBudgetStatus::kPass;
+};
+
+// Evaluates the three readings against the policy. `overall` is the worst of
+// the three statuses (fail beats warn beats pass).
+MemoryBudgetMeasurement EvaluateMemoryBudget(
+    const MemoryBudgetUsage& usage,
+    const MemoryBudgetPolicy& policy) noexcept;
+
+// ---------------------------------------------------------------------------
+// The console address view (d3d12_xs address-view slot)
+// ---------------------------------------------------------------------------
+//
+// The console's address-view creation builds a shader resource view over a
+// console address that no resource object names. The runner holds address
+// ranges it can back: the resource ranges a title registered and the GPU
+// address pools a title created. This planner resolves the record's address
+// against those ranges, decides whether a host view can be built, and derives
+// the host SRV shape from the record without touching a device.
+
+// The console's address-view record is a fixed 64-byte structure. This tree's
+// reading of its fields:
+//   +0x00 uint32 format     the view's DXGI_FORMAT word (0 for a structured view)
+//   +0x04 uint32 dimension  0 typed buffer, 1 structured buffer, 2 raw buffer
+//   +0x08 uint32 stride     structured element stride in bytes, 0 otherwise
+//   +0x0C uint32 reserved   must be 0
+//   +0x10 uint64 size       bytes the view covers, 0 means to the range's end
+//   +0x28 uint64 address    the console address the view names
+inline constexpr size_t kConsoleAddressViewBytes = 64;
+inline constexpr size_t kNoConsoleAddressRange = static_cast<size_t>(-1);
+inline constexpr uint32_t kConsoleAddressSrvFormatR32Typeless = 39;
+
+// One console address range a range registry backs. `host_backed` says a host
+// resource serves the range; a range a page pool registers without a host
+// resource is carried so the resolver still sees it, but it cannot become a
+// host view.
+struct ConsoleAddressRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    bool host_backed = false;
+};
+
+enum class ConsoleAddressSrvOutcome : uint32_t {
+    kCreated = 0,   // a host-backed range holds the address
+    kUnbacked = 1,  // no host-backed range holds the address
+};
+
+// The host SRV an address view becomes, decided device-free.
+struct HostAddressSrvPlan {
+    ConsoleAddressSrvOutcome outcome = ConsoleAddressSrvOutcome::kUnbacked;
+    // The range that resolved the address, or kNoConsoleAddressRange.
+    size_t range_index = kNoConsoleAddressRange;
+    // The console address the record named.
+    uint64_t address = 0;
+    // Bytes from the backing range's base to the address.
+    uint64_t range_offset = 0;
+    // Bytes the view covers after clamping to the range's end.
+    uint64_t size_in_bytes = 0;
+    // The DXGI format the host SRV is written with (R32_TYPELESS for a raw
+    // buffer, DXGI_FORMAT_UNKNOWN value 0 for a structured buffer).
+    uint32_t format = 0;
+    // 0 typed buffer, 1 structured buffer, 2 raw buffer.
+    uint32_t view_dimension = 0;
+    uint32_t structure_stride = 0;
+    uint32_t first_element = 0;
+    uint32_t num_elements = 0;
+    bool raw = false;
+};
+
+// Plans the host SRV of one console address-view record. A record shorter or
+// longer than kConsoleAddressViewBytes, a malformed dimension, a typed view
+// with no format, or a structured view with a stride the host cannot take is
+// refused with InvalidArgument. An address no host-backed range holds, or a
+// null record, is `kUnbacked` with an Ok status: the caller writes the null
+// view. When several ranges hold the address, the smallest host-backed range
+// wins so a sub-range carving does not lose to a covering parent range.
+Status PlanConsoleAddressSrv(
+    const void* record,
+    size_t record_bytes,
+    const ConsoleAddressRange* ranges,
+    size_t range_count,
+    HostAddressSrvPlan& out);
+
+// ---------------------------------------------------------------------------
+// The spare-heap trimmer (issue #752)
+// ---------------------------------------------------------------------------
+//
+// The four pools in this tree keep spare memory for per-frame churn, and each
+// has a `Trim` that gives back the slabs and blocks nothing holds: the VRAM
+// slab pool, the placed-texture allocator, the placed shadow-slab pool and the
+// constant buffer pool. Spare memory is only worth returning while the card is
+// under pressure and the churn the spare exists for has gone quiet, so a trim
+// on every tick would fight the pool it is meant to help.
+//
+// `SpareHeapTrimmer` is the gate and the accounting. One tick takes a card
+// usage reading and a millisecond clock, and opens only when the switch is on,
+// the tick interval has elapsed and the reading is at or past the card target.
+// With the gate open each listed pool whose last touch is at least the idle age
+// old is trimmed through its own probe and the bytes its `Trim` answers are
+// counted per pool; a pool touched inside the idle age is skipped and counted
+// with its `Trim` uncalled. A pool with blocks in flight answers its own `Trim`
+// (the pools keep those slabs). The switch `BLACKWALL_TRIM_SPARE_HEAP` arms the
+// worker in `src/runtime/spare_heap_trim.cpp`; only the exact value `1` does.
+// The card target is the warn threshold of the tracked GPU ceiling of the
+// device's VRAM band (`SpareHeapTrimCardTargetBytes`). A zero target is unset
+// and the gate refuses rather than trimming with no pressure reading.
+
+// The switch that arms the periodic spare-heap trimmer. Only the exact value
+// "1" arms it.
+inline constexpr const char* kSpareHeapTrimEnvVar = "BLACKWALL_TRIM_SPARE_HEAP";
+// How long a pool has to go untouched before its spare memory may be trimmed.
+inline constexpr uint64_t kSpareHeapTrimIdleAgeMs = 5000;
+// The least time between two trimmer ticks.
+inline constexpr uint64_t kSpareHeapTrimTickMs = 1000;
+
+// The pools the trimmer drives, one probe each.
+enum class SpareHeapPool : uint32_t {
+    kVramSlabs = 0,
+    kTextureBlocks = 1,
+    kShadowSlabs = 2,
+    kConstantBuffers = 3,
+};
+// One entry per pool kind, indexed by the enum value.
+inline constexpr size_t kSpareHeapPoolCount = 4;
+
+// Stable pool name: "vram-slabs", "texture-blocks", "shadow-slabs" or
+// "constant-buffers".
+const char* SpareHeapPoolName(SpareHeapPool pool) noexcept;
+
+// "1" arms the trimmer; anything else, an unset variable included, leaves it
+// off.
+bool SpareHeapTrimSwitchIsOn(const char* value) noexcept;
+
+// The card-pressure target in bytes for a device of `dedicated_vram_bytes`:
+// the warn threshold (the band policy's warn permille) of the generic tracked
+// GPU ceiling of its VRAM band. An unknown or software adapter (zero) selects
+// the lowest band, so an absent figure never reads as the largest card.
+uint64_t SpareHeapTrimCardTargetBytes(uint64_t dedicated_vram_bytes) noexcept;
+
+struct SpareHeapTrimConfig {
+    // Card pressure: a usage reading at or past this many bytes arms the gate.
+    // Zero is unset and the gate refuses.
+    uint64_t card_target_bytes = 0;
+    // A pool is idle once this long has passed since its last touch.
+    uint64_t idle_age_ms = kSpareHeapTrimIdleAgeMs;
+    // The least time between two ticks; zero ticks every call.
+    uint64_t tick_interval_ms = kSpareHeapTrimTickMs;
+    // The switch value the caller resolved; false keeps every Trim uncalled.
+    bool enabled = false;
+};
+
+// One pool as the trimmer sees it: the spare bytes it holds now (what a Trim
+// would give back), and the Trim itself, which answers the bytes it returned.
+struct SpareHeapPoolProbe {
+    SpareHeapPool pool = SpareHeapPool::kVramSlabs;
+    // Read on every tick so a probe registered once with the runtime worker
+    // sees the pool's live spare bytes. Empty falls back to `spare_bytes`.
+    std::function<uint64_t()> spare_reading;
+    // A fixed reading for a direct Tick caller that has no live reading.
+    uint64_t spare_bytes = 0;
+    std::function<uint64_t()> trim;
+};
+
+enum class SpareHeapTrimGate : uint32_t {
+    // The gate opened: the idle pools were trimmed.
+    kRan = 0,
+    // The switch was off: no Trim was called.
+    kDisabled = 1,
+    // The tick came before the tick interval elapsed: no Trim was called.
+    kInterval = 2,
+    // The card usage reading was below the target (or no target was set): no
+    // Trim was called.
+    kBelowTarget = 3,
+};
+
+// Stable gate name: "ran", "disabled", "interval" or "below-target".
+const char* SpareHeapTrimGateName(SpareHeapTrimGate gate) noexcept;
+
+// What one tick decided and did.
+struct SpareHeapTrimResult {
+    SpareHeapTrimGate gate = SpareHeapTrimGate::kDisabled;
+    bool ran = false;
+    // The bytes each pool's Trim returned this pass, indexed by SpareHeapPool.
+    uint64_t bytes_returned[kSpareHeapPoolCount] = {};
+    uint64_t pools_trimmed = 0;
+    // Pools the idle-age gate kept out of this pass (touched inside the age).
+    uint64_t pools_skipped_active = 0;
+    uint64_t bytes_total = 0;
+};
+
+// The cumulative counters across every tick of one trimmer.
+struct SpareHeapTrimStats {
+    uint64_t ticks = 0;
+    // Passes the gate let through and the ticks the gate skipped, among them
+    // the ticks skipped for each gate reason.
+    uint64_t passes = 0;
+    uint64_t passes_skipped = 0;
+    uint64_t skipped_disabled = 0;
+    uint64_t skipped_interval = 0;
+    uint64_t skipped_below_target = 0;
+    uint64_t pools_trimmed = 0;
+    uint64_t pools_skipped_active = 0;
+    uint64_t bytes_returned[kSpareHeapPoolCount] = {};
+    uint64_t bytes_total = 0;
+};
+
+// The one bounded line a pass logs: the gate, the reading, the bytes returned
+// per pool and the cumulative passes the gate skipped.
+std::string FormatSpareHeapTrimLine(const SpareHeapTrimResult& result,
+                                    const SpareHeapTrimStats& stats, uint64_t usage_bytes,
+                                    uint64_t card_target_bytes);
+
+// The stateful trimmer: holds the gate state, the per-pool last-touch times
+// and the counters. Thread-safe. The caller owns the pools and passes their
+// probes to each tick; the trimmer never keeps a probe between ticks.
+class SpareHeapTrimmer {
+public:
+    using LogSink = std::function<void(const std::string& line)>;
+
+    explicit SpareHeapTrimmer(const SpareHeapTrimConfig& config = {});
+
+    void Configure(const SpareHeapTrimConfig& config);
+    SpareHeapTrimConfig GetConfig() const;
+    // With no sink set a pass that trimmed or skipped a pool writes one
+    // `[Blackwall][spare-trim]` line to stderr.
+    void SetLogSink(LogSink sink);
+
+    // Records that `pool` served work at `now_ms`; the idle age counts from
+    // here. A pool never touched is idle.
+    void NotePoolTouched(SpareHeapPool pool, uint64_t now_ms);
+
+    // One periodic tick against a card usage reading. Opens the gate only when
+    // enabled, the tick interval has elapsed and `usage_bytes` is at or past
+    // the target, and then calls only the probes of pools idle past the age.
+    SpareHeapTrimResult Tick(uint64_t now_ms, uint64_t usage_bytes,
+                             const std::vector<SpareHeapPoolProbe>& pools);
+
+    SpareHeapTrimStats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    SpareHeapTrimConfig config_{};
+    LogSink sink_;
+    SpareHeapTrimStats stats_{};
+    uint64_t last_touched_ms_[kSpareHeapPoolCount] = {};
+    bool pool_touched_[kSpareHeapPoolCount] = {};
+    bool has_ticked_ = false;
+    uint64_t last_tick_ms_ = 0;
 };
 
 }  // namespace blackwall::gpu

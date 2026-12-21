@@ -22,6 +22,12 @@ namespace {
 #if defined(_MSC_VER)
 
 LONG WINAPI SehFaultFilter(EXCEPTION_POINTERS* info) {
+    // Issue #834: the frame cap's clean stop is not a fault. Handle it here as
+    // a clean return of 0 instead of letting the crash report see it.
+    if (info != nullptr && info->ExceptionRecord != nullptr &&
+        info->ExceptionRecord->ExceptionCode == kGuestCleanStopExceptionCode) {
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
     AvTraceNoteFault(reinterpret_cast<const EXCEPTION_POINTERS*>(info), "seh-wrapped guest call");
     // The crash report's unhandled filter still has to see this.
     return EXCEPTION_CONTINUE_SEARCH;
@@ -40,10 +46,12 @@ uint32_t SehCallGuest(uint64_t (*fn)(void*), void* ctx, int* out_exit_code) {
         }
         return 0;
     } __except (SehFaultFilter(GetExceptionInformation())) {
-        // Unreachable while the filter continues the search: the body runs
-        // only when the filter says it handles the exception, which it never
-        // does. Kept so the construct is legal and reads whole.
-        return 1;
+        // Issue #834: only the frame cap's clean stop reaches this handler.
+        // Every fault continues the search to the crash report instead.
+        if (out_exit_code) {
+            *out_exit_code = 0;
+        }
+        return 0;
     }
 #else
     // A host without SEH cannot wrap; the direct call keeps the boot path

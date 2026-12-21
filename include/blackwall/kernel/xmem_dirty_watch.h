@@ -72,6 +72,16 @@ public:
     // Stops watching every page of `token`, for a region that is going away.
     void Forget(uint64_t token) noexcept;
 
+    // Range registration (issue #847). A guest XMem allocation is armed with
+    // the dirty-page watch before any host view of it exists: the range it
+    // names is recorded here, so the watch answers which guest ranges a run
+    // armed even when no page of one has been watched yet. Registration is
+    // bookkeeping only and makes no platform call.
+    Status RegisterRange(uint64_t base, uint64_t size);
+    void UnregisterRange(uint64_t base, uint64_t size) noexcept;
+    bool IsRangeRegistered(uint64_t base, uint64_t size) const;
+    size_t RegisteredRangeCount() const;
+
     size_t WatchedPageCount() const;
     // The host pages watched under one token.
     size_t WatchedPageCountFor(uint64_t token) const;

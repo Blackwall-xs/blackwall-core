@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -64,8 +65,46 @@ void AvTraceRecord(const char* api, const char* detail, uint64_t result);
 uint64_t AvTraceRecordedCount();
 
 // The ring as text, oldest first. Only a test or a live caller formats this:
-// the fault path prints through the raw-handle writer instead.
+// the fault path reads a fixed try-lock snapshot instead (issue #823), so a
+// held page lock cannot spin the fault block. This function still waits on the
+// ring lock and allocates a std::string, so it is not for use inside a fault.
 std::string AvTraceSnapshot();
+
+// Issue #766: the ring as a fixed value for the crash evidence record, the
+// same shape `BootTraceFixedSnapshot` gives the start-up trace. The crash
+// writer runs inside the fault, so the read allocates nothing and never waits:
+// a lock the faulting thread holds itself (it may have faulted inside
+// `AvTraceRecord`) leaves `readable` false and no entries rather than spinning.
+// The snapshot is the tail of the ring bounded to the last
+// `kAvTraceCrashEntries` records, oldest first; `api` is the call token the
+// producer passed in and `detail` its short text, both truncated to the ring's
+// own field widths.
+inline constexpr size_t kAvTraceCrashEntries = 16;
+inline constexpr size_t kAvTraceApiCapacity = 32;
+inline constexpr size_t kAvTraceDetailCapacity = 56;
+
+struct AvTraceFixedEntry {
+    uint64_t seq = 0;
+    uint64_t result = 0;
+    uint32_t thread = 0;
+    char api[kAvTraceApiCapacity] = {};
+    char detail[kAvTraceDetailCapacity] = {};
+};
+
+struct AvTraceFixedSnapshot {
+    // The trace was armed; false means no shim recorded anything.
+    bool enabled = false;
+    // False when the ring lock was held and the entries could not be read.
+    bool readable = true;
+    // The ring's total record count at the read, not the bounded entry count.
+    uint64_t recorded = 0;
+    uint32_t count = 0;
+    AvTraceFixedEntry entries[kAvTraceCrashEntries] = {};
+};
+
+// Copies the tail of the ring into `out`, allocation-free, through a try-lock
+// on the shared page. `out` is zeroed first; a null pointer is a no-op.
+void ReadAvTraceFixed(AvTraceFixedSnapshot* out);
 
 // The one fault block the ring adds to a report: a phase line and the ring's
 // tail. Guarded per exception, so a first-chance vectored handler and an SEH

@@ -24,8 +24,23 @@
 // dxil.dll has nothing to check for it. The DXIL half of the criterion is the
 // lifter's compute module, validated with dxil.dll in `TestDxilStage` below and,
 // at length, in test_shader_pipeline.
+//
+// Issue #765 adds one live case beside them: with BLACKWALL_SHADOW_SLAB_ALLOCATOR
+// on, several small shadow staging buffers are carved from bounded slabs, the
+// explicit readback stages its pending writes through the streamed range pool,
+// an oversized streamed request falls back per buffer and is counted, the sync
+// and readback still see every dirty byte, and destroying the device releases
+// every slab exactly once. The live cases before it run with the switch off and
+// the slab counters are asserted untouched.
+//
+// Issue #581 adds one live case after it: the same synthetic compute frame
+// runs twice, with BLACKWALL_DEFERRED_RELEASE_QUEUE off and on, and the output
+// bytes are byte-identical; with the switch on the retired buffer proxies are
+// queued and the last-device drain releases them with nothing left pending,
+// and with it off the deferred counters do not move.
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -906,6 +921,317 @@ int TestLivePlacedAliasing() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #765: small ShadowBuffers from the placed shadow slab allocator and the
+// streamed range pool behind BLACKWALL_SHADOW_SLAB_ALLOCATOR
+// ---------------------------------------------------------------------------
+
+// Saves one environment variable and puts it back when this object leaves, so
+// the switch cannot leak into another test in the process.
+class ScopedEnvVar {
+public:
+    explicit ScopedEnvVar(const char* name) : name_(name) {
+#if defined(_MSC_VER)
+        char* current = nullptr;
+        size_t current_bytes = 0;
+        if (_dupenv_s(&current, &current_bytes, name_) == 0 && current != nullptr) {
+            had_value_ = true;
+            value_ = current;
+        }
+        std::free(current);
+#else
+        const char* current = std::getenv(name_);
+        if (current != nullptr) {
+            had_value_ = true;
+            value_ = current;
+        }
+#endif
+    }
+    ~ScopedEnvVar() { Set(had_value_ ? value_.c_str() : nullptr); }
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+    void Set(const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name_, value ? value : "");
+#else
+        if (value) {
+            setenv(name_, value, 1);
+        } else {
+            unsetenv(name_);
+        }
+#endif
+    }
+
+private:
+    const char* name_;
+    bool had_value_ = false;
+    std::string value_;
+};
+
+int TestLiveShadowSlabWiring() {
+    // Every live case before this one ran with the switch off: the slab lanes
+    // were never armed and none of their counters moved.
+    D3D12XBOX_SHADOW_SYNC_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&before), 0);
+    SX_CHECK_EQ(before.ShadowSlabCarves, uint64_t{0});
+    SX_CHECK_EQ(before.ShadowSlabFallbacks, uint64_t{0});
+    SX_CHECK_EQ(before.ShadowSlabs, uint64_t{0});
+    SX_CHECK_EQ(before.ShadowSlabCreates, uint64_t{0});
+    SX_CHECK_EQ(before.ShadowSlabReleases, uint64_t{0});
+    SX_CHECK_EQ(before.StreamedRangeCarves, uint64_t{0});
+    SX_CHECK_EQ(before.StreamedRangeFallbacks, uint64_t{0});
+    SX_CHECK_EQ(before.StreamedRangeSlabs, uint64_t{0});
+    SX_CHECK_EQ(before.StreamedRangeSlabCreates, uint64_t{0});
+    SX_CHECK_EQ(before.StreamedRangeSlabReleases, uint64_t{0});
+
+    ScopedEnvVar env("BLACKWALL_SHADOW_SLAB_ALLOCATOR");
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::ShadowSlabAllocatorEnabled());
+
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    // Six more small GPU-owned buffers beside the live pair: eight small
+    // shadowed buffers whose staging fits one 16 MiB slab.
+    constexpr int kSmallCount = 6;
+    std::vector<void*> small_buffers;
+    std::vector<uint64_t> small_va;
+    for (int i = 0; i < kSmallCount; ++i) {
+        void* buffer = CreateDeviceLocalBuffer(live.guest_device, kBufferBytes);
+        SX_CHECK(buffer != nullptr);
+        small_buffers.push_back(buffer);
+        small_va.push_back(static_cast<uint64_t>(
+            CallGuest(buffer, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0})));
+        SX_CHECK(small_va.back() != 0);
+    }
+
+    // The CPU writes a page into the input and a few words into each of the
+    // six small buffers.
+    const uint32_t written[4] = {1u, 2u, 3u, 4u};
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+    for (int i = 0; i < kSmallCount; ++i) {
+        void* small_mapped = nullptr;
+        SX_CHECK_EQ(CallGuest(small_buffers[i], kGuestResMap, uintptr_t{0},
+                              static_cast<void*>(nullptr), &small_mapped),
+                    0);
+        SX_CHECK(small_mapped != nullptr);
+        const uint32_t pattern[4] = {0x100u + static_cast<uint32_t>(i), 0u, 0u,
+                                     0x200u + static_cast<uint32_t>(i)};
+        std::memcpy(small_mapped, pattern, sizeof(pattern));
+        SX_CHECK_EQ(CallGuest(small_buffers[i], kGuestResUnmap, uintptr_t{0},
+                              static_cast<void*>(nullptr), uintptr_t{0}),
+                    0);
+    }
+
+    // One submission copies every dirty small shadow through its staging
+    // buffer: the input and the six small buffers, seven carves from one slab
+    // and no per-buffer fallback.
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+    D3D12XBOX_SHADOW_SYNC_STATS after_submit{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_submit), 0);
+    SX_CHECK_EQ(after_submit.ShadowSlabCarves - before.ShadowSlabCarves, uint64_t{7});
+    SX_CHECK_EQ(after_submit.ShadowSlabFallbacks, uint64_t{0});
+    SX_CHECK_EQ(after_submit.ShadowSlabs, uint64_t{1});
+    SX_CHECK_EQ(after_submit.ShadowSlabCreates, uint64_t{1});
+    SX_CHECK_EQ(after_submit.ShadowSlabBytes, uint64_t{16} * 1024 * 1024);
+    SX_CHECK_EQ(after_submit.StreamedRangeCarves, uint64_t{0});
+    SX_CHECK_EQ(after_submit.StreamedRangeFallbacks, uint64_t{0});
+
+    // The dispatch still read the dirty bytes: the shader's output comes back
+    // through the per-draw sync and the explicit readback unchanged.
+    uint32_t readback[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(readback), readback), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(readback[i], written[i] * 3u + 7u);
+    }
+    D3D12XBOX_SHADOW_SYNC_STATS after_output_read{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_output_read), 0);
+    SX_CHECK_EQ(after_output_read.StreamedRangeCarves, uint64_t{0});
+
+    // A CPU write into one of the small buffers after the submission, read
+    // back through the explicit path: the pending bytes are staged in a range
+    // carved from the streamed range pool (one 4 MiB slab), the readback sees
+    // the new words, and no per-buffer fallback is counted.
+    void* small_mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(small_buffers[0], kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &small_mapped),
+                0);
+    SX_CHECK(small_mapped != nullptr);
+    const uint32_t patched[4] = {41u, 42u, 43u, 44u};
+    std::memcpy(small_mapped, patched, sizeof(patched));
+    SX_CHECK_EQ(CallGuest(small_buffers[0], kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+    uint32_t patched_back[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(small_va[0], 0, sizeof(patched_back), patched_back), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(patched_back[i], patched[i]);
+    }
+    D3D12XBOX_SHADOW_SYNC_STATS after_range_read{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_range_read), 0);
+    SX_CHECK_EQ(after_range_read.StreamedRangeCarves - after_output_read.StreamedRangeCarves,
+                uint64_t{1});
+    SX_CHECK_EQ(after_range_read.StreamedRangeFallbacks, uint64_t{0});
+    SX_CHECK_EQ(after_range_read.StreamedRangeSlabs, uint64_t{1});
+    SX_CHECK_EQ(after_range_read.StreamedRangeSlabCreates, uint64_t{1});
+    SX_CHECK_EQ(after_range_read.StreamedRangeSlabBytes, uint64_t{4} * 1024 * 1024);
+
+    // A readback whose pending bytes exceed one 4 MiB slab: the streamed pool
+    // refuses the request, the per-buffer fallback carries the bytes and is
+    // counted, and the readback still answers with what the CPU wrote.
+    constexpr uint32_t kLargeBytes = 6u * 1024u * 1024u;
+    void* large = CreateDeviceLocalBuffer(live.guest_device, kLargeBytes);
+    SX_CHECK(large != nullptr);
+    const uint64_t large_va = static_cast<uint64_t>(
+        CallGuest(large, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(large_va != 0);
+    void* large_mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(large, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &large_mapped),
+                0);
+    SX_CHECK(large_mapped != nullptr);
+    std::memset(large_mapped, 0x5A, 5u * 1024u * 1024u);
+    const uint32_t anchor = 0x76543210u;
+    std::memcpy(large_mapped, &anchor, sizeof(anchor));
+    SX_CHECK_EQ(CallGuest(large, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+    uint32_t large_back = 0;
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(large_va, 0, sizeof(large_back), &large_back), 0);
+    SX_CHECK_EQ(large_back, anchor);
+    D3D12XBOX_SHADOW_SYNC_STATS after_large_read{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_large_read), 0);
+    SX_CHECK_EQ(after_large_read.StreamedRangeCarves, after_range_read.StreamedRangeCarves);
+    SX_CHECK_EQ(after_large_read.StreamedRangeFallbacks - after_range_read.StreamedRangeFallbacks,
+                uint64_t{1});
+
+    // The debug layer's verdict on the staging copies, as in the other live
+    // cases.
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+
+    // Teardown frees every slab once: the releases match the creates on both
+    // lanes and no slab stays live.
+    for (void* buffer : small_buffers) {
+        CallGuest(buffer, kGuestRelease);
+    }
+    CallGuest(large, kGuestRelease);
+    DestroyLive(live);
+    D3D12XBOX_SHADOW_SYNC_STATS after_destroy{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_destroy), 0);
+    SX_CHECK(after_destroy.ShadowSlabCreates >= uint64_t{1});
+    SX_CHECK_EQ(after_destroy.ShadowSlabReleases, after_destroy.ShadowSlabCreates);
+    SX_CHECK_EQ(after_destroy.ShadowSlabs, uint64_t{0});
+    SX_CHECK_EQ(after_destroy.ShadowSlabBytes, uint64_t{0});
+    SX_CHECK(after_destroy.StreamedRangeSlabCreates >= uint64_t{1});
+    SX_CHECK_EQ(after_destroy.StreamedRangeSlabReleases,
+                after_destroy.StreamedRangeSlabCreates);
+    SX_CHECK_EQ(after_destroy.StreamedRangeSlabs, uint64_t{0});
+    SX_CHECK_EQ(after_destroy.StreamedRangeSlabBytes, uint64_t{0});
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #581: resource retirement through the deferred release queue behind
+// BLACKWALL_DEFERRED_RELEASE_QUEUE
+// ---------------------------------------------------------------------------
+
+// One synthetic compute frame on WARP through the guest COM path: the CPU
+// writes four words into the input buffer's second page, one submission runs
+// the dispatch that reads them, and the CPU reads the four outputs back. The
+// buffers are released with the device the way a title tears its frame down.
+int RunSyntheticDeferredFrame(std::vector<uint32_t>& values) {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    const uint32_t written[4] = {1u, 2u, 3u, 4u};
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+
+    values.assign(4, 0u);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, values.size() * sizeof(uint32_t),
+                                       values.data()),
+                0);
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+
+    // DestroyLive releases the two buffer proxies, then the queue, the guest
+    // device and the device handle. With the switch on the two proxies are
+    // retired instead of destroyed and the last device drains them.
+    DestroyLive(live);
+    return 0;
+}
+
+int TestLiveDeferredReleaseQueue() {
+    ScopedEnvVar env("BLACKWALL_DEFERRED_RELEASE_QUEUE");
+
+    // Switch off: the path is the one it always was, the proxies are destroyed
+    // inline and no deferred counter moves.
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::DeferredReleaseQueueEnabled());
+    D3D12XBOX_DEFERRED_RELEASE_STATS before_off{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&before_off), 0);
+    SX_CHECK_EQ(before_off.Pending, uint64_t{0});
+    std::vector<uint32_t> off_values;
+    SX_CHECK_EQ(RunSyntheticDeferredFrame(off_values), 0);
+    D3D12XBOX_DEFERRED_RELEASE_STATS after_off{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&after_off), 0);
+    SX_CHECK_EQ(after_off.Queued, before_off.Queued);
+    SX_CHECK_EQ(after_off.Released, before_off.Released);
+    SX_CHECK_EQ(after_off.PendingPeak, before_off.PendingPeak);
+    SX_CHECK_EQ(after_off.Pending, uint64_t{0});
+    SX_CHECK_EQ(off_values.size(), size_t{4});
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(off_values[i], (i + 1u) * 3u + 7u);
+    }
+
+    // Switch on: the same frame produces byte-identical output, and the two
+    // retired buffer proxies were queued and then released by the last-device
+    // drain, in retirement order, with nothing left pending.
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::DeferredReleaseQueueEnabled());
+    std::vector<uint32_t> on_values;
+    SX_CHECK_EQ(RunSyntheticDeferredFrame(on_values), 0);
+    SX_CHECK_EQ(on_values.size(), off_values.size());
+    SX_CHECK(std::memcmp(on_values.data(), off_values.data(),
+                         off_values.size() * sizeof(uint32_t)) == 0);
+    D3D12XBOX_DEFERRED_RELEASE_STATS after_on{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&after_on), 0);
+    SX_CHECK(after_on.Queued - after_off.Queued >= uint64_t{2});
+    SX_CHECK_EQ(after_on.Released - after_off.Released, after_on.Queued - after_off.Queued);
+    SX_CHECK_EQ(after_on.Pending, uint64_t{0});
+    SX_CHECK(after_on.PendingPeak - after_off.PendingPeak >= uint64_t{2});
+    SX_CHECK(after_on.PendingPeak <= after_on.Queued);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -916,11 +1242,21 @@ int main() {
     result = TestDxilStage();
     if (result != 0) return result;
 #if defined(_WIN32)
+    // The live cases below start with the shadow slab and deferred release
+    // switches off, so the first three pin the unchanged per-buffer path before
+    // Issue #765 arms the slab lane and Issue #581 arms the deferred release.
+    _putenv_s("BLACKWALL_SHADOW_SLAB_ALLOCATOR", "");
+    _putenv_s("BLACKWALL_DEFERRED_RELEASE_QUEUE", "");
     result = TestLiveShadowSync();
     if (result != 0) return result;
     result = TestLiveNonUavDefaultBufferMap();
     if (result != 0) return result;
     result = TestLivePlacedAliasing();
+    if (result != 0) return result;
+    result = TestLiveShadowSlabWiring();
+    if (result != 0) return result;
+    _putenv_s("BLACKWALL_SHADOW_SLAB_ALLOCATOR", "");
+    result = TestLiveDeferredReleaseQueue();
     if (result != 0) return result;
 #else
     std::cout << "[test_d3d12_shadow_draw_sync] the live half needs D3D12 and Windows\n";

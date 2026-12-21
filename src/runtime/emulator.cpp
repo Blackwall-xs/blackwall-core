@@ -10,8 +10,11 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
@@ -21,15 +24,26 @@
 #include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
+#include "blackwall/runtime/spare_heap_trim.h"
+#include "blackwall/runtime/child_run_state.h"
+#include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/runtime/xmem_alloc_hooks.h"
+#include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/title_profile.h"
+#include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/ecoqos.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/save_evidence.h"
 #include "blackwall/runtime/run_evidence.h"
 
 #if defined(_WIN32)
@@ -77,6 +91,52 @@ runtime::BootFrameCounts QueryShimFrameCounts() {
     counts.late = stats.LateFrames;
     return counts;
 }
+
+// Issue #834: the maximum-frames cap counters the shim present path holds.
+// The shim is a DLL with its own copy of the counters, so the runner asks the
+// loaded module through its exported query. No module (the child path, or a
+// guest that never loaded the shim) leaves the counters zero.
+uint64_t QueryShimFrameCapStops() {
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return 0;
+    using QueryFrameCapFn = int32_t (*)(D3D12XBOX_FRAME_CAP_STATS*);
+    const QueryFrameCapFn query = reinterpret_cast<QueryFrameCapFn>(
+        GetProcAddress(shim, "D3D12XboxGetFrameCapStats"));
+    if (query == nullptr) return 0;
+    D3D12XBOX_FRAME_CAP_STATS stats{};
+    if (query(&stats) != 0) return 0;
+    return stats.MaxFramesStops;
+}
+
+// Issue #834 review: the whole cap counter block, for the in-process stop
+// monitor. The query only reads atomics once the present path has cached the
+// limit, so it is safe to call from the monitor while the guest runs.
+bool QueryShimFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
+    if (out_stats == nullptr) return false;
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return false;
+    using QueryFrameCapFn = int32_t (*)(D3D12XBOX_FRAME_CAP_STATS*);
+    const QueryFrameCapFn query = reinterpret_cast<QueryFrameCapFn>(
+        GetProcAddress(shim, "D3D12XboxGetFrameCapStats"));
+    if (query == nullptr) return false;
+    D3D12XBOX_FRAME_CAP_STATS stats{};
+    if (query(&stats) != 0) return false;
+    *out_stats = stats;
+    return true;
+}
+
+// Mirrors the shim's blackwall switch parse: a plain decimal above zero arms
+// the cap. Used only to decide whether the in-process stop monitor starts.
+bool FrameCapArmedInEnvironment() {
+    const char* value = std::getenv("BLACKWALL_MAX_FRAMES");
+    if (value == nullptr || value[0] == '\0') return false;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    return end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull;
+}
 #endif
 
 #if defined(_WIN32)
@@ -90,6 +150,13 @@ void OnDeviceLostDebugMessage(const char* message, uint32_t thread_id,
                               void* /*user*/) {
     namespace rt = blackwall::runtime;
     g_device_lost_observed.store(true, std::memory_order_release);
+    // Issue #744: record the first device loss and its fault line process-wide,
+    // so the run evidence session in whichever module finishes writes it. Inert
+    // while the evidence writer is unset.
+    char fault_line[160];
+    std::snprintf(fault_line, sizeof(fault_line), "device lost trap: %s",
+                  message ? message : "");
+    NoteRunEvidenceDeviceLost(fault_line);
     char header[256];
     const int header_len =
         std::snprintf(header, sizeof(header),
@@ -173,6 +240,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_tls_slot0_sites_ = 0;
     last_boot_routing_ = ImportRoutingSummary{};
     last_boot_package_drive_ = PackageDriveBootRecord{};
+    last_boot_safe_mode_ = false;
     // Issue #569 (review B2): resolve the four boot-mode switches before the
     // early boot-error returns below, so a boot that fails inspection, on a
     // non-native package or in XMem init still reports the mode the caller
@@ -190,6 +258,62 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_report_ = runtime::MakeBootReport(config_, requested_mode);
     last_boot_report_status_ = Status::Ok();
     g_device_lost_observed.store(false, std::memory_order_release);
+    // Issue #837: clear the first-removal record for a new boot so a removal
+    // left by an earlier BootPackage call in this process cannot leak in.
+    gpu::ResetDeviceRemovalState();
+
+    // Issue #836: the opt-in run evidence directory (`--run-dir DIR`). With the
+    // switch unset nothing is created and the boot is the one it was before.
+    // With it set, the directory is created before the boot report guard so the
+    // boot report lands under its builder name and the run's other artifacts are
+    // armed into that directory for the duration of the boot.
+    std::string run_dir_error;
+    std::string run_dir_explicit_report;
+    bool run_dir_ready = false;
+    if (!config_.run_dir.empty()) {
+        if (!PrepareRunEvidenceDirectory(config_.run_dir, &run_dir_error)) {
+            std::cerr << "[Blackwall][run-evidence-dir] directory not created: "
+                      << run_dir_error << "\n";
+        } else {
+            run_dir_ready = true;
+            const std::string run_boot_report =
+                RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceBootReportFile);
+            if (config_.report_path.empty() || config_.report_path == "-") {
+                config_.report_path = run_boot_report;
+            } else if (config_.report_path != run_boot_report) {
+                run_dir_explicit_report = config_.report_path;
+            }
+        }
+    }
+
+    // Issue #759: read the unclean-end marker a previous run may have left in
+    // the documented marker directory. It is reported once in this boot's
+    // report and, when it came from a run that was not already a safe-mode run,
+    // arms this boot's one-time safe-mode retry. With the directory switch
+    // unset nothing is read and the boot is the one it was before.
+    const std::string unclean_end_dir = runtime::UncleanEndDirFromEnvironment();
+    bool arm_safe_mode_retry = false;
+    if (!unclean_end_dir.empty()) {
+        const runtime::UncleanEndMarkerRead stale =
+            runtime::ReadUncleanEndMarker(unclean_end_dir);
+        if (stale.found) {
+            last_boot_report_.unclean_end.marker_found = true;
+            last_boot_report_.unclean_end.boot_id = stale.boot_id;
+            last_boot_report_.unclean_end.started_unix_ms = stale.started_unix_ms;
+            if (stale.valid && !stale.safe_mode) {
+                arm_safe_mode_retry = true;
+                last_boot_report_.unclean_end.safe_mode_retry_armed = true;
+            }
+            std::cout << "[Blackwall][unclean-end] previous run ended abnormally boot_id="
+                      << (stale.valid ? stale.boot_id : std::string("unknown"))
+                      << " started_unix_ms=" << stale.started_unix_ms
+                      << " safe_mode_retry=" << (arm_safe_mode_retry ? "armed" : "skipped");
+            if (!stale.valid) {
+                std::cout << " reason=" << stale.error;
+            }
+            std::cout << std::endl;
+        }
+    }
 
     using BootClock = std::chrono::steady_clock;
     struct StageTimer {
@@ -225,6 +349,96 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
     };
+    // Issue #836: writes run.json and memory.json at every boot return path
+    // (after the input and save evidence guards have written their documents),
+    // writes the boot report into the run directory when an explicit --report
+    // path took the boot report guard, and logs the named audio skip reason.
+    // Issue #923: constructed before the AV-sync guard below, so the AV-sync
+    // guard's destructor writes the audio document before this guard runs and
+    // counts the artifacts.
+    struct RunEvidenceDirectoryGuard {
+        bool armed = false;
+        std::string directory;
+        std::string explicit_report_path;
+        std::string title_id;
+        uint64_t budget_bytes = 0;
+        uint64_t dedicated_video_memory_bytes = 0;
+        bool first_memory_sampled = false;
+        MemoryTelemetry first_memory;
+        runtime::BootReport* report = nullptr;
+        void Finish() {
+            if (!armed) return;
+            if (!title_id.empty()) {
+                std::string error;
+                if (!WriteRunEvidenceRunManifest(directory, title_id, &error)) {
+                    std::cerr << "[Blackwall][run-evidence-dir] run.json not written: "
+                              << error << "\n";
+                }
+            } else {
+                std::cout << "[Blackwall][run-evidence-dir] skipped run.json "
+                             "reason=no-title-id"
+                          << std::endl;
+            }
+            if (!explicit_report_path.empty() && report != nullptr) {
+                const Status boot_status = runtime::WriteBootReportJson(
+                    RunEvidenceDirectoryPath(directory, kRunEvidenceBootReportFile), *report);
+                if (!boot_status.ok()) {
+                    std::cerr << "[Blackwall][run-evidence-dir] boot-report.json not written: "
+                              << boot_status.message << "\n";
+                }
+            }
+            MemoryTelemetry telemetry = SampleMemoryTelemetry();
+            if (first_memory_sampled) {
+                const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
+                telemetry.peak_rss_bytes =
+                    max_u64(max_u64(telemetry.peak_rss_bytes, first_memory.rss_bytes),
+                            telemetry.rss_bytes);
+                telemetry.peak_commit_bytes =
+                    max_u64(max_u64(telemetry.peak_commit_bytes, first_memory.commit_bytes),
+                            telemetry.commit_bytes);
+                telemetry.tracked_gpu_bytes =
+                    max_u64(telemetry.tracked_gpu_bytes, first_memory.tracked_gpu_bytes);
+            }
+            std::string error;
+            if (!WriteRunEvidenceMemoryJson(directory, telemetry, budget_bytes,
+                                            dedicated_video_memory_bytes, &error)) {
+                std::cerr << "[Blackwall][run-evidence-dir] memory.json not written: "
+                          << error << "\n";
+            }
+            const bool audio_document = std::filesystem::exists(
+                RunEvidenceDirectoryPath(directory, kRunEvidenceAvSyncFile));
+            if (!audio_document) {
+                std::cout << "[Blackwall][run-evidence-dir] skipped av-sync.json reason="
+                          << kRunEvidenceAudioAbsentReason
+                          << " (criterion: audio_present)" << std::endl;
+            } else {
+                std::cout << "[Blackwall][run-evidence-dir] av-sync.json present" << std::endl;
+            }
+            const char* files[] = {kRunEvidenceRunFile,       kRunEvidenceBootReportFile,
+                                   kRunEvidenceFrameLogFile,  kRunEvidenceInputFile,
+                                   kRunEvidenceSaveFile,      kRunEvidenceMemoryFile,
+                                   kRunEvidenceAvSyncFile};
+            int present = 0;
+            for (const char* file : files) {
+                std::error_code ec;
+                if (std::filesystem::exists(RunEvidenceDirectoryPath(directory, file), ec) &&
+                    !ec) {
+                    ++present;
+                }
+            }
+            std::cout << "[Blackwall][run-evidence-dir] artifacts=" << present << "/7"
+                      << std::endl;
+        }
+        ~RunEvidenceDirectoryGuard() { Finish(); }
+    };
+    RunEvidenceDirectoryGuard run_evidence_dir_guard;
+    run_evidence_dir_guard.armed = run_dir_ready;
+    run_evidence_dir_guard.directory = config_.run_dir;
+    run_evidence_dir_guard.explicit_report_path = run_dir_explicit_report;
+    run_evidence_dir_guard.report = &last_boot_report_;
+
+    // Constructed after the run-directory guard, so the boot report lands before
+    // the run-directory guard finishes and counts the artifacts.
     BootReportGuard boot_report_guard;
     boot_report_guard.wanted = !config_.report_path.empty() && config_.report_path != "-";
     boot_report_guard.path = config_.report_path;
@@ -240,6 +454,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             return st;
         }
     }
+    run_evidence_dir_guard.title_id = report.config.title_id;
 
     StageTimer prepare_stage(&last_boot_report_, "prepare");
     if (!report.config.IsNativeScarlett()) {
@@ -276,6 +491,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // The BLACKWALL_DISABLE_ECOQOS=0 opt-out restores the host's throttling.
     std::cout << runtime::ConfigurePowerThrottlingFromEnvironment() << std::endl;
 
+#if defined(_WIN32)
+    auto set_env = [](const char* key, const char* value) {
+        SetEnvironmentVariableA(key, value);
+        _putenv_s(key, value);
+    };
+    // Issue #847: publish the mapping engine switch to the shims, so the guest
+    // XMem allocator routes every guest allocation through the range policy on
+    // rungs 1 and 2 whenever the engine is on. A "0" when the switch is off
+    // leaves the shim path unchanged.
+    set_env("BLACKWALL_XMEM_MAPPING", config_.enable_xmem_mapping ? "1" : "0");
+#endif
+
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
     if (config_.enable_xmem_mapping) {
@@ -307,10 +534,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     }
 
-    auto set_env = [](const char* key, const char* value) {
-        SetEnvironmentVariableA(key, value);
-        _putenv_s(key, value);
-    };
     // Issue #618: the exit class the run evidence writer states. The present
     // pacer runs in the shim module, which links its own copy of the writer and
     // finalizes when that module unloads, so the runner states the real class
@@ -353,20 +576,58 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
                     config_.evidence_memory_budget_bytes.c_str());
         }
+        // Issue #582: the live record's memory budget band follows the
+        // selected adapter's dedicated VRAM. A run that asks for WARP has no
+        // dedicated VRAM and states 0, which selects the lowest band. The
+        // shim refines this from the adapter it creates the device on before
+        // the first present, so a hardware fallback is still measured.
+        const XMemAdapterMemoryInfo evidence_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        set_env(kRunEvidenceDedicatedVramSwitchName,
+                std::to_string(evidence_adapter.dedicated_video_memory).c_str());
         // No exit class yet: a stale value inherited from the caller's
         // environment must not leak into this run's record, and a child guest
         // process inherits the empty value.
         set_env(kRunEvidenceExitClassSwitchName, "");
+        // Issue #744: clear the process-wide device-lost flag and fault line
+        // for this boot before the trap is installed or the guest starts. With
+        // the writer unset the page is never mapped.
+        ResetRunEvidenceDeviceLost();
+    }
+    // Issue #836: the memory document's band follows the selected adapter's
+    // dedicated VRAM, and the first memory sample anchors the run's peak. A
+    // run that asked for WARP has no dedicated VRAM and states 0.
+    if (run_dir_ready) {
+        const XMemAdapterMemoryInfo run_dir_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        run_evidence_dir_guard.dedicated_video_memory_bytes =
+            run_dir_adapter.dedicated_video_memory;
+        uint64_t explicit_budget = 0;
+        if (!config_.evidence_memory_budget_bytes.empty()) {
+            explicit_budget =
+                std::strtoull(config_.evidence_memory_budget_bytes.c_str(), nullptr, 10);
+        }
+        run_evidence_dir_guard.budget_bytes = explicit_budget;
+        run_evidence_dir_guard.first_memory = SampleMemoryTelemetry();
+        run_evidence_dir_guard.first_memory_sampled = true;
     }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
     // default profiles/<title_id>.json) and publish any field the process
     // environment does not already set. CLI set_env calls below still win.
     blackwall::TitleProfile profile;
+    blackwall::Status profile_status;
     if (!config_.profile_path.has_value()) {
-        (void)blackwall::LoadTitleProfileForTitleId(report.config.title_id, profile);
+        profile_status = blackwall::LoadTitleProfileForTitleId(report.config.title_id, profile);
     } else {
-        (void)blackwall::LoadTitleProfile(*config_.profile_path, profile);
+        profile_status = blackwall::LoadTitleProfile(*config_.profile_path, profile);
+    }
+    // Issue #588: a profile the schema refuses (an unknown version, an unknown
+    // key, a duplicate key or a bad value) refuses the boot with the parser's
+    // own message instead of being silently dropped.
+    if (!profile_status.ok()) {
+        return Status::Error(profile_status.code,
+                             "title profile rejected: " + profile_status.message);
     }
     // Issue #563 (review N1): the profile publication and the mode publication
     // below write the four mode variables for the shims and the child path.
@@ -382,12 +643,40 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #621 adds the package drive letter the boot resolved, so a
         // second BootPackage in the same process resolves from its own config,
         // environment and profile again.
-        Saved saved[5] = {{"BLACKWALL_HEADLESS", false, {}},
-                          {"BLACKWALL_IN_PROCESS", false, {}},
-                          {"BLACKWALL_IMPORT_ROUTING", false, {}},
-                          {"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}},
-                          {"BLACKWALL_PACKAGE_DRIVE", false, {}}};
+        std::vector<Saved> saved;
         BootModeEnvironmentGuard() {
+            // Issue #588: the safe-mode state variable and every switch a
+            // safe-mode run turns off join the guarded set, so a second boot in
+            // the same process resolves from its own config and environment.
+            saved.push_back({"BLACKWALL_HEADLESS", false, {}});
+            saved.push_back({"BLACKWALL_IN_PROCESS", false, {}});
+            saved.push_back({"BLACKWALL_IMPORT_ROUTING", false, {}});
+            saved.push_back({"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}});
+            saved.push_back({"BLACKWALL_PACKAGE_DRIVE", false, {}});
+            // Issue #836: the run evidence directory arms the frame log, input
+            // and save evidence producers for one boot and restores them here.
+            saved.push_back({blackwall::kFrameLogSwitchName, false, {}});
+            saved.push_back({blackwall::kFrameLogPathName, false, {}});
+            // Issue #649: the internal session metadata transport variable is
+            // published for one boot and restored here, so a later boot in the
+            // same process never inherits an earlier run's session line.
+            saved.push_back({blackwall::kFrameLogSessionEnvName, false, {}});
+            saved.push_back({blackwall::input::kInputEvidenceSwitchName, false, {}});
+            saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
+            // Issue #923: the run directory arms the live AV-sync producer
+            // into av-sync.json for one boot and restores the caller's value.
+            saved.push_back({blackwall::audio::kAvSyncEvidenceSwitchName, false, {}});
+            saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
+            saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
+            for (const char* name : blackwall::SafeModeDisabledSwitches()) {
+                saved.push_back({name, false, {}});
+            }
+            // Issue #750: the console-parity class B profile keys publish to
+            // their switches, so those switches are restored after the boot too
+            // and a second boot resolves from its own profile.
+            for (const blackwall::ClassBProfileKey& key : blackwall::ClassBProfileKeys()) {
+                saved.push_back({key.env_switch, false, {}});
+            }
             for (Saved& entry : saved) {
                 const char* value = std::getenv(entry.name);
                 entry.present = value != nullptr;
@@ -408,7 +697,71 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     } boot_mode_environment_guard;
     (void)boot_mode_environment_guard;
 
+    // Issue #836: arm the run evidence directory's existing producers into the
+    // directory under the builder's exact artifact names. The boot-mode guard
+    // above snapshotted the caller's values before this point and puts them
+    // back when the boot returns. With no run directory the variables are
+    // untouched.
+    if (run_dir_ready) {
+        const std::string input_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceInputFile);
+        const std::string save_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceSaveFile);
+        const std::string frame_log_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceFrameLogFile);
+        set_env(blackwall::input::kInputEvidenceSwitchName, input_path.c_str());
+        set_env(blackwall::save_evidence::kSaveEvidenceSwitchName, save_path.c_str());
+        set_env(blackwall::kFrameLogSwitchName, "1");
+        set_env(blackwall::kFrameLogPathName, frame_log_path.c_str());
+        // Issue #923: arm the live AV-sync producer into the directory unless
+        // the caller named its own path, which wins and is left untouched.
+        (void)blackwall::PublishRunEvidenceAvSyncPath(config_.run_dir);
+    }
+
+    // Issue #759: arm the one-time safe-mode retry before the safe-mode state
+    // resolves. The environment guard above restores the flag when the boot
+    // returns, so an arm never leaks into the caller's environment.
+    if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(true);
+
     blackwall::PublishProfileEnvironment(profile);
+
+    // Issue #588: resolve the safe-mode switch with the documented precedence
+    // (explicit CLI override > environment > profile key > off) and publish
+    // the state plus the disabled mechanism switches before the shim or the
+    // guest can read them.
+    const bool safe_mode = blackwall::ResolveSafeMode(config_, profile);
+    last_boot_safe_mode_ = safe_mode;
+    blackwall::PublishSafeModeEnvironment(safe_mode);
+    if (safe_mode) {
+        std::fprintf(stdout, "[Blackwall][safe-mode] on disabled=%zu\n",
+                     blackwall::SafeModeDisabledSwitches().size());
+    }
+
+    // Issue #759: the retry flag is consumed once the boot has resolved, so one
+    // boot is one retry. The marker written here records the state this run
+    // resolved: a stale marker whose run already ran in safe mode arms no
+    // further retry, and a clean exit deletes it.
+    if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(false);
+    struct UncleanEndGuard {
+        std::string dir;
+        void Clear(const char* why) const {
+            if (dir.empty()) return;
+            const Status clear_status = runtime::ClearUncleanEndMarker(dir);
+            if (!clear_status.ok()) {
+                std::cerr << "[Blackwall][unclean-end] marker not deleted on " << why << ": "
+                          << clear_status.message << "\n";
+            }
+        }
+    } unclean_end_guard;
+    unclean_end_guard.dir = unclean_end_dir;
+    if (!unclean_end_dir.empty()) {
+        const runtime::UncleanEndMarker marker = runtime::MakeUncleanEndMarker(safe_mode);
+        const Status marker_status = runtime::WriteUncleanEndMarker(unclean_end_dir, marker);
+        if (!marker_status.ok()) {
+            std::cerr << "[Blackwall][unclean-end] marker not written: " << marker_status.message
+                      << "\n";
+        }
+    }
 
     // Issue #563: resolve the named interactive boot mode. Explicit overrides
     // win over environment, environment over profile, profile over the default.
@@ -422,11 +775,60 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
     set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
 
+    // Issue #649: hand the frame-log session metadata to the writer once, at
+    // boot, after every switch the profile, safe mode and boot mode publish
+    // and before the guest can close frame 0 (FrameLogWriter::FromEnvironment
+    // consumes the metadata on the first present). The publish below encodes
+    // the line into the internal BLACKWALL_FRAME_LOG_SESSION environment
+    // variable, which the d3d12_xs shim module and a child process both read,
+    // as well as the in-module store; the writer is reached before the
+    // CreateProcessA child spawn further down, so the child inherits the
+    // variable with the rest of the runner environment. The line is written
+    // right after the version header, before frame 0.
+    //   * build_id: kVersionBanner sanitized to the session charset.
+    //   * adapter: the device probe description, or "unknown" when the probe
+    //     names none. The description is the adapter, not a title or a path.
+    //   * resolution: the runner holds no render target size at boot; the guest
+    //     creates its swap chain later and config_.render_width/render_height
+    //     are set by no flag or profile key. Unset is recorded as "unknown"
+    //     rather than guessing a size the run does not use.
+    //   * target_fps: the effective BLACKWALL_FCAP value this boot published,
+    //     the same value the present pacer reads; 0 when no fixed rate.
+    //   * switches: BLACKWALL_FRAME_LOG with its effective value (1 when the
+    //     run is armed, directly or through --run-dir) followed by every
+    //     cache-affecting warm-manifest switch in effect, joined with ','.
+    //   * session_start_utc: the system clock as ISO-8601 UTC.
+    // The gate is off by default. With the switch off no probe and no scan run
+    // and nothing is handed in, so the boot is byte-identical to one without
+    // the session line.
+    blackwall::FrameLogSessionBootInput session_input;
+    if (config_.enable_frame_log_session) {
+        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
+        const char* frame_cap = std::getenv("BLACKWALL_FCAP");
+        const char* frame_log_switch = std::getenv(blackwall::kFrameLogSwitchName);
+        session_input.build_id = blackwall::SessionBuildId();
+        session_input.adapter = adapter_info.description;
+        session_input.frame_cap = frame_cap != nullptr ? frame_cap : "";
+        session_input.frame_log_switch = frame_log_switch != nullptr ? frame_log_switch : "";
+        for (const blackwall::gpu::WarmEnvSwitchClass& entry :
+             blackwall::gpu::WarmEnvSwitchClassifications()) {
+            if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
+            const char* value = std::getenv(entry.name);
+            if (value == nullptr || value[0] == '\0') continue;
+            session_input.cache_affecting_switches.push_back(std::string(entry.name) + "=" + value);
+        }
+        session_input.session_start_utc = blackwall::SessionStartUtc();
+    }
+    blackwall::PublishBootSessionMetadata(config_.enable_frame_log_session, session_input);
+
     // Issue #646: a child-process run reserves nothing in the parent. When the
     // entry step could not see the resolved mode (for example a title profile
     // key turned in-process off), whatever it reserved is given back before the
     // child process is created. With no reservation armed this is a no-op.
-    if (!in_process) {
+    // Issue #588: the entry step also cannot see a profile-only safe_mode, so a
+    // reservation made before the profile was loaded is released here once safe
+    // mode resolves on.
+    if (!in_process || safe_mode) {
         blackwall::runtime::ReleaseAllConsoleRanges();
     }
 
@@ -519,9 +921,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 
     // F52: the thread-placement switch and the BLACKWALL_CORES selection are
     // published before the package boots, so the HLE affinity remap and the
-    // runner's own thread placement read one answer.
-    set_env("BLACKWALL_THREAD_PLACEMENT",
-            config_.enable_thread_placement ? "on" : "off");
+    // runner's own thread placement read one answer. Issue #750: the switch
+    // keeps the documented precedence explicit --thread-placement flag >
+    // existing environment value > thread_placement profile key > off.
+    const bool thread_placement = blackwall::ResolveClassBSwitch(
+        config_.enable_thread_placement ? std::optional<bool>(true) : std::nullopt,
+        profile.thread_placement, "BLACKWALL_THREAD_PLACEMENT", false);
+    set_env("BLACKWALL_THREAD_PLACEMENT", thread_placement ? "on" : "off");
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
     }
@@ -577,6 +983,24 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
         }
     }
+    // Issue #752: the periodic spare-heap trimmer, opt-in by environment. The
+    // card target is the warn threshold of the tracked GPU ceiling of the
+    // selected adapter's VRAM band, and a run with the switch unset arms
+    // nothing and trims nothing.
+    struct SpareHeapTrimGuard {
+        ~SpareHeapTrimGuard() { blackwall::runtime::StopSpareHeapTrimmer(); }
+    } spare_heap_trim_guard;
+    (void)spare_heap_trim_guard;
+    if (blackwall::runtime::SpareHeapTrimEnabled()) {
+        const XMemAdapterMemoryInfo trim_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        if (blackwall::runtime::StartSpareHeapTrimmer(
+                blackwall::gpu::SpareHeapTrimCardTargetBytes(
+                    trim_adapter.dedicated_video_memory))) {
+            std::cout << "[Blackwall][spare-trim] worker armed period_ms="
+                      << blackwall::gpu::kSpareHeapTrimTickMs << std::endl;
+        }
+    }
     prepare_stage.Stop();
     // Issue #569: the effective switches and the warm-cache statistics of the
     // boot, recorded once the mode is resolved and the profile is published.
@@ -611,6 +1035,47 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     } input_evidence_guard;
     (void)input_evidence_guard;
+
+    // Issue #619: live audio and video sync evidence is opt-in by environment.
+    // With BLACKWALL_AV_SYNC_EVIDENCE set to a path, the present pacer and the
+    // null XAudio2 output feed one shared live accumulator and the runner
+    // writes the blackwall.av-sync.evidence/1 document there at run end; unset
+    // opens no file and changes nothing. The feed records only when at least
+    // one frame or audio pass was observed, so a child-process boot whose
+    // shims ran in the guest process writes no document here. Issue #923: this
+    // guard is constructed after the run-directory guard and the boot-mode
+    // environment guard, so its destructor finishes the audio document while
+    // the armed switch is still set and before the directory guard counts the
+    // artifacts.
+    struct AvSyncEvidenceGuard {
+        ~AvSyncEvidenceGuard() {
+            (void)blackwall::audio::FinishAvSyncEvidenceFromEnvironment();
+        }
+    } av_sync_evidence_guard;
+    (void)av_sync_evidence_guard;
+
+    // Issue #742: save evidence is opt-in by environment. With
+    // BLACKWALL_SAVE_EVIDENCE_OUT set to a path, the run starts from cleared
+    // counters, the save shim counts committed writes and read-backs and the
+    // runner writes one `blackwall.save-evidence/1` document there when it
+    // returns, with one stats line; unset, the shim records nothing and no
+    // file is written.
+    blackwall::save_evidence::SaveEvidenceBeginRun();
+    struct SaveEvidenceGuard {
+        ~SaveEvidenceGuard() {
+            const char* path = std::getenv(blackwall::save_evidence::kSaveEvidenceSwitchName);
+            if (path == nullptr || path[0] == '\0') return;
+            const blackwall::save_evidence::SaveEvidenceSnapshot snapshot =
+                blackwall::save_evidence::SnapshotSaveEvidence();
+            std::string error;
+            if (!blackwall::save_evidence::WriteSaveEvidenceDocument(path, snapshot, &error)) {
+                std::cerr << "[Blackwall][save-evidence] document not written: " << error << "\n";
+            }
+            std::cout << blackwall::save_evidence::FormatSaveEvidenceStatsLine(snapshot, path)
+                      << std::endl;
+        }
+    } save_evidence_guard;
+    (void)save_evidence_guard;
 
     if (in_process) {
         StageTimer map_stage(&last_boot_report_, "map");
@@ -722,12 +1187,166 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             runtime::ArmBootReportForFault(boot_report_guard.path, last_boot_report_);
         }
         StageTimer guest_stage(&last_boot_report_, "guest");
+        // Issue #617: the frame-stall watchdog for the play path. With
+        // BLACKWALL_FRAME_STALL_MS unset (the default 0) no thread starts and
+        // no shared page is mapped; every hook it installs is one cached false
+        // check, so the boot is byte for byte the one it was before.
+        const runtime::FrameStallConfig frame_stall_config =
+            runtime::FrameStallConfigFromEnvironment();
+        runtime::FrameStallWatchdog frame_stall_watchdog(frame_stall_config);
+        std::atomic<bool> frame_stall_stop{false};
+        std::thread frame_stall_thread;
+        struct FrameStallThreadGuard {
+            std::atomic<bool>* stop;
+            std::thread* thread;
+            ~FrameStallThreadGuard() {
+                if (stop != nullptr) stop->store(true, std::memory_order_release);
+                if (thread != nullptr && thread->joinable()) thread->join();
+            }
+        } frame_stall_thread_guard{&frame_stall_stop, &frame_stall_thread};
+        (void)frame_stall_thread_guard;
+        if (frame_stall_config.Enabled()) {
+            frame_stall_watchdog.SetExitHook([&]() {
+                // The watchdog exits through TerminateProcess, which runs no
+                // scope guard, atexit handler or exception filter, so release
+                // the package drive mapping before the process is terminated.
+                vfs::UnmapPackageDrive();
+                // Issue #617 review: never query D3D12XboxGetPresentPacingStats
+                // from the exit hook. It takes the shim's PresentPacingState
+                // mutex, which the stalled presenter thread holds across its
+                // vblank wait, so the hook would block and the process would
+                // never exit with code 86. The lock-free shared page already
+                // carries the presented count.
+                last_boot_report_.frames = runtime::FrameStallExitFrameCounts();
+                last_boot_report_.exit_class = runtime::BootExitClass::Stall;
+                if (boot_report_guard.wanted) {
+                    runtime::DisarmBootReportForFault();
+                    last_boot_report_status_ = runtime::WriteBootReportJson(
+                        boot_report_guard.path, last_boot_report_);
+                }
+                publish_evidence_exit_class(kRunEvidenceExitStall);
+                // Issue #759: the watchdog's controlled exit is a clean exit
+                // for the marker, so it deletes it.
+                unclean_end_guard.Clear("stall exit");
+                std::cout.flush();
+                std::cerr.flush();
+            });
+            frame_stall_watchdog.Start();
+            frame_stall_thread = std::thread([&]() {
+                const uint32_t poll_ms = frame_stall_config.poll_ms;
+                while (!frame_stall_stop.load(std::memory_order_acquire)) {
+                    if (frame_stall_watchdog.Poll() ==
+                        runtime::FrameStallWatchdog::Step::Exited) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+                }
+            });
+            std::cout << "[Blackwall][frame-stall] armed threshold_ms="
+                      << frame_stall_config.stall_ms
+                      << " grace_ms=" << frame_stall_config.grace_ms
+                      << " poll_ms=" << frame_stall_config.poll_ms << " report="
+                      << (frame_stall_config.report_path.empty() ? "stderr" : "stderr+file")
+                      << std::endl;
+        }
+        // Issue #834 review: a frame-cap stop requested on a title-created
+        // presenting thread has no SEH frame to unwind, so the shim holds that
+        // thread at the stop point and this monitor observes MaxFramesStops
+        // through the shim query. A stop on the guest entry thread unwinds
+        // through SehCallGuest first, so the grace below lets that path finish
+        // normally and leaves this monitor inert. Only when the guest call is
+        // still active after the grace does the monitor write the Clean report
+        // and end the process with exit code 0, matching the guest-thread
+        // clean exit class and frame count.
+#if defined(_WIN32)
+        std::atomic<bool> frame_cap_guest_active{false};
+        std::atomic<bool> frame_cap_offthread_stop{false};
+        std::atomic<bool> frame_cap_monitor_stop{false};
+        std::thread frame_cap_monitor_thread;
+        struct FrameCapMonitorGuard {
+            std::atomic<bool>* stop;
+            std::thread* thread;
+            ~FrameCapMonitorGuard() {
+                if (stop != nullptr) stop->store(true, std::memory_order_release);
+                if (thread != nullptr && thread->joinable()) thread->join();
+            }
+        } frame_cap_monitor_guard{&frame_cap_monitor_stop, &frame_cap_monitor_thread};
+        (void)frame_cap_monitor_guard;
+        if (FrameCapArmedInEnvironment()) {
+            HMODULE d3d12_shim = GetModuleHandleA("d3d12_xs.dll");
+            if (d3d12_shim != nullptr) {
+                using SetGuestThreadFn = void (*)(uint32_t);
+                const SetGuestThreadFn set_guest_thread = reinterpret_cast<SetGuestThreadFn>(
+                    GetProcAddress(d3d12_shim, "BlackwallSetFrameCapGuestThread"));
+                if (set_guest_thread != nullptr) {
+                    set_guest_thread(static_cast<uint32_t>(GetCurrentThreadId()));
+                }
+            }
+            frame_cap_monitor_thread = std::thread([&]() {
+                while (!frame_cap_monitor_stop.load(std::memory_order_acquire)) {
+                    D3D12XBOX_FRAME_CAP_STATS stats{};
+                    if (QueryShimFrameCapStats(&stats) && stats.MaxFramesStops > 0) {
+                        bool returned = false;
+                        for (int i = 0; i < 100; ++i) {
+                            if (frame_cap_monitor_stop.load(std::memory_order_acquire) ||
+                                !frame_cap_guest_active.load(std::memory_order_acquire)) {
+                                returned = true;
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                        if (returned) break;
+                        bool expected = true;
+                        if (!frame_cap_guest_active.compare_exchange_strong(
+                                expected, false, std::memory_order_acq_rel)) {
+                            break;
+                        }
+                        frame_cap_offthread_stop.store(true, std::memory_order_release);
+                        D3D12XBOX_FRAME_CAP_STATS latest{};
+                        if (QueryShimFrameCapStats(&latest) && latest.MaxFramesStops > 0) {
+                            stats = latest;
+                        }
+                        // Release the package drive mapping first: the boot ends
+                        // through TerminateProcess, which runs no scope guard.
+                        vfs::UnmapPackageDrive();
+                        last_boot_report_.frames.presented = stats.FramesPresented;
+                        last_boot_report_.max_frames_stops = stats.MaxFramesStops;
+                        last_boot_report_.exit_class = runtime::BootExitClass::Clean;
+                        if (g_device_lost_observed.load(std::memory_order_acquire)) {
+                            last_boot_report_.device_lost = true;
+                            last_boot_report_.device_lost_reason = "removed";
+                        }
+                        if (boot_report_guard.wanted) {
+                            runtime::DisarmBootReportForFault();
+                            last_boot_report_status_ = runtime::WriteBootReportJson(
+                                boot_report_guard.path, last_boot_report_);
+                        }
+                        publish_evidence_exit_class(kRunEvidenceExitClean);
+                        unclean_end_guard.Clear("clean exit");
+                        std::cout.flush();
+                        std::cerr.flush();
+                        ::TerminateProcess(::GetCurrentProcess(), 0);
+                        ::ExitProcess(0);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+        }
+        (void)frame_cap_offthread_stop;
+#endif
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
         // prints the shim-result ring here, with the value the fault was
         // chasing in it. The wrapper never handles the exception, so a fault
         // does not come back and the path after it runs only for a clean call.
+        const uint32_t guest_call_wait_slot = runtime::FrameStallWaitEnter(
+            runtime::StallWaitKind::GuestCall, 0,
+            call_export ? "guest export entry" : "guest native entry");
+#if defined(_WIN32)
+        frame_cap_guest_active.store(true, std::memory_order_release);
+#endif
         if (call_export) {
             void* entry = image.GetExportAddress(config_.in_process_entry);
             if (entry) {
@@ -765,6 +1384,25 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 call_st = Status::Error(StatusCode::NotFound, "PE image has no entry point");
             }
         }
+#if defined(_WIN32)
+        frame_cap_guest_active.store(false, std::memory_order_release);
+        if (frame_cap_offthread_stop.load(std::memory_order_acquire)) {
+            // The monitor claimed an off-thread clean stop and is writing the
+            // report and ending the process; wait for it without touching the
+            // report or the guards it is writing through.
+            for (;;) std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        }
+        frame_cap_monitor_stop.store(true, std::memory_order_release);
+        if (frame_cap_monitor_thread.joinable()) frame_cap_monitor_thread.join();
+#endif
+        runtime::FrameStallWaitLeave(guest_call_wait_slot);
+        // Issue #617 review: the watchdog brackets the guest call only. Stop
+        // and join it here, before the guest stage stops and before the main
+        // thread writes the boot report, so a window that elapses during the
+        // teardown and report writes cannot fire the exit hook concurrently
+        // with them or kill a guest that already returned cleanly.
+        frame_stall_stop.store(true, std::memory_order_release);
+        if (frame_stall_thread.joinable()) frame_stall_thread.join();
         guest_stage.Stop();
         runtime::DisarmBootReportForFault();
         SetCrashFaultObserver(nullptr);
@@ -792,11 +1430,25 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         // Issue #569: the frame counts the shim's present schedule holds and
-        // any device removal the trap heard during the run.
+        // any device removal the trap heard during the run. Issue #837: the
+        // removal latch publishes the first removal reason process-wide from
+        // every failure report (present, fence, submit, draw, diagnostics), so
+        // the report learns of a lost device without the opt-in debug trap.
         last_boot_report_.frames = QueryShimFrameCounts();
+        // Issue #834: the maximum-frames cap stop the shim's present path
+        // requested; the clean-stop wind-down returns exit code 0 so the boot
+        // report classifies the run Clean with the presented frame count.
+        last_boot_report_.max_frames_stops = QueryShimFrameCapStops();
+        gpu::DeviceRemovalStateFixed removal;
+        gpu::ReadDeviceRemovalStateFixed(&removal);
+        if (removal.readable && removal.removed) {
+            runtime::ApplyBootDeviceRemoval(&last_boot_report_, removal.hresult);
+        }
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
             last_boot_report_.device_lost = true;
-            last_boot_report_.device_lost_reason = "removed";
+            if (last_boot_report_.device_lost_reason == "none") {
+                last_boot_report_.device_lost_reason = "removed";
+            }
         }
         if (!call_st.ok()) {
             last_boot_report_.exit_class = runtime::BootExitClass::BootError;
@@ -818,12 +1470,52 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                  "In-process guest exited with non-zero code: " +
                                      std::to_string(exit_code) + " (" + hex_buf + ")");
         }
+        if (last_boot_report_.device_lost) {
+            // Issue #837: a lost device is a host fault even when the guest
+            // returned zero; the evidence class states the removal and the
+            // unclean-end marker stays so the next run knows the end was not
+            // clean.
+            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
+            publish_evidence_exit_class(kRunEvidenceExitDeviceLost);
+            return Status::Error(StatusCode::DeviceError,
+                                 "Device lost during the guest run: " +
+                                     last_boot_report_.device_lost_reason);
+        }
         last_boot_report_.exit_class = runtime::BootExitClass::Clean;
         publish_evidence_exit_class(kRunEvidenceExitClean);
+        unclean_end_guard.Clear("clean exit");
         return Status::Ok();
     }
 
     StageTimer spawn_stage(&last_boot_report_, "spawn");
+    // Issue #747: the child-process run-state page. The parent creates one
+    // named page per child boot and publishes its name in the child
+    // environment for the spawn only. When the page cannot be created the
+    // child path is the one it was before: no page, no name, no watcher.
+    runtime::ChildRunStatePage child_run_state_page;
+    const bool child_run_state_created = child_run_state_page.Create();
+    struct ChildRunStateEnvGuard {
+        bool armed = false;
+        bool had_value = false;
+        std::string saved;
+        ~ChildRunStateEnvGuard() {
+            if (!armed) return;
+            if (had_value) {
+                SetEnvironmentVariableA(runtime::kChildRunStateSwitchName, saved.c_str());
+                _putenv_s(runtime::kChildRunStateSwitchName, saved.c_str());
+            } else {
+                SetEnvironmentVariableA(runtime::kChildRunStateSwitchName, nullptr);
+                _putenv_s(runtime::kChildRunStateSwitchName, "");
+            }
+        }
+    } child_run_state_env_guard;
+    if (child_run_state_created) {
+        const char* previous = std::getenv(runtime::kChildRunStateSwitchName);
+        child_run_state_env_guard.had_value = previous != nullptr;
+        child_run_state_env_guard.saved = previous != nullptr ? previous : "";
+        set_env(runtime::kChildRunStateSwitchName, child_run_state_page.name().c_str());
+        child_run_state_env_guard.armed = true;
+    }
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -851,16 +1543,97 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     StageTimer wait_stage(&last_boot_report_, "wait");
+    // Issue #747: the frame-stall watchdog covers the child boot too. With
+    // BLACKWALL_FRAME_STALL_MS unset (default 0) no thread starts, and with no
+    // page created the child path is the one it was before.
+    const runtime::FrameStallConfig child_frame_stall_config =
+        runtime::FrameStallConfigFromEnvironment();
+    runtime::FrameStallWatchdog child_frame_stall_watchdog(child_frame_stall_config);
+    std::atomic<bool> child_frame_stall_stop{false};
+    std::thread child_frame_stall_thread;
+    struct ChildFrameStallThreadGuard {
+        std::atomic<bool>* stop;
+        std::thread* thread;
+        ~ChildFrameStallThreadGuard() {
+            if (stop != nullptr) stop->store(true, std::memory_order_release);
+            if (thread != nullptr && thread->joinable()) thread->join();
+        }
+    } child_frame_stall_thread_guard{&child_frame_stall_stop, &child_frame_stall_thread};
+    (void)child_frame_stall_thread_guard;
+    if (child_frame_stall_config.Enabled() && child_run_state_created) {
+        // The watchdog polls the frame count the child publishes on its page.
+        // An absent page reads zero; the baseline is taken before the child
+        // can have presented.
+        child_frame_stall_watchdog.SetPresentCounter(
+            [&child_run_state_page]() { return child_run_state_page.Read().frames_presented; });
+        child_frame_stall_watchdog.SetExitHook([&]() {
+            const runtime::ChildRunStateSnapshot snapshot = child_run_state_page.Read();
+            if (snapshot.present) {
+                last_boot_report_.frames.presented = snapshot.frames_presented;
+                last_boot_report_.frames.refused = snapshot.frames_refused;
+            }
+            last_boot_report_.exit_class = runtime::BootExitClass::Stall;
+            if (boot_report_guard.wanted) {
+                runtime::DisarmBootReportForFault();
+                last_boot_report_status_ = runtime::WriteBootReportJson(
+                    boot_report_guard.path, last_boot_report_);
+            }
+            publish_evidence_exit_class(kRunEvidenceExitStall);
+            // Issue #759: the watchdog's controlled exit is a clean exit for
+            // the marker, so it deletes it, matching the in-process hook.
+            unclean_end_guard.Clear("stall exit");
+            std::cout.flush();
+            std::cerr.flush();
+            // Stop the stalled child with the parent so it does not linger
+            // past the stall exit.
+            TerminateProcess(pi.hProcess, 1);
+        });
+        child_frame_stall_watchdog.Start();
+        child_frame_stall_thread = std::thread([&]() {
+            const uint32_t poll_ms = child_frame_stall_config.poll_ms;
+            while (!child_frame_stall_stop.load(std::memory_order_acquire)) {
+                if (child_frame_stall_watchdog.Poll() ==
+                    runtime::FrameStallWatchdog::Step::Exited) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+            }
+        });
+        std::cout << "[Blackwall][frame-stall] armed threshold_ms="
+                  << child_frame_stall_config.stall_ms
+                  << " grace_ms=" << child_frame_stall_config.grace_ms
+                  << " poll_ms=" << child_frame_stall_config.poll_ms << " child=yes report="
+                  << (child_frame_stall_config.report_path.empty() ? "stderr" : "stderr+file")
+                  << std::endl;
+    }
     const bool timed_out = WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT;
     if (timed_out) {
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 5000);
     }
+    // Stop the watchdog before the page is read and the report is written, so
+    // a stalled window during teardown cannot race the report write.
+    child_frame_stall_stop.store(true, std::memory_order_release);
+    if (child_frame_stall_thread.joinable()) child_frame_stall_thread.join();
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     wait_stage.Stop();
+    // Issue #747: the frame counts the child published on its run-state page.
+    // A page the child never marked ready is reported absent and the frames
+    // stay zero as before, never read as a measured zero.
+    const runtime::ChildRunStateSnapshot child_run_state = child_run_state_page.Read();
+    if (child_run_state.present) {
+        last_boot_report_.frames.presented = child_run_state.frames_presented;
+        last_boot_report_.frames.refused = child_run_state.frames_refused;
+        last_boot_report_.max_frames_stops = child_run_state.max_frames_stops;
+        std::cout << "[Blackwall][child-run-state] present=yes frames_presented="
+                  << child_run_state.frames_presented
+                  << " frames_refused=" << child_run_state.frames_refused << std::endl;
+    } else if (child_run_state_created) {
+        std::cout << "[Blackwall][child-run-state] present=no" << std::endl;
+    }
 
     if (timed_out) {
         last_boot_report_.exit_class = runtime::BootExitClass::Timeout;
@@ -872,17 +1645,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #569: the child's exit code is the report's evidence on this
         // path. A device-removal code names a lost device, an exception code a
         // guest fault, any other non-zero code a plain non-zero exit.
+        // Issue #617 adds the frame-stall code as a stall only while
+        // BLACKWALL_FRAME_STALL_MS is armed: this child path is not watched by
+        // the watchdog, and with the switch off a guest's own exit 86 keeps the
+        // guest-exit-nonzero class it had before.
         const uint32_t code = static_cast<uint32_t>(exit_code);
-        if (runtime::BootCodeNamesDeviceLost(code)) {
+        const bool frame_stall =
+            runtime::BootCodeNamesFrameStall(code) && runtime::FrameStallWantedByEnvironment();
+        last_boot_report_.exit_class =
+            runtime::BootExitClassForProcessExit(false, exit_code, frame_stall);
+        if (last_boot_report_.exit_class == runtime::BootExitClass::HostFault) {
             last_boot_report_.device_lost = true;
             last_boot_report_.device_lost_reason = runtime::BootDeviceLostReasonName(code);
-            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
         } else if (runtime::BootCodeNamesFault(code)) {
             runtime::ApplyBootGuestExitFault(&last_boot_report_, code);
-        } else {
-            last_boot_report_.exit_class = runtime::BootExitClass::GuestNonZero;
         }
-        publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
+        publish_evidence_exit_class(frame_stall ? kRunEvidenceExitStall
+                                                : kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,
@@ -891,6 +1670,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     last_boot_report_.exit_class = runtime::BootExitClass::Clean;
     publish_evidence_exit_class(kRunEvidenceExitClean);
+    unclean_end_guard.Clear("clean exit");
     return Status::Ok();
 #else
     return Status::Error(StatusCode::NotImplemented, "Guest PE boot currently requires Windows");

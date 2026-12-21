@@ -27,8 +27,10 @@
 // switch is on by creating and using the device it returns.
 //
 // A host without the debug layer (no Graphics Tools installed) runs mode 0
-// and the shim arm, prints the skip and passes: the matrix cannot mean
-// anything where the layer is missing, and the skip is printed, not silent.
+// and the shim arm, then reports the skip through the CTest skip contract
+// (`tests/skip_report.h`, exit 77): the matrix cannot mean anything where the
+// layer is missing, and CTest lists the test as Skipped, not Passed. A host
+// with no D3D12 adapter at all reports the same skip.
 
 #include "sx_check.h"
 
@@ -41,6 +43,7 @@
 #include "f70_torture_kernel.h"
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "skip_report.h"
 
 #if defined(_WIN32)
 
@@ -76,7 +79,7 @@ bool CreateMatrixDevice(bool prefer_warp, ID3D12Device** out_device,
     *out_device = nullptr;
     IDXGIFactory4* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-        std::cout << "[skip] matrix: CreateDXGIFactory1 failed\n";
+        std::fprintf(stderr, "[test_f70_validation_matrix] CreateDXGIFactory1 failed\n");
         return false;
     }
     IDXGIAdapter1* adapter = nullptr;
@@ -156,10 +159,13 @@ int main() {
 
     // Mode 0: plain, before the debug layer is enabled, because the layer is
     // process-global and only reaches devices created after it is asked for.
+    using blackwall::test::ReportSkip;
     ID3D12Device* device = nullptr;
     if (!CreateMatrixDevice(false, &device, &description) &&
         !CreateMatrixDevice(true, &device, &description)) {
-        return 0;  // the skip is printed above; no adapter, no matrix
+        // No adapter at all: the matrix cannot run on this host.
+        return ReportSkip("test_f70_validation_matrix",
+                          "no D3D12 adapter (hardware or WARP) available");
     }
     std::cout << "[adapter] \"" << description << "\"\n";
     if (!RunMatrixMode("mode0-plain", device, config, false)) ++failures;
@@ -179,10 +185,8 @@ int main() {
             debug_available = true;
         }
     }
-    if (!debug_available) {
-        std::cout << "[skip] matrix modes 1-3: the D3D12 debug layer is not "
-                     "installed on this host\n";
-    }
+    // The skip itself is reported once at the end, after the shim arm, so a
+    // failure in the part that did run is never masked by the skip.
 
     if (debug_available) {
         // Mode 1: the debug layer on.
@@ -303,6 +307,11 @@ int main() {
                   << " mode(s) failed\n";
         return 1;
     }
+    if (!debug_available) {
+        return ReportSkip("test_f70_validation_matrix",
+                          "the D3D12 debug layer is not installed: validation modes 1-3 "
+                          "did not run");
+    }
     std::cout << "test_f70_validation_matrix: OK\n";
     return 0;
 }
@@ -310,8 +319,7 @@ int main() {
 #else
 
 int main() {
-    std::cout << "[skip] test_f70_validation_matrix: Windows only\n";
-    return 0;
+    return blackwall::test::ReportSkip("test_f70_validation_matrix", "not a Windows host");
 }
 
 #endif

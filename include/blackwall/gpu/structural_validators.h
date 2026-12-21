@@ -17,8 +17,10 @@ namespace blackwall::gpu {
 // the structures this tree emits and parses - DXIL bitcode records and metadata
 // tables, DXBC container parts, and the pipeline-cache record blocks the shader
 // decode chain reads - against small rule tables, so a defect is reported with
-// the rule that fired.  They are library code plus unit tests: no runtime path
-// calls them yet, so nothing is validated ahead of dxil.dll today.
+// the rule that fired.  Issue #622 calls them ahead of the driver pipeline
+// compile: every translated module, console DXBC container and pipeline-cache
+// record is walked before the driver sees it, under
+// BLACKWALL_STRUCTURAL_POLICY=diagnose (the default) or reject.
 //
 // A validator never mutates its input and never throws.  An empty findings
 // list means every listed invariant held; it does not mean dxil.dll will accept
@@ -85,6 +87,38 @@ StructuralReport ValidatePipelineCacheStageMetadataStructure(const uint8_t* rows
 // element, and a size word at 0x38 that lands the element walk exactly at the
 // walk's end (with or without trailing pad bytes).
 StructuralReport ValidatePipelineCacheInputSignatureStructure(const uint8_t* data,
+                                                              size_t bytes);
+
+// Issue #831: the pipeline-cache fixed-function block, the shape
+// DecodePipelineCacheFixedFunction reads.  A 16-byte header names the block
+// (tag 0x46465742, the block's own byte size, version 1 and a group mask of
+// six defined bits), followed by fixed-offset groups the mask names: the
+// rasterizer words, the depth-stencil words, the blend words (one entry per
+// render target), the render-target count and formats, the sample description
+// and the primitive topology type.  A group the mask names has to end inside
+// the block; no reserved mask bit is defined.  The layout is this tree's
+// reading, not a measurement of a title binary.
+inline constexpr uint32_t kCacheFixedFunctionTag = 0x46465742u;  // 'B','W','F','F'
+inline constexpr uint32_t kCacheFixedFunctionVersion = 1u;
+inline constexpr uint32_t kCacheFixedFunctionGroupRasterizer = 1u << 0;
+inline constexpr uint32_t kCacheFixedFunctionGroupDepthStencil = 1u << 1;
+inline constexpr uint32_t kCacheFixedFunctionGroupBlend = 1u << 2;
+inline constexpr uint32_t kCacheFixedFunctionGroupRenderTargets = 1u << 3;
+inline constexpr uint32_t kCacheFixedFunctionGroupSample = 1u << 4;
+inline constexpr uint32_t kCacheFixedFunctionGroupTopology = 1u << 5;
+inline constexpr uint32_t kCacheFixedFunctionGroupMask = 0x3Fu;
+inline constexpr size_t kCacheFixedFunctionHeaderBytes = 0x10u;
+inline constexpr size_t kCacheFixedFunctionRasterizerOffset = 0x10u;
+inline constexpr size_t kCacheFixedFunctionDepthStencilOffset = 0x30u;
+inline constexpr size_t kCacheFixedFunctionBlendOffset = 0x68u;
+inline constexpr size_t kCacheFixedFunctionRenderTargetsOffset = 0x16Cu;
+inline constexpr size_t kCacheFixedFunctionSampleOffset = 0x194u;
+inline constexpr size_t kCacheFixedFunctionTopologyOffset = 0x19Cu;
+inline constexpr size_t kCacheFixedFunctionBytes = 0x1A0u;
+inline constexpr size_t kCacheFixedFunctionMaxBytes = 0x400u;
+inline constexpr uint32_t kCacheFixedFunctionRenderTargetCount = 8u;
+
+StructuralReport ValidatePipelineCacheFixedFunctionStructure(const uint8_t* data,
                                                               size_t bytes);
 
 }  // namespace blackwall::gpu

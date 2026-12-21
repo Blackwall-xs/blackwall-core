@@ -22,10 +22,16 @@
 #include <fstream>
 #include <string_view>
 
+#include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/version.hpp"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace blackwall::runtime {
 
@@ -96,6 +102,29 @@ void FillFaultFields(BootReport* report, bool guest, uint32_t code) {
                     report->fault_code + ")";
 }
 
+// Issue #768: the silent XAudio2 output fallback fact as the loaded xaudio2_9
+// shim holds it. The shim is a DLL with its own copy of this library, so its
+// process-wide flag and counter are reachable only through the query it
+// exports; the formatter asks the module already loaded into this process. No
+// module loaded (the child path, or a boot that never called audio) leaves the
+// fact false, and the report emits no member.
+BootAudioSilentFallback QueryAudioSilentFallback() {
+    BootAudioSilentFallback fact;
+#if defined(_WIN32)
+    HMODULE shim = GetModuleHandleA("xaudio2_9.dll");
+    if (shim == nullptr) return fact;
+    using QuerySilentStatsFn = int32_t (*)(XAUDIO2_SILENT_OUTPUT_STATS*);
+    const QuerySilentStatsFn query = reinterpret_cast<QuerySilentStatsFn>(
+        GetProcAddress(shim, "BlackwallXAudio2SilentOutputStats"));
+    if (query == nullptr) return fact;
+    XAUDIO2_SILENT_OUTPUT_STATS stats{};
+    if (query(&stats) != 0) return fact;
+    fact.count = stats.SilentFallbacks;
+    fact.occurred = stats.SilentFallback != 0 || stats.SilentFallbacks != 0;
+#endif
+    return fact;
+}
+
 constexpr uint32_t kDxgiDeviceRemoved = 0x887A0005u;
 constexpr uint32_t kDxgiDeviceHung = 0x887A0006u;
 constexpr uint32_t kDxgiDeviceReset = 0x887A0007u;
@@ -111,6 +140,7 @@ const char* BootExitClassName(BootExitClass exit_class) noexcept {
         case BootExitClass::GuestNonZero: return "guest-exit-nonzero";
         case BootExitClass::Timeout: return "timeout";
         case BootExitClass::BootError: return "boot-error";
+        case BootExitClass::Stall: return "stall";
     }
     return "boot-error";
 }
@@ -120,6 +150,7 @@ bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept
     const BootExitClass classes[] = {
         BootExitClass::Clean,   BootExitClass::GuestFault, BootExitClass::HostFault,
         BootExitClass::GuestNonZero, BootExitClass::Timeout, BootExitClass::BootError,
+        BootExitClass::Stall,
     };
     for (BootExitClass candidate : classes) {
         if (name == BootExitClassName(candidate)) {
@@ -128,6 +159,21 @@ bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept
         }
     }
     return false;
+}
+
+bool BootCodeNamesFrameStall(uint32_t code) noexcept {
+    return static_cast<int>(code) == kFrameStallExitCode;
+}
+
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code,
+                                          bool frame_stall_armed) noexcept {
+    if (timed_out) return BootExitClass::Timeout;
+    if (exit_code == 0) return BootExitClass::Clean;
+    const uint32_t code = static_cast<uint32_t>(exit_code);
+    if (frame_stall_armed && BootCodeNamesFrameStall(code)) return BootExitClass::Stall;
+    if (BootCodeNamesDeviceLost(code)) return BootExitClass::HostFault;
+    if (BootCodeNamesFault(code)) return BootExitClass::GuestFault;
+    return BootExitClass::GuestNonZero;
 }
 
 const char* BootFaultClassName(uint32_t code) noexcept {
@@ -167,6 +213,15 @@ bool BootCodeNamesDeviceLost(uint32_t hresult) noexcept {
            hresult == kDxgiDeviceReset || hresult == kDxgiDriverInternalError;
 }
 
+void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult) {
+    if (report == nullptr || hresult == 0) return;
+    report->device_lost = true;
+    report->device_lost_reason = BootDeviceLostReasonName(static_cast<uint32_t>(hresult));
+    if (report->exit_class == BootExitClass::Clean) {
+        report->exit_class = BootExitClass::HostFault;
+    }
+}
+
 BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
                                    const BootModeSettings& mode) {
     BootSwitches switches;
@@ -189,6 +244,7 @@ BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
     switches.force_relocate = config.force_relocate;
     switches.xmem_mapping = config.enable_xmem_mapping;
     switches.readiness_gate = config.enable_readiness_gate;
+    switches.frame_log_session = config.enable_frame_log_session;
     switches.shader_heap_ceiling = config.enable_shader_heap_ceiling;
     switches.thread_placement = config.enable_thread_placement;
     switches.cores = config.core_selection;
@@ -244,11 +300,42 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"frames_refused\": " + JsonCount(report.frames.refused) + ",\n";
     out += "  \"frames_missed\": " + JsonCount(report.frames.missed) + ",\n";
     out += "  \"frames_late\": " + JsonCount(report.frames.late) + ",\n";
+    // Issue #834: additive member written only when the frame cap stopped the
+    // run, so a run with the switch unset keeps the earlier document.
+    if (report.max_frames_stops != 0) {
+        out += "  \"max_frames_stops\": " + JsonCount(report.max_frames_stops) + ",\n";
+    }
     out += "  \"fault_class\": " + JsonEscape(report.fault_class) + ",\n";
     out += "  \"fault\": " + JsonStringOrNull(report.fault) + ",\n";
     out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
+
+    // Issue #768: additive member, written only when the run fell back to the
+    // silent XAudio2 output engine; a run with no fallback keeps the earlier
+    // document byte for byte.
+    BootAudioSilentFallback silent_fallback = report.audio_silent_fallback;
+    const BootAudioSilentFallback live_fallback = QueryAudioSilentFallback();
+    if (live_fallback.occurred) {
+        silent_fallback.occurred = true;
+        if (live_fallback.count > silent_fallback.count) silent_fallback.count = live_fallback.count;
+    }
+    if (silent_fallback.occurred || silent_fallback.count != 0) {
+        if (silent_fallback.count == 0) silent_fallback.count = 1;
+        out += "  \"audio_silent_fallback\": {\n";
+        out += "    \"occurred\": true,\n";
+        out += "    \"count\": " + JsonCount(silent_fallback.count) + "\n";
+        out += "  },\n";
+    }
+
+    out += "  \"unclean_end\": {\n";
+    out += "    \"marker_found\": " + JsonBool(report.unclean_end.marker_found) + ",\n";
+    out += "    \"boot_id\": " + JsonStringOrNull(report.unclean_end.boot_id) + ",\n";
+    out += "    \"started_unix_ms\": " + JsonCount(report.unclean_end.started_unix_ms) +
+           ",\n";
+    out += "    \"safe_mode_retry_armed\": " +
+           JsonBool(report.unclean_end.safe_mode_retry_armed) + "\n";
+    out += "  },\n";
 
     char pct[32] = {};
     std::snprintf(pct, sizeof(pct), "%.3f", report.warm_cache.coverage_pct);
@@ -294,6 +381,7 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "    \"force_relocate\": " + JsonBool(sw.force_relocate) + ",\n";
     out += "    \"xmem_mapping\": " + JsonBool(sw.xmem_mapping) + ",\n";
     out += "    \"readiness_gate\": " + JsonBool(sw.readiness_gate) + ",\n";
+    out += "    \"frame_log_session\": " + JsonBool(sw.frame_log_session) + ",\n";
     out += "    \"shader_heap_ceiling\": " + JsonBool(sw.shader_heap_ceiling) + ",\n";
     out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
     out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";
@@ -408,11 +496,46 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_count(&doc, "frames_refused", &report.frames.refused)) return false;
     if (!read_count(&doc, "frames_missed", &report.frames.missed)) return false;
     if (!read_count(&doc, "frames_late", &report.frames.late)) return false;
+    // Issue #834: optional additive member; an older document reads zero.
+    if (!read_count(&doc, "max_frames_stops", &report.max_frames_stops)) return false;
     if (!read_string(&doc, "fault_class", &report.fault_class)) return false;
     if (!read_string(&doc, "fault", &report.fault)) return false;
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    // Issue #768: the silent fallback member is optional; an older document
+    // without it reads a false, zero fact.
+    const diag::Json* audio_fallback = doc.Find("audio_silent_fallback");
+    if (audio_fallback != nullptr) {
+        if (audio_fallback->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"audio_silent_fallback\" is not an object";
+            return false;
+        }
+        if (!read_bool(audio_fallback, "occurred", &report.audio_silent_fallback.occurred)) return false;
+        if (!read_count(audio_fallback, "count", &report.audio_silent_fallback.count)) return false;
+    }
+
+    // Issue #759: the unclean-end members are additive; a document written
+    // before them parses with the defaults, a wrong type is refused.
+    const diag::Json* unclean = doc.Find("unclean_end");
+    if (unclean != nullptr) {
+        if (unclean->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"unclean_end\" is not an object";
+            return false;
+        }
+        if (!read_bool(unclean, "marker_found", &report.unclean_end.marker_found)) {
+            return false;
+        }
+        if (!read_string(unclean, "boot_id", &report.unclean_end.boot_id)) return false;
+        if (!read_count(unclean, "started_unix_ms", &report.unclean_end.started_unix_ms)) {
+            return false;
+        }
+        if (!read_bool(unclean, "safe_mode_retry_armed",
+                       &report.unclean_end.safe_mode_retry_armed)) {
+            return false;
+        }
+    }
 
     const diag::Json* warm = doc.Find("warm_cache");
     if (warm != nullptr) {
@@ -478,6 +601,7 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
         if (!read_bool(switches, "force_relocate", &sw.force_relocate)) return false;
         if (!read_bool(switches, "xmem_mapping", &sw.xmem_mapping)) return false;
         if (!read_bool(switches, "readiness_gate", &sw.readiness_gate)) return false;
+        if (!read_bool(switches, "frame_log_session", &sw.frame_log_session)) return false;
         if (!read_bool(switches, "shader_heap_ceiling", &sw.shader_heap_ceiling)) return false;
         if (!read_bool(switches, "thread_placement", &sw.thread_placement)) return false;
         if (!read_string(switches, "cores", &sw.cores)) return false;
@@ -504,6 +628,29 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     }
 
     *out = report;
+    return true;
+}
+
+bool ParseBootReportFaultCode(const std::string& text, uint32_t* out) noexcept {
+    if (out == nullptr || text.size() < 3) return false;
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t')) ++begin;
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    if (end - begin < 3) return false;
+    if (text[begin] != '0' || (text[begin + 1] != 'x' && text[begin + 1] != 'X')) return false;
+    uint64_t value = 0;
+    for (size_t i = begin + 2; i < end; ++i) {
+        const char ch = text[i];
+        int digit = -1;
+        if (ch >= '0' && ch <= '9') digit = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') digit = 10 + (ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') digit = 10 + (ch - 'A');
+        if (digit < 0) return false;
+        value = (value << 4) | static_cast<uint64_t>(digit);
+        if (value > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<uint32_t>(value);
     return true;
 }
 

@@ -328,7 +328,7 @@ the HTTP exports are the pre-fix state, and a re-run should find 16.
 Added 2026-12-17 (issue [#562](https://github.com/Blackwall-xs/blackwall-core/issues/562)).
 This is the shared pass bar for "a playable AAA title run". Booting to a frame
 is one criterion, not the whole bar. A run is **playable** when its run evidence
-record satisfies all eight criteria at one of the generic performance budget
+record satisfies all ten criteria at one of the generic performance budget
 tiers:
 
 | Criterion | What must hold | Evidence fields |
@@ -336,16 +336,39 @@ tiers:
 | `boot` | The run wrote a boot report with an exit class. | `boot_report.schema`, `boot_report.exit_class` |
 | `first_frame` | At least one frame was presented. | `boot_report.frames_presented` |
 | `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s. | `sustained.presented_fps`, `sustained.seconds`, `tier` |
+| `frame_pacing` | The pacing sample's p95 and p99 frame periods stayed inside the selected tier's ceilings and its hitch count stayed inside the hitch budget (at most 1 percent of the sampled frames, rounded down). | `pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames`, `pacing.seconds`, `tier` |
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
 | `input_present` | Input evidence is present. | `input.present` |
-| `audio_present` | Audio evidence is present. | `audio.present` |
-| `memory_headroom` | Measured peak commit stayed inside the run's memory budget. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes` |
+| `audio_present` | Audio evidence is present. When the `audio` object also carries the AV-sync quality members, `audio.within_budget` is true and `audio.failure_count` is zero; a legacy record with only `present` keeps the presence-only pass and names the absent quality fields in the detail. | `audio.present`, and when carried `audio.within_budget`, `audio.failure_count`, `audio.underrun_events`, `audio.overrun_events`, `audio.worst_drift_samples` |
+| `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed. | `save.present`, `save.readback_ok`, `save.restart_ok` |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, and a `memory.growth` report at or above 3 samples does not flag growth; a run longer than 300 s must carry `memory.growth` with `samples` and `growth_detected`. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes`, `memory.budget_status`, `sustained.seconds`, and on runs longer than 300 s `memory.growth.samples`, `memory.growth.growth_detected` |
 | `evidence_completeness` | Every required field is present and has the right type. | the whole record |
 
 The `audio` object may be the `blackwall.av-sync.evidence/1` document of
 [AV_SYNC.md](AV_SYNC.md): it carries `present`, the measured drift, underrun
 and overrun counters against their budgets, and the failures with the clock and
-sample they name; the verifier ignores its extra members.
+sample they name; the verifier ignores its extra members. The live session
+reads one such document from the path `BLACKWALL_AUDIO_EVIDENCE` names at run
+end and folds it into `audio` (issue
+[#744](https://github.com/Blackwall-xs/blackwall-core/issues/744)); a missing or
+malformed document leaves `audio.present` false.
+
+**The audio sync quality rule.** Audio that is present can still be out of step
+with the picture or starve every few frames, so `audio_present` does not stop
+at presence when the `audio` object carries the AV-sync quality members (issue
+[#948](https://github.com/Blackwall-xs/blackwall-core/issues/948)). When the
+object carries `within_budget`, `failure_count`, `underrun_events` and
+`overrun_events` (and optionally `worst_drift_samples`), the criterion requires
+`audio.within_budget` true and `audio.failure_count` zero, and its detail names
+the worst drift and the starvation counts (`underruns`, `overruns`) whether it
+passes or fails. A missing, non-boolean `within_budget` or a missing or
+invalid failure counter fails the criterion naming the field, and the field
+joins the missing-fields union like any other wrong-type field. A legacy record
+whose `audio` object carries only `present` keeps the old presence-only pass
+and names the absent quality fields in the detail instead of failing; older
+records keep parsing. Allowed underruns (a budget above zero) still pass while
+`within_budget` is true and `failure_count` is zero. The passing fixture
+`tests/fixtures/playability-evidence-pass.json` carries the quality members.
 
 The `input` object may be the `blackwall.input-evidence/1` document the
 GameInput shim and the runner produce when `BLACKWALL_INPUT_EVIDENCE` names a
@@ -368,7 +391,27 @@ run that presented no frame stamps its change events at frame 0. The verifier
 ignores the document's extra members, so the document works as the record's
 `input` member. The record is produced on the in-process boot path; in the
 child-process boot the guest runs in its own process, so the document reports
-no input there.
+no input there. The live session reads the document from the path
+`BLACKWALL_INPUT_EVIDENCE` names at run end and folds it into `input` when the
+run evidence writer is armed (issue
+[#744](https://github.com/Blackwall-xs/blackwall-core/issues/744)).
+
+**The save evidence rule.** The optional `save` object is the
+`blackwall.save-evidence/1` document of the save evidence producer (issue
+[#742](https://github.com/Blackwall-xs/blackwall-core/issues/742)): the
+generated redacted `key`, `present`, the write and read-back counts,
+`bytes_written`, the monotone `sequence`, `readback_ok` and `restart_ok` (the
+restart round-trip verdict), and the additive `restart_scope` (`process` or
+`cross_process`) and `ledger_ignored` members of issue
+[#835](https://github.com/Blackwall-xs/blackwall-core/issues/835).
+`save_present` passes only when `save.present` is true and both
+`save.readback_ok` and `save.restart_ok` are true: a blob written by the run
+was read back identically, and a fresh save provider opened on the same root
+read a previously written blob back byte for byte, in this process or through
+the persisted ledger in an earlier process. A record without the member still
+parses and fails `save_present`, naming `save.present`, `save.readback_ok` and
+`save.restart_ok` as missing fields; a member of the wrong type fails the same
+way and never refuses the record.
 
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
@@ -381,12 +424,41 @@ nominal rate each one names as its contract. The sustained criterion uses the
 tier's nominal rate as its floor and requires the measurement window to be at
 least 60 seconds.
 
+**The frame-pacing rule.** The optional `pacing` object carries the run's
+frame-period statistics: `p95_us` and `p99_us` (nearest-rank percentiles of the
+frame period `cpu_us + gpu_wait_us` in microseconds, the same rule as the frame
+statistics of [FRAME_LOG.md](FRAME_LOG.md)), `hitches` (periods strictly over
+the log's hitch threshold, 50000 us by default), `frames` and `seconds` (the
+sampled window). The criterion compares `pacing.p95_us` and `pacing.p99_us`
+against the selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings
+from the same Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section
+6.3.1, converted to microseconds. The hitch budget is this bar's own rule: at
+most 1 percent of the sampled frames, rounded down (`pacing.frames / 100`), so
+a 3600-frame sample allows 36 hitches. A record without `pacing` still parses
+and fails `frame_pacing`, naming `pacing.p95_us`, `pacing.p99_us`,
+`pacing.hitches`, `pacing.frames` and `pacing.seconds` as missing; a pacing
+field of the wrong type or an invalid value (zero frames, non-positive
+seconds, fractional counts, hitches over frames) fails the same way.
+
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of
 [LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) section 4 (issue
 [#569](https://github.com/Blackwall-xs/blackwall-core/issues/569)). Its schema
 tag is checked as its own tag; a record under any tag other than
 `blackwall.boot-report/1` is refused.
+
+**The child-process run-state page.** A child boot cannot query the child's
+shim in-process, so the parent creates one named shared page for the run and
+passes its name in the child environment (`BLACKWALL_CHILD_RUN_STATE`, issue
+[#747](https://github.com/Blackwall-xs/blackwall-core/issues/747)). The child
+shim marks the page ready at module load and publishes frames presented, frames
+refused and the last present tick there; the parent polls it in its frame-stall
+watchdog thread, so `BLACKWALL_FRAME_STALL_MS` covers a child boot as well as an
+in-process one, and reads it at child exit to fill `frames_presented` and
+`frames_refused` of the boot report. A page the child never marked ready is
+reported absent (`[Blackwall][child-run-state] present=no`) and the frames stay
+zero; a child that loaded the shim and presented nothing reports a ready page
+with zero frames.
 
 **No title meets this bar yet.** No commercial title boots to a frame on this
 runner today (section 1 and issue
@@ -416,14 +488,19 @@ One JSON object per title run, on one host:
 | `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
+| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
-| `audio` | object | `present`: whether audio evidence was recorded |
-| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run |
+| `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above. When it also carries the AV-sync quality members (`within_budget`, `failure_count`, `underrun_events`, `overrun_events` and optionally `worst_drift_samples`), `audio_present` requires `within_budget` true and `failure_count` zero and names the worst drift and the starvation counts in its detail; a legacy record with only `present` passes on presence and names the absent quality fields in the detail |
+| `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |
+| `memory` | object | `measured`, `peak_commit_bytes`, `budget_bytes` and `budget_status` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5. `memory_headroom` reads `peak_commit_bytes` against `budget_bytes`, requires `budget_status` (`pass` and `warn` pass, `fail` fails, and a missing or unknown status fails naming `memory.budget_status`), fails when `growth.growth_detected` is true at `growth.samples` of at least 3, and requires `growth.samples` and `growth.growth_detected` when `sustained.seconds` is longer than 300 s; a shorter run may omit `growth`. An older record without `budget_status` still parses and fails `memory_headroom` naming `memory.budget_status` |
 
-The passing fixture is an example record; it holds generic values only. Unknown
-members are ignored, so a newer writer still opens on an older tool. A field of
-the wrong type is reported as a missing or invalid field and fails its
-criterion.
+The passing fixture is an example record; it holds generic values only. It
+carries `memory.budget_status: "pass"`, `memory.band: "10to16gib"` and no
+`memory.growth` object because its sustained window is 60 s, below the 300 s
+long-run threshold. Unknown members are ignored, so a newer writer still opens
+on an older tool. A field of the wrong type is reported as a missing or invalid
+field and fails its criterion. The `frame_pacing` criterion slice of issue #741
+landed before this `memory_headroom` growth slice in `src/bench/playability.cpp`.
 
 ### 10.2 Running it and exit codes
 
@@ -466,10 +543,24 @@ share one emitter (`RunEvidenceRecordJson`):
 **The live accumulator.** `RunEvidenceAccumulator` holds what a run measures as
 it goes: the peak private commit and working set are the maxima over every host
 memory telemetry sample taken, so the peak is monotone and never below a sampled
-point; the sustained window is a sliding window over the last 60 s of presented
-frames fed from the present pacer's own clock (a refused present is counted and
-stays out of the window); and the first presented frame is timed from the run
-start, the first present slot the pacer opens. Memory stays bounded at any
+point; the tracked GPU allocation bytes are sampled from the shared XMem page
+registry's GPU-visible ranges beside RSS and commit, and every sample feeds the
+constant-memory growth tracker (`MemoryGrowthTracker`, 16 MiB tolerance and at
+least 3 samples), which reports `growth_detected` when any series never fell and
+rose by more than the tolerance; a record with at least two samples carries the
+`growth` object, and a sample that frees allocations clears the flag; the
+measured record's band comes from `dedicated_video_memory_bytes` (zero or
+unknown selects `under-4gib`), which a live session reads from
+`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`: the runner publishes the
+adapter query's dedicated VRAM when `--evidence-out` is given and the
+`d3d12_xs` shim refines it from the adapter it creates the device on before
+the first present, so the band follows the selected adapter rather than a
+constant; its budget statuses are evaluated at the larger of current and peak
+for each metric; the sustained window is a sliding
+window over the last 60 s of presented frames fed from the present pacer's own
+clock (a refused present is counted and stays out of the window); and the first
+presented frame is timed from the run start, the first present slot the pacer
+opens. Memory stays bounded at any
 frame rate: the retained timestamp buffer holds at most
 `kRunEvidenceMaxWindowSamples` timestamps (16,384, which covers 60 s at 273
 presented frames per second; 128 KiB), and the frames the cap evicts while they
@@ -481,7 +572,9 @@ presented rate, and the accumulator keeps about 176 KiB at any rate and run
 length. The process-wide `RunEvidenceSession` arms from
 `BLACKWALL_EVIDENCE_OUT` (published by `blackwall boot --evidence-out PATH`,
 with `--evidence-tier 30fps|60fps` and `--evidence-memory-budget-bytes N` beside
-it; either of those without `--evidence-out` is refused at exit 1), samples
+it; either of those without `--evidence-out` is refused at exit 1; the
+`--evidence-out` path also publishes `BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`
+from the adapter query, refined by the shim at device creation), samples
 memory on a 100 ms timer along the frame path, and writes the record and logs
 one `[Blackwall][run-evidence] wrote record` summary line when it finishes.
 With the switch unset no session exists and the run is unchanged (PR class B).
@@ -489,10 +582,11 @@ With the switch unset no session exists and the run is unchanged (PR class B).
 **The exit class.** The record's `boot_report.exit_class` is the class the
 runner states for the run, from the vocabulary in
 `include/blackwall/runtime/run_evidence.h`: `clean` only when the guest exited
-with code 0, `guest_exit_nonzero` for a non-zero in-process or child-process
-guest exit, `guest_timeout` for the child-process timeout, `boot_error` for any
-other boot failure, and `unknown` when a session ends without a class from the
-runner. The verifier accepts any non-empty class for `boot` and passes
+with code 0 and no device removal was recorded, `guest_exit_nonzero` for a
+non-zero in-process or child-process guest exit, `guest_timeout` for the
+child-process timeout, `device_lost` when the removal latch recorded a lost
+device (issue #837), `boot_error` for any other boot failure, and `unknown`
+when a session ends without a class from the runner. The verifier accepts any non-empty class for `boot` and passes
 `no_fatal_fault` only for `clean`, so a failed run passes `boot` and fails
 `no_fatal_fault` instead of claiming a clean exit. In an in-process run the
 present pacer runs in the shim module, which links its own copy of the writer;
@@ -510,13 +604,94 @@ zero-filled or invented:
 | :--- | :--- | :--- |
 | `run.json` | `blackwall.run-evidence-dir/1` (`title_id`) | `evidence_completeness` |
 | `boot-report.json` | `blackwall.boot-report/1` | `boot`, `first_frame`, `no_fatal_fault` |
-| `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) |
-| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
+| `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
+| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`; the live AV-sync producer writes it when a boot presented a frame or fed an audio pass, and `--run-dir` arms the switch to this file unless the caller named a path (issue #923); absent means audio absence) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
-| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`) | `memory_headroom` |
+| `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`) | `save_present` (passed through whole as `save`) |
+| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; the builder does not emit `memory.growth`, so a directory record longer than 300 s fails `memory_headroom` naming the missing growth fields |
+
+**The save evidence producer.** With `BLACKWALL_SAVE_EVIDENCE_OUT` set to a
+path, the save shim (`src/shims/xgameruntime_shim.cpp`) counts every committed
+blob write, its bytes and every successful blob read-back in a process-shared
+page (`include/blackwall/runtime/save_evidence.h`, implemented in
+`src/runtime/save_roots.cpp`), and the runner writes one
+`blackwall.save-evidence/1` document there at run end plus one
+`[Blackwall][save-evidence]` stats line. The document carries a generated,
+redacted key (16 lowercase hex digits of a 64-bit FNV-1a digest of the first
+configuration id opened, never the id, a title name or a user path), `present`,
+the counts, the monotone `sequence`, `readback_ok` when a blob read back matched
+the bytes recorded for the same root, container and blob, `restart_ok` when a
+fresh provider opened on the same root read back a blob written in an earlier
+provider session, and the additive `restart_scope` and `ledger_ignored` members.
+**The ledger (issue #835).** Beside the save root marker, at the save root path
+with the suffix `.blackwall-save-ledger`, the shim keeps one small text ledger
+(a `blackwall-save-ledger v1` header and one line per committed blob with the
+redacted entry id, content hash, byte count and sequence; no configuration id,
+container or blob name, title name, user path or blob bytes). It is written
+when a blob is committed, best-effort so a failed write never fails a save
+call, and read once per run when a provider opens. An entry not already
+recorded by this process is a foreign entry from an earlier process: a
+read-back matching it sets `restart_ok` and `restart_scope` `cross_process`,
+while a same-process reopen keeps `restart_scope` `process`. A truncated or
+malformed ledger is ignored and counted in `ledger_ignored`. With the
+switch unset nothing is counted and no document is written; the live run
+evidence session folds the shared page in as the record's `save` member only
+while the switch is armed.
+
+**The update journal (issue #849).** `XGameSaveSubmitUpdate` writes one small
+text journal into the container directory before the first blob replace and
+removes it after the last replace and the deletes
+(`include/blackwall/runtime/save_journal.h`, `src/runtime/save_journal.cpp`).
+The journal is `blackwall-save-journal v1`: an `update-id` line, a `count` line
+and one `blob <name hex> <old hash> <new hash>` line per destination in replace
+order (then the deletes), with the sanitized destination name hex-encoded and
+each hash the 16 lowercase hex digits of the 64-bit FNV-1a digest of the blob
+bytes (`absent` for a blob that does not exist). No path, configuration id or
+title appears in it. The next provider or container open resolves a journal it
+finds: a complete journal is rolled forward (the remaining staged blobs
+replace their destinations, then the deletes run), an incomplete journal (a
+torn write) is rolled back (the journal and staged files are dropped, every
+committed blob stays as it was) and a malformed or unusable journal is
+refused; each is counted once in `SnapshotSaveJournal()` (`replayed`,
+`rolled_back`, `refused`) and logged once as one `[Blackwall][save-journal]`
+line. A clean update leaves no journal file.
+`BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS` is the test hook that stops
+an update between two replaces.
+
+**The live input, audio and device-lost fold (issue #744).** At session finish
+the live writer reads the input evidence document named by
+`BLACKWALL_INPUT_EVIDENCE` and the audio evidence document named by
+`BLACKWALL_AUDIO_EVIDENCE`. Each is parsed as JSON, its schema tag must be
+`blackwall.input-evidence/1` (input) or `blackwall.av-sync.evidence/1` (audio)
+and its `present` member must be a boolean; a valid document sets the matching
+`present` field and is passed whole into the record's `input` or `audio` member
+after re-serialization, so the record never carries malformed JSON. A missing,
+unreadable, malformed, wrong-schema or present-less document leaves the member
+at its default (`present: false`) and logs one `[Blackwall][run-evidence]` line
+naming the switch; the record is still written. The device-lost trap callback
+and the present path's device-removal HRESULT check record a process-wide flag
+and the first fault line in one page every module of the process maps (keyed by
+the process id), and `RunEvidenceSession::Finish` folds them into
+`boot_report.device_lost` and `boot_report.fault`; the runner also passes the
+boot report's device-lost flag and fault line into `Finish`. Since issue #837
+the shim's removal latch also publishes the first removal reason from every
+failure report (present, fence, submit, draw and diagnostics) into its own
+shared page, the runner reads it at boot end to fill `device_lost` and
+`device_lost_reason` with the mapped reason without the opt-in debug-print
+trap, and a lost device publishes the `device_lost` exit class. With the evidence
+writer unset the flag is inert, the page is never mapped and the record is the
+one it was.
+
+Every schema tag above is indexed in [SCHEMAS.md](SCHEMAS.md) section 4 with
+its producer, reader and first-member rule, beside every other versioned
+schema tag the runner emits.
 
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
-the verifier then names both missing fields. The produced document carries the
+the verifier then names both missing fields. A measured `memory.json` that
+predates issue #582 carries only `peak_commit_bytes` and `budget_bytes`: the
+builder then emits no `rss_status` or `gpu_status` for the absent metrics and
+computes `budget_status` from the metrics it has, so an absent metric is never
+reported as a pass. The produced document carries the
 title id and the runner's own measurements only: no path, no directory separator
 and no address, and a path-like title id is refused before anything is written.
 
@@ -531,16 +706,73 @@ It prints one `[run-evidence] wrote <out> title_id=<id> tier=<tier>` line, and
 the input directory is missing or an artifact is missing or malformed (the error
 names the artifact and the criterion), `3` the output file could not be written.
 
+**Emitting the directory from one boot (`--run-dir DIR`).** Added 2026-12-19
+(issue [#836](https://github.com/Blackwall-xs/blackwall-core/issues/836)).
+`blackwall boot <package_dir> --run-dir DIR` is an opt-in class B flag (off by
+default). It creates `DIR` and writes the artifacts one boot produced under
+the builder's exact names: `run.json` (`blackwall.run-evidence-dir/1` carrying
+only `schema` and `title_id`), `boot-report.json` (the boot report, written by
+the boot report guard whenever `--report` did not take another path),
+`frame-log.txt` (the frame log armed for the boot), `input.json`, `save.json`
+and `memory.json` (`blackwall.run-memory/1` from the run's host memory
+measurement and the generic VRAM-band commit ceiling when no budget was
+stated). No emitted document carries a path, a directory separator or a title
+name beyond the title id contract. Issue #923 arms the live AV-sync producer
+into the directory: when `BLACKWALL_AV_SYNC_EVIDENCE` is unset or empty the
+boot publishes it to `DIR/av-sync.json` before the guest and the shim modules
+start, and the boot-mode environment guard restores the caller's value when
+the boot returns so a second boot in the same process never inherits the first
+boot's path. An explicit caller value wins: that path receives the document
+and the run directory keeps the named skip line. At run end the audio document
+is finished before the run-directory guard counts artifacts, so an in-process
+boot with at least one presented frame or audio pass writes `av-sync.json`
+with schema `blackwall.av-sync.evidence/1` and `present: true`, logs
+`[Blackwall][run-evidence-dir] av-sync.json present` and
+`artifacts=7/7`, and the builder folds the document whole into the record's
+`audio` member with `audio_present` passing. A boot with neither a frame nor
+an audio pass leaves the file absent and logs one named
+`[Blackwall][run-evidence-dir] skipped av-sync.json
+reason=no-audio-evidence-document (criterion: audio_present)` line; the
+builder accepts the directory with audio evidence absent (the record's `audio`
+member states `present: false` and the verifier fails `audio_present` naming
+it). In child-process mode the child shim inherits the path and its periodic
+checkpoints are the evidence, because the parent process observed no events of
+its own. The emitter logs one `[Blackwall][run-evidence-dir] artifacts=N/7`
+summary line. With `--run-dir` absent no directory or file is created and the
+boot is the one it was before. Verified in `test_run_evidence` (the run
+manifest and memory documents, the absent audio directory accepted as audio
+absence) and `test_boot_report` (a synthetic boot with `--run-dir` through the
+built runner producing all seven artifacts with the live AV-sync document, an
+explicit caller path winning while the directory keeps the skip line, a
+`silent_probe` boot with no frame or audio pass keeping the skip line, the
+switch restored between in-process boots, every artifact parsed with no path
+or title name beyond the title id, `blackwall run-evidence` accepting the
+directory and its record failing only the criteria the synthetic run did not
+satisfy, and the flag absent creating nothing); `test_audio_video_sync` covers
+the switch arming helper and the armed no-event skip.
+
 **Honest gaps.** The evidence is produced, not yet a playable run: no
 commercial title has written an evidence record, so the passing fixtures and
-the synthetic 60 s accumulator run are the only records judged so far. The live
+the synthetic 60 s accumulator run are the only records judged so far. The
+offline directory builder reads one memory document and has no growth tracker,
+so a directory record whose sustained window is longer than 300 s fails
+`memory_headroom` naming `memory.growth`; only an accumulator record with at
+least two memory samples carries the growth object. The live
 session fills `boot_report` with the fields the runner states: the exit class
 comes from the runner as above, so a non-zero guest exit is recorded
 `guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue
-#569 lands. It cannot yet observe device loss, a non-fatal fault, input or
-audio presence: a live record states `device_lost: false`, `fault: null`,
-`input.present: false` and `audio.present: false`, so it fails `input_present`
-and `audio_present` rather than inventing them. In child-process mode the record
+#569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
+so the live record's band stays `under-4gib`. A live record states device loss
+and a fault line only when the device-lost trap, the present path, the removal
+latch or the runner observed them, and folds input or audio evidence only when its switch names a
+document; a run with those switches unset still states `input.present: false`
+and `audio.present: false` and fails those criteria rather than inventing them.
+The audio document is written by the live AV-sync producer, armed from
+`--run-dir` or an explicit caller path, and is fed only by the present pacer
+and the null XAudio2 output until the guest XAudio2 path lands (issue #933);
+a caller path for `BLACKWALL_AV_SYNC_EVIDENCE` leaves the run directory's
+`av-sync.json` absent with the named skip line, and a child-process directory
+carries the child's periodic checkpoint rather than a final summary. In child-process mode the record
 is written inside the guest process when the shim unloads, where the runner's
 exit class is not available, so it states `exit_class` `unknown` and fails
 `no_fatal_fault` even after a clean guest exit. A run that crashes writes no
@@ -549,7 +781,26 @@ the verifier refuses (exit 2). `first_frame_ms` is the accumulator's own
 first-frame measurement (first present slot to first presented frame); it is
 not a record member, because the record's `first_frame` criterion reads
 `boot_report.frames_presented`. The offline builder's `input.json` reads the `blackwall.input-evidence/1`
-document the input evidence producer of issue #620 writes; the live session
-does not fold it into the record yet. The memory budget is the value the run or
-the builder states;
-the VRAM-band budget policy of issue #582 is still open.
+document the input evidence producer of issue #620 writes, and the live session
+folds the same document into the record at session finish when the switch names
+it. The explicit memory budget is the value
+the run or the builder states; the generic VRAM-band policy of issue #582
+derives the band and the three ceilings from the adapter's dedicated VRAM
+(`dedicated_video_memory_bytes` in a live config or in `memory.json`, absent or
+zero meaning the lowest band) and attaches the statuses to every measured
+record. The offline builder computes the band and statuses from the optional
+byte fields when present; a growth object exists only in a live session, because
+the directory builder reads one memory artifact and not a series. The offline
+builder derives `pacing` from every frame record of `frame-log.txt` (using the
+summary's hitch threshold when the log carries one, the 50000 us default
+otherwise); the live accumulator derives `pacing` from the periods between its
+retained timestamps (the last 60 s or `kRunEvidenceMaxWindowSamples` frames,
+whichever is fewer), so its `pacing.frames` can be smaller than the sustained
+window's frame count on a run above 273 presented frames per second. No retail
+title has written a record, so the pacing criterion is exercised by the
+synthetic records and the built fixtures only. The save evidence restart verdict
+is judged inside one process by reopening a fresh provider on the same root and
+across processes through the persisted ledger beside the save root, exercised
+by a simulated second process session in the tests rather than a real two-launch
+title round trip, and in a child-process boot the runner's page does not carry
+the guest process's save counters.

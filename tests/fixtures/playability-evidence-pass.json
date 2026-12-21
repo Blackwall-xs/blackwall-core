@@ -13,15 +13,40 @@
     "presented_fps": 60.2,
     "seconds": 60.0
   },
+  "pacing": {
+    "p95_us": 16500,
+    "p99_us": 18000,
+    "hitches": 0,
+    "frames": 3600,
+    "seconds": 60.0
+  },
   "input": {
     "present": true
   },
   "audio": {
-    "present": true
+    "present": true,
+    "within_budget": true,
+    "failure_count": 0,
+    "underrun_events": 0,
+    "overrun_events": 0,
+    "worst_drift_samples": 1
+  },
+  "save": {
+    "schema": "blackwall.save-evidence/1",
+    "key": "save-0123456789abcdef",
+    "present": true,
+    "write_count": 2,
+    "readback_count": 2,
+    "bytes_written": 4096,
+    "sequence": 6,
+    "readback_ok": true,
+    "restart_ok": true
   },
   "memory": {
     "measured": true,
     "peak_commit_bytes": 3435973836,
-    "budget_bytes": 8589934592
+    "budget_bytes": 8589934592,
+    "band": "10to16gib",
+    "budget_status": "pass"
   }
 }

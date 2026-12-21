@@ -93,6 +93,7 @@ Illustrative rows (existing documented switches only, not an exhaustive list):
 | frame_cap | `BLACKWALL_FCAP` | integer | -1 (unset) |
 | pipeline_workers | `BLACKWALL_PIPELINE_WORKERS` | integer, clamped | machine sizing |
 | save_root | `BLACKWALL_SAVE_ROOT` | path | runner default |
+| safe_mode | `BLACKWALL_SAFE_MODE` | bool | off (unset) |
 
 Rules for building the child environment `[launcher]`:
 
@@ -104,7 +105,7 @@ Rules for building the child environment `[launcher]`:
 | ENV-4 | Every spawned process is created from the same one environment-builder function, used by play, warm-up and diagnostics. The exact same environment hash is used for warm-up and for the following play, so the driver cache key matches. |
 | ENV-5 | Child stdin is null, stdout and stderr are piped, and colour is turned off. Creation uses no console window. |
 | ENV-6 | The child is placed in a job object so Stop ends the whole process tree. A graceful stop asks the title window to close first and terminates the job only after a bounded grace period. |
-| ENV-7 | A headless flag set (`--dry-run`, `--print-plan`) prints the planned stage, the resolved environment and the full command line without starting anything. Secrets never appear in that output. |
+| ENV-7 | A headless flag set (`--dry-run`, `--print-plan`) prints the planned stage, the resolved environment and the full command line without starting anything. Secrets never appear in that output. Implemented for the play stage (issue #777): `blackwall boot <package_dir> --print-plan` resolves the title profile, the four mode flags, the safe-mode set, the requested and available package drive and the effective switches, prints one `blackwall.boot-plan/1` JSON document (documented in [SCHEMAS.md](SCHEMAS.md)) carrying the reconstructed command line, and exits 0 without mapping the image, mapping a drive letter, reserving the console address space or creating a window. The profile path is printed only when `--profile` was given explicitly. `--dry-run` on `warm-pipeline-cache` and `prepare-shaders` prints its summary without compiling; neither prints a full command line yet. |
 
 ---
 
@@ -116,10 +117,12 @@ documentation.
 
 | Fact | Available today | Contract the launcher consumes |
 | :--- | :--- | :--- |
-| Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections, plus `"schema": "blackwall.doctor/1"` as its first member (implemented, follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. | The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
+| Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections, plus `"schema": "blackwall.doctor/1"` as its first member (implemented, follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. The standalone mirror `tools/preflight_doctor.py [--json]` emits the same `blackwall.doctor/1` member lists without a build, probes the GPU through DXGI and D3D12 COM vtable calls, checks the same colocated and System32 `D3D12Core.dll` locations, and refuses an unknown or missing schema tag with a named error; `--native-json FILE` validates a saved native report and `--prefer-native` runs a built runner when one exists. | The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
 | Runtime version | `blackwall --version` prints the runner version banner | the launcher caches the answer keyed by the runner file's hash and rejects a runner whose version banner does not start with the expected product identity. A replaced runner file invalidates the cache. |
-| Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. |
+| Boot plan | implemented (issue #777): `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` document (planned stage, resolved profile source, mode flags, safe-mode set, requested and available package drive, effective switches and the command line) and exits 0 without mapping or starting anything | the launcher refuses an unknown schema tag and tolerates unknown members; it reads the plan to show the resolved launch before spawning the runner (ENV-7) |
+| Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect, plus the optional `audio_silent_fallback` object (`occurred`, `count`, issue #768) written only when the run fell back to the silent XAudio2 output and the optional `max_frames_stops` counter (issue #834) written only when the maximum-frames cap stopped the run cleanly. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. Since issue #848 `blackwall diagnose` and `blackwall matrix` pass `--report` to every bounded boot they run and the diagnose report carries the parsed fields in a `boot_report` object (see [docs/SCHEMAS.md](SCHEMAS.md) section 9). |
 | Option catalog | `docs/ENV_SWITCHES.md` is the single source table; `blackwall settings-catalog` prints `blackwall.settings-catalog/1` (implemented, follow-up 13.3, documented in [docs/SCHEMAS.md](SCHEMAS.md)): one row per switch with name, type, default, accepted spellings or range, clamp, stage applicability and reader site. | The launcher validates every setting edit against this catalog and refuses a catalog whose format tag is not `blackwall.settings-catalog/1`. |
+| Title profile | implemented (issue #860): `blackwall profile validate <path>` validates one profile file offline through the parser a boot uses, prints one result line and exits 0 valid, 1 refused with the parser reason, 2 usage error, never booting and never reading a package; `docs/SCHEMAS.md` section 10 publishes the `blackwall.title-profile/1` tag, the full version 1 key list and the checked-in examples `tests/fixtures/title-profile/valid-v1.json` and `tests/fixtures/title-profile/legacy-v0.json` | the launcher validates a profile before saving it (LC-4) instead of discovering a refusal when a boot begins; an unknown version, unknown key, duplicate key or wrong value type is shown with the parser's own reason |
 
 Rules the launcher applies to these facts:
 
@@ -153,6 +156,33 @@ Stage rules:
 | STG-5 | Warm-up and play use the same runner executable path and the same environment hash. The launcher records the last warm-up's driver version, runner build, translator identity, environment hash and date in its own configuration and compares them before offering the next launch. |
 | STG-6 | Each stage writes its own per-run log (section 7) and reports a single terminal outcome. The launcher surfaces the named failure text, not only an exit code. |
 
+**Diagnostic stage launch flags (implemented, issue #769).** `blackwall diagnose
+<package_dir>` and `blackwall matrix <package_dir>` accept `--safe-mode`,
+`--profile <path>`, `--package-drive <letter>` and `--frames N` beside their own
+options, print them in their usage text and pass them to every bounded boot the
+command runs. `--package-drive` accepts one letter A to Z, with or without a
+trailing colon and in either case, and the resolved value is the uppercase
+letter. A malformed package drive, an empty profile path or a missing option
+value is a usage error with exit status 2 and no boot. The diagnose JSON report
+carries the resolved flags in a `boot_flags` object (`safe_mode`, `profile`,
+`package_drive`, `frames`) and the Markdown header names them; the matrix JSON
+and text carry the same object and header line. `--frames` was already a
+diagnose and matrix option and now also appears in `boot_flags`.
+
+**Diagnostic boot report input (implemented, issue #848).** `blackwall diagnose`
+and `blackwall matrix` pass `--report` to every bounded boot they run, at
+`boot-report.json` beside the run's artifacts (one per matrix configuration),
+so the bounded boot writes the same `blackwall.boot-report/1` document a play
+run does. The diagnose report parses it with `ParseBootReportJson`, emits the
+additive `boot_report` object (`state`, and for a parsed document `exit_class`,
+`fault_class`, `fault_code`, `device_lost`, `device_lost_reason`) and a
+`- Boot report: ...` Markdown line, and feeds those fields to the crash
+classifier in preference to the bounded outcome and the log scrape. A missing
+document and a malformed document are each named as a ranked `boot-report`
+finding and fall back to the prior log scrape; a fixture that names no report
+path keeps the earlier report shape. `docs/SCHEMAS.md` section 9 documents the
+members.
+
 ---
 
 ## 6. Safe-mode retry `[launcher]` with `[runner]` switch
@@ -161,8 +191,8 @@ Stage rules:
 | :--- | :--- |
 | SAFE-1 | A play run that exits non-zero is retried once, in the same session, with the safe-mode configuration applied. Never more than one retry. A user setting disables the retry. |
 | SAFE-2 | Both runs write their own log. The launcher names both log paths in the failure it shows, with the safe-mode log identifiable by name. |
-| SAFE-3 | `[runner]` Safe mode needs a runner-side switch or minimal profile that turns off the risky defaults the runner owns. That switch does not exist on this commit. When it is implemented it is a documented switch added to `docs/ENV_SWITCHES.md` and the very same mapping table gains its row. The launcher must not emulate safe mode by inventing undocumented variables. |
-| SAFE-4 | `[runner]` A runner run terminated abnormally leaves a marker the runner can read on the next start, so a forced end also offers the safe-mode run once. |
+| SAFE-3 | `[runner]` Safe mode needs a runner-side switch or minimal profile that turns off the risky defaults the runner owns. Implemented (issue #588): `BLACKWALL_SAFE_MODE` (or the `safe_mode` title profile key, or `--safe-mode`) turns off the enumerated class B mechanisms listed in the safe-mode set of `docs/ENV_SWITCHES.md`, the switch is a row in that table, and the mapping table above carries its `safe_mode` row. The launcher must not emulate safe mode by inventing undocumented variables. |
+| SAFE-4 | `[runner]` A runner run terminated abnormally leaves a marker the runner can read on the next start, so a forced end also offers the safe-mode run once. Implemented (issue #759): with `BLACKWALL_UNCLEAN_END_DIR` set, the runner writes one `blackwall-unclean-end.marker` record (`schema=blackwall.unclean-end/1`, a per-boot id token, the UTC start time and the resolved safe-mode state, no title name and no path) before the guest starts and deletes it only on a clean exit, including the frame-stall watchdog's controlled exit. A stale marker found at start is reported once in the `unclean_end` members of `blackwall.boot-report/1` and, when its run was not already a safe-mode run, arms the one-time `BLACKWALL_SAFE_MODE_RETRY` flag; an explicit `--no-safe-mode` or `BLACKWALL_SAFE_MODE=0` still wins. A marker write or delete failure is logged and never aborts the boot. |
 
 ---
 
@@ -188,6 +218,17 @@ Crash and freeze evidence:
 | CRASH-4 | `[runner]` The runner's own crash report, self-written minidump and crash evidence record stay the runner's job. Each crash writes `blackwall-minidump-<pid>-<tick>-<phase>.dmp` and, beside it under the same `<pid>-<tick>-<phase>` stamp, one `blackwall.crash-evidence/1` JSON record named `blackwall-crash-evidence-<pid>-<tick>-<phase>.json` (phase `guest` or `unhandled`, exception code and name, faulting module and offset class, frames, boot-trace snapshot fields and the switches in effect, with no title name and no host user path). The runner keeps the newest `BLACKWALL_MINIDUMP_KEEP` dump and record groups (default 8, capped at 64) and deletes older groups, both files together, only by its own exact file names; any other file in the folder is left alone. The launcher only collects and packages them, reading the minidump folder the runner documents. |
 | CRASH-5 | Crash evidence is classified by a first-match rule table over the collected evidence classes (device removed, out of memory or commit limit, access violation, hang or watchdog, no boot, clean exit). Each match carries a confidence label (high, medium, low). Rules name evidence classes and codes, never a title, a store, or a per-title pattern. |
 | CRASH-6 | The launcher reports a lost card or a repeated failure class as a warning the user can act on, such as lowering a preset band or rerunning diagnostics. It never silently changes the title's own files. |
+
+**Local support bundle assembler (implemented, issue #853).**
+[`tools/support_bundle.py`](../tools/support_bundle.py) is the local reference
+assembler over the log redaction contract and the bundle layout of
+`docs/CRASH_EVIDENCE.md`: `python tools/support_bundle.py RUNS_DIR --out
+BUNDLE_DIR [--include-dump]` keeps the newest three runs, redacts every
+collected text file, enforces the per-file and bundle caps, writes the
+`blackwall.support-bundle-manifest/1` manifest and refuses the bundle on a
+residual match. The minidump is opt-in only and the tool never uploads
+anything, so the LOG-5 local, hand-attached support archive has a runner-side
+tool with no network path.
 
 ---
 
@@ -292,19 +333,20 @@ the minimum contract is:
 ## 13. Runner-side follow-ups
 
 These are the runner-side deliverables the requirements above depend on.
-Items 13.1, 13.2, 13.3 and 13.5 are implemented; 13.4 remains open.
+Items 13.1, 13.2, 13.3, 13.4, 13.5, 13.6 and 13.7 are implemented.
 
 | ID | Deliverable | Owner | Status & Why |
 | :--- | :--- | :--- | :--- |
 | 13.1 | `"schema": "blackwall.doctor/1"` as the first member of `blackwall --doctor --json` output, documented in [docs/SCHEMAS.md](SCHEMAS.md) | `[runner]` | Implemented (`FormatPreflightDoctorReportJson`, `src/runtime/preflight_doctor.cpp`); the launcher refuses an unknown format tag and tolerates unknown members |
 | 13.2 | A boot report JSON with schema `blackwall.boot-report/1`, written by `--report` on every boot exit path (implemented by issue #569; the import-routing report is `--run-report`) | `[runner]` | Implemented; the launcher reads exit class, frames, device-lost flag, fault line and warm statistics instead of scraping stdout |
 | 13.3 | A settings catalog source of truth: the switch table stays `docs/ENV_SWITCHES.md`, plus `blackwall settings-catalog` printing `blackwall.settings-catalog/1` (documented in [docs/SCHEMAS.md](SCHEMAS.md)) | `[runner]` | Implemented (`FormatSettingsCatalogJson`, `src/runtime/settings_catalog.cpp`, wired in `src/main.cpp`); one source for validation, so the launcher cannot drift from the runner's switch list |
-| 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | Open: safe-mode retry has no runner switch on this commit |
+| 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | Implemented (issue #588): `BLACKWALL_SAFE_MODE` (profile key `safe_mode`, CLI `--safe-mode`/`--no-safe-mode`), its row and the documented safe-mode set in `docs/ENV_SWITCHES.md`, and the `safe_mode` row of the mapping table above; verified by `test_i588_safe_mode_profile` |
 | 13.5 | A test (`tests/test_settings_catalog.cpp`) that runs `blackwall settings-catalog` and checks every row against `docs/ENV_SWITCHES.md` | `[runner]` | Implemented; keeps the single source honest |
+| 13.6 | The runner-owned unclean-end marker SAFE-4 needs, the `BLACKWALL_UNCLEAN_END_DIR` directory switch (default unset, marker off) and the one-time `BLACKWALL_SAFE_MODE_RETRY` flag, both rows in `docs/ENV_SWITCHES.md` | `[runner]` | Implemented (issue #759): `include/blackwall/runtime/unclean_end_marker.h`, `src/runtime/unclean_end_marker.cpp`, wired in `src/runtime/emulator.cpp`; a stale marker is reported in the `unclean_end` members of `blackwall.boot-report/1` and arms safe mode once; verified by `test_unclean_end_marker` and `test_boot_report` |
+| 13.7 | The headless boot-plan printer of ENV-7: `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` JSON document with the planned stage, the resolved profile source, the four mode flags, the safe-mode set, the requested and available package drive, the effective switches and the reconstructed command line, exits 0 and maps nothing (issue #777) | `[runner]` | Implemented (`ResolveBootPlan` and `FormatBootPlanJson`, `include/blackwall/runtime/boot_plan.h`, `src/runtime/boot_plan.cpp`, wired in `src/main.cpp`); verified by `test_boot_report`, which resolves a plan in process and runs the built runner with and without `--profile`, with an unknown switch value and with a malformed profile |
 
-No row is added to `docs/ENV_SWITCHES.md` by this change: the proposal
-introduces a runner subcommand and schema tags, not a new environment switch.
-The safe-mode switch of 13.4 gets its row when it is implemented.
+The safe-mode switch of 13.4 has its `BLACKWALL_SAFE_MODE` row and the
+documented safe-mode set in `docs/ENV_SWITCHES.md`.
 
 ---
 
@@ -314,14 +356,39 @@ The safe-mode switch of 13.4 gets its row when it is implemented.
   design statements for future work.
 - `blackwall --doctor --json` exists and emits `"schema": "blackwall.doctor/1"`
   as its first member (13.1, documented in [docs/SCHEMAS.md](SCHEMAS.md)).
+- The standalone mirror `tools/preflight_doctor.py` emits the same
+  `blackwall.doctor/1` member lists on Windows and the same `schema` plus
+  `error` shape on non-Windows hosts, probes the GPU through DXGI and D3D12
+  COM vtable calls at the native Gen9 thresholds, and checks the same colocated
+  and System32 `D3D12Core.dll` locations. Its answers are still a second
+  implementation checked by schema parity and host runs, not proven identical
+  to the native doctor on every driver; the launcher can consume a native
+  report through `--native-json` or `--prefer-native` when a build is present.
+  The launcher-side call is not coded anywhere because no launcher exists yet.
 - A boot-wide report JSON exists since issue #569 (13.2): `blackwall boot
   --report <path>` writes `blackwall.boot-report/1` on every exit path, and
-  the import-routing journal is now `--run-report`. The child-process path
-  carries no frame counts because the runner cannot query the child's shim,
-  and an in-process fast-fail never reaches the last-chance crash filter.
+  the import-routing journal is now `--run-report`. A child-process boot with
+  the child run-state page (`BLACKWALL_CHILD_RUN_STATE`, issue #747) fills the
+  boot report `frames_presented` and `frames_refused` from the page the child
+  shim publishes, and the frame-stall watchdog covers the child boot; a child
+  that never marked the page ready is reported absent and leaves the frames
+  zero rather than a measured zero. An in-process fast-fail never reaches the
+  last-chance crash filter.
+- `blackwall boot <package_dir> --print-plan` exists (issue #777, 13.7) and
+  prints `blackwall.boot-plan/1`. It describes the play stage only, the
+  available package drive is the first free host letter above the preference
+  from the drive mask (not a mapping attempt), and `--dry-run` on the warm-up
+  stages still prints only its summary line rather than a full command line.
+- `blackwall profile validate <path>` exists (issue #860) and validates one
+  title profile file offline through the parser, with the schema tag and the
+  full version 1 key list published in [docs/SCHEMAS.md](SCHEMAS.md) section
+  10; the launcher-side validation call and the save gate are not coded
+  anywhere because no launcher exists yet.
 - `blackwall settings-catalog` exists and emits `blackwall.settings-catalog/1`
   (13.3, verified against `docs/ENV_SWITCHES.md` by `test_settings_catalog`,
-  13.5). The safe-mode switch (13.4) does not exist yet.
+  13.5). The safe-mode switch (13.4) exists as `BLACKWALL_SAFE_MODE` and is
+  documented in `docs/ENV_SWITCHES.md`; the launcher retry loop of SAFE-1 and
+  SAFE-2 is not coded anywhere because no launcher exists yet.
 - The warm-up stage exists as `blackwall warm-pipeline-cache` and its `[warmup]`
   summary line is the contract; the strict parser and the named failures are
   launcher requirements not yet coded anywhere.

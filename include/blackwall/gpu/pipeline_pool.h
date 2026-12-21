@@ -30,11 +30,13 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,16 +44,54 @@
 
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 
 namespace blackwall::gpu {
 
-// The bounded wait, in milliseconds, and the two switches that reach the shim
+// The bounded wait, in milliseconds, and the switches that reach the shim
 // through the environment. The shim is a DLL with its own copy of this library,
 // so the runner publishes these before any title or shim is loaded.
 inline constexpr std::string_view kPipelineWaitEnvVar = "BLACKWALL_PIPELINE_WAIT_MS";
 inline constexpr std::string_view kPipelineWorkersEnvVar = "BLACKWALL_PIPELINE_WORKERS";
 inline constexpr std::string_view kPipelineBookEnvVar = "BLACKWALL_PIPELINE_BOOK";
+// Issue #576: the in-run preload switch. Exact "1" arms the preload of the
+// recorded pipeline book at device creation; unset, empty or any other value
+// leaves device creation unchanged.
 inline constexpr std::string_view kPipelineWarmupEnvVar = "BLACKWALL_PIPELINE_WARMUP";
+
+// The switch reader: true only for the exact spelling "1".
+bool PipelineWarmupFromValue(const char* value);
+// Issue #642: the shader-family pre-request switch. Exact "1" arms the
+// pre-request of a pipeline's recorded shader siblings on the pool; unset,
+// empty, "0" or any other spelling leaves every submission unchanged.
+inline constexpr std::string_view kPipelineFamilyPrefetchEnvVar =
+    "BLACKWALL_PIPELINE_FAMILY_PREFETCH";
+// The most sibling pipeline keys one shader family keeps and pre-requests. A
+// key past the cap is dropped and counted, never queued.
+inline constexpr uint32_t kMaxShaderFamilySiblings = 64;
+// True only for the exact spelling "1"; anything else leaves the pre-request
+// off.
+bool PipelineFamilyPrefetchFromValue(const char* value);
+
+// Issue #593: the per-frame compile wait budget and the free-memory gate for
+// large compiles. All three switches are class B and off by default: unset,
+// empty, zero or an unparsable value leaves every wait and compile the call it
+// was. The frame budget bounds how long one frame's pooled waits may park in
+// total; the memory gate refuses a compile at or above the size class while
+// the host's free memory is below the reserve, and names the reason.
+inline constexpr std::string_view kPipelineFrameBudgetEnvVar =
+    "BLACKWALL_PIPELINE_FRAME_BUDGET_MS";
+inline constexpr std::string_view kPipelineMemoryReserveEnvVar =
+    "BLACKWALL_PIPELINE_MEMORY_RESERVE_MB";
+inline constexpr std::string_view kPipelineLargeCompileEnvVar =
+    "BLACKWALL_PIPELINE_LARGE_COMPILE_KB";
+// Ceilings of the plain-decimal switches: a larger value is capped.
+inline constexpr uint32_t kMaxPipelineFrameBudgetMs = 60000;
+inline constexpr uint32_t kMaxPipelineMemoryReserveMb = 1048576;
+inline constexpr uint32_t kMaxPipelineLargeCompileKb = 1048576;
+// The size class a compile must reach to be gated when the run names no class:
+// 1 MiB of shader bytecode.
+inline constexpr uint64_t kDefaultLargeCompileBytes = 1024ull * 1024ull;
 
 // The wait a run gets without asking: five seconds. The pool is armed by
 // default (i378), so graphics-state creation runs on the pool's workers and not
@@ -78,6 +118,134 @@ inline constexpr std::string_view kPipelineBookFileName = "pipeline-book.jsonl";
 // The file name prefix of a recorded shader blob, followed by its hexadecimal
 // digest and ".bin".
 inline constexpr std::string_view kPipelineShaderPrefix = "shader-";
+
+// Issue #575: the compute compiler containment switch. Exact "1" arms the
+// containment: a compute pipeline compile that the guard catches as a driver
+// compiler fault is answered with the named refusal BW_PSO_SEH_E_COMPILE_FAULT
+// instead of E_FAIL, records the compute shape beside the faulting module and
+// state digest, and the device records the failed state as refused so a later
+// request for the same state is answered with the same refusal without calling
+// the driver again. Any other value or unset leaves every compile the call it
+// was before.
+inline constexpr std::string_view kComputeFaultContainmentEnvVar =
+    "BLACKWALL_COMPUTE_FAULT_CONTAINMENT";
+
+// True only for the exact spelling "1"; anything else leaves containment off.
+bool ComputeFaultContainmentFromValue(const char* value);
+
+// How many refused compute states one device remembers.
+inline constexpr uint32_t kDefaultPsoRefusalCap = 64;
+
+// Issue #575: one refused compute state. The fields are the guard's own fault
+// record plus the key the pipeline cache names the state by, so a diagnostic
+// line or a test can read back the module, its RVA, the state and shader
+// digests and the compute shape that faulted.
+struct PsoRefusalRecord {
+    uint64_t key = 0;
+    uint64_t state_digest = 0;
+    uint64_t shader_hash = 0;
+    uint64_t fault_address = 0;
+    uint64_t module_base = 0;
+    uint64_t module_rva = 0;
+    uint32_t fault_code = 0;
+    uint32_t compute_shape = 0;
+    char what[BW_PSO_SEH_WHAT_CHARS] = {};
+    char module[BW_PSO_SEH_MODULE_CHARS] = {};
+};
+
+// Builds the refusal record from the guard's fault.
+PsoRefusalRecord MakePsoRefusalRecord(uint64_t key, const BwPsoCompileFault& fault);
+
+struct PsoRefusalTableStats {
+    uint64_t recorded = 0;  // new keys inserted
+    uint64_t hits = 0;      // lookups answered refused
+    uint64_t evicted = 0;   // oldest keys dropped to make room at the cap
+};
+
+// Issue #575: the bounded per-device table of compute states the driver
+// compiler faulted on. The table holds at most `cap` records in insertion order
+// (oldest first), evicts the oldest at the cap and is safe to share between
+// threads. A hit is what keeps a title that re-requests a faulted state from
+// driving the driver compiler in a tight loop.
+class PsoRefusalTable {
+public:
+    explicit PsoRefusalTable(uint32_t cap = kDefaultPsoRefusalCap);
+
+    bool Record(uint64_t key, const PsoRefusalRecord& record);
+    bool Find(uint64_t key, PsoRefusalRecord* out = nullptr) const;
+    uint32_t size() const;
+    uint32_t cap() const noexcept { return cap_; }
+    PsoRefusalTableStats Stats() const;
+    void Reset();
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<PsoRefusalRecord> entries_;
+    uint32_t cap_ = kDefaultPsoRefusalCap;
+    mutable PsoRefusalTableStats stats_{};
+};
+
+// Issue #753: the faulted-pipeline store. A key whose compile is contained as a
+// fault is remembered across runs in a small fixed-size list beside the warm
+// manifest, stamped with the warm cache identity digest (WarmCacheIdentity, in
+// warm_manifest.h). The list is loaded at pool construction and answered as bad,
+// so a later run refuses the key without a compile, and a changed identity drops
+// the list. The whole store is behind BLACKWALL_PIPELINE_FAULTED_LIST (exact
+// "1", off by default until measured).
+inline constexpr std::string_view kPipelineFaultedListEnvVar = "BLACKWALL_PIPELINE_FAULTED_LIST";
+inline constexpr std::string_view kPipelineFaultedListFileName = "pipeline-faulted.txt";
+inline constexpr uint32_t kMaxFaultedPipelineKeys = 256;
+
+// True only for the exact spelling "1"; anything else leaves the store off.
+bool PipelineFaultedListArmedFromValue(const char* value);
+
+struct PipelineFaultedListStats {
+    uint64_t loaded = 0;          // keys read from a valid list under the current identity
+    uint64_t skipped = 0;         // list files refused (torn, truncated, bad checksum, over-cap, other identity)
+    uint64_t written = 0;         // atomic replaces that succeeded
+    uint64_t evicted = 0;         // oldest keys dropped to make room at the cap
+    uint64_t write_failures = 0;  // atomic replaces that failed
+};
+
+// One faulted-pipeline list on disk: at most `cap` keys in insertion order,
+// oldest first, stamped with an identity digest, with a key count, a key byte
+// length and an FNV-1a checksum. Load refuses a file whose header, key count,
+// key length, checksum or identity does not hold, counting it as skipped and
+// loading nothing; Add appends a new key, evicts the oldest at the cap and
+// replaces the file atomically, counting the write. The store takes no lock of
+// its own: a caller sharing it across threads serialises its own access.
+class FaultedPipelineStore {
+public:
+    FaultedPipelineStore() = default;
+    FaultedPipelineStore(std::string path, uint64_t identity,
+                         uint32_t cap = kMaxFaultedPipelineKeys);
+
+    // Reads the file at path(). False when absent, refused or another identity;
+    // stats().loaded or stats().skipped records which. Replaces the in-memory
+    // list either way.
+    bool Load();
+    // Appends key when it is not already present (evicting the oldest at the
+    // cap) and writes the file atomically. False when there is no path, the key
+    // is already present or the write failed.
+    bool Add(uint64_t key);
+    // Writes the current list atomically.
+    bool Save();
+
+    bool Contains(uint64_t key) const;
+    std::vector<uint64_t> Keys() const;
+    PipelineFaultedListStats Stats() const noexcept { return stats_; }
+    const std::string& path() const noexcept { return path_; }
+    uint64_t identity() const noexcept { return identity_; }
+    uint32_t cap() const noexcept { return cap_; }
+    bool armed() const noexcept { return !path_.empty(); }
+
+private:
+    std::string path_;
+    uint64_t identity_ = 0;
+    uint32_t cap_ = kMaxFaultedPipelineKeys;
+    std::vector<uint64_t> keys_;
+    PipelineFaultedListStats stats_;
+};
 
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
@@ -127,6 +295,18 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 
 // Only a plain decimal number is a wait; anything else leaves the default.
 uint32_t PipelineWaitMsFromValue(const char* value);
+
+// Issue #593: the frame wait budget in milliseconds, 0 for off. A plain
+// decimal above zero is capped at kMaxPipelineFrameBudgetMs; unset, empty, zero
+// or an unparsable value keeps the gate off (zero).
+uint32_t PipelineFrameBudgetMsFromValue(const char* value);
+// The free-memory reserve in MiB, 0 for off; a plain decimal above zero is
+// capped at kMaxPipelineMemoryReserveMb, and anything else keeps the gate off.
+uint32_t PipelineMemoryReserveMbFromValue(const char* value);
+// The large-compile size class in KiB. A plain decimal above zero is capped at
+// kMaxPipelineLargeCompileKb; unset, empty, zero or an unparsable value keeps
+// kDefaultLargeCompileBytes.
+uint64_t PipelineLargeCompileBytesFromValue(const char* value);
 
 // Issue #616: true on a thread the pool's worker loop is running, false on every
 // other thread. A compile submitted from a worker and one submitted from the
@@ -223,12 +403,27 @@ WarmupWorkerPlan PlanWarmupWorkers(uint32_t requested_workers, uint32_t logical_
 // the directory itself, not a flag: a run that wants a book says where.
 std::string PipelineBookFromValue(const char* value);
 
+// Issue #839: how often a wait polls its supplied device-removed predicate,
+// in milliseconds. The wait stays bounded by the caller's own wait: a poll
+// never starts past the deadline, and with no predicate supplied the wait is
+// the single bounded wait it was, with no poll at all. Zero is read as this
+// default so a poll interval of zero cannot spin.
+inline constexpr uint32_t kDefaultPipelineDevicePollMs = 25;
+
+// The device-removed predicate a wait carries. It answers true when the device
+// that runs the compile is gone. The wait path asks it outside the pool's lock,
+// at most once per poll interval, and only while a thread is waiting on a
+// compile that has not finished. A predicate that throws is read as false.
+using PipelineDeviceRemovedPredicate = std::function<bool()>;
+
 // What an `Await` decided.
 enum class PipelineWait : uint8_t {
-    kReady,     // the compile finished; the state can be used
-    kTimedOut,  // the wait ran out; the caller compiles it itself
-    kBad,       // the state is remembered as bad; do not wait for it
-    kSkipped,   // no compile is tracked under this key
+    kReady,       // the compile finished; the state can be used
+    kTimedOut,    // the wait ran out; the caller compiles it itself
+    kBad,         // the state is remembered as bad; do not wait for it
+    kSkipped,     // no compile is tracked under this key
+    kDeviceLost,  // Issue #839: the device was removed while this call waited
+    kDeferred,    // Issue #593: the frame wait budget ran out; use it next frame
 };
 
 struct PipelineAwaitResult {
@@ -239,6 +434,234 @@ struct PipelineAwaitResult {
     // How long this call waited, in microseconds.
     uint64_t waited_us = 0;
 };
+
+// Issue #838: what a failed pipeline compile is attributed to. A pipeline fault
+// is charged to the key being compiled; a device loss is not the pipeline's
+// fault, records no strike and writes nothing to the faulted store.
+enum class PipelineCompileFailure : uint8_t {
+    kNone = 0,       // the compile succeeded
+    kPipelineFault,  // the driver refused or faulted the pipeline being compiled
+    kDeviceLost,     // the device running the compile was removed
+};
+
+// The device-lost query one compile carries. It is asked once, only after the
+// compile fails, and answers true when the device that ran it is gone. An empty
+// query makes every failure a pipeline fault, which is the behaviour before
+// issue #838.
+using PipelineDeviceLostQuery = std::function<bool()>;
+
+// Classifies one compile result from its status and the query: a successful
+// compile is kNone and never asks the query, a failed compile whose query
+// answers true is kDeviceLost, and every other failure is kPipelineFault. A
+// query that throws is read as false. Pure, so the decision is testable without
+// a pool or a device.
+PipelineCompileFailure ClassifyPipelineCompileFailure(const Status& status,
+                                                      const PipelineDeviceLostQuery& device_lost);
+
+// ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+//
+// A burst of pipeline compiles at the critical moment can hold a frame past its
+// budget, and a large compile can pressure host memory while it runs. The gate
+// below turns both into explicit policy: a per-frame wait budget that defers a
+// still-compiling state to a later frame once the frame has parked long enough,
+// and a free-memory gate that refuses a compile at or above a size class while
+// the host's free memory is below a reserve. Both are off by default: with the
+// limits at zero the gate answers as if it were absent and every wait and
+// compile is the call it was.
+
+// Why the gate deferred or refused a compile.
+enum class CompileGateReason : uint8_t {
+    kNone = 0,
+    kWaitBudget = 1,     // the frame's compile wait budget is spent
+    kMemoryReserve = 2,  // free memory below the reserve for a large compile
+};
+// "none", "wait-budget" or "memory-reserve".
+const char* CompileGateReasonName(CompileGateReason reason) noexcept;
+
+// The pure memory gate: a compile below the size class passes, a reserve of
+// zero turns the gate off, an unknown free figure (zero) never refuses, and a
+// compile at or above the size class whose free memory is below the reserve is
+// refused as kMemoryReserve. A size class of zero is read as the default.
+CompileGateReason EvaluateCompileMemoryGate(uint64_t compile_bytes,
+                                            uint64_t free_memory_bytes,
+                                            uint64_t large_compile_bytes,
+                                            uint64_t memory_reserve_bytes) noexcept;
+
+struct PipelineFrameGateLimits {
+    uint32_t frame_budget_ms = 0;               // 0 = the wait budget is off
+    uint64_t memory_reserve_bytes = 0;          // 0 = the memory gate is off
+    uint64_t large_compile_bytes = kDefaultLargeCompileBytes;
+};
+
+struct PipelineFrameGateStats {
+    uint64_t frames = 0;         // frame boundaries BeginFrame saw
+    uint64_t waits = 0;          // pooled waits the budget admitted
+    uint64_t wait_micros = 0;    // total time those waits spent parked
+    uint64_t deferrals = 0;      // still-compiling states deferred to a later frame
+    uint64_t gate_checks = 0;    // compiles asked of the memory gate
+    uint64_t gate_passes = 0;    // compiles the memory gate admitted
+    uint64_t gate_refusals = 0;  // large compiles the memory gate refused
+};
+
+// The free-memory figure the gate compares against the reserve, in bytes. Zero
+// means unknown and never refuses a compile. A query that throws is read as
+// zero.
+using PipelineFreeMemoryQuery = std::function<uint64_t()>;
+// The host's free physical memory, from GlobalMemoryStatusEx on Windows and
+// zero (unknown) elsewhere.
+uint64_t QueryHostPipelineFreeMemoryBytes();
+
+// The gate one run's frame path shares. Thread-safe: the pool may ask from
+// several waiting threads while the title's thread submits compiles. The
+// limits are fixed at construction; only the frame state and the counters move.
+class PipelineFrameGate {
+public:
+    explicit PipelineFrameGate(PipelineFrameGateLimits limits = {},
+                               PipelineFreeMemoryQuery free_memory = {});
+    PipelineFrameGate(const PipelineFrameGate&) = delete;
+    PipelineFrameGate& operator=(const PipelineFrameGate&) = delete;
+
+    // Starts a new frame: the spent wait clears and the deferral list is empty
+    // again. Counters are cumulative for the run.
+    void BeginFrame();
+
+    // The memory gate for one compile, against the gate's own free-memory query
+    // or a figure the caller measured. Records the check and its outcome and
+    // answers kNone when the compile may go ahead, kMemoryReserve when refused.
+    // The query runs outside the gate's lock. Both are called by AdmitCompile.
+    CompileGateReason AdmitCompile(uint64_t compile_bytes);
+    CompileGateReason AdmitCompileWithFreeMemory(uint64_t compile_bytes,
+                                                 uint64_t free_memory_bytes);
+
+    bool wait_budget_armed() const noexcept { return budget_us_ != 0; }
+    bool memory_gate_armed() const noexcept { return memory_reserve_bytes_ != 0; }
+    uint64_t frame_budget_us() const noexcept { return budget_us_; }
+    uint64_t memory_reserve_bytes() const noexcept { return memory_reserve_bytes_; }
+    uint64_t large_compile_bytes() const noexcept { return large_compile_bytes_; }
+
+    // What the current frame's wait budget has left, in microseconds: zero once
+    // the budget is spent, the full frame budget after BeginFrame, and the
+    // whole range while the budget is off.
+    uint64_t RemainingWaitBudgetMicros() const;
+    uint64_t waited_this_frame_us() const;
+
+    // Records one admitted wait: its duration comes off the frame's budget and
+    // agrees with the stats.
+    void NoteWait(uint64_t waited_us);
+    // Records one still-compiling state deferred by the budget, in deferral
+    // order.
+    void NoteDeferral(uint64_t key);
+
+    // The keys deferred since the last BeginFrame, in the order they deferred.
+    std::vector<uint64_t> DeferredKeys() const;
+    PipelineFrameGateStats Stats() const;
+
+private:
+    uint64_t budget_us_ = 0;
+    uint64_t memory_reserve_bytes_ = 0;
+    uint64_t large_compile_bytes_ = kDefaultLargeCompileBytes;
+    PipelineFreeMemoryQuery free_memory_;
+    mutable std::mutex mutex_;
+    uint64_t waited_this_frame_us_ = 0;
+    std::vector<uint64_t> deferred_keys_;
+    PipelineFrameGateStats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// Issue #932: the deferred builds of a pooled compile
+// ---------------------------------------------------------------------------
+//
+// A state the frame wait budget deferred is answered pending, and its build
+// stays with the worker pool. The submitter's holder of the result is kept
+// here under the pipeline key until the frame that answers ready takes it
+// back, so a retry waits on the key's own worker build instead of compiling
+// the state inline on the calling thread. The store is bounded: past `cap`
+// keys the oldest key is dropped (its holder is released) and a later retry
+// falls back to the compile-inline path it had before. Thread-safe.
+
+inline constexpr uint32_t kDefaultDeferredBuildsCap = 32;
+
+class PipelineDeferredBuilds {
+public:
+    explicit PipelineDeferredBuilds(uint32_t cap = kDefaultDeferredBuildsCap);
+    PipelineDeferredBuilds(const PipelineDeferredBuilds&) = delete;
+    PipelineDeferredBuilds& operator=(const PipelineDeferredBuilds&) = delete;
+
+    // The holder kept for `key`, or an empty pointer when none is kept. Does
+    // not remove it.
+    std::shared_ptr<void> Find(uint64_t key) const;
+    // Keeps `holder` under `key`, replacing a previous holder of that key. A
+    // new key at the cap evicts the oldest kept key first.
+    void Keep(uint64_t key, std::shared_ptr<void> holder);
+    // Removes and returns the holder kept for `key`; empty when none is kept.
+    std::shared_ptr<void> Take(uint64_t key);
+    // Drops the holder kept for `key`, if any.
+    void Forget(uint64_t key);
+
+    uint32_t cap() const noexcept { return cap_; }
+    uint32_t size() const;
+    uint64_t kept() const;
+    uint64_t taken() const;
+    uint64_t evicted() const;
+
+private:
+    uint32_t cap_;
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, std::shared_ptr<void>> holders_;
+    std::deque<uint64_t> order_;
+    uint64_t kept_ = 0;
+    uint64_t taken_ = 0;
+    uint64_t evicted_ = 0;
+};
+
+// Issue #932: what one pooled graphics compile does with its deferred-build
+// holder once the frame-budget await has answered. The shim's compile path
+// decides through `DecideDeferredBuild` and acts on the verdict, so the
+// adopt/keep policy is testable without a device.
+enum class DeferredBuildAction : uint8_t {
+    // The holder carries the state the worker built: hand it to the caller and
+    // take the holder out of the store.
+    kTakeReady,
+    // The holder's worker compile failed: forget the holder and report its hr.
+    kFailBad,
+    // The device was removed while waiting: forget the holder and report it.
+    kFailDeviceLost,
+    // This call's fresh holder was accepted by the pool: keep it and answer
+    // pending, so the next retry adopts it.
+    kKeepAndPending,
+    // Keep nothing and answer pending: an adopted retry whose worker still runs,
+    // or a fresh holder the pool refused (the key still belongs to an earlier
+    // job, whose result lands in a holder the cap already evicted).
+    kPending,
+    // Nothing this call can take: compile on the calling thread.
+    kCompileInline,
+};
+
+// Issue #932: the adopt/keep verdict for one awaited compile. `result_ready`
+// names a holder whose worker compile already delivered its state,
+// `deferred_retry` names a call that adopted a kept holder, and `submitted`
+// names a call whose own fresh background compile the pool accepted. Only a
+// fresh holder this call submitted is ever kept. Keeping a holder the pool
+// refused would leave the key adopting a holder no worker fills, answering
+// pending forever; a retry of such a key falls through to the inline compile.
+inline DeferredBuildAction DecideDeferredBuild(PipelineWait outcome, bool result_ready,
+                                               bool deferred_retry, bool submitted) {
+    if (outcome == PipelineWait::kReady && result_ready) {
+        return DeferredBuildAction::kTakeReady;
+    }
+    if (outcome == PipelineWait::kBad) return DeferredBuildAction::kFailBad;
+    if (outcome == PipelineWait::kDeviceLost) return DeferredBuildAction::kFailDeviceLost;
+    if (outcome == PipelineWait::kDeferred) {
+        if (!deferred_retry && submitted) return DeferredBuildAction::kKeepAndPending;
+        return DeferredBuildAction::kPending;
+    }
+    // A ready answer with no result this call can own, a spent key's pending
+    // answer, a skip or a timeout: an adopted retry waits on the key again and
+    // a fresh call compiles inline, the documented fallback.
+    return deferred_retry ? DeferredBuildAction::kPending : DeferredBuildAction::kCompileInline;
+}
 
 struct PipelinePoolStats {
     uint64_t submitted = 0;
@@ -251,41 +674,205 @@ struct PipelinePoolStats {
     uint64_t build_micros = 0;  // total compile time on the workers
     uint64_t slow_marks = 0;
     uint64_t bad_marks = 0;
+    // Issue #753: the faulted-pipeline store counters (see FaultedPipelineStore).
+    uint64_t faulted_loaded = 0;
+    uint64_t faulted_skipped = 0;
+    uint64_t faulted_written = 0;
+    // Issue #838: compile failure attribution. `pipeline_faults` counts failed
+    // compiles charged to the pipeline key; `device_lost_failures` counts failed
+    // compiles attributed to a lost device (no strike, no faulted store write);
+    // `device_lost_excluded` counts the keys excluded for the rest of this run by
+    // device loss only, each left for the next run's single retry;
+    // `device_lost_skips` counts submissions and caller compiles refused because
+    // the key is excluded by device loss.
+    uint64_t pipeline_faults = 0;
+    uint64_t device_lost_failures = 0;
+    uint64_t device_lost_excluded = 0;
+    uint64_t device_lost_skips = 0;
+    // Issue #839: the device-removed wait wake. `removal_wakes` counts awaits
+    // answered with the device-removed status (the waiters a removal woke or
+    // answered), and `poll_iterations` counts the device-removed predicate polls
+    // the wait path ran. Neither moves when no thread waits on a compile or no
+    // predicate was supplied.
+    uint64_t removal_wakes = 0;
+    uint64_t poll_iterations = 0;
+    // Issue #593: `wait_micros` is the total time every await spent parked, in
+    // microseconds, and `deferred` counts the awaits the frame wait budget
+    // answered kDeferred. Both stay zero when no wait parks and no gate is used.
+    uint64_t wait_micros = 0;
+    uint64_t deferred = 0;
+    // Issue #642: the shader-family pre-request counters. `family_hits` counts
+    // first submissions that found a recorded shader family; `family_queued`
+    // counts sibling compiles the pool accepted; `family_queue_refused` counts
+    // sibling keys the pool declined to queue (already queued or finished, bad
+    // in the journal, excluded by device loss, or a factory naming no compile);
+    // `family_cap_spilled` counts keys dropped when their family already held
+    // the 64-entry cap.
+    uint64_t family_hits = 0;
+    uint64_t family_queued = 0;
+    uint64_t family_queue_refused = 0;
+    uint64_t family_cap_spilled = 0;
+};
+
+// Issue #642: one pipeline key and the shader identity whose family it belongs
+// to. The identity is a shader digest the book and the shim both know (the
+// vertex shader's console digest for a graphics state); zero names no family
+// and is never indexed.
+struct PipelineFamilyKey {
+    uint64_t pipeline_key = 0;
+    uint64_t shader_identity = 0;
+    friend bool operator==(const PipelineFamilyKey&, const PipelineFamilyKey&) = default;
+};
+
+struct PipelineBookEntry;
+
+// Issue #642: the bounded family index. Every pipeline key a run has seen, in
+// the recorded pipeline book and in the live pipeline record, is filed under
+// its shader identity so another state sharing the shader can be found on the
+// first submission. A family holds at most `cap()` keys; a further key is
+// dropped and counted in `cap_spilled()`. Safe to call from several threads.
+class PipelineFamilyIndex {
+public:
+    explicit PipelineFamilyIndex(uint32_t max_siblings = kMaxShaderFamilySiblings);
+
+    // Records one key. False when the key or identity is zero, the key is
+    // already recorded or the family is at its cap; the cap case sets
+    // `*spilled` when a pointer is given and increments `cap_spilled()`.
+    bool Record(const PipelineFamilyKey& key, bool* spilled = nullptr);
+    // Records the graphics entries of a pipeline book under their vertex
+    // shader digest. Answers how many keys were added.
+    uint64_t RecordBook(const std::vector<PipelineBookEntry>& book);
+
+    // The bounded sibling lookup: up to `cap()` keys of the family other than
+    // `exclude_key`, in record order.
+    std::vector<uint64_t> Siblings(uint64_t shader_identity, uint64_t exclude_key) const;
+    // The shader identity recorded for `pipeline_key`, or zero when unknown.
+    uint64_t ShaderOf(uint64_t pipeline_key) const;
+    size_t FamilySize(uint64_t shader_identity) const;
+    size_t family_count() const;
+    size_t pipeline_count() const;
+    uint64_t cap_spilled() const;
+    uint32_t cap() const noexcept { return max_siblings_; }
+    void Clear();
+
+private:
+    uint32_t max_siblings_ = kMaxShaderFamilySiblings;
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> families_;
+    std::unordered_map<uint64_t, uint64_t> shader_of_;
+    uint64_t cap_spilled_ = 0;
 };
 
 // One worker pool over pipeline compiles.
 //
 // The compile a caller submits is its own: no buffer, description or device is
 // interpreted here. A compile returns `Status`, and a failed one is recorded
-// against its key. `Submit` never blocks on a worker and never runs the compile
-// on the calling thread.
+// against its key unless the compile's device-lost query names the failure as a
+// lost device. `Submit` never blocks on a worker and never runs the compile on
+// the calling thread.
 class PipelineWorkerPool {
 public:
     using Compile = std::function<Status()>;
+    // Issue #642: builds the compile a pre-requested sibling gets from its
+    // pipeline key. An empty factory or an empty returned compile refuses that
+    // sibling without queueing it.
+    using FamilyCompileFactory = std::function<Compile(uint64_t)>;
 
+    // Issue #753: when BLACKWALL_PIPELINE_FAULTED_LIST is exact "1" and a cache
+    // directory is known (the faulted_directory argument when non-empty,
+    // otherwise the BLACKWALL_PIPELINE_BOOK directory), the pool loads
+    // pipeline-faulted.txt from that directory at construction, stamped with
+    // WarmCacheIdentity() unless faulted_identity is non-zero. Every loaded key
+    // joins the bad set before the first compile; every key that becomes bad
+    // afterwards is appended and the file replaced atomically.
+    // Issue #576: `faulted_store_enabled = false` keeps the pool away from the
+    // persistent faulted store entirely (no load, no append). The preload runs
+    // its own pool this way so a failed preload lift is never written into the
+    // list the frame's pools share.
     explicit PipelineWorkerPool(uint32_t workers = kDefaultPipelineWorkers,
                                 uint32_t wait_ms = kDefaultPipelineWaitMs,
                                 uint64_t slow_micros = kDefaultSlowPipelineMicros,
-                                uint32_t bad_strikes = kDefaultBadPipelineStrikes);
+                                uint32_t bad_strikes = kDefaultBadPipelineStrikes,
+                                const std::string& faulted_directory = std::string(),
+                                uint64_t faulted_identity = 0,
+                                bool faulted_store_enabled = true);
     ~PipelineWorkerPool();
 
     PipelineWorkerPool(const PipelineWorkerPool&) = delete;
     PipelineWorkerPool& operator=(const PipelineWorkerPool&) = delete;
 
     // Starts a compile for `key`. False when the key is already queued or
-    // finished, or is remembered as bad (nothing is started for it).
-    bool Submit(uint64_t key, Compile compile);
+    // finished, is remembered as bad, or was excluded for this run by device
+    // loss (nothing is started for it). `device_lost` is asked only when the
+    // compile fails; empty means every failure is a pipeline fault.
+    bool Submit(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost = {});
+
+    // Issue #642: the shader-family pre-request. RecordFamily files a pipeline
+    // key under its shader identity (from the book or the live record);
+    // RecordFamilyBook files every graphics entry of a book under its vertex
+    // shader digest. With the pre-request armed, SubmitWithFamily behaves as
+    // Submit for `key` and, when this is the first accepted submission of its
+    // shader family, looks up the recorded siblings (at most 64) and queues
+    // each one the pool still needs, with the compile `sibling_compile(sibling_key)`
+    // answers. No wait is added or changed: every sibling is an ordinary job on
+    // the same workers, queued under a salted job key of its own so the
+    // sibling's manifest pipeline key stays free for its own pooled compile.
+    // `family_key`, when non-zero, names the family record
+    // for a caller whose pool key differs from its manifest pipeline key. With
+    // the pre-request off, SubmitWithFamily is Submit and moves no family counter.
+    bool RecordFamily(const PipelineFamilyKey& key);
+    uint64_t RecordFamilyBook(const std::vector<PipelineBookEntry>& book);
+    void SetFamilyPrefetchArmed(bool armed);
+    bool FamilyPrefetchArmed() const;
+    bool SubmitWithFamily(uint64_t key, Compile compile,
+                          const FamilyCompileFactory& sibling_compile,
+                          PipelineDeviceLostQuery device_lost = {}, uint64_t family_key = 0);
 
     // Waits for `key`, at most once and at most `wait_ms`. The first call for a
     // key waits; a later call returns the state it sees without waiting.
-    PipelineAwaitResult Await(uint64_t key);
+    //
+    // Issue #839: while this call waits, it polls `device_removed` at most once
+    // per `poll_ms` (zero keeps `kDefaultPipelineDevicePollMs`) and answers
+    // `PipelineWait::kDeviceLost` as soon as the predicate answers true. Every
+    // waiter parked on the pool at that moment is woken with the same status. A
+    // clean compile that finishes first answers `kReady` exactly as it did, an
+    // empty predicate runs no poll, and a wait for a key with no compile in
+    // flight runs none either. The removal is not latched for later waits: an
+    // await that starts after the wake is a fresh wait on its own predicate.
+    PipelineAwaitResult Await(uint64_t key, PipelineDeviceRemovedPredicate device_removed = {},
+                              uint32_t poll_ms = kDefaultPipelineDevicePollMs);
+
+    // Issue #593: Await under the gate's per-frame wait budget. With no budget
+    // armed this is Await exactly. With it armed, a key that is still compiling
+    // and whose frame budget is already spent is answered kDeferred without
+    // waiting; a wait the frame budget cuts short is answered kDeferred too, and
+    // the key keeps its one wait for a later frame (BeginFrame refreshes the
+    // budget). Each deferral is recorded in the gate in the order it happened
+    // and counted on the pool and the gate.
+    PipelineAwaitResult AwaitInFrame(uint64_t key, PipelineFrameGate& gate,
+                                     PipelineDeviceRemovedPredicate device_removed = {},
+                                     uint32_t poll_ms = kDefaultPipelineDevicePollMs);
+
+    // Issue #593: Submit behind the gate's free-memory gate. `compile_bytes` is
+    // the caller's measured size for the compile; a large compile while free
+    // memory is below the reserve starts nothing, answers false and is counted
+    // as a refusal on the gate. With the gate off this is Submit.
+    bool SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
+                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {});
 
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
-    // (a StatusCode::Unsupported refusal then, without running anything).
-    Status CompileNow(uint64_t key, const Compile& compile);
+    // (a StatusCode::Unsupported refusal then, without running anything) or was
+    // excluded for this run by device loss (the failed compile's own status,
+    // without running anything).
+    Status CompileNow(uint64_t key, const Compile& compile,
+                      PipelineDeviceLostQuery device_lost = {});
 
     bool IsBad(uint64_t key) const;
     bool IsSlow(uint64_t key) const;
+    // Issue #838: true when this run excluded `key` after its compile failed by
+    // device loss. The key is not bad and nothing was written to the faulted
+    // store, so the next run retries it once.
+    bool IsDeviceLostExcluded(uint64_t key) const;
     // True when this pool already built `key`: it is queued nowhere and its
     // compile finished successfully.
     bool IsDone(uint64_t key) const;
@@ -300,16 +887,24 @@ public:
 
     std::vector<uint64_t> BadKeys() const;
     std::vector<uint64_t> SlowKeys() const;
+    std::vector<uint64_t> DeviceLostExcludedKeys() const;
 
     // The journal survives the process, so a bad state stays bad on the next
-    // boot instead of stalling it a second time. `Load` replaces what the pool
-    // remembers; `Save` writes what it holds now.
+    // boot instead of stalling it a second time. `Load` adds the journal's
+    // records to what the pool already remembers (a faulted list loaded at
+    // construction survives it); `Save` writes what it holds now.
     bool SaveJournal(const std::string& path) const;
     bool LoadJournal(const std::string& path);
+
+    // Issue #753: the faulted-pipeline store counters for this pool.
+    PipelineFaultedListStats FaultedListStats() const;
 
     uint32_t wait_ms() const noexcept { return wait_ms_; }
 
 private:
+    PipelineAwaitResult AwaitGated(uint64_t key, PipelineDeviceRemovedPredicate device_removed,
+                                   uint32_t poll_ms, PipelineFrameGate* gate);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     uint32_t wait_ms_ = kDefaultPipelineWaitMs;
@@ -324,6 +919,11 @@ struct PipelineBookEntry {
     std::string kind;
     uint64_t vs_digest = 0;
     uint64_t ps_digest = 0;
+    // Issue #746: a compute state records its one translated shader blob in
+    // the compute slot, written as the additive "cs" and "cs_blob" members of
+    // the book line. A graphics record leaves both zero and empty and its line
+    // is unchanged, so an older reader keeps reading every graphics entry.
+    uint64_t cs_digest = 0;
     uint64_t root_signature_digest = 0;
     uint64_t shader_bytes = 0;
     uint32_t rtv_format = 0;
@@ -332,11 +932,27 @@ struct PipelineBookEntry {
     // shader with no recorded blob has an empty name and is not warmed.
     std::string vs_blob;
     std::string ps_blob;
+    std::string cs_blob;
 };
 
 std::string PipelineBookShaderBlobName(uint64_t digest);
 bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry);
 std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path);
+
+// Issue #746: records one built compute state in the book at `book_directory`
+// with its one console shader blob written beside it: creates the directory,
+// writes the blob as shader-<digest>.bin, and appends one `kind: compute`
+// entry whose shader sits in the compute slot. One entry is written per
+// distinct state digest per directory in this process, so a state built again
+// is not appended twice. `shader_digest` is the digest `HashShaderBytes`
+// answers for `console_shader`, the identity the book-to-blob check verifies
+// it against. Returns true when an entry was appended, false when the
+// directory is empty or unusable, the digest or shader is empty, the state was
+// already recorded, or a write failed.
+bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
+                                    const std::vector<uint8_t>& console_shader,
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest);
 
 // Keeps the entries whose key belongs to shard `index` of `process_count`, so
 // several processes cover the book once and never the same state twice.
@@ -363,9 +979,14 @@ enum class PreloadStopReason : uint8_t {
     kCardBudget = 1,
     kRamHeadroom = 2,
     kCommitHeadroom = 3,
+    // Issue #932: the compile gate's free-memory admission refused a preload
+    // compile at or above the large-compile class while free memory was below
+    // the reserve. The refused state loads on demand.
+    kMemoryReserve = 4,
 };
 
-// "none", "card-budget", "ram-headroom" or "commit-headroom".
+// "none", "card-budget", "ram-headroom", "commit-headroom" or
+// "memory-reserve".
 const char* PreloadStopReasonName(PreloadStopReason reason) noexcept;
 
 struct PreloadCeilingLimits {
@@ -434,6 +1055,10 @@ struct WarmupReport {
     // Issue #525: entries the preload ceiling left for on-demand loading.
     uint64_t deferred_by_ceiling = 0;
     uint64_t deferred_bytes = 0;
+    // Issue #932: entries the compile gate's free-memory admission refused
+    // before the ceiling charged them or anything was submitted. They load on
+    // demand and are not failures; the named stop is `memory-reserve`.
+    uint64_t refused_by_memory_gate = 0;
     PreloadStopReason preload_stop = PreloadStopReason::kNone;
 };
 
@@ -442,11 +1067,142 @@ struct WarmupReport {
 // and the report says what happened. `compile` is nil in a dry run, where the
 // report is the plan alone. With a non-null `ceiling`, each entry is admitted
 // against it first; the first refusal stops the preload and the remaining
-// entries count as deferred to on-demand loading.
+// entries count as deferred to on-demand loading. Issue #932: with a non-null
+// `frame_gate` whose memory gate is armed, each entry is admitted through the
+// gate's free-memory admission (`AdmitCompile`) before the ceiling charges it;
+// a refused entry is counted in `refused_by_memory_gate` and left for on-demand
+// loading, and the report's stop is `memory-reserve` when the ceiling stopped
+// nothing. With the gate off this is the call it was.
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
-                               WarmStartPreloadCeiling* ceiling = nullptr);
+                               WarmStartPreloadCeiling* ceiling = nullptr,
+                               PipelineFrameGate* frame_gate = nullptr);
+
+// ---------------------------------------------------------------------------
+// Issue #576: the in-run preload of recorded pipeline states at device creation
+// ---------------------------------------------------------------------------
+//
+// The pipeline book a previous run left names the states it built and the
+// console shader blobs they came from. A title boot that creates thousands of
+// pipeline states otherwise pays for their lifting on the frame critical path.
+// The preload plans the recorded states, admits them through the same
+// warm-start preload ceiling the offline warm-up uses, and submits each
+// admitted state to a preload worker pool of its own so the lifting runs on
+// workers instead of the title's thread. The device's lifted-DXIL cache is
+// where the preload leaves the module, so the frame's creation of the same
+// state is answered from the cache and the lift is not paid a second time.
+//
+// The preload has its own key space: its pool is separate from every pool the
+// frame compiles on, and the pool the caller passes is read for its bad set
+// only. A preload that succeeds or fails can therefore neither answer a
+// frame's pooled compile, push it onto the title thread, nor mark a frame key
+// bad or append it to the faulted store. Each run lifts into the cache its
+// caller names, so a second device (or guest device) fills its own cache
+// instead of counting another device's work as its own.
+//
+// Nothing here reads a title. The switch and its book directory are the
+// caller's: with the switch off the caller never calls in, so device creation
+// is the one it was.
+
+// What the planner decided about one recorded state.
+enum class PreloadEntryOutcome : uint8_t {
+    kAdmitted = 0,   // admitted by the ceiling and handed to the worker pool
+    kDeferred = 1,   // the preload ceiling stopped the preload at this state
+    kRefused = 2,    // remembered bad, no recorded blob, pool refusal or failed compile
+    kCancelled = 3,  // the cancellation request stopped the preload before it
+};
+
+// The counters one preload reports. `entries` and `unique` describe the book,
+// `admitted` is what the ceiling let through and `submitted` is what the pool
+// accepted; `preloaded`, `deferred`, `refused` and `cancelled` are the outcome
+// of every unique state and add up to `unique` once the workers are done.
+struct PipelinePreloadStats {
+    uint64_t entries = 0;
+    uint64_t unique = 0;
+    uint64_t admitted = 0;
+    uint64_t submitted = 0;
+    uint64_t preloaded = 0;
+    uint64_t deferred = 0;
+    uint64_t refused = 0;
+    uint64_t cancelled = 0;
+    uint64_t admitted_bytes = 0;
+    // Issue #932: states the plan refused because the compile gate's
+    // free-memory admission refused their compile size; included in `refused`.
+    uint64_t refused_by_memory_gate = 0;
+    PreloadStopReason stop = PreloadStopReason::kNone;
+};
+
+// One plan over a book: the counts and the states the ceiling admitted.
+struct PipelinePreloadPlan {
+    PipelinePreloadStats stats;
+    std::vector<PipelineBookEntry> admitted;
+};
+
+// Plans `book` against `known_bad` (read only) and `ceiling` and runs no
+// compile. A duplicate key is planned once; a key `known_bad` already
+// remembers as bad is refused; an entry that names no recorded blob is
+// refused; `cancelled` is polled before every state and stops the plan when
+// it answers true, with each remaining state counted cancelled; and every
+// remaining state is admitted through `ceiling`, where the first refusal
+// defers that state and every later one to on-demand loading. No state is
+// skipped because another pool or another device already built it: every
+// device lifts into its own cache. Issue #932: with a non-null `frame_gate`
+// whose memory gate is armed, each remaining state is first admitted through
+// the gate's free-memory admission (`AdmitCompile`) with its recorded
+// `shader_bytes`; a refused state is counted in `refused` and
+// `refused_by_memory_gate` and left for on-demand loading, and the plan's stop
+// is `memory-reserve` when the ceiling stopped nothing. With the gate off the
+// plan is the call it was.
+PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
+                                        const PipelineWorkerPool& known_bad,
+                                        WarmStartPreloadCeiling* ceiling,
+                                        const std::function<bool()>& cancelled = {},
+                                        PipelineFrameGate* frame_gate = nullptr);
+
+// One in-run preload: the plan, the submission of its admitted states to the
+// pool's workers, and the live counters. `Start` never waits for a worker, so
+// device creation returns while the lifts run; a caller that wants the outcome
+// waits on the pool (`Drain`) or polls `Stats()`. The counters are safe to read
+// from any thread while the workers run.
+class PipelinePreloadRun {
+public:
+    PipelinePreloadRun() = default;
+
+    // Plans `book` against `known_bad` (read only) and submits each admitted
+    // state to a preload pool this run owns, separate from every frame pool and
+    // with the faulted store disabled. `compile` runs on a worker thread, once
+    // per submitted key; a failed compile is refused and remembered by the
+    // preload pool only, never by `known_bad` and never in the faulted store.
+    // `compile` must outlive the submitted work. The run owns the pool, so
+    // destroying the run waits for every submitted lift.
+    static std::shared_ptr<PipelinePreloadRun> Start(
+        const std::vector<PipelineBookEntry>& book,
+        const PipelineWorkerPool& known_bad,
+        const std::function<Status(const PipelineBookEntry&)>& compile,
+        WarmStartPreloadCeiling* ceiling = nullptr,
+        const std::function<bool()>& cancelled = {},
+        uint32_t workers = kDefaultPipelineWorkers,
+        PipelineFrameGate* frame_gate = nullptr);
+
+    // Stops the plan at the next state it has not admitted yet; the plan is
+    // built synchronously inside Start, so after Start returns this latches the
+    // request without stopping any submitted lift. States already submitted
+    // stay with the pool; nothing is taken back.
+    void Cancel();
+    bool cancelled() const;
+
+    // The plan and submission counts plus the live completion counts.
+    PipelinePreloadStats Stats() const;
+
+    // Waits for every lift this run submitted. Every device that owns a run
+    // waits on it before tearing down the lift cache the sink writes into.
+    void Wait();
+
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
 
 // ---------------------------------------------------------------------------
 // F29: the per-PSO driver blob cache
@@ -470,6 +1226,24 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
 // Arms the per-PSO blob cache: with it off, no file is read or written and every
 // creation path is what it was.
 inline constexpr std::string_view kPsoBlobCacheEnvVar = "BLACKWALL_PSO_BLOB_CACHE";
+// Issue #577: the asynchronous blob writer switch. Exact "1" queues every store
+// to a bounded writer thread with a pending-bytes cap, so a blob store returns
+// without writing the file on the caller's thread; unset, empty or any other
+// value keeps the store the inline write it was.
+inline constexpr std::string_view kPsoBlobAsyncEnvVar = "BLACKWALL_PSO_BLOB_ASYNC";
+// Issue #577: the read-ahead prefetch switch. Exact "1" arms the bounded
+// read-ahead of the recorded per-state blobs from the warm manifest; unset,
+// empty or any other value reads nothing ahead and Load is what it was.
+inline constexpr std::string_view kPsoBlobPrefetchEnvVar = "BLACKWALL_PSO_BLOB_PREFETCH";
+// Issue #577: the default pending-bytes cap of the asynchronous writer queue
+// (64 MiB, header and payload of every queued store).
+inline constexpr uint64_t kDefaultPsoBlobPendingBytes = 64ull * 1024ull * 1024ull;
+// Issue #577: the default byte budget of the read-ahead prefetch (16 MiB of
+// recorded blob file bytes).
+inline constexpr uint64_t kDefaultPsoBlobPrefetchBytes = 16ull * 1024ull * 1024ull;
+// Issue #577: how long an end-of-run or device-teardown flush waits for the
+// writer queue to drain before it reports what is still pending.
+inline constexpr int kPsoBlobFlushBoundMs = 2000;
 // Arms the eviction of cold graphics states from host memory. It is off unless a
 // run asks for it, because dropping a state the driver still holds changes what a
 // later creation costs.
@@ -498,6 +1272,10 @@ struct PsoBlobScope {
     bool Known() const { return adapter_luid != 0 || driver_version != 0; }
 };
 
+// Issue #577: the switch reader of both blob options: true only for the exact
+// spelling "1".
+bool PsoBlobSwitchFromValue(const char* value);
+
 // The key one state's blob is filed under: its own digest folded with the scope.
 uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope);
 // The file name of that key, inside the cache directory.
@@ -521,6 +1299,32 @@ struct PsoBlobCacheStats {
     uint64_t pruned = 0;         // files deleted because they belong to another scope
     uint64_t bytes_written = 0;
     uint64_t bytes_read = 0;
+    // Issue #577: the asynchronous writer and the read-ahead prefetch. `pending`
+    // and `pending_bytes` are the stores queued for the writer or being written
+    // at this moment, `dropped` the stores the pending-bytes cap refused, and
+    // `prefetch_hits`, `prefetch_misses` and `prefetched_bytes` the loads the
+    // read-ahead buffer answered, the loads it did not hold while it was armed,
+    // and the blob payload bytes it read ahead and validated. `prefetch_refused`
+    // counts recorded entries the read-ahead refused (size, digest or header
+    // version check).
+    uint64_t pending = 0;
+    uint64_t pending_bytes = 0;
+    uint64_t dropped = 0;
+    uint64_t prefetch_hits = 0;
+    uint64_t prefetch_misses = 0;
+    uint64_t prefetched_bytes = 0;
+    uint64_t prefetch_refused = 0;
+};
+
+// Issue #577: what a bounded flush of the writer queue left behind. `complete` is
+// true when the queue was empty at return; `pending` and `pending_bytes` are what
+// was still queued or being written when the bound expired, and `dropped` is the
+// cumulative count of stores the pending-bytes cap refused.
+struct PsoBlobFlushResult {
+    uint64_t pending = 0;
+    uint64_t pending_bytes = 0;
+    uint64_t dropped = 0;
+    bool complete = false;
 };
 
 // One directory of per-state driver blobs.
@@ -529,13 +1333,27 @@ struct PsoBlobCacheStats {
 // under one lock, writes a temporary file and replaces the target in one call, so
 // a reader sees the previous file or the new one and never a torn one. Every
 // method is a no-op that answers false while no directory is set.
+//
+// Issue #577: two optional paths sit behind switches, both off by default. With
+// `EnableAsyncWriter` a store is queued to one writer thread under a pending-bytes
+// cap and `FlushPending` drains the queue within a bound at end of run or device
+// teardown; a store the cap cannot hold is dropped and counted, never waited on.
+// With `EnablePrefetch`, `PrefetchFromWarmManifest` reads the recorded per-state
+// blobs of the directory's warm manifest ahead of the loads, bounded by bytes and
+// checked against the manifest and the file's own header version, and `Load`
+// answers from that buffer before it touches the disk. With both off the cache is
+// the inline one it was.
 class PsoBlobCache {
 public:
     PsoBlobCache() = default;
-    explicit PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
+    explicit PsoBlobCache(std::string directory);
+    ~PsoBlobCache();
+    PsoBlobCache(const PsoBlobCache&) = delete;
+    PsoBlobCache& operator=(const PsoBlobCache&) = delete;
 
     // The directory the blobs live in. Setting it starts a new cache: the scope and
-    // the counters of the previous directory do not carry over.
+    // the counters of the previous directory do not carry over, anything still
+    // queued for the writer is dropped, and the read-ahead buffer is emptied.
     void SetDirectory(std::string directory);
     const std::string& directory() const { return directory_; }
 
@@ -546,24 +1364,77 @@ public:
 
     // Writes one state's blob, replacing any file the key already has. False when
     // there is no directory, the bytes are empty or past `kPsoBlobMaxBytes`, or the
-    // file could not be written.
+    // file could not be written. With the asynchronous writer armed the blob is
+    // queued instead and true means the queue accepted it; a store past the
+    // pending-bytes cap is dropped, counted and answers false without waiting.
     bool Store(uint64_t state_digest, const void* blob, size_t size);
     // Reads and validates one state's blob for this scope. A file that does not
     // validate is deleted and counted as rejected, so the next run starts clean.
+    // With the read-ahead prefetch armed a buffered blob answers first.
     bool Load(uint64_t state_digest, std::vector<uint8_t>& out);
     // Deletes every file in the directory that belongs to another scope, or that
     // does not validate at all. Answers how many files went.
     uint64_t PruneToScope();
 
+    // Issue #577: arms the asynchronous writer with a pending-bytes cap. Zero
+    // keeps the default cap (`kDefaultPsoBlobPendingBytes`). Calling it again
+    // replaces the cap; the writer thread starts on the first queued store.
+    void EnableAsyncWriter(uint64_t pending_cap_bytes = kDefaultPsoBlobPendingBytes);
+    bool async_writer_enabled() const;
+    // Waits at most `bound_ms` for the writer queue to drain and answers what is
+    // left: the pending count and bytes, the cumulative dropped count and whether
+    // the queue was empty at return. A cache with no writer never waits.
+    PsoBlobFlushResult FlushPending(int bound_ms = kPsoBlobFlushBoundMs);
+
+    // Issue #577: arms the bounded read-ahead prefetch. Zero keeps the default
+    // byte budget (`kDefaultPsoBlobPrefetchBytes`).
+    void EnablePrefetch(uint64_t max_bytes = kDefaultPsoBlobPrefetchBytes);
+    bool prefetch_enabled() const;
+    // Issue #577: reads the per-state blob entries the directory's warm manifest
+    // records into the read-ahead buffer, in manifest order, bounded by the armed
+    // byte budget. Each entry is checked against the manifest's recorded size and
+    // digest and against its own blob header version, header checksum, key and
+    // current scope; a corrupt or mismatched entry is refused, counted and held
+    // out of the buffer. Answers how many entries were read ahead. No-op when the
+    // prefetch is not armed or no directory is set.
+    uint64_t PrefetchFromWarmManifest();
+
     PsoBlobCacheStats Stats() const;
 
 private:
+    struct QueuedStore {
+        uint64_t generation = 0;
+        std::string directory;
+        PsoBlobScope scope{};
+        uint64_t state_digest = 0;
+        uint64_t bytes = 0;
+        std::vector<uint8_t> blob;
+    };
+
     std::string PathOf(uint64_t key) const;
+    void WriterLoop();
 
     mutable std::mutex mutex_;
     std::string directory_;
     PsoBlobScope scope_{};
     PsoBlobCacheStats stats_{};
+
+    // Issue #577: the asynchronous writer.
+    std::thread writer_;
+    std::condition_variable writer_cv_;
+    std::condition_variable drained_cv_;
+    std::deque<QueuedStore> queue_;
+    bool writer_stop_ = false;
+    bool async_enabled_ = false;
+    uint64_t pending_cap_bytes_ = kDefaultPsoBlobPendingBytes;
+    // Bumped by SetDirectory, so a write that finishes for the directory the
+    // cache just left does not touch the fresh counters.
+    uint64_t generation_ = 0;
+
+    // Issue #577: the read-ahead prefetch buffer, keyed by the blob key.
+    bool prefetch_enabled_ = false;
+    uint64_t prefetch_max_bytes_ = kDefaultPsoBlobPrefetchBytes;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> prefetched_;
 };
 
 // ---------------------------------------------------------------------------

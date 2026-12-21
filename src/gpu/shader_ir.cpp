@@ -9,6 +9,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
+#include "blackwall/gpu/structural_validators.h"
 
 #include <algorithm>
 #include <atomic>
@@ -197,6 +198,10 @@ bool Psv0StageMatches(uint8_t psv_stage, ShaderStage stage) {
 std::atomic<uint64_t> g_unsupported_diagnosed{0};
 std::atomic<uint64_t> g_unsupported_refused{0};
 
+// Issue #622: what the process's structural checks have diagnosed or refused.
+std::atomic<uint64_t> g_structural_diagnosed{0};
+std::atomic<uint64_t> g_structural_refused{0};
+
 // The digest the lifter's own loop-cap report names a program by: FNV-1a over
 // the program's code with the lift cache's constants. The unsupported-opcode
 // log line names the same digest, so one program is recognisable in both.
@@ -261,6 +266,93 @@ void LogUnsupportedOpcodeProgram(uint64_t program_digest, ShaderStage stage,
     std::fflush(stderr);
 }
 
+// Issue #622: one line per failed rule, naming the rule id and the digest of
+// the container or record that failed it. A clean report writes nothing and
+// moves no counter; a failed report counts once for the check, and under
+// kReject the first rule id and digest travel in the refusal message too.
+Status EnforceStructuralPolicy(const gpu::StructuralReport& report, uint64_t digest,
+                               const char* container_kind, StructuralPolicy policy) {
+    if (report.ok()) return Status::Ok();
+    for (const gpu::StructuralFinding& finding : report.findings) {
+        std::fprintf(stderr,
+                     "[Blackwall][structural] container=%s rule=%s digest=%016llx "
+                     "policy=%s detail=%s\n",
+                     container_kind, finding.rule.c_str(),
+                     static_cast<unsigned long long>(digest),
+                     StructuralPolicyName(policy), finding.detail.c_str());
+    }
+    std::fflush(stderr);
+    if (policy == StructuralPolicy::kReject) {
+        g_structural_refused.fetch_add(1, std::memory_order_relaxed);
+        std::string message = "structural validation refused container=";
+        message += container_kind;
+        char digest_text[24];
+        std::snprintf(digest_text, sizeof(digest_text), "%016llx",
+                      static_cast<unsigned long long>(digest));
+        message += " digest=";
+        message += digest_text;
+        message += " rule=";
+        message += report.findings.front().rule;
+        if (report.findings.size() > 1u) {
+            message += " findings=" + std::to_string(report.findings.size());
+        }
+        return Status::Error(StatusCode::ShaderError, std::move(message));
+    }
+    g_structural_diagnosed.fetch_add(1, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+// Issue #622: reads the DXIL part out of a DXBC container and runs the
+// bitcode/metadata validator over its bitcode. A container without a readable
+// DXIL part contributes nothing here; the container validator reports its own
+// shape faults instead.
+void AppendDxilModuleFindings(const std::vector<uint8_t>& container,
+                              gpu::StructuralReport* report) {
+    if (report == nullptr || container.size() < 32u ||
+        std::memcmp(container.data(), "DXBC", 4) != 0) {
+        return;
+    }
+    const uint32_t count = ReadU32(container.data() + 28);
+    if (count == 0u || count > 256u ||
+        32ull + static_cast<size_t>(count) * 4ull > container.size()) {
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t off = ReadU32(container.data() + 32u + i * 4u);
+        if (static_cast<uint64_t>(off) + 8ull > container.size()) continue;
+        if (std::memcmp(container.data() + off, "DXIL", 4) != 0) continue;
+        const uint32_t payload_size = ReadU32(container.data() + off + 4u);
+        const size_t payload = static_cast<size_t>(off) + 8u;
+        if (static_cast<uint64_t>(payload) + payload_size > container.size()) return;
+        if (payload_size < 24u ||
+            std::memcmp(container.data() + payload + 8u, "DXIL", 4) != 0) {
+            return;
+        }
+        const uint32_t bitcode_offset = ReadU32(container.data() + payload + 16u);
+        const uint32_t bitcode_size = ReadU32(container.data() + payload + 20u);
+        if (bitcode_offset != 16u || bitcode_size == 0u ||
+            static_cast<uint64_t>(bitcode_offset) + bitcode_size !=
+                static_cast<uint64_t>(payload_size) - 8ull ||
+            24ull + static_cast<uint64_t>(bitcode_size) > payload_size) {
+            return;
+        }
+        const uint8_t* bitcode = container.data() + payload + 24u;
+        const std::vector<uint8_t> module(bitcode, bitcode + bitcode_size);
+        const gpu::StructuralReport sub = gpu::ValidateDxilModuleStructure(module);
+        for (const gpu::StructuralFinding& finding : sub.findings) {
+            report->Add(finding.rule.c_str(), finding.detail);
+        }
+        return;
+    }
+}
+
+gpu::StructuralReport ValidateTranslatedModuleStructure(
+    const std::vector<uint8_t>& container) {
+    gpu::StructuralReport report = gpu::ValidateDxbcContainerStructure(container);
+    AppendDxilModuleFindings(container, &report);
+    return report;
+}
+
 }  // namespace
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size) {
@@ -311,6 +403,162 @@ ShaderUnsupportedOpcodeCounters GetShaderUnsupportedOpcodeCounters() {
 void ResetShaderUnsupportedOpcodeCounters() {
     g_unsupported_diagnosed.store(0, std::memory_order_relaxed);
     g_unsupported_refused.store(0, std::memory_order_relaxed);
+}
+
+const char* StructuralPolicyName(StructuralPolicy policy) noexcept {
+    return policy == StructuralPolicy::kReject ? "reject" : "diagnose";
+}
+
+StructuralPolicy ResolveStructuralPolicy(const char* env_value,
+                                         bool* out_unparseable) noexcept {
+    if (out_unparseable != nullptr) *out_unparseable = false;
+    if (env_value == nullptr || env_value[0] == '\0') {
+        return StructuralPolicy::kDiagnose;
+    }
+    auto equals_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+            if (ca != cb) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (equals_ci(env_value, "reject")) return StructuralPolicy::kReject;
+    if (equals_ci(env_value, "diagnose")) return StructuralPolicy::kDiagnose;
+    if (out_unparseable != nullptr) *out_unparseable = true;
+    return StructuralPolicy::kDiagnose;
+}
+
+StructuralValidationCounters GetStructuralValidationCounters() {
+    StructuralValidationCounters counters;
+    counters.diagnosed = g_structural_diagnosed.load(std::memory_order_relaxed);
+    counters.refused = g_structural_refused.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetStructuralValidationCounters() {
+    g_structural_diagnosed.store(0, std::memory_order_relaxed);
+    g_structural_refused.store(0, std::memory_order_relaxed);
+}
+
+// Issue #644: what the process's RDNA 2 driver hazard gates have done.
+std::atomic<uint64_t> g_hazard_compare_lists{0};
+std::atomic<uint64_t> g_hazard_discard_exits{0};
+std::atomic<uint64_t> g_hazard_count_tests{0};
+std::atomic<uint64_t> g_hazard_wave_reads{0};
+
+const char* HazardGateName(HazardGate gate) noexcept {
+    switch (gate) {
+        case HazardGate::kCompareListSeparate: return "compare-list";
+        case HazardGate::kDiscardExitBlock: return "discards";
+        case HazardGate::kCountTestFold: return "count-fold";
+        case HazardGate::kWaveReadMask: return "read-mask";
+        case HazardGate::kNone: return "none";
+    }
+    return "none";
+}
+
+namespace {
+
+bool HazardGateTokenEquals(const std::string& token, const char* word) {
+    size_t i = 0;
+    for (; i < token.size() && word[i] != '\0'; ++i) {
+        char a = token[i];
+        char b = word[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return i == token.size() && word[i] == '\0';
+}
+
+}  // namespace
+
+uint32_t ResolveHazardGates(const char* env_value, bool* out_unparseable) noexcept {
+    if (out_unparseable != nullptr) *out_unparseable = false;
+    if (env_value == nullptr) return 0u;
+    const std::string value(env_value);
+    if (value.empty()) return 0u;
+    if (HazardGateTokenEquals(value, "off") || value == "0" ||
+        HazardGateTokenEquals(value, "false") || HazardGateTokenEquals(value, "no")) {
+        return 0u;
+    }
+    if (HazardGateTokenEquals(value, "all")) return kAllHazardGates;
+    uint32_t gates = 0u;
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find_first_of(",+", start);
+        if (end == std::string::npos) end = value.size();
+        std::string token = value.substr(start, end - start);
+        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
+            token.erase(token.begin());
+        }
+        while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
+            token.pop_back();
+        }
+        if (token.empty()) {
+            if (out_unparseable != nullptr) *out_unparseable = true;
+        } else if (HazardGateTokenEquals(token, "compare") ||
+                   HazardGateTokenEquals(token, "compare-list")) {
+            gates |= static_cast<uint32_t>(HazardGate::kCompareListSeparate);
+        } else if (HazardGateTokenEquals(token, "discard") ||
+                   HazardGateTokenEquals(token, "discards")) {
+            gates |= static_cast<uint32_t>(HazardGate::kDiscardExitBlock);
+        } else if (HazardGateTokenEquals(token, "count") ||
+                   HazardGateTokenEquals(token, "count-fold")) {
+            gates |= static_cast<uint32_t>(HazardGate::kCountTestFold);
+        } else if (HazardGateTokenEquals(token, "mask") ||
+                   HazardGateTokenEquals(token, "read-mask")) {
+            gates |= static_cast<uint32_t>(HazardGate::kWaveReadMask);
+        } else {
+            if (out_unparseable != nullptr) *out_unparseable = true;
+        }
+        if (end == value.size()) break;
+        start = end + 1;
+    }
+    return gates;
+}
+
+uint32_t ActiveHazardGates() noexcept {
+    return ResolveHazardGates(std::getenv(kHazardGatesEnv));
+}
+
+HazardGateCounters GetHazardGateCounters() {
+    HazardGateCounters counters;
+    counters.compare_lists_separated = g_hazard_compare_lists.load(std::memory_order_relaxed);
+    counters.discard_exits_unified = g_hazard_discard_exits.load(std::memory_order_relaxed);
+    counters.count_tests_folded = g_hazard_count_tests.load(std::memory_order_relaxed);
+    counters.wave_reads_masked = g_hazard_wave_reads.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetHazardGateCounters() {
+    g_hazard_compare_lists.store(0, std::memory_order_relaxed);
+    g_hazard_discard_exits.store(0, std::memory_order_relaxed);
+    g_hazard_count_tests.store(0, std::memory_order_relaxed);
+    g_hazard_wave_reads.store(0, std::memory_order_relaxed);
+}
+
+void AddHazardGateCount(HazardGate gate, uint64_t count) noexcept {
+    if (count == 0) return;
+    switch (gate) {
+        case HazardGate::kCompareListSeparate:
+            g_hazard_compare_lists.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kDiscardExitBlock:
+            g_hazard_discard_exits.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kCountTestFold:
+            g_hazard_count_tests.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kWaveReadMask:
+            g_hazard_wave_reads.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kNone:
+            break;
+    }
 }
 
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info) {
@@ -448,6 +696,18 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
             } else if ((fourcc == "OSGN" || fourcc == "OSG1") &&
                        data_off + 4 <= bytecode.size() && chunk_size >= 4) {
                 out_info.output_param_count = ReadU32(bytecode.data() + data_off);
+            } else if (fourcc == "PSV0") {
+                // Issue #565: the runtime info block begins after its own size
+                // word, and the declared wave lane range is the two dwords at
+                // offsets 16 and 20 of that block. A module with no wave
+                // operation leaves them 0 and UINT32_MAX, the unconstrained
+                // range the DXIL metadata omits for it.
+                if (chunk_size >= 28u && data_off + 28ull <= bytecode.size()) {
+                    out_info.wave_lane_count_min =
+                        ReadU32(bytecode.data() + data_off + 4u + 16u);
+                    out_info.wave_lane_count_max =
+                        ReadU32(bytecode.data() + data_off + 4u + 20u);
+                }
             } else if (fourcc == "RDAT") {
                 out_info.has_raytracing_exports = true;
                 if (out_info.stage == ShaderStage::Unknown) {
@@ -567,6 +827,16 @@ constexpr uint32_t kInputSignatureCountFromEnd = 76u;
 Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
                                          std::vector<rdna2::CacheInputElement>& out) {
     out.clear();
+    // Issue #622: the structural validator runs where the record enters the
+    // translation path, before the decoder reads a field. Under reject a
+    // malformed record is refused with the rule id named; under diagnose the
+    // decoder continues exactly as it did before.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheInputSignatureStructure(data, bytes),
+        HashShaderBytes(data, bytes), "cache-input", structural_policy);
+    if (!structural_st.ok()) return structural_st;
     if (data == nullptr || bytes < kInputSignatureHeaderBytes) {
         return Status::Error(StatusCode::ShaderError,
                              "an input-signature blob shorter than its header");
@@ -649,6 +919,15 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
 Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
                                         ShaderStageMetadata& out) {
     out = ShaderStageMetadata{};
+    // Issue #622: same entry-point check as the input signature. A block that
+    // breaks a structural rule is reported with its rule id and digest, and
+    // under reject refused with StatusCode::ShaderError before any decode.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheStageMetadataStructure(rows, bytes),
+        HashShaderBytes(rows, bytes), "cache-meta", structural_policy);
+    if (!structural_st.ok()) return structural_st;
     if (rows == nullptr || bytes < 48u || (bytes % 16u) != 0u) {
         return Status::Error(StatusCode::ShaderError,
                              "pipeline-cache stage metadata is not a whole number of rows");
@@ -858,6 +1137,213 @@ Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
     return Status::Ok();
 }
 
+// Issue #831: decodes the pipeline-cache fixed-function block into the host's
+// own numeric enum values.  The grammar is this tree's reading of the record's
+// lead structure block and lives in docs/D3D12X_TRANSLATION.md; the shape
+// validator and the offset constants live in structural_validators.h.  Every
+// field word is checked against the host's enum table: a zero word is not
+// stated and keeps the caller's default, a valid word is applied and counted,
+// and a refused word keeps the default and is counted.  A stated enable whose
+// dependent factor or function is unstated or refused receives the documented
+// host-valid fallback so the state the caller builds is one the host accepts.
+Status DecodePipelineCacheFixedFunction(const uint8_t* data, size_t bytes,
+                                        CacheFixedFunctionState& out) {
+    out = CacheFixedFunctionState{};
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheFixedFunctionStructure(data, bytes),
+        HashShaderBytes(data, bytes), "cache-fx", structural_policy);
+    if (!structural_st.ok()) return structural_st;
+    if (data == nullptr || bytes < gpu::kCacheFixedFunctionHeaderBytes ||
+        bytes > gpu::kCacheFixedFunctionMaxBytes || (bytes % 4u) != 0u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block that is not a whole number of words "
+                             "between its header size and the block ceiling");
+    }
+    if (ReadU32(data) != gpu::kCacheFixedFunctionTag) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose header tag is not the block tag");
+    }
+    if (ReadU32(data + 4u) != bytes) {
+        return Status::Error(
+            StatusCode::ShaderError,
+            "a fixed-function block whose header size word does not name its bytes");
+    }
+    if (ReadU32(data + 8u) != gpu::kCacheFixedFunctionVersion) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose header version is not 1");
+    }
+    const uint32_t group_mask = ReadU32(data + 12u);
+    if ((group_mask & ~gpu::kCacheFixedFunctionGroupMask) != 0u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose group mask sets a reserved bit");
+    }
+    struct GroupBound {
+        uint32_t bit;
+        const char* name;
+        size_t end;
+    };
+    const GroupBound bounds[] = {
+        {gpu::kCacheFixedFunctionGroupRasterizer, "rasterizer",
+         gpu::kCacheFixedFunctionDepthStencilOffset},
+        {gpu::kCacheFixedFunctionGroupDepthStencil, "depth-stencil",
+         gpu::kCacheFixedFunctionBlendOffset},
+        {gpu::kCacheFixedFunctionGroupBlend, "blend",
+         gpu::kCacheFixedFunctionRenderTargetsOffset},
+        {gpu::kCacheFixedFunctionGroupRenderTargets, "render-targets",
+         gpu::kCacheFixedFunctionSampleOffset},
+        {gpu::kCacheFixedFunctionGroupSample, "sample",
+         gpu::kCacheFixedFunctionTopologyOffset},
+        {gpu::kCacheFixedFunctionGroupTopology, "topology", gpu::kCacheFixedFunctionBytes},
+    };
+    for (const GroupBound& group : bounds) {
+        if ((group_mask & group.bit) != 0u && bytes < group.end) {
+            return Status::Error(StatusCode::ShaderError,
+                                 std::string("a fixed-function block whose ") + group.name +
+                                     " group extends past the block");
+        }
+    }
+
+    constexpr uint32_t kBlendOne = 2u;          // D3D12_BLEND_ONE
+    constexpr uint32_t kBlendOpAdd = 1u;        // D3D12_BLEND_OP_ADD
+    constexpr uint32_t kComparisonAlways = 8u;  // D3D12_COMPARISON_FUNC_ALWAYS
+    constexpr uint32_t kStencilKeep = 1u;       // D3D12_STENCIL_OP_KEEP
+    const auto valid_bool = [](uint32_t v) { return v == 1u || v == 2u; };
+    const auto valid_fill = [](uint32_t v) { return v == 2u || v == 3u; };
+    const auto valid_cull = [](uint32_t v) { return v >= 1u && v <= 3u; };
+    const auto valid_forced_samples = [](uint32_t v) {
+        return v == 1u || v == 2u || v == 4u || v == 8u || v == 16u;
+    };
+    const auto valid_depth_write = [](uint32_t v) { return v == 1u; };
+    const auto valid_compare = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_stencil_op = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_mask8 = [](uint32_t v) { return v >= 1u && v <= 255u; };
+    const auto valid_blend = [](uint32_t v) {
+        return (v >= 1u && v <= 11u) || (v >= 14u && v <= 19u);
+    };
+    const auto valid_blend_op = [](uint32_t v) { return v >= 1u && v <= 5u; };
+    const auto valid_write_mask = [](uint32_t v) { return v >= 1u && v <= 15u; };
+    const auto valid_rt_count = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_rt_format = [](uint32_t v) { return v >= 1u && v <= 190u; };
+    const auto valid_dsv_format = [](uint32_t v) {
+        return v == 20u || v == 40u || v == 45u || v == 55u;
+    };
+    const auto valid_sample_count = [](uint32_t v) {
+        return v == 1u || v == 2u || v == 4u || v == 8u || v == 16u || v == 32u;
+    };
+    const auto valid_never = [](uint32_t) { return false; };
+    const auto valid_topology = [](uint32_t v) { return v >= 1u && v <= 4u; };
+
+    // A word of zero is not stated; a stated valid word is applied and counted;
+    // a refused word keeps the default (or the host-valid fallback when a
+    // stated enable needs one) and is counted.
+    const auto take = [&](size_t at, auto valid, uint32_t* dst, uint32_t fill_when_absent) {
+        const uint32_t word = ReadU32(data + at);
+        if (word == 0u) {
+            if (fill_when_absent != 0u) {
+                *dst = fill_when_absent;
+                ++out.defaulted_fields;
+            } else {
+                *dst = 0u;
+            }
+            return;
+        }
+        if (valid(word)) {
+            *dst = word;
+            ++out.decoded_fields;
+            return;
+        }
+        *dst = fill_when_absent;
+        ++out.defaulted_fields;
+    };
+
+    if ((group_mask & gpu::kCacheFixedFunctionGroupRasterizer) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionRasterizerOffset;
+        take(base + 0x00u, valid_fill, &out.fill_mode, 0u);
+        take(base + 0x04u, valid_cull, &out.cull_mode, 0u);
+        take(base + 0x08u, valid_bool, &out.front_counter_clockwise, 0u);
+        take(base + 0x0Cu, valid_bool, &out.depth_clip_enable, 0u);
+        take(base + 0x10u, valid_bool, &out.multisample_enable, 0u);
+        take(base + 0x14u, valid_bool, &out.antialiased_line_enable, 0u);
+        take(base + 0x18u, valid_forced_samples, &out.forced_sample_count, 0u);
+        take(base + 0x1Cu, valid_bool, &out.conservative_raster, 0u);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupDepthStencil) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionDepthStencilOffset;
+        take(base + 0x00u, valid_bool, &out.depth_enable, 0u);
+        take(base + 0x04u, valid_depth_write, &out.depth_write_mask, 0u);
+        take(base + 0x08u, valid_compare, &out.depth_func,
+             out.depth_enable == 1u ? kComparisonAlways : 0u);
+        take(base + 0x0Cu, valid_bool, &out.stencil_enable, 0u);
+        take(base + 0x10u, valid_mask8, &out.stencil_read_mask, 0u);
+        take(base + 0x14u, valid_mask8, &out.stencil_write_mask, 0u);
+        const uint32_t face_fill = out.stencil_enable == 1u ? kStencilKeep : 0u;
+        const uint32_t func_fill = out.stencil_enable == 1u ? kComparisonAlways : 0u;
+        take(base + 0x18u, valid_stencil_op, &out.front_stencil_fail_op, face_fill);
+        take(base + 0x1Cu, valid_stencil_op, &out.front_stencil_depth_fail_op, face_fill);
+        take(base + 0x20u, valid_stencil_op, &out.front_stencil_pass_op, face_fill);
+        take(base + 0x24u, valid_compare, &out.front_stencil_func, func_fill);
+        take(base + 0x28u, valid_stencil_op, &out.back_stencil_fail_op, face_fill);
+        take(base + 0x2Cu, valid_stencil_op, &out.back_stencil_depth_fail_op, face_fill);
+        take(base + 0x30u, valid_stencil_op, &out.back_stencil_pass_op, face_fill);
+        take(base + 0x34u, valid_compare, &out.back_stencil_func, func_fill);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupBlend) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionBlendOffset;
+        take(base + 0x00u, valid_bool, &out.independent_blend_enable, 0u);
+        for (uint32_t i = 0; i < gpu::kCacheFixedFunctionRenderTargetCount; ++i) {
+            const size_t entry = base + 0x04u + static_cast<size_t>(i) * 0x20u;
+            CacheFixedFunctionBlendTarget& target = out.blend_targets[i];
+            take(entry + 0x00u, valid_bool, &target.blend_enable, 0u);
+            const uint32_t factor_fill = target.blend_enable == 1u ? kBlendOne : 0u;
+            const uint32_t op_fill = target.blend_enable == 1u ? kBlendOpAdd : 0u;
+            take(entry + 0x04u, valid_blend, &target.src_blend, factor_fill);
+            take(entry + 0x08u, valid_blend, &target.dest_blend, factor_fill);
+            take(entry + 0x0Cu, valid_blend_op, &target.blend_op, op_fill);
+            take(entry + 0x10u, valid_blend, &target.src_blend_alpha, factor_fill);
+            take(entry + 0x14u, valid_blend, &target.dest_blend_alpha, factor_fill);
+            take(entry + 0x18u, valid_blend_op, &target.blend_op_alpha, op_fill);
+            take(entry + 0x1Cu, valid_write_mask, &target.write_mask, 0u);
+        }
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupRenderTargets) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionRenderTargetsOffset;
+        take(base + 0x00u, valid_rt_count, &out.num_render_targets, 0u);
+        for (uint32_t i = 0; i < gpu::kCacheFixedFunctionRenderTargetCount; ++i) {
+            take(base + 0x04u + static_cast<size_t>(i) * 4u, valid_rt_format,
+                 &out.rtv_formats[i], 0u);
+        }
+        take(base + 0x24u, valid_dsv_format, &out.dsv_format, 0u);
+        // A stated count above one needs every one of its render-target formats
+        // to be host-valid; a format the record leaves unstated keeps the
+        // current default form (R8G8B8A8_UNORM, 28) and is counted.
+        if (out.num_render_targets > 1u) {
+            for (uint32_t i = 0; i < out.num_render_targets &&
+                                 i < gpu::kCacheFixedFunctionRenderTargetCount;
+                 ++i) {
+                if (out.rtv_formats[i] == 0u) {
+                    out.rtv_formats[i] = 28u;
+                    ++out.defaulted_fields;
+                }
+            }
+        }
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupSample) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionSampleOffset;
+        take(base + 0x00u, valid_sample_count, &out.sample_count, 0u);
+        // A stated quality word is refused unless it is the standard zero the
+        // absent word keeps; the host requires quality 0 for the standard
+        // sample counts, so any stated word is counted as defaulted.
+        take(base + 0x04u, valid_never, &out.sample_quality, 0u);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupTopology) != 0u) {
+        take(gpu::kCacheFixedFunctionTopologyOffset, valid_topology,
+             &out.primitive_topology_type, 0u);
+    }
+    return Status::Ok();
+}
+
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
@@ -876,6 +1362,35 @@ Status TranslateXboxShaderToPc(
     if (!st.ok()) {
         return st;
     }
+
+    // Issue #622: the structural validators run where the bytes enter the
+    // translation path, once per state and never on a draw. A console DXBC
+    // container is checked here (an XDAT container is skipped because its DXIL
+    // part carries the console's native table rather than a PC module), and
+    // every translated module is checked again before it is returned to the
+    // caller that hands it to the driver.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    if ((out_result.source_info.kind == ShaderContainerKind::Dxbc ||
+         out_result.source_info.kind == ShaderContainerKind::Dxil) &&
+        !out_result.source_info.has_xdat) {
+        const Status input_st = EnforceStructuralPolicy(
+            gpu::ValidateDxbcContainerStructure(xbox_bytecode),
+            HashShaderBytes(xbox_bytecode.data(), xbox_bytecode.size()), "dxbc-input",
+            structural_policy);
+        if (!input_st.ok()) return input_st;
+    }
+    const auto validate_translated_module = [&]() -> Status {
+        const Status module_st = EnforceStructuralPolicy(
+            ValidateTranslatedModuleStructure(out_result.pc_bytecode),
+            HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size()),
+            "dxbc-module", structural_policy);
+        if (!module_st.ok()) {
+            out_result.pc_bytecode.clear();
+            out_result.translated_hash = 0;
+        }
+        return module_st;
+    };
 
     // F46, issue #176: the opt-in per-hash override.  When the environment
     // names a directory and a file in it names this container's own hash, that
@@ -896,7 +1411,7 @@ Status TranslateXboxShaderToPc(
             out_result.pc_bytecode = std::move(overridden);
             out_result.translated_hash = HashShaderBytes(
                 out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-            return Status::Ok();
+            return validate_translated_module();
         }
     }
 
@@ -1040,6 +1555,11 @@ Status TranslateXboxShaderToPc(
                 static_cast<rdna2::LiftOptions::PixelHeapIndex>(host_defaults.pixel_lane);
             options.host_device_class_tag = host_defaults.device_class_tag;
         }
+        // Issue #644: the RDNA 2 driver hazard gates, read fresh on every
+        // translation. Each gate is off by default until a run measures it, and
+        // the mask is folded into the lift key, so a cached module lifted under
+        // one gate set is never answered for another.
+        options.hazard_gates = ActiveHazardGates();
         // Stage F65: an Intel Xe-HPG or Xe2 driver reads a group-shared store
         // another wave wrote only after the module orders the group-shared
         // memory itself, so the lifted modules of a run on an Arc board fence
@@ -1123,16 +1643,22 @@ Status TranslateXboxShaderToPc(
                                         out_result.unsupported_opcodes, opcode_policy);
         }
         out_result.uses_spill_arena = report.uses_spill_arena;
+        // Issue #644: what the RDNA 2 driver hazard gates did to this module,
+        // counted once per cold translation beside the other shader counters.
+        // The compare-list gate counts at the shim's execute call site instead.
+        AddHazardGateCount(HazardGate::kDiscardExitBlock, report.pixel_discard_exits);
+        AddHazardGateCount(HazardGate::kCountTestFold, report.count_test_edges_folded);
+        AddHazardGateCount(HazardGate::kWaveReadMask, report.wave_lane_reads_masked);
         out_result.translated_hash =
             HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-        return Status::Ok();
+        return validate_translated_module();
     }
 
     if (!out_result.source_info.has_xbox_private_chunks) {
         out_result.pc_bytecode = xbox_bytecode;
         out_result.translated_hash = out_result.source_info.content_hash;
         out_result.stripped_xbox_chunks = 0;
-        return Status::Ok();
+        return validate_translated_module();
     }
 
     // Rebuild DXBC container without Xbox-private chunks while preserving all standard chunks.
@@ -1183,7 +1709,7 @@ Status TranslateXboxShaderToPc(
 
     out_result.translated_hash =
         HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-    return Status::Ok();
+    return validate_translated_module();
 }
 
 Status CompileHlslToDxbc(

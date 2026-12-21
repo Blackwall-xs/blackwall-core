@@ -49,6 +49,8 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
                                          uint64_t alignment,
                                          StreamedBufferRange& out) {
     out = StreamedBufferRange{};
+    std::lock_guard<std::mutex> lock(mutex_);
+
     // Fail closed: a zero request is never a range.
     if (size_bytes == 0) {
         stats_.failed_allocations++;
@@ -72,8 +74,6 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
         return Status::Error(StatusCode::InvalidArgument,
                              "request larger than slab");
     }
-
-    std::lock_guard<std::mutex> lock(mutex_);
 
     // First-fit over existing slabs. Each extent base is aligned up to the
     // requested alignment before the fit, so block.offset always lands aligned
@@ -111,8 +111,10 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
         return Status::Error(StatusCode::OutOfMemory, "slab creation refused");
     }
     // Validate the slab handle before trusting it: a non-null resource and a
-    // size that is at least the configured slab size. On error after
-    // create_slab succeeded, destroy the slab so nothing leaks.
+    // size that is at least the configured slab size. The callback handle is
+    // kept as given, including its size_bytes, so Free bounds, the fresh
+    // extent and the handle passed back to destroy_slab all agree. On error
+    // after create_slab succeeded, destroy the slab so nothing leaks.
     if (slab.handle.resource == nullptr ||
         slab.handle.size_bytes < config_.slab_size_bytes) {
         if (config_.destroy_slab) {
@@ -122,14 +124,17 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
         return Status::Error(StatusCode::InvalidArgument,
                              "slab handle refused");
     }
-    slab.handle.size_bytes = config_.slab_size_bytes;
-    // A fresh slab holds one free extent spanning the whole slab.
-    slab.free.push_back(Extent{0, config_.slab_size_bytes});
+    // A fresh slab holds one free extent spanning the whole handle.
+    slab.free.push_back(Extent{0, slab.handle.size_bytes});
 
     uint64_t offset = 0;
     if (!SlabFits(slab, aligned_size, alignment, offset)) {
-        // A fresh slab holds one extent spanning the whole slab; this cannot
-        // fail unless alignment is degenerate, which we already ruled out.
+        // Unreachable under the checks above: a fresh extent starts at 0 and
+        // spans at least config_.slab_size_bytes, which is >= aligned_size.
+        // Destroy the handle anyway so an invariant break cannot leak a slab.
+        if (config_.destroy_slab) {
+            config_.destroy_slab(slab.handle);
+        }
         stats_.failed_allocations++;
         return Status::Error(StatusCode::OutOfMemory, "fresh slab cannot fit");
     }
@@ -158,13 +163,9 @@ Status StreamedBufferRangePool::Free(const StreamedBufferRange& range,
     if (range.size_bytes == 0) {
         return Status::Error(StatusCode::InvalidArgument, "zero size");
     }
-    // Overflow-safe bounds check: offset + size_bytes <= slab size.
+    // Overflow-safe bounds check: offset + size_bytes must not wrap.
     if (range.offset > (~uint64_t{0}) - range.size_bytes) {
         return Status::Error(StatusCode::InvalidArgument, "offset overflow");
-    }
-    if (range.offset + range.size_bytes > config_.slab_size_bytes) {
-        return Status::Error(StatusCode::InvalidArgument,
-                             "range past slab end");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -172,6 +173,11 @@ Status StreamedBufferRangePool::Free(const StreamedBufferRange& range,
     Slab* slab = FindSlab(range.slab_id);
     if (slab == nullptr) {
         return Status::Error(StatusCode::InvalidArgument, "unknown slab id");
+    }
+    // Bounds are against the handle size the creator returned, not the config.
+    if (range.offset + range.size_bytes > slab->handle.size_bytes) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "range past slab end");
     }
 
     // Must be a live allocation at this exact offset and size: find first so
@@ -249,7 +255,10 @@ bool StreamedBufferRangePool::SlabFits(const Slab& slab, uint64_t size,
         if (aligned_base < base) {
             continue;
         }
-        if (aligned_base + size > e.offset + e.bytes) {
+        // Overflow-safe fit check: aligned_base <= extent_end and the request
+        // fits inside the remaining bytes of the extent.
+        const uint64_t extent_end = e.offset + e.bytes;
+        if (aligned_base > extent_end || size > extent_end - aligned_base) {
             continue;
         }
         out_offset = aligned_base;
@@ -265,16 +274,22 @@ bool StreamedBufferRangePool::Carve(Slab& slab, uint64_t offset,
                                     uint64_t size, uint64_t /*alignment*/) {
     bool reused = false;
     // Remove the carved piece from the free list, splitting the extent that
-    // contains `offset` into a head and a tail.
+    // contains `offset` into a head and a tail. Copy the extent by value
+    // before any erase so the split reads only the copy, never the erased
+    // element. The offset is already aligned by SlabFits, so alignment is not
+    // consulted here.
     for (size_t i = 0; i < slab.free.size(); i++) {
-        const Extent& e = slab.free[i];
-        if (offset < e.offset || offset >= e.offset + e.bytes) {
+        const Extent e = slab.free[i];
+        if (offset < e.offset) {
             continue;
         }
-        // `offset` lies inside this extent.
+        const uint64_t head = offset - e.offset;
+        if (head >= e.bytes || e.bytes - head < size) {
+            continue;
+        }
+        // `offset` lies inside this extent and the carved piece fits fully.
         reused = e.reused;
-        uint64_t head = offset - e.offset;
-        uint64_t tail = (e.offset + e.bytes) - (offset + size);
+        const uint64_t tail = e.bytes - head - size;
         slab.free.erase(slab.free.begin() + static_cast<long long>(i));
         if (head > 0) {
             slab.free.insert(slab.free.begin() + static_cast<long long>(i),

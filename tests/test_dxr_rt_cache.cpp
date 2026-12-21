@@ -26,16 +26,23 @@
 // update build is never deduplicated, the scratch a rebuild borrows is the
 // buffer the previous build gave back to the pool, every rebuild publishes a
 // fresh generation, a batched build publishes its whole batch in one pass and
-// a copy writes a fresh generation of the destination.
+// a copy writes a fresh generation of the destination. With the unbuilt
+// structure policy armed, a top level built in the same batch as the bottom
+// level its instance names is kept and counted as built, while a top level
+// naming a structure nothing built is dropped and counted.
 
 #include "sx_check.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/fence_wait.h"
+#include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
 
@@ -529,6 +536,8 @@ extern "C" void BwXboxBvhBuildBatchedX(void* self, void* cmd_list, uint32_t num_
                                        const void* descs);
 extern "C" void BwXboxBvhCopyAs(void* self, void* cmd_list, uint64_t dest_va, uint64_t src_va,
                                 uint32_t mode);
+extern "C" int32_t BwXboxBvhSerializeX(void* self, uint64_t structure_va, void* blob,
+                                       uint64_t blob_size, uint64_t* out_size);
 
 namespace {
 
@@ -587,6 +596,59 @@ ID3D12Device5* CreateDevice(bool warp) {
         factory->Release();
     }
     return SUCCEEDED(hr) ? device : nullptr;
+}
+
+// Issue #965: a completion event left signaled by an earlier arming must not
+// be read as this wait's completion. The wait answers Signalled only once the
+// fence has actually reached the awaited value.
+struct FenceWaitThreadState {
+    ID3D12Device5* device = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    blackwall::gpu::FenceWaitReport report{};
+    uint64_t completed_at_return = 0;
+    std::atomic<bool> started{false};
+};
+
+DWORD WINAPI FenceWaitThreadProc(void* param) {
+    auto* state = static_cast<FenceWaitThreadState*>(param);
+    state->started.store(true);
+    state->report = blackwall::gpu::WaitGpuFenceSliced(state->device, state->fence, 1u,
+                                                      state->event);
+    state->completed_at_return = state->fence->GetCompletedValue();
+    return 0;
+}
+
+void RunFenceWaitEventChecks(ID3D12Device5* device) {
+    ID3D12Fence* fence = nullptr;
+    SX_REQUIRE(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    SX_REQUIRE(fence != nullptr);
+    HANDLE event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    SX_REQUIRE(event != nullptr);
+
+    // A stale signal: the event is already signaled before the wait arms it
+    // for value 1, while the fence still reads 0.
+    SetEvent(event);
+    FenceWaitThreadState state;
+    state.device = device;
+    state.fence = fence;
+    state.event = event;
+    HANDLE worker = CreateThread(nullptr, 0, &FenceWaitThreadProc, &state, 0, nullptr);
+    SX_REQUIRE(worker != nullptr);
+    for (int i = 0; i < 5000 && !state.started.load(); ++i) Sleep(1);
+    SX_REQUIRE(state.started.load());
+    Sleep(100);
+    SX_REQUIRE(fence->Signal(1u) == S_OK);
+    const DWORD joined = WaitForSingleObject(worker, 15000);
+    CloseHandle(worker);
+    SX_REQUIRE(joined == WAIT_OBJECT_0);
+    SX_REQUIRE(state.report.outcome == blackwall::gpu::FenceWaitOutcome::Signalled);
+    SX_REQUIRE(state.completed_at_return >= 1u);
+
+    CloseHandle(event);
+    fence->Release();
+    std::printf("[test_dxr_rt_cache] fence wait: a stale completion signal did not "
+                "report completion before the fence reached the awaited value\n");
 }
 
 // The shim path of F67, where the device has DXR: the same static build is
@@ -764,6 +826,78 @@ void RunShimBatchAndCopyChecks(ID3D12Device5* device) {
                1u);
     SX_REQUIRE(after_copy.structure_publication_batches - before_copy.structure_publication_batches ==
                1u);
+    // Issue #751: with the policy armed, a top level whose instance names a
+    // bottom level built earlier in the same batch is a valid build: the
+    // bottom level's generation is staged but its build generation is only
+    // recorded when the batch answers, after the top level's instance check.
+    // The same-batch build must not be dropped or counted, and the top level
+    // must exist afterwards; a top level naming a structure nothing built is
+    // still dropped and counted.
+    const char* previous_policy = std::getenv("BLACKWALL_RT_UNBUILT_POLICY");
+    const std::string saved_policy = previous_policy ? previous_policy : "";
+    _putenv_s("BLACKWALL_RT_UNBUILT_POLICY", "drop");
+    blackwall::ResetRtUnbuiltPolicyState();
+    {
+        constexpr uint64_t kSameBatchBlas = 0x5F674000ull;
+        constexpr uint64_t kSameBatchTlas = 0x5F675000ull;
+        constexpr uint64_t kUnbuiltTlas = 0x5F676000ull;
+        constexpr uint64_t kNeverBuilt = 0x5F67F000ull;
+        D3D12_RAYTRACING_INSTANCE_DESC instance{};
+        instance.InstanceID = 0u;
+        instance.InstanceMask = 0xFFu;
+        instance.AccelerationStructure = kSameBatchBlas;
+        instance.Transform[0][0] = 1.0f;
+        instance.Transform[1][1] = 1.0f;
+        instance.Transform[2][2] = 1.0f;
+
+        ShimBuildDesc same_batch[2]{};
+        same_batch[0].dest_va = kSameBatchBlas;
+        same_batch[0].inputs.kind = 1u;  // BOTTOM_LEVEL
+        same_batch[0].inputs.num_descs = 1u;
+        same_batch[0].inputs.descs = reinterpret_cast<uint64_t>(&geometry);
+        same_batch[1].dest_va = kSameBatchTlas;
+        same_batch[1].inputs.kind = 0u;  // TOP_LEVEL
+        same_batch[1].inputs.num_descs = 1u;
+        same_batch[1].inputs.descs = reinterpret_cast<uint64_t>(&instance);
+        BwXboxBvhBuildBatchedX(&self, nullptr, 2u, same_batch);
+        SX_REQUIRE(!Removed(device));
+        const blackwall::RtUnbuiltCounters same_batch_counters =
+            blackwall::RtUnbuiltPolicyCounters();
+        SX_REQUIRE(same_batch_counters.drops == 0u);
+        SX_REQUIRE(same_batch_counters.clears == 0u);
+        SX_REQUIRE(same_batch_counters.builds_seen == 2u);
+        uint64_t tlas_bytes = 0;
+        SX_REQUIRE(BwXboxBvhSerializeX(&self, kSameBatchTlas, nullptr, 0u, &tlas_bytes) == 0);
+        SX_REQUIRE(tlas_bytes > 0u);
+        SX_REQUIRE(blackwall::RtBuildGeneration(kSameBatchBlas) != 0u);
+        SX_REQUIRE(blackwall::RtBuildGeneration(kSameBatchTlas) != 0u);
+
+        // The armed policy still drops a top level whose instance names a
+        // structure nothing built, and counts it.
+        D3D12_RAYTRACING_INSTANCE_DESC unbuilt_instance = instance;
+        unbuilt_instance.AccelerationStructure = kNeverBuilt;
+        ShimBuildDesc unbuilt_tlas{};
+        unbuilt_tlas.dest_va = kUnbuiltTlas;
+        unbuilt_tlas.inputs.kind = 0u;  // TOP_LEVEL
+        unbuilt_tlas.inputs.num_descs = 1u;
+        unbuilt_tlas.inputs.descs = reinterpret_cast<uint64_t>(&unbuilt_instance);
+        BwXboxBvhBuildBatchedX(&self, nullptr, 1u, &unbuilt_tlas);
+        SX_REQUIRE(!Removed(device));
+        const blackwall::RtUnbuiltCounters unbuilt_counters =
+            blackwall::RtUnbuiltPolicyCounters();
+        SX_REQUIRE(unbuilt_counters.drops == 1u);
+        SX_REQUIRE(unbuilt_counters.clears == 1u);
+        SX_REQUIRE(unbuilt_counters.builds_seen == 2u);
+        uint64_t unbuilt_bytes = 0;
+        SX_REQUIRE(BwXboxBvhSerializeX(&self, kUnbuiltTlas, nullptr, 0u, &unbuilt_bytes) != 0);
+        std::printf("[test_dxr_rt_cache] shim: same-batch BLAS+TLAS kept under drop "
+                    "(drops=%llu builds_seen=%llu)\n",
+                    static_cast<unsigned long long>(same_batch_counters.drops),
+                    static_cast<unsigned long long>(same_batch_counters.builds_seen));
+    }
+    blackwall::ResetRtUnbuiltPolicyState();
+    _putenv_s("BLACKWALL_RT_UNBUILT_POLICY", saved_policy.c_str());
+
     std::printf("[test_dxr_rt_cache] shim: batch published 2 generations in one pass, copy "
                 "wrote a fresh generation\n");
     bvh_gpu::HostDeviceOverride() = nullptr;
@@ -797,6 +931,7 @@ int main() {
     std::printf("[test_dxr_rt_cache] %s device, DXR tier %u\n", hardware ? "hardware" : "warp",
                 queried ? static_cast<unsigned>(options.RaytracingTier) : 0u);
     if (has_dxr) {
+        RunFenceWaitEventChecks(device);
         RunShimDedupChecks(device);
         RunShimBatchAndCopyChecks(device);
     } else {

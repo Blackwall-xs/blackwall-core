@@ -21,13 +21,21 @@
 //  * the D3D12 backend owns its cache and retires its entries in Shutdown();
 //  * concurrent lookups and lifts alongside a teardown leave no crash and
 //    consistent counts;
+//  * issue #930: the optional byte cap on the in-memory table parses its switch
+//    spellings, evicts the least recently used entry first, answers an evicted
+//    entry from disk with the same bytes and a counted reload, refuses to evict
+//    when no cache directory can re-read the entry, stays inactive when the
+//    switch is off, bounds the table over distinct lifts and resets its byte
+//    count on clear and teardown;
 //  * the lifted module is judged by dxil.dll when the validator is available.
 
 #include "sx_check.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -59,6 +67,8 @@ using blackwall::rdna2::HwStage;
 using blackwall::rdna2::LiftCache;
 using blackwall::rdna2::LiftCacheEntryHeader;
 using blackwall::rdna2::LiftCacheStats;
+using blackwall::rdna2::kLiftCacheMemoryCapEnvVar;
+using blackwall::rdna2::LiftCacheMemoryCapFromValue;
 using blackwall::rdna2::LiftKey;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::MakeLiftKey;
@@ -107,6 +117,18 @@ bool ReadHeader(const std::filesystem::path& path, LiftCacheEntryHeader* header)
     if (!in) return false;
     in.read(reinterpret_cast<char*>(header), static_cast<std::streamsize>(sizeof(*header)));
     return in.gcount() == static_cast<std::streamsize>(sizeof(*header));
+}
+
+void SetEnvSwitch(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
 }
 
 bool ValidateIfAvailable(const std::vector<uint8_t>& module) {
@@ -317,6 +339,7 @@ void TestDeviceOwnershipAndTeardown() {
         SX_REQUIRE(!cache.HasBoundDevice());
         SX_REQUIRE(cache.BoundDeviceToken() == 0u);
         SX_REQUIRE(cache.MemoryEntries() == 0u);
+        SX_REQUIRE(cache.Stats().memory_bytes == 0u);
         SX_REQUIRE(cache.Stats().device_teardowns == 1u);
         SX_REQUIRE(cache.Stats().retired_entries == 1u);
 
@@ -435,14 +458,323 @@ void TestConcurrentLookupAndTeardown() {
     }
 }
 
+// Issue #565: lifts of the same key share one translation. Eight threads ask a
+// memory-only cache for the same program at once; one lift runs and the other
+// seven answer from the entry it stored, whichever way the threads interleave
+// (a caller that arrives during the lift waits for it, one that arrives after
+// hits the memory entry). Before the single flight each concurrent caller
+// lifted the program itself and counted its own miss.
+void TestConcurrentSameKeyLiftsShareOneLift() {
+    const NativeProgram program = SimpleProgram(28u);
+    const LiftOptions options{};
+    LiftCache cache;
+    SX_REQUIRE(cache.BindDevice(NextLiftDeviceToken()));
+    constexpr int kCallers = 8;
+    std::atomic<int> ready{0};
+    std::atomic<int> failures{0};
+    std::vector<std::vector<uint8_t>> modules(kCallers);
+    std::vector<std::thread> callers;
+    for (int t = 0; t < kCallers; ++t) {
+        callers.emplace_back([&cache, &program, &options, &ready, &failures, &modules, t]() {
+            ++ready;
+            while (ready.load() < kCallers) std::this_thread::yield();
+            const blackwall::Status st = cache.Lift(program, options, modules[t]);
+            if (!st.ok() || modules[t].empty()) ++failures;
+        });
+    }
+    for (std::thread& caller : callers) caller.join();
+    SX_REQUIRE(failures.load() == 0);
+    for (int t = 1; t < kCallers; ++t) {
+        SX_REQUIRE(modules[t] == modules[0]);
+    }
+    SX_REQUIRE(cache.Stats().misses == 1u);
+    SX_REQUIRE(cache.Stats().hits == static_cast<uint64_t>(kCallers - 1));
+    SX_REQUIRE(cache.MemoryEntries() == 1u);
+}
+
+// Issue #930: the byte cap switch text and its constructor wiring. A plain
+// positive decimal is a cap in bytes; absent, empty, zero or any other text
+// means the cap is off.
+void TestMemoryCapValueParsing() {
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("1024") == 1024u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("1") == 1u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue(nullptr) == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("0") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("-1") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue(" 16") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("16 ") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("16k") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("abc") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("+16") == 0u);
+    SX_REQUIRE(LiftCacheMemoryCapFromValue("99999999999999999999999999") == 0u);
+
+    SetEnvSwitch(kLiftCacheMemoryCapEnvVar, nullptr);
+    LiftCache off;
+    SX_REQUIRE(off.MemoryCapBytes() == 0u);
+    SetEnvSwitch(kLiftCacheMemoryCapEnvVar, "4096");
+    LiftCache on;
+    SX_REQUIRE(on.MemoryCapBytes() == 4096u);
+    SetEnvSwitch(kLiftCacheMemoryCapEnvVar, "not-a-number");
+    LiftCache invalid;
+    SX_REQUIRE(invalid.MemoryCapBytes() == 0u);
+    SetEnvSwitch(kLiftCacheMemoryCapEnvVar, nullptr);
+}
+
+// Issue #930: with a byte cap the table stays under it, the least recently
+// used entry is evicted first, an evicted entry is answered from disk with the
+// same bytes and a counted reload, and the cap does nothing while off.
+void TestMemoryCapEvictsLruAndReloadsFromDisk() {
+    const LiftOptions options{};
+    const NativeProgram p1 = SimpleProgram(16u);
+    const NativeProgram p2 = SimpleProgram(24u);
+    const NativeProgram p3 = SimpleProgram(32u);
+
+    // Measure the lifted containers in a probe cache with the cap off.
+    const std::filesystem::path probe_dir = FreshDir("blackwall_i930_probe");
+    std::vector<uint8_t> module1;
+    std::vector<uint8_t> module2;
+    std::vector<uint8_t> module3;
+    {
+        LiftCache probe(probe_dir.string());
+        SX_REQUIRE(probe.Lift(p1, options, module1).ok());
+        SX_REQUIRE(probe.Lift(p2, options, module2).ok());
+        SX_REQUIRE(probe.Lift(p3, options, module3).ok());
+        SX_REQUIRE(!module1.empty() && !module2.empty() && !module3.empty());
+        const uint64_t sum = static_cast<uint64_t>(module1.size() + module2.size() + module3.size());
+        SX_REQUIRE(probe.MemoryEntries() == 3u);
+        SX_REQUIRE(probe.Stats().memory_bytes == sum);
+        SX_REQUIRE(probe.Stats().evictions == 0u);
+        SX_REQUIRE(probe.Stats().disk_reloads == 0u);
+    }
+    SX_REQUIRE(ValidateIfAvailable(module1));
+    SX_REQUIRE(ValidateIfAvailable(module2));
+    SX_REQUIRE(ValidateIfAvailable(module3));
+
+    const uint64_t sum = static_cast<uint64_t>(module1.size() + module2.size() + module3.size());
+    const uint64_t cap = sum - 1u;  // every entry fits alone and all three do not
+
+    // Evict the least recently used entry: lift three, then reload.
+    {
+        const std::filesystem::path dir = FreshDir("blackwall_i930_evict");
+        LiftCache cache(dir.string());
+        cache.SetMemoryCapBytes(cap);
+        SX_REQUIRE(cache.MemoryCapBytes() == cap);
+
+        std::vector<uint8_t> out;
+        SX_REQUIRE(cache.Lift(p1, options, out).ok());
+        SX_REQUIRE(cache.Stats().memory_bytes == module1.size());
+        SX_REQUIRE(cache.Lift(p2, options, out).ok());
+        SX_REQUIRE(cache.Stats().evictions == 0u);
+        SX_REQUIRE(cache.Lift(p3, options, out).ok());
+        {
+            const LiftCacheStats stats = cache.Stats();
+            SX_REQUIRE(stats.evictions == 1u);
+            SX_REQUIRE(stats.memory_bytes == module2.size() + module3.size());
+            SX_REQUIRE(stats.memory_bytes <= cap);
+            SX_REQUIRE(cache.MemoryEntries() == 2u);
+            SX_REQUIRE(stats.disk_reloads == 0u);
+        }
+        // The evicted first entry answers from disk with the same bytes and
+        // counts one reload; it evicts the next least recently used entry.
+        std::vector<uint8_t> reloaded;
+        SX_REQUIRE(cache.Lookup(MakeLiftKey(p1, options, 0), reloaded));
+        SX_REQUIRE(reloaded == module1);
+        {
+            const LiftCacheStats stats = cache.Stats();
+            SX_REQUIRE(stats.disk_reloads == 1u);
+            SX_REQUIRE(stats.evictions == 2u);
+            SX_REQUIRE(stats.memory_bytes == module1.size() + module3.size());
+            SX_REQUIRE(stats.memory_bytes <= cap);
+        }
+        SX_REQUIRE(cache.Lookup(MakeLiftKey(p2, options, 0), reloaded));
+        SX_REQUIRE(reloaded == module2);
+        {
+            const LiftCacheStats stats = cache.Stats();
+            SX_REQUIRE(stats.disk_reloads == 2u);
+            SX_REQUIRE(stats.evictions == 3u);
+            SX_REQUIRE(stats.memory_bytes == module1.size() + module2.size());
+            SX_REQUIRE(stats.memory_bytes <= cap);
+            SX_REQUIRE(stats.hits == 2u);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // A memory hit refreshes the entry so the entry behind it is the one the
+    // next insertion evicts.
+    {
+        const std::filesystem::path dir = FreshDir("blackwall_i930_lru_touch");
+        LiftCache cache(dir.string());
+        cache.SetMemoryCapBytes(cap);
+        std::vector<uint8_t> out;
+        SX_REQUIRE(cache.Lift(p1, options, out).ok());
+        SX_REQUIRE(cache.Lift(p2, options, out).ok());
+        SX_REQUIRE(cache.Lookup(MakeLiftKey(p1, options, 0), out));
+        SX_REQUIRE(out == module1);
+        SX_REQUIRE(cache.Stats().disk_reloads == 0u);
+        SX_REQUIRE(cache.Lift(p3, options, out).ok());
+        // p1 was touched and p2 was least recently used, so p1 stays in memory.
+        SX_REQUIRE(cache.Lookup(MakeLiftKey(p1, options, 0), out));
+        SX_REQUIRE(cache.Stats().disk_reloads == 0u);
+        SX_REQUIRE(cache.Lookup(MakeLiftKey(p2, options, 0), out));
+        SX_REQUIRE(out == module2);
+        SX_REQUIRE(cache.Stats().disk_reloads == 1u);
+        SX_REQUIRE(cache.Stats().memory_bytes <= cap);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // With the cap off the table keeps every entry and evicts nothing.
+    {
+        const std::filesystem::path dir = FreshDir("blackwall_i930_off");
+        SetEnvSwitch(kLiftCacheMemoryCapEnvVar, nullptr);
+        LiftCache cache(dir.string());
+        SX_REQUIRE(cache.MemoryCapBytes() == 0u);
+        std::vector<uint8_t> out;
+        SX_REQUIRE(cache.Lift(p1, options, out).ok());
+        SX_REQUIRE(cache.Lift(p2, options, out).ok());
+        SX_REQUIRE(cache.Lift(p3, options, out).ok());
+        SX_REQUIRE(cache.MemoryEntries() == 3u);
+        SX_REQUIRE(cache.Stats().memory_bytes == sum);
+        SX_REQUIRE(cache.Stats().evictions == 0u);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Lowering the cap enforces it at once over the entries already resident.
+    {
+        const std::filesystem::path dir = FreshDir("blackwall_i930_lower");
+        LiftCache cache(dir.string());
+        std::vector<uint8_t> out;
+        SX_REQUIRE(cache.Lift(p1, options, out).ok());
+        SX_REQUIRE(cache.Lift(p2, options, out).ok());
+        SX_REQUIRE(cache.Lift(p3, options, out).ok());
+        SX_REQUIRE(cache.MemoryEntries() == 3u);
+        cache.SetMemoryCapBytes(cap);
+        SX_REQUIRE(cache.Stats().evictions == 1u);
+        SX_REQUIRE(cache.MemoryEntries() == 2u);
+        SX_REQUIRE(cache.Stats().memory_bytes == module2.size() + module3.size());
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(probe_dir, ec);
+}
+
+// Issue #930: with no cache directory the cache cannot re-read an entry, so it
+// refuses to evict and keeps the table intact even over the cap.
+void TestMemoryCapRefusesToEvictWithoutDirectory() {
+    const LiftOptions options{};
+    const NativeProgram p1 = SimpleProgram(16u);
+    const NativeProgram p2 = SimpleProgram(24u);
+    const NativeProgram p3 = SimpleProgram(32u);
+
+    LiftCache cache;
+    cache.SetMemoryCapBytes(1u);
+    SX_REQUIRE(cache.MemoryCapBytes() == 1u);
+    std::vector<uint8_t> out;
+    SX_REQUIRE(cache.Lift(p1, options, out).ok());
+    const uint64_t first_bytes = cache.Stats().memory_bytes;
+    SX_REQUIRE(first_bytes == out.size());
+    SX_REQUIRE(first_bytes > 1u);
+    SX_REQUIRE(cache.Lift(p2, options, out).ok());
+    SX_REQUIRE(cache.Lift(p3, options, out).ok());
+    const LiftCacheStats stats = cache.Stats();
+    SX_REQUIRE(stats.evictions == 0u);
+    SX_REQUIRE(cache.MemoryEntries() == 3u);
+    SX_REQUIRE(stats.memory_bytes > 1u);
+    SX_REQUIRE(stats.disk_reloads == 0u);
+}
+
+// Issue #930: over distinct lifts the byte cap bounds the in-memory table and
+// the table stops growing. Prints the measurement line for the report.
+void TestMemoryCapBoundsDistinctLifts() {
+    const LiftOptions options{};
+    constexpr uint32_t kLifts = 16u;
+    const std::filesystem::path probe_dir = FreshDir("blackwall_i930_bound_probe");
+    uint64_t total_bytes = 0;
+    {
+        LiftCache probe(probe_dir.string());
+        for (uint32_t i = 0; i < kLifts; ++i) {
+            std::vector<uint8_t> module;
+            SX_REQUIRE(probe.Lift(SimpleProgram(16u + i), options, module).ok());
+            SX_REQUIRE(!module.empty());
+            total_bytes += module.size();
+        }
+    }
+    SX_REQUIRE(total_bytes > 0u);
+    const uint64_t cap = total_bytes / 4u;
+    SX_REQUIRE(cap > 0u);
+    SX_REQUIRE(cap < total_bytes);
+
+    const std::filesystem::path dir = FreshDir("blackwall_i930_bound");
+    LiftCache cache(dir.string());
+    cache.SetMemoryCapBytes(cap);
+    uint64_t peak_bytes = 0;
+    size_t peak_entries = 0;
+    for (uint32_t i = 0; i < kLifts; ++i) {
+        std::vector<uint8_t> module;
+        SX_REQUIRE(cache.Lift(SimpleProgram(16u + i), options, module).ok());
+        SX_REQUIRE(!module.empty());
+        const LiftCacheStats stats = cache.Stats();
+        peak_bytes = std::max(peak_bytes, stats.memory_bytes);
+        peak_entries = std::max(peak_entries, cache.MemoryEntries());
+    }
+    const LiftCacheStats stats = cache.Stats();
+    SX_REQUIRE(peak_bytes <= cap);
+    SX_REQUIRE(stats.memory_bytes <= cap);
+    SX_REQUIRE(stats.evictions > 0u);
+    SX_REQUIRE(stats.misses == kLifts);
+    SX_REQUIRE(peak_entries < kLifts);
+    SX_REQUIRE(cache.MemoryEntries() < kLifts);
+
+    // An evicted entry still answers from disk with identical bytes.
+    std::vector<uint8_t> first_unit;
+    {
+        LiftCache probe(probe_dir.string());
+        SX_REQUIRE(probe.Lift(SimpleProgram(16u), options, first_unit).ok());
+    }
+    std::vector<uint8_t> reloaded;
+    SX_REQUIRE(cache.Lookup(MakeLiftKey(SimpleProgram(16u), options, 0), reloaded));
+    SX_REQUIRE(reloaded == first_unit);
+    SX_REQUIRE(cache.Stats().disk_reloads >= 1u);
+
+    const size_t before_clear = cache.MemoryEntries();
+    const uint64_t retired_before = cache.Stats().retired_entries;
+    cache.Clear();
+    SX_REQUIRE(cache.MemoryEntries() == 0u);
+    SX_REQUIRE(cache.Stats().memory_bytes == 0u);
+    SX_REQUIRE(cache.Stats().retired_entries == retired_before + before_clear);
+
+    const LiftCacheStats measured = cache.Stats();
+    std::printf(
+        "[test_i585_translator_cache_retirement] memory cap measurement: lifts=%u cap=%llu "
+        "peak_bytes=%llu peak_entries=%zu evictions=%llu disk_reloads=%llu\n",
+        kLifts, static_cast<unsigned long long>(cap),
+        static_cast<unsigned long long>(peak_bytes), peak_entries,
+        static_cast<unsigned long long>(measured.evictions),
+        static_cast<unsigned long long>(measured.disk_reloads));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(probe_dir, ec);
+}
+
 }  // namespace
 
 int main() {
+    TestMemoryCapValueParsing();
+    TestMemoryCapEvictsLruAndReloadsFromDisk();
+    TestMemoryCapRefusesToEvictWithoutDirectory();
+    TestMemoryCapBoundsDistinctLifts();
     TestIdentityValue();
     TestKeyCarriesIdentity();
     TestIdentityChangeRetiresEntries();
     TestDeviceOwnershipAndTeardown();
     TestConcurrentLookupAndTeardown();
+    TestConcurrentSameKeyLiftsShareOneLift();
     std::printf("[test_i585_translator_cache_retirement] translator identity, retirement and ownership: ok\n");
     return 0;
 }

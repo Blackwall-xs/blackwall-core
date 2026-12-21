@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_sections.h"
 
 // N4 - XMem memory mapping for the runner core.
@@ -51,9 +52,11 @@
 //
 // The third state is reachable, deliberately, on the rollback path of a failed
 // multi-page bind and in a teardown: the frame is already allocated and no
-// address can be told to drop its view, so handing the frame back would let a
-// second address alias it. A bounded leak is taken over giving one 64 KiB frame
-// to two addresses.
+// address can be told to drop its view, so handing the frame back would let an
+// unrelated later bind take the same 64 KiB frame while a platform view of it
+// is still mapped. A bounded leak is taken over that. A frame may be bound at
+// several addresses at once through its alias count; that is a live view on
+// purpose, and the frame returns to the store only when the last view drops.
 
 namespace blackwall {
 
@@ -159,6 +162,12 @@ struct XMemRangeDescriptor {
     // reading it here refused every R2 range before the R2 row could decide.
     // The field stays because a caller still describes its range with it.
     bool gpu_writes = false;          // P7 as accepted: the GPU writes the range at all
+    // The run's section options, carried on the range so the router can arm
+    // the dirty-page watch and report the backing for this allocation (issue
+    // #847). Both are false unless the run set the switch, so a descriptor
+    // that leaves them alone is the pagefile-backed, unwatched default.
+    bool dirty_page_watch = false;     // BLACKWALL_XMEM_VEH_WATCH armed
+    bool file_backed_sections = false; // BLACKWALL_XMEM_FILEBACKED or SECTION_DIR armed
 };
 
 // P8 as accepted: the probe did not cross 4 GiB, so neither does the predicate.
@@ -180,6 +189,12 @@ struct XMemMetricsSnapshot {
     uint64_t frames = 0;
     uint64_t mapped_pages = 0;
     uint64_t used_pfns = 0;
+    // Frame aliases: frames currently bound at two or more addresses, the most
+    // views one frame reached since Reset, and how many binds added a second or
+    // later view of a frame that was already bound.
+    uint64_t aliased_frames = 0;
+    uint64_t max_frame_aliases = 0;
+    uint64_t alias_bindings_total = 0;
     // ADR 0004's addition to the counters: what each range class took and what
     // it cost. Indexed by [static_cast<size_t>(rung) - 1][class].
     uint64_t ranges_by_rung[4][static_cast<size_t>(XMemRangeClass::Count)]{};
@@ -197,6 +212,14 @@ public:
     // Records one page copy that was refused or threw (for example a teardown
     // copy the store would not take). Counted apart from the copied bytes.
     void RecordFailedCopy();
+    // Records one bind of a view over a frame: alias_count is how many
+    // addresses now bind the frame. Two or more marks the frame as aliased and
+    // counts the bind as an alias of a frame that was already bound.
+    void RecordFrameAlias(uint64_t alias_count);
+    // Records one view dropped: aliases_remaining is how many addresses still
+    // bind the frame. A frame that goes from two views to one stops being
+    // aliased.
+    void RecordFrameAliasReleased(uint64_t aliases_remaining);
     // Records one range decision: which rung it took and, for rung 2, which
     // class paid for the copy. A refusal increments refused_ranges.
     void RecordRungServed(XMemRung rung, XMemRangeClass range_class);
@@ -217,6 +240,9 @@ private:
     uint64_t failed_copies_total_ = 0;
     uint64_t bytes_copied_frame_ = 0;
     uint64_t frames_ = 0;
+    uint64_t aliased_frames_ = 0;
+    uint64_t max_frame_aliases_ = 0;
+    uint64_t alias_bindings_total_ = 0;
     uint64_t ranges_by_rung_[4][static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t bytes_copied_by_class_[static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t refused_ranges_ = 0;
@@ -354,21 +380,26 @@ namespace detail {
 // owned: the allocator allocated the frame (Commit), rather than binding one the
 // caller supplied (Map, MapScatter).
 // bound: the frame was bound to an address, so an address may hold its contents.
-// unbound: the binding is gone and the platform was told to drop the view, so no
-// address holds the frame any more.
+// unbound: this view is gone and the platform was told to drop it.
+// keep_allocated: the frame stays allocated even though this view let go of it,
+// because another live view still binds the frame, or because a platform unbind
+// failed and the frame is retained.
 struct XMemFrameOutcome {
     XMemPfn pfn = kXMemInvalidPfn;
     bool owned = false;
     bool bound = false;
     bool unbound = false;
+    bool keep_allocated = false;
 };
 
 // The frames a failed operation or a teardown hands back to the store, in input
 // order, each at most once: a frame the allocator owns that no address can still
-// hold, which is a frame that was never bound or whose unbind succeeded. A frame
-// whose unbind failed is left out on purpose, because a platform view of it may
-// still be mapped at a live address and the store must not give it to a second
-// address. A frame the allocator does not own is never freed here.
+// hold, which is a frame that was never bound or whose last view was unbound. A
+// frame whose unbind failed, or whose table entry is kept because another view
+// still binds it or a platform unbind was refused, is left out on purpose,
+// because a platform view of it may still be mapped at a live address and the
+// store must not give it to a second address. A frame the allocator does not own
+// is never freed here.
 //
 // "Each at most once" is enforced by this function and is not a property of the
 // callers. The store rejects a whole batch that repeats a frame, atomically, so
@@ -406,7 +437,7 @@ public:
 
     // Allocates PFNs for the range and maps them at the same address. The
     // frames belong to the allocator: they return to the page store when the
-    // binding goes away through Unmap, Decommit or Release.
+    // last view bound over them goes away through Unmap, Decommit or Release.
     //
     // With Page2MB every 2 MiB page needs one whole free 2 MiB cluster: there
     // is no fallback to fragmented 64 KiB frames, so the call fails with
@@ -416,8 +447,9 @@ public:
 
     // Releases the pages of the range but keeps the reservation. The range
     // must lie inside the reservation that contains va, exactly like Commit.
-    // Frames allocated by Commit return to the page store; frames bound by
-    // Map stay allocated and remain the caller's to free.
+    // Frames allocated by Commit return to the page store when their last view
+    // is unbound; frames bound by Map stay allocated and remain the caller's to
+    // free.
     Status Decommit(void* va, size_t size);
 
     // Releases the whole reservation that contains va and every page under
@@ -425,27 +457,33 @@ public:
     // reservation selects it, not only its base. size is accepted for
     // symmetry with Decommit but does not select a sub-range: the reservation
     // is always released as a whole. Frames allocated by Commit return to the
-    // page store; frames bound by Map stay the caller's to free. A page whose
-    // unbind fails loses its binding but keeps its frame allocated instead of
-    // returning it to the store, because a view of that frame may still be
-    // mapped at the address: see the invariant at the top of this file.
+    // page store when their last view is unbound; frames bound by Map stay the
+    // caller's to free. A page whose unbind fails loses its binding but keeps
+    // its frame allocated instead of returning it to the store, because a view
+    // of that frame may still be mapped at the address: see the invariant at the
+    // top of this file.
     Status Release(void* va, size_t size);
 
     // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
-    // The caller keeps ownership of the frames. A PFN may be bound at most
-    // once: a PFN that is already bound at any address is refused.
+    // The caller keeps ownership of the frames. A frame may be bound at more
+    // than one address: each bind adds a view and increments the frame's alias
+    // count, and the views share the frame's bytes on the exact path. The
+    // frame returns to the page store, when the allocator owns it, only after
+    // the last view is unbound.
     Status Map(void* va, const std::vector<XMemPfn>& pfns);
 
     // Maps one PFN per virtual page, each address 64 KiB aligned. The same
-    // at-most-once rule applies per PFN.
+    // alias rules apply per PFN: one frame may be bound at several addresses,
+    // including twice in the same call.
     Status MapScatter(const std::vector<std::pair<void*, XMemPfn>>& entries);
 
     // Unmaps pages. The range must lie inside the reservation that contains
     // va, exactly like Decommit: a range that leaves the reservation is
     // refused and changes nothing. On the exact path the page views are
-    // preserved as placeholders so the address can be mapped again. Frames
-    // allocated by Commit return to the page store here as well; frames bound
-    // by Map stay with the caller.
+    // preserved as placeholders so the address can be mapped again. Dropping
+    // one view leaves the frame bound at any other address that still holds a
+    // view of it; frames allocated by Commit return to the page store here when
+    // the last view is dropped, and frames bound by Map stay with the caller.
     Status Unmap(void* va, size_t size);
 
     // True when the platform can place a section view at the exact requested
@@ -485,11 +523,30 @@ private:
     struct Binding {
         XMemPfn pfn = kXMemInvalidPfn;
         bool exact_view = false;  // mapped at the address with MapViewOfFile3
-        bool owned = false;       // frame came from Commit and returns to the store
+    };
+
+    // One physical frame in the binding table, keyed by PFN: the alias count is
+    // how many addresses currently bind a view of it. `owned` is a property of
+    // the frame, not of a view, so a second view bound over a committed frame
+    // keeps the frame returning to the store.
+    struct FrameAliases {
+        uint32_t alias_count = 0;  // live addresses bound to the frame
+        bool owned = false;        // frame came from Commit and returns to the store
+        bool retained = false;     // a platform unbind failed: never hand it back
     };
 
     Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
     Status BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned);
+    // Drops one view of a frame from the frame table after its platform view is
+    // gone, and reports the drop to the metrics. Returns the views that still
+    // bind the frame. A frame whose platform unbind failed keeps its record with
+    // no views left, so the frame is never handed back to the store.
+    size_t DropFrameAlias(XMemPfn pfn);
+    // Marks the outcomes whose frame is still held after the whole batch ran,
+    // because another live view binds it or because it is retained. Call it once
+    // over the complete batch, never per view: two views of one frame dropped by
+    // the same Unmap must not keep each other's frame alive.
+    void MarkLingeringFrames(std::vector<detail::XMemFrameOutcome>& outcomes) const;
     // Unbinds a page, recording its frame's fate in *outcome when given. The
     // binding is only dropped when the call succeeds. The frame is never freed
     // here: the caller passes the outcome to detail::FramesToFree, which decides
@@ -525,8 +582,9 @@ private:
     mutable std::mutex mutex_;
     std::map<uintptr_t, Region> regions_;
     std::map<uintptr_t, Binding> pages_;
-    // Inverse of pages_ over the PFN: a frame is bound at most once.
-    std::map<XMemPfn, uintptr_t> pfn_owners_;
+    // Frame table keyed by PFN: the alias count of every frame with a view, or
+    // with a retained view whose unbind failed.
+    std::map<XMemPfn, FrameAliases> frames_;
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
 
@@ -721,6 +779,158 @@ private:
     bool wrote_summary_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #638 - routing guest XMem allocations through the range policy
+// ---------------------------------------------------------------------------
+//
+// The per-range policy above decides and counts, but no guest allocation was
+// routed through it: the `xgameruntime` shim page table still answers every
+// guest `XMem` call. This router is the wiring between the two. When the
+// mapping engine is armed (issue #847) the caller enables the router so every
+// guest allocation's range descriptor reaches `XMemRangePolicy::Apply` for
+// rungs 1 and 2 as well as the existing heap rung; a rung 3 decision asks the
+// existing-heaps probe (the `BLACKWALL_XMEM_OPEN_HEAP` switch, off by default)
+// to open a heap over the range. When the probe accepts, the range is recorded
+// as placed on that heap; every other answer, and every other rung, falls
+// through to the current shim path unchanged. With the router disabled it
+// observes nothing and calls neither the policy nor the probe, so a run behaves
+// exactly as it did before this wiring existed.
+//
+// The router makes no platform call: the probe is injected, which is what lets
+// a device-free test drive it with a synthetic adapter memory description and
+// a synthetic heap probe.
+
+// The shared runtime switch parser. On when the value is non-empty and not
+// exactly "0", which is the rule the `d3d12_xs` open-heap switch already used.
+bool XMemSwitchIsOn(const char* value) noexcept;
+
+// The opt-in open-heap switch parser, the shared rule under its old name.
+bool XMemOpenHeapSwitchIsOn(const char* value) noexcept;
+
+// A descriptor for one whole guest allocation: its own allocation, committed,
+// one protection, a buffer, with the cross-adapter flag the switch states for
+// the run's placed resources. The section options stamp the dirty-page watch
+// and file-backed flags; the default empty options leave both off. A caller
+// that needs a different class, shape or size changes the returned descriptor
+// before routing it.
+inline XMemRangeDescriptor MakeXMemGuestAllocationDescriptor(
+    uint64_t base, uint64_t size,
+    XMemRangeClass range_class = XMemRangeClass::R2CpuAndGpu,
+    const XMemSectionOptions& options = {}) noexcept {
+    XMemRangeDescriptor range{};
+    range.base = base;
+    range.size = size;
+    range.allocation_base = base;
+    range.allocation_size = size;
+    range.range_class = range_class;
+    range.shape = XMemRangeShape::Buffer;
+    range.committed = true;
+    range.one_protection = true;
+    range.cross_adapter_flag = true;
+    range.dirty_page_watch = options.dirty_page_tracking;
+    range.file_backed_sections = options.file_backed_sections;
+    return range;
+}
+
+// The heap a probe opened over one range. `heap` is the probe's own opaque
+// handle, null when it accepted with none; the router never dereferences it.
+struct XMemGuestHeapPlacement {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    void* heap = nullptr;
+};
+
+enum class XMemGuestRouteAction : uint32_t {
+    Unchanged = 0,     // switch off: nothing observed, the shim path serves it
+    OpenedHeap = 1,    // rung 3 accepted by the probe: recorded on the opened heap
+    CustomUmaHeap = 2, // rung 1: counted, the shim path serves it unchanged
+    StagingCopy = 3,   // rung 2: counted, the shim path serves it unchanged
+    Refused = 4,       // rung 4: counted and logged, the shim path serves it unchanged
+    FellThrough = 5,   // rung 3 refused by the probe: counted, the shim path serves it
+};
+
+const char* XMemGuestRouteActionName(XMemGuestRouteAction action) noexcept;
+
+struct XMemGuestAllocationRoute {
+    bool observed = false;
+    XMemGuestRouteAction action = XMemGuestRouteAction::Unchanged;
+    XMemRangeServed served{};
+    XMemProbeOutcome probe_outcome = XMemProbeOutcome::Skipped;
+    XMemGuestHeapPlacement placement{};
+    std::string reason;
+};
+
+// The existing-heaps probe for one range. Answers Ok and fills the placement
+// when a heap was opened over the range; Refused, Unsupported, Skipped or
+// Failed leave the range on the current shim path. The host installs the live
+// D3D12 probe; a test installs a synthetic one.
+using XMemGuestHeapOpenFn = std::function<XMemProbeOutcome(const XMemRangeDescriptor& range,
+                                                           XMemGuestHeapPlacement& out_placement)>;
+
+// The live existing-heaps opener for the registered process device. The
+// support probe runs once per device at the first rung 3 decision and is
+// cached by the existing-heaps probe; a missing device, unsupported feature,
+// invalid range or platform refusal answers a non-Ok outcome, leaving the
+// range on the current shim path.
+XMemGuestHeapOpenFn MakeXMemLiveHeapOpener();
+
+class XMemGuestAllocationRouter {
+public:
+    explicit XMemGuestAllocationRouter(XMemRangePolicy& policy);
+
+    void SetEnabled(bool enabled) noexcept;
+    bool IsEnabled() const noexcept;
+    void SetHeapOpener(XMemGuestHeapOpenFn opener);
+    bool HasHeapOpener() const noexcept;
+
+    // Routes one guest allocation. With the switch off this returns an
+    // unobserved, unchanged route and touches nothing. With it on the
+    // descriptor is completed as its own whole allocation when the caller left
+    // both allocation fields zero, fed to the policy, and a rung 3 decision is
+    // offered to the probe. The policy counters always record the rung; the
+    // probe's answer decides whether the range is recorded on an opened heap or
+    // falls through. Every observed call records the rung, the placement and
+    // the action: the placement is the probe's opened heap on an accepted rung
+    // 3 and the range's own base and size where the page table serves it. A
+    // descriptor that carries the watch option registers its range with the
+    // process dirty-page watch (issue #847).
+    XMemGuestAllocationRoute Route(XMemRangeDescriptor range);
+
+    // The ranges registered with the dirty-page watch by armed routes.
+    size_t WatchedRangeCount() const;
+    bool IsRangeWatched(uint64_t base, uint64_t size) const;
+
+    struct Stats {
+        uint64_t observed = 0;
+        uint64_t opened_heap = 0;
+        uint64_t custom_uma_heap = 0;
+        uint64_t staging_copy = 0;
+        uint64_t refused = 0;
+        uint64_t fell_through = 0;
+        uint64_t opened_heap_bytes = 0;
+        uint64_t probe_ok = 0;
+        uint64_t probe_refused = 0;
+        uint64_t probe_unsupported = 0;
+        uint64_t probe_skipped = 0;
+        uint64_t probe_failed = 0;
+        // Issue #847: the option switches an observed allocation carried and
+        // the ranges an armed allocation registered with the dirty watch.
+        uint64_t armed_dirty_page_watch = 0;
+        uint64_t armed_file_backed = 0;
+        uint64_t watched_ranges = 0;
+        uint64_t watched_range_bytes = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    XMemRangePolicy& policy_;
+    bool enabled_ = false;
+    XMemGuestHeapOpenFn opener_;
+    mutable std::mutex mutex_;
+    Stats stats_{};
+    std::vector<std::pair<uint64_t, uint64_t>> watched_ranges_;
+};
+
 // Owns one page store, one allocator, one metrics block and the heap plan.
 // The runner constructs one per process and uses it for the guest memory
 // contract; tests construct their own.
@@ -738,6 +948,8 @@ public:
     const XMemHeapPlan& HeapPlan() const noexcept { return heap_plan_; }
     XMemRangePolicy& Policy() noexcept { return policy_; }
     const XMemRangePolicy& Policy() const noexcept { return policy_; }
+    XMemGuestAllocationRouter& GuestAllocations() noexcept { return guest_router_; }
+    const XMemGuestAllocationRouter& GuestAllocations() const noexcept { return guest_router_; }
 
     // Exercises reserve, commit, identity read/write, scatter map, unmap and
     // metrics in the current process. Returns a one-line summary for the
@@ -754,6 +966,7 @@ private:
     XMemMetrics metrics_;
     XMemVirtualAllocator allocator_;
     XMemRangePolicy policy_;
+    XMemGuestAllocationRouter guest_router_;
     XMemAdapterMemoryInfo adapter_{};
     XMemHeapPlan heap_plan_{};
     bool initialized_ = false;

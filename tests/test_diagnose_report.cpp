@@ -11,9 +11,13 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/crash_classification.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -21,15 +25,22 @@ namespace {
 
 using blackwall::diagnose::ArtifactSummary;
 using blackwall::diagnose::BootOutcome;
+using blackwall::diagnose::BuildDiagnoseBootArgs;
 using blackwall::diagnose::BuildDiagnoseReport;
 using blackwall::diagnose::DiagnoseOptions;
 using blackwall::diagnose::DiagnoseReport;
 using blackwall::diagnose::FormatDiagnoseJson;
 using blackwall::diagnose::FormatDiagnoseMarkdown;
 using blackwall::diagnose::RefusalClass;
+using blackwall::diagnose::RunDiagnoseCommand;
 using blackwall::diagnose::SyncObject;
 using blackwall::diagnose::StubHit;
 using blackwall::diag::Json;
+using blackwall::runtime::ClassifyCrashEvidence;
+using blackwall::runtime::CrashClass;
+using blackwall::runtime::CrashClassificationInput;
+using blackwall::runtime::CrashConfidence;
+using blackwall::runtime::CrashRuleTable;
 
 const char* const kRecordedLog =
     "[Blackwall][d3d12_xs] DXIL pass-through policy: BLACKWALL_DXIL_PASSTHROUGH=(unset) vendor=amd -> refuse\n"
@@ -420,6 +431,53 @@ void TestCrashEvidenceFolded() {
                std::string::npos);
 }
 
+// Issue #617: the frame-stall watchdog exit code is classified `stall` with a
+// ranked finding and a verdict sentence naming the watchdog while
+// BLACKWALL_FRAME_STALL_MS is armed. With the switch off the same exit code
+// adds no exit class and no finding, so the report equals the pre-#617 one.
+void TestFrameStallExitCodeClassified() {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "250");
+#else
+    setenv("BLACKWALL_FRAME_STALL_MS", "250", 1);
+#endif
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = blackwall::runtime::kFrameStallExitCode;
+    outcome.wall_ms = 1500;
+    const std::string log =
+        "[Blackwall][frame-stall] FRAME STALL: no frame presented for 320 ms "
+        "(threshold 250 ms, grace 0 ms)\n"
+        "[Blackwall][frame-stall] end\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.boot_exit_class == "stall");
+    SX_REQUIRE(!report.findings.empty());
+    SX_REQUIRE(report.findings.front().kind == "stall");
+    SX_REQUIRE(report.findings.front().score == 900);
+    SX_REQUIRE(report.verdict.find("frame stall watchdog") != std::string::npos);
+    SX_REQUIRE(FormatDiagnoseJson(report).find("\"exit_class\":\"stall\"") != std::string::npos);
+    SX_REQUIRE(FormatDiagnoseMarkdown(report).find("exit class stall") != std::string::npos);
+
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+#else
+    unsetenv("BLACKWALL_FRAME_STALL_MS");
+#endif
+    const DiagnoseReport unarmed =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(unarmed.boot_exit_class.empty());
+    SX_REQUIRE(FormatDiagnoseJson(unarmed).find("exit_class") == std::string::npos);
+    SX_REQUIRE(FormatDiagnoseMarkdown(unarmed).find("exit class") == std::string::npos);
+    bool unarmed_stall = false;
+    for (const auto& finding : unarmed.findings) {
+        if (finding.kind == "stall") unarmed_stall = true;
+    }
+    SX_REQUIRE(!unarmed_stall);
+}
+
 // A timed-out run that still saw a fatal first-chance must not say both that it
 // ended without a terminating fault and that it terminated in one.
 void TestVerdictTimedOutWithFault() {
@@ -441,6 +499,997 @@ void TestVerdictTimedOutWithFault() {
     SX_REQUIRE(report.verdict.find("at 0x140020040") != std::string::npos);
 }
 
+// Issue #758: the ordered crash classification table. One fixture per rule row
+// names the class and its confidence label, and the ambiguous fixtures answer
+// the first matching row in the documented order.
+void TestCrashClassificationRuleTable() {
+    size_t row_count = 0;
+    const blackwall::runtime::CrashRuleRow* rows = CrashRuleTable(&row_count);
+    SX_REQUIRE(rows != nullptr);
+    SX_REQUIRE(row_count == 12u);
+    // The table order is the documented order: device removed first, clean
+    // exit before the other-fault fallback.
+    SX_REQUIRE(rows[0].crash_class == CrashClass::DeviceRemoved);
+    SX_REQUIRE(rows[0].confidence == CrashConfidence::High);
+    SX_REQUIRE(rows[4].crash_class == CrashClass::OutOfMemory);
+    SX_REQUIRE(rows[5].crash_class == CrashClass::AccessViolation);
+    SX_REQUIRE(rows[7].crash_class == CrashClass::HangOrWatchdog);
+    SX_REQUIRE(rows[9].crash_class == CrashClass::NoBoot);
+    SX_REQUIRE(rows[10].crash_class == CrashClass::CleanExit);
+    SX_REQUIRE(rows[11].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::DeviceRemoved)) ==
+               "device-removed");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::HangOrWatchdog)) ==
+               "hang-or-watchdog");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::High)) ==
+               "high");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::Medium)) ==
+               "medium");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::Low)) ==
+               "low");
+
+    // Row 1: device removed, high: the flag with a known reason.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost flag (reason removed)");
+    }
+    // Row 1: device removed, high: a DXGI removal code.
+    {
+        CrashClassificationInput input;
+        input.exit_code = 0x887A0005u;
+        input.boot_exit_class = "host-fault";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost code 0x887a0005");
+    }
+    // Row 2: device removed, medium: the flag with an unnamed reason.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "unknown";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+    }
+    // Row 2: device removed, medium: a known reason without the flag.
+    {
+        CrashClassificationInput input;
+        input.device_lost_reason = "hung";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+    }
+    // Row 3: device removed, low: an unknown reason without the flag.
+    {
+        CrashClassificationInput input;
+        input.device_lost_reason = "unknown";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(result.evidence == "device-lost reason unknown");
+    }
+    // Row 4: out of memory, high: each named code and the commit limit class.
+    {
+        const uint32_t codes[] = {0xC0000017u, 0xC000012Du, 0x8007000Eu};
+        for (uint32_t code : codes) {
+            CrashClassificationInput input;
+            input.boot_exit_class = "guest-fault";
+            input.fault_code = code;
+            const auto result = ClassifyCrashEvidence(input);
+            SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+            SX_REQUIRE(result.confidence == CrashConfidence::High);
+        }
+        CrashClassificationInput input;
+        input.memory_class = "commit-limit";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "memory class commit-limit");
+    }
+    // Row 5: out of memory, medium: the commit-headroom shed.
+    {
+        CrashClassificationInput input;
+        input.memory_class = "commit-headroom";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "memory class commit-headroom");
+    }
+    // Row 6: access violation, high: the code in the record text.
+    {
+        CrashClassificationInput input;
+        input.record_present = true;
+        input.record_phase = "unhandled";
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "code 0xc0000005");
+    }
+    // Row 7: access violation, medium: the fault class without a code.
+    {
+        CrashClassificationInput input;
+        input.fault_class = "access-violation";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "fault class access-violation");
+    }
+    // Row 8: hang or watchdog, high: the stall exit class.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "stall";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class stall");
+    }
+    // Row 9: hang or watchdog, medium: the bounded-boot timeout.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "timeout";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "boot class timeout");
+    }
+    // Row 10: no boot, high: the boot never reached the guest.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "boot-error";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::NoBoot);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class boot-error");
+    }
+    // Row 11: clean exit, high: nothing to report.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "clean";
+        input.fault_class = "none";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::CleanExit);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class clean");
+    }
+    // Row 12: other fault, low: a fault code no named class owns, and a record
+    // that carries no code at all.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC000001Du;
+        input.fault_class = "illegal-instruction";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OtherFault);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(result.evidence == "boot class guest-fault");
+
+        CrashClassificationInput record_only;
+        record_only.record_present = true;
+        record_only.record_phase = "guest";
+        const auto record_result = ClassifyCrashEvidence(record_only);
+        SX_REQUIRE(record_result.crash_class == CrashClass::OtherFault);
+        SX_REQUIRE(record_result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(record_result.evidence == "record phase guest");
+    }
+    // Nothing at all: no match, class none, low confidence.
+    {
+        const auto result = ClassifyCrashEvidence(CrashClassificationInput{});
+        SX_REQUIRE(!result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::None);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+    }
+    // First-match precedence: an input that fits the device-removed row and the
+    // access-violation row answers device-removed, the earlier row.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC0000005u;
+        input.exit_code = 0x887A0005u;
+        input.fault_class = "access-violation";
+        input.record_present = true;
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost code 0x887a0005");
+    }
+    // First-match precedence: an access violation in the record beats the stall
+    // exit class, because the access-violation rows sit above the stall row.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "stall";
+        input.record_present = true;
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+    }
+}
+
+// Issue #758: the diagnose report carries the classification under the additive
+// `crash_classification` JSON member and prints the class beside the verdict.
+// A clean run and a malformed record emit nothing new.
+void TestCrashClassificationInDiagnose() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+
+    // Access violation from the log's terminating fault.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0xC0000005u);
+        outcome.wall_ms = 1200;
+        const std::string log =
+            "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 "
+            "p1=0x0 rip=0x140020040\n";
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"crash_classification\":{\"class\":\"access-violation\","
+                             "\"confidence\":\"high\",\"evidence\":\"code 0xc0000005\"}") !=
+                   std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        const size_t verdict_at = markdown.find("**Verdict.**");
+        const size_t class_at = markdown.find("**Crash class.**");
+        SX_REQUIRE(verdict_at != std::string::npos);
+        SX_REQUIRE(class_at != std::string::npos);
+        SX_REQUIRE(class_at > verdict_at);
+        SX_REQUIRE(markdown.find("**Crash class.** `access-violation` (confidence high): "
+                                 "code 0xc0000005") != std::string::npos);
+        SX_REQUIRE(markdown.find("\n## Ranked findings") > class_at);
+    }
+    // Device removed: a DXGI removal exit code.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0x887A0005u);
+        outcome.wall_ms = 900;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "device-lost code 0x887a0005");
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"class\":\"device-removed\"") !=
+                   std::string::npos);
+    }
+    // Out of memory: the commit valve at its ceiling names the commit limit.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 1;
+        outcome.wall_ms = 900;
+        const std::string log =
+            "[Blackwall][commit-valve] trim state=over-limit target=4096 planned=4096 deferred=0 "
+            "cache_victims=1 staging_victims=0 shadow_victims=0 commit=1000000 ceiling=1000000\n";
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "memory class commit-limit");
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find("`out-of-memory` (confidence high)") !=
+                   std::string::npos);
+    }
+    // Out of memory: an exception code in the crash evidence record.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        ArtifactSummary artifacts;
+        artifacts.crash_evidence =
+            "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+            "\"exception\":{\"code\":\"0xc0000017\",\"name\":\"STATUS_NO_MEMORY\"},"
+            "\"fault\":{\"address_class\":\"unknown\"},\"dump_written\":false,"
+            "\"frames\":[],\"switches\":[]}";
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, artifacts);
+        SX_REQUIRE(report.crash_evidence.present);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+    }
+    // Hang or watchdog: the frame-stall exit class while the switch is armed.
+    {
+#if defined(_WIN32)
+        _putenv_s("BLACKWALL_FRAME_STALL_MS", "250");
+#else
+        setenv("BLACKWALL_FRAME_STALL_MS", "250", 1);
+#endif
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = blackwall::runtime::kFrameStallExitCode;
+        outcome.wall_ms = 1500;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "boot class stall");
+#if defined(_WIN32)
+        _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+#else
+        unsetenv("BLACKWALL_FRAME_STALL_MS");
+#endif
+    }
+    // Hang or watchdog, medium: a bounded boot that outlived its timeout.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.timed_out = true;
+        outcome.wall_ms = 120000;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"confidence\":\"medium\"") !=
+                   std::string::npos);
+    }
+    // No boot: the boot could not be started.
+    {
+        BootOutcome outcome;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::NoBoot);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"class\":\"no-boot\"") !=
+                   std::string::npos);
+    }
+    // A run with no crash evidence emits nothing new: a clean boot and a
+    // malformed record both leave the JSON and Markdown as they were.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport clean =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(!clean.crash_classification.matched);
+        const std::string clean_json = FormatDiagnoseJson(clean);
+        const std::string clean_markdown = FormatDiagnoseMarkdown(clean);
+        SX_REQUIRE(clean_json.find("crash_classification") == std::string::npos);
+        SX_REQUIRE(clean_markdown.find("Crash class") == std::string::npos);
+        SX_REQUIRE(clean_markdown.find("exit class") == std::string::npos);
+        Json document;
+        std::string error;
+        SX_REQUIRE(Json::Parse(clean_json, &document, &error));
+        SX_REQUIRE(document.Find("crash_evidence") != nullptr);
+        SX_REQUIRE(document.Find("ranked_findings") != nullptr);
+
+        ArtifactSummary malformed;
+        malformed.crash_evidence = "{not json";
+        const DiagnoseReport bad =
+            BuildDiagnoseReport("", options, outcome, malformed);
+        SX_REQUIRE(!bad.crash_evidence.present);
+        SX_REQUIRE(!bad.crash_classification.matched);
+        SX_REQUIRE(FormatDiagnoseJson(bad) == clean_json);
+        SX_REQUIRE(FormatDiagnoseMarkdown(bad) == clean_markdown);
+
+        // The trap's startup arming notice is not a removal observation: a
+        // clean run with BLACKWALL_D3D_LOST_TRAP armed keeps the pre-#758
+        // JSON and Markdown.
+        const DiagnoseReport armed = BuildDiagnoseReport(
+            "[Blackwall][device-lost] trap installed\n", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(!armed.crash_classification.matched);
+        SX_REQUIRE(FormatDiagnoseJson(armed) == clean_json);
+        SX_REQUIRE(FormatDiagnoseMarkdown(armed) == clean_markdown);
+    }
+    // The trap's removal observation line still classifies the run.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport report = BuildDiagnoseReport(
+            "[Blackwall][device-lost] thread 4321: DXGI_ERROR_DEVICE_REMOVED\n", options,
+            outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::Medium);
+    }
+}
+
+// Issue #768: a run whose XAudio2 mastering voice fell back to the silent null
+// output engine gets one ranked finding naming the fallback, and a log with no
+// fallback line keeps its report.
+void TestSilentAudioFallbackFinding() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 900;
+
+    const std::string fallback_line =
+        "[Blackwall][xaudio2_9] silent output fallback: no host audio device, every sample is "
+        "discarded\n";
+    const std::string log =
+        "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x80070490): no audio "
+        "device, using silent output\n" +
+        fallback_line;
+    const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.silent_audio_fallbacks == 1u);
+    std::string title;
+    std::string detail;
+    int64_t score = 0;
+    size_t audio_findings = 0;
+    for (const auto& finding : report.findings) {
+        if (finding.kind != "audio") continue;
+        ++audio_findings;
+        title = finding.title;
+        detail = finding.detail;
+        score = finding.score;
+    }
+    SX_REQUIRE(audio_findings == 1u);
+    SX_REQUIRE(score == 95);
+    SX_REQUIRE(title.find("silent XAudio2 output fallback") != std::string::npos);
+    SX_REQUIRE(detail.find("every sample was discarded") != std::string::npos);
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* findings = document.Find("ranked_findings");
+    SX_REQUIRE(findings != nullptr && findings->type == Json::Type::kArray);
+    bool saw_audio = false;
+    for (const Json& row : findings->array) {
+        const Json* kind = row.Find("kind");
+        if (kind != nullptr && kind->type == Json::Type::kString && kind->text == "audio") {
+            saw_audio = true;
+            const Json* row_title = row.Find("title");
+            SX_REQUIRE(row_title != nullptr && row_title->type == Json::Type::kString);
+            SX_REQUIRE(row_title->text.find("silent XAudio2 output fallback") != std::string::npos);
+        }
+    }
+    SX_REQUIRE(saw_audio);
+    SX_REQUIRE(FormatDiagnoseMarkdown(report).find("silent XAudio2 output fallback") !=
+               std::string::npos);
+
+    // Two silent engines count two, in one finding.
+    const DiagnoseReport two =
+        BuildDiagnoseReport(fallback_line + fallback_line, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(two.silent_audio_fallbacks == 2u);
+    size_t two_audio = 0;
+    for (const auto& finding : two.findings) {
+        if (finding.kind == "audio") {
+            ++two_audio;
+            SX_REQUIRE(finding.detail.find("2 silent output engine") != std::string::npos);
+        }
+    }
+    SX_REQUIRE(two_audio == 1u);
+
+    // The mastering stderr line alone (no silent fallback line) is not a fact.
+    const DiagnoseReport clean = BuildDiagnoseReport(
+        "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x80070490): no audio "
+        "device, using silent output\n",
+        options, outcome, ArtifactSummary{});
+    SX_REQUIRE(clean.silent_audio_fallbacks == 0u);
+    for (const auto& finding : clean.findings) {
+        SX_REQUIRE(finding.kind != "audio");
+    }
+}
+
+// Issue #766: the additive `av_trace` and `dred` objects of the crash evidence
+// record fold into the diagnose report with a Markdown line each, bounded to
+// 16 entries, and a malformed member or an older record folds nothing.
+void TestCrashEvidenceAvTraceAndDred() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    ArtifactSummary artifacts;
+    artifacts.minidumps = 1;
+    std::string record =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20,\"count\":20,"
+        "\"entries\":[";
+    for (int i = 0; i < 20; ++i) {
+        char detail[32] = {};
+        char result[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%x", i);
+        std::snprintf(result, sizeof(result), "0x%x", 0x1000 + i);
+        if (i != 0) record += ",";
+        record += "{\"seq\":" + std::to_string(i + 1) + ",\"api\":\"XMemAlloc\"," +
+                  "\"detail\":\"" + detail + "\",\"result\":\"" + result + "\"}";
+    }
+    record +=
+        "]},\"dred\":{\"armed\":true,\"capture_requested\":true,\"readable\":true,"
+        "\"settings\":true,\"settings1\":true,\"auto_breadcrumbs\":true,"
+        "\"page_fault\":true,\"breadcrumb_context\":true}}";
+    artifacts.crash_evidence = record;
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.crash_evidence.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.enabled);
+    SX_REQUIRE(report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(report.crash_evidence.av_trace.recorded == 20u);
+    // Bounded: the record carried 20 entries, the report keeps 16.
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.size() == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.front().seq == 1u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().seq == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().api == "XMemAlloc");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().detail == "size=0xf");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().result == "0x100f");
+    SX_REQUIRE(report.crash_evidence.dred.present);
+    SX_REQUIRE(report.crash_evidence.dred.armed);
+    SX_REQUIRE(report.crash_evidence.dred.capture_requested);
+    SX_REQUIRE(report.crash_evidence.dred.readable);
+    SX_REQUIRE(report.crash_evidence.dred.settings);
+    SX_REQUIRE(report.crash_evidence.dred.settings1);
+    SX_REQUIRE(report.crash_evidence.dred.auto_breadcrumbs);
+    SX_REQUIRE(report.crash_evidence.dred.page_fault);
+    SX_REQUIRE(report.crash_evidence.dred.breadcrumb_context);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20") !=
+               std::string::npos);
+    SX_REQUIRE(json.find("\"dred\":{\"armed\":true,\"capture_requested\":true") !=
+               std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    // One line each, with the newest kept entry named on the AV trace line.
+    SX_REQUIRE(markdown.find("- AV trace: 16 entries of 20 recorded, newest `XMemAlloc` -> "
+                             "`0x100f` (size=0xf)") != std::string::npos);
+    SX_REQUIRE(markdown.find("- DRED: armed, capture requested (settings present, Settings1 "
+                             "present, breadcrumb context on)") != std::string::npos);
+
+    // Unreadable sections: a held lock keeps the fields false and the Markdown
+    // says so on one line each.
+    ArtifactSummary locked;
+    locked.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":false,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":false}}";
+    const DiagnoseReport locked_report = BuildDiagnoseReport("", options, outcome, locked);
+    SX_REQUIRE(locked_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!locked_report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(locked_report.crash_evidence.dred.present);
+    SX_REQUIRE(!locked_report.crash_evidence.dred.readable);
+    const std::string locked_markdown = FormatDiagnoseMarkdown(locked_report);
+    SX_REQUIRE(locked_markdown.find("- AV trace: unreadable (ring lock held)") !=
+               std::string::npos);
+    SX_REQUIRE(locked_markdown.find("- DRED: unreadable (state lock held)") !=
+               std::string::npos);
+
+    // The trace off and no capture requested still print one line each.
+    ArtifactSummary idle;
+    idle.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":false,\"readable\":true,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":true}}";
+    const std::string idle_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, idle));
+    SX_REQUIRE(idle_markdown.find("- AV trace: not armed") != std::string::npos);
+    SX_REQUIRE(idle_markdown.find("- DRED: not armed, no capture requested") !=
+               std::string::npos);
+
+    // Malformed members fold nothing: a wrong type for either object leaves the
+    // JSON without the member and the Markdown without the line, and a junk
+    // entry inside a valid object is skipped without failing the record.
+    ArtifactSummary wrong_type;
+    wrong_type.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":\"not-an-object\",\"dred\":[1,2,3]}";
+    const DiagnoseReport wrong = BuildDiagnoseReport("", options, outcome, wrong_type);
+    SX_REQUIRE(wrong.crash_evidence.present);
+    SX_REQUIRE(!wrong.crash_evidence.av_trace.present);
+    SX_REQUIRE(!wrong.crash_evidence.dred.present);
+    const std::string wrong_json = FormatDiagnoseJson(wrong);
+    SX_REQUIRE(wrong_json.find("\"av_trace\"") == std::string::npos);
+    SX_REQUIRE(wrong_json.find("\"dred\"") == std::string::npos);
+    const std::string wrong_markdown = FormatDiagnoseMarkdown(wrong);
+    SX_REQUIRE(wrong_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(wrong_markdown.find("- DRED:") == std::string::npos);
+
+    ArtifactSummary junk_entries;
+    junk_entries.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":3,\"count\":3,"
+        "\"entries\":[7,\"junk\",{\"seq\":\"x\",\"api\":1,\"detail\":[],\"result\":null}]},"
+        "\"dred\":{\"armed\":\"yes\",\"capture_requested\":true}}";
+    const DiagnoseReport junk = BuildDiagnoseReport("", options, outcome, junk_entries);
+    SX_REQUIRE(junk.crash_evidence.av_trace.present);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries.size() == 1u);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries[0].api.empty());
+    SX_REQUIRE(junk.crash_evidence.dred.present);
+    // A member of another type falls back to its default rather than refusing.
+    SX_REQUIRE(!junk.crash_evidence.dred.armed);
+    SX_REQUIRE(junk.crash_evidence.dred.capture_requested);
+
+    // A crafted newline or backtick in the newest entry cannot break the
+    // Markdown line: the fields are folded to plain single-line text.
+    ArtifactSummary crafted;
+    crafted.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":1,\"count\":1,"
+        "\"entries\":[{\"seq\":1,\"api\":\"evil`tick\\nline\","
+        "\"detail\":\"de`tail\\nmore\",\"result\":\"0x1\"}]}}";
+    const std::string crafted_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, crafted));
+    SX_REQUIRE(crafted_markdown.find("- AV trace: 1 entries of 1 recorded, newest `evil'tick line` "
+                                    "-> `0x1` (de'tail more)") != std::string::npos);
+
+    // An older record without the two objects keeps the pre-#766 JSON shape.
+    ArtifactSummary older;
+    older.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"dump_written\":false,\"switches\":[]}";
+    const DiagnoseReport older_report = BuildDiagnoseReport("", options, outcome, older);
+    SX_REQUIRE(older_report.crash_evidence.present);
+    SX_REQUIRE(!older_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!older_report.crash_evidence.dred.present);
+    const std::string older_json = FormatDiagnoseJson(older_report);
+    SX_REQUIRE(older_json.find("av_trace") == std::string::npos);
+    SX_REQUIRE(older_json.find("dred") == std::string::npos);
+    const std::string older_markdown = FormatDiagnoseMarkdown(older_report);
+    SX_REQUIRE(older_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(older_markdown.find("- DRED:") == std::string::npos);
+}
+
+// Issue #769: the bounded boot's launch flags pass through to the diagnose
+// boot argument list and are carried into the diagnose JSON and Markdown.
+void TestBootLaunchFlags() {
+    DiagnoseOptions defaults;
+    defaults.package = "bundle";
+    const DiagnoseReport plain =
+        BuildDiagnoseReport("", defaults, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(!plain.boot_flags.safe_mode);
+    SX_REQUIRE(plain.boot_flags.profile.empty());
+    SX_REQUIRE(plain.boot_flags.package_drive.empty());
+    SX_REQUIRE(plain.boot_flags.frames == 1u);
+
+    // No flag given: the argument list is the one the command always built.
+    const std::vector<std::string> base_args = BuildDiagnoseBootArgs(defaults);
+    SX_REQUIRE(base_args.size() == 11);
+    SX_REQUIRE(base_args[0] == "boot");
+    SX_REQUIRE(base_args[1] == "bundle");
+    SX_REQUIRE(base_args[4] == "--gpu");
+    SX_REQUIRE(base_args[9] == "--frames");
+    SX_REQUIRE(base_args[10] == "1");
+    for (const std::string& arg : base_args) {
+        SX_REQUIRE(arg != "--safe-mode");
+        SX_REQUIRE(arg != "--profile");
+        SX_REQUIRE(arg != "--package-drive");
+    }
+
+    // The resolved defaults are still named in the JSON and the Markdown header.
+    const std::string plain_json = FormatDiagnoseJson(plain);
+    SX_REQUIRE(plain_json.find("\"boot_flags\":{\"safe_mode\":false,\"profile\":\"\","
+                               "\"package_drive\":\"\",\"frames\":1}") !=
+               std::string::npos);
+    const std::string plain_markdown = FormatDiagnoseMarkdown(plain);
+    SX_REQUIRE(plain_markdown.find("- Boot flags: safe mode off, profile -, package drive -, "
+                                   "frames 1") != std::string::npos);
+
+    // Safe mode, a title profile, a package drive and the frame budget are
+    // appended after the frame budget and carried into the report.
+    DiagnoseOptions flagged;
+    flagged.package = "bundle";
+    flagged.safe_mode = true;
+    flagged.profile_path = "profiles/demo.json";
+    flagged.package_drive = "H";
+    flagged.frames = 3;
+    flagged.prefer_warp = true;
+    const std::vector<std::string> args = BuildDiagnoseBootArgs(flagged);
+    SX_REQUIRE(args.size() == 16);
+    SX_REQUIRE(args[4] == "--warp");
+    SX_REQUIRE(args[9] == "--frames");
+    SX_REQUIRE(args[10] == "3");
+    SX_REQUIRE(args[11] == "--safe-mode");
+    SX_REQUIRE(args[12] == "--profile");
+    SX_REQUIRE(args[13] == "profiles/demo.json");
+    SX_REQUIRE(args[14] == "--package-drive");
+    SX_REQUIRE(args[15] == "H");
+
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", flagged, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(report.boot_flags.safe_mode);
+    SX_REQUIRE(report.boot_flags.profile == "profiles/demo.json");
+    SX_REQUIRE(report.boot_flags.package_drive == "H");
+    SX_REQUIRE(report.boot_flags.frames == 3u);
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* boot_flags = document.Find("boot_flags");
+    SX_REQUIRE(boot_flags != nullptr && boot_flags->type == Json::Type::kObject);
+    const Json* safe_mode = boot_flags->Find("safe_mode");
+    SX_REQUIRE(safe_mode != nullptr && safe_mode->type == Json::Type::kBool);
+    SX_REQUIRE(safe_mode->boolean);
+    const Json* profile = boot_flags->Find("profile");
+    SX_REQUIRE(profile != nullptr && profile->text == "profiles/demo.json");
+    const Json* package_drive = boot_flags->Find("package_drive");
+    SX_REQUIRE(package_drive != nullptr && package_drive->text == "H");
+    const Json* frames = boot_flags->Find("frames");
+    SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("- Boot flags: safe mode on, profile `profiles/demo.json`, "
+                             "package drive `H`, frames 3") != std::string::npos);
+
+    // A profile path with a backtick or a newline cannot break the Markdown line.
+    DiagnoseOptions crafted = flagged;
+    crafted.profile_path = "evil`tick\nline";
+    const DiagnoseReport crafted_report =
+        BuildDiagnoseReport("", crafted, BootOutcome{}, ArtifactSummary{});
+    const std::string crafted_markdown = FormatDiagnoseMarkdown(crafted_report);
+    SX_REQUIRE(crafted_markdown.find("- Boot flags: safe mode on, profile `evil'tick line`, "
+                                     "package drive `H`, frames 3") != std::string::npos);
+}
+
+// Issue #848: the bounded boot's own report is the classifier's preferred
+// input, folded into the diagnose document and named as a finding when absent
+// or malformed; a fixture without it keeps the prior shape.
+void TestBootReportInput() {
+    DiagnoseOptions defaults;
+    defaults.package = "bundle";
+    const std::vector<std::string> plain_args = BuildDiagnoseBootArgs(defaults);
+    SX_REQUIRE(plain_args.size() == 11);
+    for (const std::string& arg : plain_args) SX_REQUIRE(arg != "--report");
+
+    DiagnoseOptions with_report = defaults;
+    with_report.report_path = "artifacts/boot-report.json";
+    const std::vector<std::string> report_args = BuildDiagnoseBootArgs(with_report);
+    SX_REQUIRE(report_args.size() == 13);
+    SX_REQUIRE(report_args[11] == "--report");
+    SX_REQUIRE(report_args[12] == "artifacts/boot-report.json");
+
+    // An older fixture with no report requested and no artifact keeps the
+    // pre-#848 JSON, Markdown and findings.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 700;
+        const DiagnoseReport older =
+            BuildDiagnoseReport("", defaults, outcome, ArtifactSummary{});
+        SX_REQUIRE(older.boot_report.state.empty());
+        const std::string json = FormatDiagnoseJson(older);
+        SX_REQUIRE(json.find("boot_report") == std::string::npos);
+        SX_REQUIRE(json.find("boot-report") == std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(older).find("Boot report:") == std::string::npos);
+    }
+
+    // A parsed report folds its classification fields into the JSON object and
+    // the Markdown line.
+    {
+        const char* const kBootReportGuestFault =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"guest-fault\",\"fault_class\":\"access-violation\","
+            "\"fault_code\":\"0xC0000005\",\"device_lost\":false,"
+            "\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0xC0000005u);
+        outcome.wall_ms = 900;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportGuestFault;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "parsed");
+        SX_REQUIRE(report.boot_report.exit_class == "guest-fault");
+        SX_REQUIRE(report.boot_report.fault_class == "access-violation");
+        SX_REQUIRE(report.boot_report.fault_code == "0xC0000005");
+        SX_REQUIRE(report.boot_report.fault_code_value == 0xC0000005u);
+        SX_REQUIRE(!report.boot_report.device_lost);
+        SX_REQUIRE(report.boot_report.device_lost_reason == "none");
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\","
+                             "\"exit_class\":\"guest-fault\","
+                             "\"fault_class\":\"access-violation\","
+                             "\"fault_code\":\"0xC0000005\","
+                             "\"device_lost\":false,\"device_lost_reason\":\"none\"}") !=
+                   std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: parsed, exit class `guest-fault`, fault class "
+                                 "`access-violation`, fault code `0xC0000005`, device lost no "
+                                 "(none)") != std::string::npos);
+    }
+
+    // With the report present the classification follows the report fields
+    // over the log scrape: the log shows an access violation while the report
+    // names a stall exit class, and the same log without the report keeps the
+    // log scrape.
+    {
+        const char* const kBootReportStall =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"stall\",\"fault_class\":\"none\",\"fault\":null,"
+            "\"fault_code\":null,\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 2600;
+        const std::string log =
+            "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 "
+            "p1=0x0 rip=0x140020040\n";
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportStall;
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, with_report, outcome, artifacts);
+        SX_REQUIRE(report.fault.present);
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "boot class stall");
+
+        const DiagnoseReport scraped =
+            BuildDiagnoseReport(log, with_report, outcome, ArtifactSummary{});
+        SX_REQUIRE(!scraped.boot_report.present);
+        SX_REQUIRE(scraped.boot_report.state == "missing");
+        SX_REQUIRE(scraped.crash_classification.matched);
+        SX_REQUIRE(scraped.crash_classification.crash_class == CrashClass::AccessViolation);
+    }
+
+    // The device-lost fields come from the report too: a clean log and a zero
+    // exit code classify only from the report's flag and reason.
+    {
+        const char* const kBootReportDeviceLost =
+            "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"host-fault\","
+            "\"fault_class\":\"none\",\"fault_code\":null,\"device_lost\":true,"
+            "\"device_lost_reason\":\"removed\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 1100;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportDeviceLost;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.device_lost);
+        SX_REQUIRE(report.boot_report.device_lost_reason == "removed");
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence ==
+                   "device-lost flag (reason removed)");
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find(
+                       "fault code `none`, device lost yes (removed)") != std::string::npos);
+    }
+
+    // Issue #834: a clean capped boot report carries its presented frame count
+    // and maximum-frames stop counter into the diagnose object and Markdown.
+    {
+        const char* const kBootReportCappedClean =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"clean\",\"frames_presented\":3,\"frames_refused\":0,"
+            "\"frames_missed\":0,\"frames_late\":0,\"max_frames_stops\":1,"
+            "\"fault_class\":\"none\",\"fault\":null,\"fault_code\":null,"
+            "\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportCappedClean;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.exit_class == "clean");
+        SX_REQUIRE(report.boot_report.has_frames_presented);
+        SX_REQUIRE(report.boot_report.frames_presented == 3u);
+        SX_REQUIRE(report.boot_report.has_max_frames_stops);
+        SX_REQUIRE(report.boot_report.max_frames_stops == 1u);
+        SX_REQUIRE(!report.crash_classification.matched);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\","
+                             "\"exit_class\":\"clean\",\"frames_presented\":3,"
+                             "\"max_frames_stops\":1,") != std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: parsed, exit class `clean`, frames 3, "
+                                 "max frames stops 1, fault class `none`") != std::string::npos);
+    }
+
+    // A requested report that was not written is named as a missing finding.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, ArtifactSummary{});
+        SX_REQUIRE(!report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "missing");
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"missing\"}") !=
+                   std::string::npos);
+        SX_REQUIRE(json.find("\"kind\":\"boot-report\",\"score\":130,"
+                             "\"title\":\"boot report missing\"") != std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: missing (the bounded boot wrote no report)") !=
+                   std::string::npos);
+        SX_REQUIRE(markdown.find("boot report missing") != std::string::npos);
+    }
+
+    // A malformed report is named as a malformed finding with the refusal
+    // reason, and truncated JSON is malformed too.
+    {
+        ArtifactSummary artifacts;
+        artifacts.boot_report =
+            "{\"schema\":\"blackwall.boot-report/2\",\"exit_class\":\"clean\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(!report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "malformed");
+        SX_REQUIRE(report.boot_report.error.find("unknown boot report schema tag") !=
+                   std::string::npos);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"malformed\",\"error\":"
+                             "\"unknown boot report schema tag") != std::string::npos);
+        SX_REQUIRE(json.find("\"title\":\"boot report malformed\"") != std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find(
+                       "- Boot report: malformed (unknown boot report schema tag") !=
+                   std::string::npos);
+
+        ArtifactSummary truncated;
+        truncated.boot_report = "{not json";
+        const DiagnoseReport bad =
+            BuildDiagnoseReport("", with_report, BootOutcome{}, truncated);
+        SX_REQUIRE(bad.boot_report.state == "malformed");
+        SX_REQUIRE(!bad.boot_report.error.empty());
+        SX_REQUIRE(FormatDiagnoseMarkdown(bad).find("- Boot report: malformed (") !=
+                   std::string::npos);
+    }
+
+    // A crafted newline in the refused schema tag stays on one Markdown line.
+    {
+        ArtifactSummary crafted;
+        crafted.boot_report =
+            "{\"schema\":\"evil`tick\\nline\",\"exit_class\":\"clean\"}";
+        const std::string crafted_markdown =
+            FormatDiagnoseMarkdown(BuildDiagnoseReport("", with_report, BootOutcome{}, crafted));
+        const size_t line_at = crafted_markdown.find("- Boot report: malformed (");
+        SX_REQUIRE(line_at != std::string::npos);
+        const size_t line_end = crafted_markdown.find('\n', line_at);
+        SX_REQUIRE(line_end != std::string::npos);
+        SX_REQUIRE(crafted_markdown.substr(line_at, line_end - line_at)
+                       .find("evil`tick line") != std::string::npos);
+    }
+}
+
+int CallDiagnoseCommand(const std::vector<std::string>& args) {
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size());
+    for (std::string& arg : owned) argv.push_back(arg.data());
+    return RunDiagnoseCommand(static_cast<int>(argv.size()), argv.data());
+}
+
+// Issue #769: a malformed package drive or an empty or missing profile path is
+// a usage error (exit 2), never a boot.
+void TestMalformedLaunchFlagsAreUsageErrors() {
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "HH"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "1"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    std::string("H:") + "\\"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "H", "--package-drive"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--safe-mode",
+                                    "--package-drive", "HH"}) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +1499,15 @@ int main() {
     TestValidatorCallReasonHexPrefix();
     TestVerdictTimedOutWithFault();
     TestCrashEvidenceFolded();
+    TestCrashEvidenceAvTraceAndDred();
     TestStalledCompileLines();
+    TestFrameStallExitCodeClassified();
+    TestCrashClassificationRuleTable();
+    TestCrashClassificationInDiagnose();
+    TestSilentAudioFallbackFinding();
+
+    TestBootLaunchFlags();
+    TestBootReportInput();
+    TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }

@@ -81,7 +81,7 @@ struct ControlFlow {
 
 /// Structures a program's control-flow graph: its dominators, its natural
 /// loops and how those loops nest.  Returns a `ShaderError` with a readable
-/// message for a graph that cannot be lowered faithfully - one that leaves the
+/// message for a graph that cannot be lowered faithfully — one that leaves the
 /// program through an indirect branch with no bounded target set (`s_setpc_b64`
 /// whose destinations are not statically known).  An irreducible graph is
 /// structured rather than refused: the IR builder already duplicated its cycles
@@ -111,15 +111,24 @@ public:
     /// cap.  The shape must prove its own termination: one back edge; a scalar
     /// header phi whose entry value on every entry edge is a literal constant;
     /// a latch that advances that counter by a nonzero constant add
-    /// (`s_add_u32` or `s_add_i32`; `s_sub_*` is not accepted); and an ordering
-    /// scalar compare (`s_cmp_{gt,ge,lt,le}_{i,u}32`) of the counter against a
-    /// literal or loop-invariant scalar constant, in the loop header or the
-    /// latch, whose SCC drives that block's branch with one arm inside the loop
-    /// and one arm outside.  The entry value, the step and the compare
-    /// direction must agree so the bound is reached in at most
-    /// `kMaxLiteralCountedPasses` passes.  A runtime-initialised counter, a
-    /// non-constant bound, a literal start on the far side of the bound that
-    /// only exits on wrap, and a huge literal bound all stay capped.
+    /// (`s_add_u32`, `s_add_i32` or `s_addk_i32`; `s_sub_*` is not accepted);
+    /// and an ordering scalar compare (`s_cmp_{gt,ge,lt,le}_{i,u}32` or its
+    /// `s_cmpk_*` immediate form) of the counter against a literal or
+    /// loop-invariant scalar constant, in the loop header or the latch.  The
+    /// compare's result must drive that block's branch, with one arm inside the
+    /// loop and one arm outside, either directly as SCC (`s_cbranch_scc0`,
+    /// `s_cbranch_scc1`) or through a lane-mask test: the compare result is
+    /// turned into a lane mask (a select spelling such as `s_cselect_b32` or
+    /// `s_cselect_b64`, a copy, or the arithmetic-mask spelling
+    /// `s_addc_u32`/`s_subb_u32`), combined through the bitwise mask operations,
+    /// and tested through EXEC (`s_andn2_*`/`s_and_*`/`s_or_*` on the mask)
+    /// before an EXEC branch or a branch on an SCC derived from that mask.
+    /// The entry value, the step and the compare direction must agree so the
+    /// bound is reached in at most `kMaxLiteralCountedPasses` passes.  A
+    /// runtime-initialised counter, a non-constant bound, a literal start on the
+    /// far side of the bound that only exits on wrap, a huge literal bound and a
+    /// lane-mask loop whose mask the compare cannot force to empty all stay
+    /// capped.
     bool Qualifies(const LoopRegion& loop) const;
 
     struct Definition {
@@ -134,5 +143,17 @@ private:
 
 /// Convenience wrapper for a single query: builds the map and asks once.
 bool LoopIsLiteralCounted(const IrProgram& program, const LoopRegion& loop);
+
+/// Duplicates a side-entered join tail inside a natural loop once per entry
+/// arm.  A tail is a block of a natural loop that is neither the header nor a
+/// latch, is the immediate post-dominator of a conditional branch in the same
+/// loop, and has a predecessor the branch does not dominate (an arm that
+/// enters the join from the side).  The block is rewritten on one arm and
+/// copied for every other arm, so each arm owns its own tail; successor phis
+/// gain one incoming per copy.  A tail whose block holds an instruction that
+/// must stay single (a barrier, a cross-lane operation, an export or a call),
+/// or that defines a value read outside itself and its successors' phis, is
+/// left as it is.  Returns how many blocks were added.
+size_t DuplicateSideEnteredLoopTails(IrProgram& program);
 
 }  // namespace blackwall::rdna2

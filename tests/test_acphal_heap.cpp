@@ -447,6 +447,126 @@ void TestCommandQueue() {
     CHECK_EQ(ApuFree(target_va), 0);
 }
 
+// ---------------------------------------------------------------------------
+// #953: unknown command families complete with S_OK and are counted rather than
+// silently ignored; BLACKWALL_ACP_CMD_NONE is not counted; distinct unknown
+// types fill a bounded last-seen table (at most eight entries).
+void TestUnknownFamilyAcceptedAndCounted() {
+    void* acphal = nullptr;
+    CHECK_EQ(AcpHalCreate(&acphal), 0);
+    CHECK(acphal != nullptr);
+
+    auto** vtable = *reinterpret_cast<void***>(acphal);
+    CHECK(vtable != nullptr);
+    using ConnectFn = int32_t (*)(void*, uint32_t, uint32_t);
+    using SubmitFn = int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+    using PopFn = uint8_t (*)(void*, void*);
+    using ReleaseFn = uint32_t (*)(void*);
+    auto connect = reinterpret_cast<ConnectFn>(vtable[0]);
+    auto submit = reinterpret_cast<SubmitFn>(vtable[2]);
+    auto pop = reinterpret_cast<PopFn>(vtable[3]);
+    auto release = reinterpret_cast<ReleaseFn>(vtable[5]);
+
+    CHECK_EQ(connect(acphal, 8u, 8u), 0);
+
+    // An unknown command type is accepted (S_OK), leaves a completion message,
+    // is counted, and records its type without touching the PCM/decode counters.
+    CHECK_EQ(submit(acphal, 0x42u, 0u, 0u, nullptr, 0u), 0);
+
+    BLACKWALL_ACP_HAL_STATS stats{};
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsSubmitted, 1u);
+    CHECK_EQ(stats.commandsCompleted, 1u);
+    CHECK_EQ(stats.commandsRejected, 0u);
+    CHECK_EQ(stats.pcmBytesCopied, 0u);
+    CHECK_EQ(stats.framesDecoded, 0u);
+    CHECK_EQ(stats.decodeFailures, 0u);
+    CHECK_EQ(stats.unknownFamilyCommands, 1u);
+    CHECK_EQ(stats.unknownFamilyUniqueCount, 1u);
+    CHECK_EQ(stats.unknownFamilyTypes[0], 0x42u);
+
+    uint32_t message[6] = {};
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[0], static_cast<uint32_t>(BLACKWALL_ACP_MSG_COMMAND_DONE));
+    CHECK_EQ(message[1], 0u);
+    CHECK_EQ(message[2], 0u);  // S_OK
+    CHECK_EQ(pop(acphal, message), 0u);  // the queue is empty
+
+    CHECK_EQ(release(acphal), 0u);
+}
+
+void TestNoneNotCountedAsUnknownFamily() {
+    void* acphal = nullptr;
+    CHECK_EQ(AcpHalCreate(&acphal), 0);
+    CHECK(acphal != nullptr);
+
+    auto** vtable = *reinterpret_cast<void***>(acphal);
+    CHECK(vtable != nullptr);
+    using ConnectFn = int32_t (*)(void*, uint32_t, uint32_t);
+    using SubmitFn = int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+    using ReleaseFn = uint32_t (*)(void*);
+    auto connect = reinterpret_cast<ConnectFn>(vtable[0]);
+    auto submit = reinterpret_cast<SubmitFn>(vtable[2]);
+    auto release = reinterpret_cast<ReleaseFn>(vtable[5]);
+
+    CHECK_EQ(connect(acphal, 8u, 8u), 0);
+
+    // BLACKWALL_ACP_CMD_NONE completes with S_OK but is not an unknown family.
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_NONE, 0u, 0u, nullptr, 0u), 0);
+
+    BLACKWALL_ACP_HAL_STATS stats{};
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsCompleted, 1u);
+    CHECK_EQ(stats.unknownFamilyCommands, 0u);
+    CHECK_EQ(stats.unknownFamilyUniqueCount, 0u);
+
+    CHECK_EQ(release(acphal), 0u);
+}
+
+void TestUnknownFamilyBoundedLastSeenTable() {
+    void* acphal = nullptr;
+    CHECK_EQ(AcpHalCreate(&acphal), 0);
+    CHECK(acphal != nullptr);
+
+    auto** vtable = *reinterpret_cast<void***>(acphal);
+    CHECK(vtable != nullptr);
+    using ConnectFn = int32_t (*)(void*, uint32_t, uint32_t);
+    using SubmitFn = int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+    using ReleaseFn = uint32_t (*)(void*);
+    auto connect = reinterpret_cast<ConnectFn>(vtable[0]);
+    auto submit = reinterpret_cast<SubmitFn>(vtable[2]);
+    auto release = reinterpret_cast<ReleaseFn>(vtable[5]);
+
+    CHECK_EQ(connect(acphal, 8u, 8u), 0);
+
+    // Submit more than eight distinct unknown types: the table must cap at eight
+    // unique entries, keeping the last eight seen (oldest shifted out).
+    constexpr uint32_t kTypes[] = {0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u,
+                                   0x16u, 0x17u, 0x18u, 0x19u};
+    for (uint32_t t : kTypes) {
+        CHECK_EQ(submit(acphal, t, 0u, 0u, nullptr, 0u), 0);
+    }
+
+    BLACKWALL_ACP_HAL_STATS stats{};
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.unknownFamilyCommands, 10u);
+    CHECK_EQ(stats.unknownFamilyUniqueCount, 8u);
+
+    // The last eight types (0x12..0x19) remain; 0x10 and 0x11 were shifted out.
+    uint32_t expected[8] = {0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u, 0x18u, 0x19u};
+    for (uint32_t i = 0; i < 8; ++i) {
+        CHECK_EQ(stats.unknownFamilyTypes[i], expected[i]);
+    }
+
+    // Repeating an already-present type does not duplicate it.
+    CHECK_EQ(submit(acphal, 0x19u, 0u, 0u, nullptr, 0u), 0);
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.unknownFamilyCommands, 11u);
+    CHECK_EQ(stats.unknownFamilyUniqueCount, 8u);
+
+    CHECK_EQ(release(acphal), 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +577,9 @@ int main() {
     TestShapeContexts();
     TestConcurrentAllocation();
     TestCommandQueue();
+    TestUnknownFamilyAcceptedAndCounted();
+    TestNoneNotCountedAsUnknownFamily();
+    TestUnknownFamilyBoundedLastSeenTable();
     if (g_failures != 0) {
         std::cerr << "[test_acphal_heap] " << g_failures << " check(s) failed\n";
         return 1;

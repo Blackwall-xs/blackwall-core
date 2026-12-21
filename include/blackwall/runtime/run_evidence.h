@@ -36,8 +36,10 @@
 // The live writer is behind `BLACKWALL_EVIDENCE_OUT` (path, off by default;
 // PR class B: with the switch unset no session exists and every path a run
 // took before is unchanged). It is armed by `blackwall boot --evidence-out
-// PATH`, which also publishes the tier (`BLACKWALL_EVIDENCE_TIER`) and the
-// optional memory budget (`BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES`). The
+// PATH`, which also publishes the tier (`BLACKWALL_EVIDENCE_TIER`), the
+// optional memory budget (`BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES`) and the
+// selected adapter's dedicated VRAM
+// (`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`, issue #582). The
 // offline builder is the `blackwall run-evidence` verb.
 
 #include <cstddef>
@@ -50,6 +52,7 @@
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/status.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/save_evidence.h"
 
 namespace blackwall {
 
@@ -60,13 +63,28 @@ inline constexpr const char* kRunEvidenceAvSyncSchema = "blackwall.av-sync.evide
 inline constexpr const char* kRunEvidenceInputSchema = "blackwall.input-evidence/1";
 inline constexpr const char* kRunEvidenceMemorySchema = "blackwall.run-memory/1";
 inline constexpr const char* kRunEvidenceDirectorySchema = "blackwall.run-evidence-dir/1";
+// Issue #742: the schema of the save evidence document and the save.json
+// directory artifact.
+inline constexpr const char* kRunEvidenceSaveSchema = save_evidence::kSaveEvidenceSchema;
 
 // The switches the live writer reads. `BLACKWALL_TITLE_ID` is the existing
 // title id switch the runner already publishes from the package.
 inline constexpr char kRunEvidenceOutSwitchName[] = "BLACKWALL_EVIDENCE_OUT";
 inline constexpr char kRunEvidenceTierSwitchName[] = "BLACKWALL_EVIDENCE_TIER";
 inline constexpr char kRunEvidenceBudgetSwitchName[] = "BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES";
+// Issue #582: the selected adapter's dedicated VRAM in bytes, used to
+// classify the generic VRAM band of the live record. Absent, empty or
+// non-decimal leaves the device unknown and the lowest band.
+inline constexpr char kRunEvidenceDedicatedVramSwitchName[] =
+    "BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES";
 inline constexpr char kRunEvidenceTitleIdSwitchName[] = "BLACKWALL_TITLE_ID";
+// Issue #744: the path of one `blackwall.av-sync.evidence/1` document the live
+// session folds into the record's `audio` member at run end.
+inline constexpr char kRunEvidenceAudioEvidenceSwitchName[] = "BLACKWALL_AUDIO_EVIDENCE";
+
+// Issue #744: the largest fault line the process-wide device-lost state stores,
+// including the terminating NUL. Longer lines are truncated.
+inline constexpr size_t kRunEvidenceFaultLineCapacity = 160;
 
 // The artifact names inside one run evidence directory (section 10.3 of
 // docs/TITLE_BRINGUP.md).
@@ -76,6 +94,51 @@ inline constexpr char kRunEvidenceFrameLogFile[] = "frame-log.txt";
 inline constexpr char kRunEvidenceAvSyncFile[] = "av-sync.json";
 inline constexpr char kRunEvidenceInputFile[] = "input.json";
 inline constexpr char kRunEvidenceMemoryFile[] = "memory.json";
+inline constexpr char kRunEvidenceSaveFile[] = "save.json";
+
+// Issue #836: the opt-in run evidence directory emitter behind `blackwall boot
+// --run-dir DIR`. One boot writes the artifacts it produced under the builder's
+// exact names above, so `blackwall run-evidence <dir>` is reachable from a real
+// run. Issue #923: the emitter also arms the live AV-sync producer to
+// av-sync.json unless the caller named its own path; when no frame or audio
+// pass was observed, or an explicit caller path received the document, the
+// file stays absent, the named reason below is logged, the builder accepts the
+// directory with audio evidence absent and the verifier names audio_present.
+inline constexpr char kRunEvidenceAudioAbsentReason[] = "no-audio-evidence-document";
+
+// Creates the run evidence directory (and parents) when a boot asked for one.
+// Answers false with an error naming the failure when it cannot be created.
+bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* error);
+// The path of one artifact inside the run evidence directory. The path is only
+// handed to the boot's own artifact producers, never written into a document.
+std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file);
+// Issue #923: arm the live AV-sync evidence producer from a run evidence
+// directory. When `BLACKWALL_AV_SYNC_EVIDENCE` is unset or empty, publishes it
+// to the directory's av-sync.json path (both the Win32 environment block and
+// the C runtime copy) and answers the path now in effect. An explicit caller
+// value is left untouched and answered instead, so its path receives the
+// document and the run directory keeps its named skip line. An empty directory
+// leaves the switch untouched and answers empty. The boot-mode environment
+// guard snapshots the switch before this runs and restores it on return.
+std::string PublishRunEvidenceAvSyncPath(const std::string& directory);
+// The run manifest (`run.json`) carrying only the schema and the title id.
+// Refuses an empty or path-like title id: the document carries no path and no
+// title name beyond the title id contract. Empty on refusal, error set.
+std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error);
+// Writes `run.json` into the run evidence directory. Answers whether it wrote.
+bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string& title_id,
+                                 std::string* error);
+// The memory measurement document (`memory.json`, `blackwall.run-memory/1`).
+// Measured only when host telemetry answered a process figure; a run that
+// measured nothing emits `measured: false` and invents no peak or budget. A
+// zero `budget_bytes` takes the generic VRAM-band commit ceiling for
+// `dedicated_video_memory_bytes` (issue #582).
+std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
+                                  uint64_t dedicated_video_memory_bytes);
+// Writes `memory.json` into the run evidence directory.
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                std::string* error);
 
 // The exit classes the record's `boot_report.exit_class` states. The verifier
 // (`src/bench/playability.cpp`) accepts any non-empty class for `boot` and
@@ -85,12 +148,16 @@ inline constexpr char kRunEvidenceMemoryFile[] = "memory.json";
 //   clean               the guest exited with code 0
 //   guest_exit_nonzero  the guest process or in-process guest exited non-zero
 //   guest_timeout       the guest did not exit inside the runner's limit
+//   device_lost         the removal latch recorded a lost device (issue #837)
 //   boot_error          the boot failed before a guest exit status
+//   stall               the frame-stall watchdog ended the run (issue #617)
 //   unknown             the session ended without a class from the runner
 inline constexpr char kRunEvidenceExitClean[] = "clean";
 inline constexpr char kRunEvidenceExitGuestNonZero[] = "guest_exit_nonzero";
 inline constexpr char kRunEvidenceExitGuestTimeout[] = "guest_timeout";
+inline constexpr char kRunEvidenceExitDeviceLost[] = "device_lost";
 inline constexpr char kRunEvidenceExitBootError[] = "boot_error";
+inline constexpr char kRunEvidenceExitStall[] = "stall";
 inline constexpr char kRunEvidenceExitUnknown[] = "unknown";
 
 // The process variable the runner (`src/runtime/emulator.cpp`) publishes the
@@ -104,6 +171,23 @@ inline constexpr char kRunEvidenceExitClassSwitchName[] = "BLACKWALL_EVIDENCE_EX
 // exit and child-process timeout statuses, and `boot_error` for any other
 // failure.
 const char* RunEvidenceExitClassForBootStatus(const Status& status);
+
+// Issue #744: the process-wide device-lost state. The device-lost trap and the
+// present path record it, and any module's RunEvidenceSession::Finish folds it
+// into `boot_report.device_lost` and `boot_report.fault`. The flag and a bounded
+// fault line live in one page every module of the process maps (keyed by the
+// process id), written without allocation so the trap callback can record it
+// inside the exception dispatch. The first recorded fault line is kept; later
+// ones are dropped. With `BLACKWALL_EVIDENCE_OUT` unset, Note is inert and the
+// page is never mapped.
+void NoteRunEvidenceDeviceLost(const char* fault_line);
+// True when the process-wide flag was set since the last reset.
+bool RunEvidenceDeviceLostObserved();
+// The first fault line recorded since the last reset, empty when none was.
+std::string RunEvidenceDeviceLostFaultLine();
+// Clears the flag and the fault line for a new run. Called once at boot start
+// when the evidence writer is armed, and by tests.
+void ResetRunEvidenceDeviceLost();
 
 // The sustained window the accumulator holds. Memory is bounded at any rate:
 // the retained timestamp buffer holds at most kRunEvidenceMaxWindowSamples
@@ -128,6 +212,9 @@ struct RunEvidenceConfig {
     double window_seconds = kRunEvidenceWindowSeconds;
     // 0 leaves `memory.budget_bytes` out of the record rather than inventing one.
     uint64_t memory_budget_bytes = 0;
+    // Issue #582: the adapter's dedicated VRAM, used to classify the generic
+    // VRAM band. Zero (unknown or UMA) selects the lowest band.
+    uint64_t dedicated_video_memory_bytes = 0;
     size_t max_window_samples = kRunEvidenceMaxWindowSamples;
 };
 
@@ -160,16 +247,65 @@ struct RunEvidenceRecord {
     double presented_fps = 0.0;
     double sustained_seconds = 0.0;
 
+    // Issue #741: the frame-period statistics sample the verifier's
+    // `frame_pacing` criterion reads. Absent (has_pacing false) when no frame
+    // period could be measured, so the record never zero-fills the member.
+    bool has_pacing = false;
+    uint64_t pacing_p95_us = 0;
+    uint64_t pacing_p99_us = 0;
+    uint64_t pacing_hitches = 0;
+    uint64_t pacing_frames = 0;
+    double pacing_seconds = 0.0;
+
     bool input_present = false;
     std::string input_json;
     bool audio_present = false;
     std::string audio_json;
+
+    // Issue #742: the `blackwall.save-evidence/1` document the verifier's
+    // `save_present` criterion reads. Absent (has_save false) when no save
+    // evidence was produced, so the record never invents a save.
+    bool has_save = false;
+    std::string save_json;
 
     bool memory_measured = false;
     bool has_peak_commit = false;
     uint64_t peak_commit_bytes = 0;
     bool has_budget = false;
     uint64_t budget_bytes = 0;
+
+    // Issue #582: current and peak process memory and tracked GPU allocation
+    // bytes, the generic VRAM-band budget status and the long-run drift.
+    bool has_rss = false;
+    uint64_t rss_bytes = 0;
+    bool has_peak_rss = false;
+    uint64_t peak_rss_bytes = 0;
+    bool has_commit = false;
+    uint64_t commit_bytes = 0;
+    bool has_tracked_gpu = false;
+    uint64_t tracked_gpu_bytes = 0;
+    bool has_peak_tracked_gpu = false;
+    uint64_t peak_tracked_gpu_bytes = 0;
+    bool has_band = false;
+    std::string band;
+    bool has_budget_status = false;
+    std::string budget_status;
+    // A metric's status is emitted only when that metric has a reading: an
+    // absent metric is never reported as a pass.
+    bool has_rss_status = false;
+    std::string rss_status;
+    std::string commit_status;
+    bool has_gpu_status = false;
+    std::string gpu_status;
+    uint64_t rss_budget_bytes = 0;
+    uint64_t commit_budget_bytes = 0;
+    uint64_t gpu_budget_bytes = 0;
+    bool has_growth = false;
+    uint64_t growth_samples = 0;
+    bool growth_detected = false;
+    int64_t rss_drift_bytes = 0;
+    int64_t commit_drift_bytes = 0;
+    int64_t gpu_drift_bytes = 0;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without
@@ -186,6 +322,8 @@ public:
     // every sample taken, so the peak is monotone and never below a sample.
     void SampleMemory(const MemoryTelemetry& telemetry);
     void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes);
+    void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes,
+                           uint64_t tracked_gpu_bytes);
 
     // One frame the present pacer closed, with its timestamp on the pacer's
     // own clock. A refused present is counted and leaves the window alone.
@@ -204,7 +342,13 @@ public:
     // A whole `blackwall.av-sync.evidence/1` document, passed through as the
     // record's `audio` member.
     void SetAudioEvidenceJson(std::string json);
+    // A whole `blackwall.save-evidence/1` document, passed through as the
+    // record's `save` member.
+    void SetSaveEvidenceJson(std::string json);
     void SetMemoryBudgetBytes(uint64_t bytes);
+    // Issue #582: the adapter's dedicated VRAM, which selects the generic
+    // VRAM-band budget. Zero (unknown or software) keeps the lowest band.
+    void SetDedicatedVideoMemoryBytes(uint64_t bytes);
 
     const RunEvidenceConfig& config() const noexcept { return config_; }
     uint64_t frames_presented() const noexcept { return frames_presented_; }
@@ -213,6 +357,11 @@ public:
     bool memory_measured() const noexcept { return memory_measured_; }
     uint64_t peak_private_commit_bytes() const noexcept { return peak_private_commit_bytes_; }
     uint64_t peak_working_set_bytes() const noexcept { return peak_working_set_bytes_; }
+    uint64_t rss_bytes() const noexcept { return rss_bytes_; }
+    uint64_t commit_bytes() const noexcept { return commit_bytes_; }
+    uint64_t tracked_gpu_bytes() const noexcept { return tracked_gpu_bytes_; }
+    uint64_t peak_tracked_gpu_bytes() const noexcept { return peak_tracked_gpu_bytes_; }
+    MemoryGrowthReport MemoryGrowth() const noexcept { return growth_.Report(); }
     size_t window_sample_count() const noexcept { return window_.size(); }
     bool first_frame_seen() const noexcept { return first_frame_seen_; }
     // Milliseconds from the run start to the first presented frame; 0 when
@@ -247,8 +396,14 @@ private:
     int64_t first_frame_us_ = 0;
     uint64_t memory_samples_ = 0;
     bool memory_measured_ = false;
+    uint64_t rss_bytes_ = 0;
     uint64_t peak_private_commit_bytes_ = 0;
     uint64_t peak_working_set_bytes_ = 0;
+    uint64_t peak_rss_bytes_ = 0;
+    uint64_t commit_bytes_ = 0;
+    uint64_t tracked_gpu_bytes_ = 0;
+    uint64_t peak_tracked_gpu_bytes_ = 0;
+    MemoryGrowthTracker growth_;
     std::string exit_class_;
     bool device_lost_ = false;
     std::string fault_;
@@ -256,7 +411,14 @@ private:
     std::string input_json_;
     bool audio_present_ = false;
     std::string audio_json_;
+    std::string save_json_;
 };
+
+// Issue #582: publish the selected adapter's dedicated VRAM in bytes into the
+// process environment (`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`) so
+// the live session's band reflects the adapter the device was created on. A
+// no-op while `BLACKWALL_EVIDENCE_OUT` is unset.
+void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes);
 
 // The process-wide live writer the present pacer feeds. `FromEnvironment`
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
@@ -282,6 +444,9 @@ public:
     // The first present slot the pacer opens on its clock: the run start the
     // first-frame timing is measured from. Later calls are ignored.
     void MarkRunStart(int64_t timestamp_us);
+    // Issue #582: the adapter's dedicated VRAM in bytes for this session, which
+    // selects the generic VRAM-band budget of the written record.
+    void SetDedicatedVideoMemoryBytes(uint64_t bytes);
     // One frame the pacer closed on its clock.
     void OnPresent(int64_t timestamp_us, bool presented);
     // Samples host memory telemetry when at least
@@ -290,9 +455,10 @@ public:
 
     // Ends the run with the exit class the runner observed (one of the
     // kRunEvidenceExit* classes, and device-lost and fault state where the
-    // runner knows it), takes a final memory sample, writes the record and
-    // logs one summary line. An empty class is recorded as `unknown`.
-    // Idempotent; answers whether the record reached the file.
+    // runner knows it), folds the armed input and audio evidence documents and
+    // the process-wide device-lost flag, takes a final memory sample, writes
+    // the record and logs one summary line. An empty class is recorded as
+    // `unknown`. Idempotent; answers whether the record reached the file.
     bool Finish(const std::string& exit_class, bool device_lost = false,
                 const std::string& fault = {});
 
@@ -324,9 +490,14 @@ struct RunEvidenceBuildResult {
 };
 
 // Reads the run evidence directory at `directory` and builds the record the
-// verifier reads at `tier`. Every artifact is required; the boot report, the
-// audio document, the input document, the memory measurement and the run
-// manifest are field-checked and never invented.
+// verifier reads at `tier`. Every artifact is field-checked and never invented.
+// Issue #836 made `av-sync.json` optional; issue #923 arms the live AV-sync
+// producer into it from `--run-dir`, so a boot that presented a frame or fed
+// an audio pass writes it. When it is absent (no frame or audio pass, or an
+// explicit caller path took the document) the record's audio member states
+// `present: false`, the verifier fails `audio_present` naming audio absence,
+// and a present but malformed file is still refused naming the artifact and
+// criterion.
 RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& directory,
                                                            bench::PlayabilityTier tier);
 

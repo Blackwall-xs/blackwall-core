@@ -27,8 +27,8 @@ namespace blackwall {
 
 namespace {
 
-constexpr size_t kApiName = 32;
-constexpr size_t kDetailName = 56;
+constexpr size_t kApiName = kAvTraceApiCapacity;
+constexpr size_t kDetailName = kAvTraceDetailCapacity;
 constexpr size_t kCapacity = 64;
 
 struct AvTraceEntry {
@@ -63,10 +63,26 @@ SharedAvTrace* SharedAvTracePage() {
     static SharedAvTrace* page = nullptr;
     static std::once_flag once;
     std::call_once(once, [] {
-        const std::wstring name = std::wstring(L"Local\\BlackwallAvTrace-") +
-                                  std::to_wstring(GetCurrentProcessId());
+        // Issue #766: the mapping name is built in a fixed buffer, as the
+        // boot-trace page does since issue #774. The crash path can be the
+        // first caller of this page, and a std::wstring here would allocate
+        // inside the fault.
+        wchar_t name[64] = L"Local\\BlackwallAvTrace-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        unsigned long value = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
         HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                            sizeof(SharedAvTrace), name.c_str());
+                                            sizeof(SharedAvTrace), name);
         const DWORD err = GetLastError();
         void* view = nullptr;
         if (mapping != nullptr && mapping != INVALID_HANDLE_VALUE) {
@@ -96,6 +112,14 @@ void LockPage(SharedAvTrace& page) {
 
 void UnlockPage(SharedAvTrace& page) { InterlockedExchange(&page.lock, 0); }
 
+// Issue #766: the crash evidence writer's read of the ring never spins. A
+// fault inside a shim's AvTraceRecord leaves this lock held on the faulting
+// thread itself, so a busy lock is reported as unreadable rather than waited
+// for.
+bool TryLockPage(SharedAvTrace& page) {
+    return InterlockedCompareExchange(&page.lock, 1, 0) == 0;
+}
+
 #else
 
 SharedAvTrace* SharedAvTracePage() {
@@ -105,8 +129,36 @@ SharedAvTrace* SharedAvTracePage() {
 
 void LockPage(SharedAvTrace&) {}
 void UnlockPage(SharedAvTrace&) {}
+bool TryLockPage(SharedAvTrace&) { return true; }
 
 #endif
+
+// Issue #823: the fault print path reads the ring through a fixed snapshot
+// under the same try-lock contract ReadAvTraceFixed uses. A fault inside
+// AvTraceRecord on the faulting thread leaves the page lock held, so the old
+// spinning read here hung the armed fault path; this one marks the ring busy
+// and returns at once, and it allocates nothing inside the fault.
+struct AvTraceRingFixed {
+    bool readable = false;
+    size_t count = 0;
+    AvTraceEntry entries[kCapacity];
+};
+
+void ReadAvTraceRingFixed(AvTraceRingFixed& out) {
+    out.readable = false;
+    out.count = 0;
+    SharedAvTrace& page = *SharedAvTracePage();
+    if (!TryLockPage(page)) return;
+    out.readable = true;
+    const long long taken = page.taken < 0 ? 0 : page.taken;
+    const long long first = taken >= static_cast<long long>(kCapacity)
+                                ? taken - static_cast<long long>(kCapacity) + 1
+                                : 1;
+    for (long long i = first; i <= taken && out.count < kCapacity; ++i) {
+        out.entries[out.count++] = page.entries[static_cast<size_t>((i - 1) % kCapacity)];
+    }
+    UnlockPage(page);
+}
 
 // The armed answer. -1 means "not decided yet"; the first reader takes it from
 // the environment, and an explicit SetArmed always wins over it. The shared
@@ -216,6 +268,34 @@ uint64_t AvTraceRecordedCount() {
     return taken < 0 ? 0 : static_cast<uint64_t>(taken);
 }
 
+void ReadAvTraceFixed(AvTraceFixedSnapshot* out) {
+    if (out == nullptr) return;
+    *out = AvTraceFixedSnapshot{};
+    out->enabled = AvTraceArmed();
+    SharedAvTrace& page = *SharedAvTracePage();
+    if (!TryLockPage(page)) {
+        // The faulting thread may hold the page lock inside AvTraceRecord; the
+        // entries are skipped and the reader says the section is unreadable.
+        out->readable = false;
+        return;
+    }
+    const long long taken = page.taken < 0 ? 0 : page.taken;
+    out->recorded = static_cast<uint64_t>(taken);
+    const long long keep = static_cast<long long>(kAvTraceCrashEntries);
+    const long long first = taken > keep ? taken - keep + 1 : 1;
+    for (long long i = first; i <= taken && out->count < kAvTraceCrashEntries; ++i) {
+        const AvTraceEntry& slot = page.entries[static_cast<size_t>((i - 1) % kCapacity)];
+        AvTraceFixedEntry& dst = out->entries[out->count];
+        dst.seq = slot.seq;
+        dst.result = slot.result;
+        dst.thread = slot.thread;
+        CopyTruncated(dst.api, sizeof(dst.api), slot.api);
+        CopyTruncated(dst.detail, sizeof(dst.detail), slot.detail);
+        ++out->count;
+    }
+    UnlockPage(page);
+}
+
 std::string AvTraceSnapshot() {
     SharedAvTrace& page = *SharedAvTracePage();
     std::string out;
@@ -269,11 +349,26 @@ void AvTraceNoteFault(const EXCEPTION_POINTERS* info, const char* phase) {
     std::snprintf(header, sizeof(header), "[Blackwall][av-trace] %s: last shim results\n",
                   phase ? phase : "fault");
     AppendLine(header);
-    const std::string snapshot = AvTraceSnapshot();
-    if (snapshot.empty()) {
+    // Issue #823: read under a try-lock and format from stack buffers, so a
+    // lock the faulting thread holds itself marks the ring busy instead of
+    // spinning the fault block forever.
+    AvTraceRingFixed ring{};
+    ReadAvTraceRingFixed(ring);
+    if (!ring.readable) {
+        AppendLine("  (ring busy: lock held, entries unreadable)\n");
+    } else if (ring.count == 0) {
         AppendLine("  (ring empty: no shim result recorded)\n");
     } else {
-        AppendLine(snapshot.c_str());
+        for (size_t i = 0; i < ring.count; ++i) {
+            const AvTraceEntry& slot = ring.entries[i];
+            char line[192] = {};
+            std::snprintf(line, sizeof(line),
+                          "shim[%llu] thread %u api=%s detail=%s result=0x%llX\n",
+                          static_cast<unsigned long long>(slot.seq), slot.thread,
+                          slot.api[0] ? slot.api : "?", slot.detail[0] ? slot.detail : "-",
+                          static_cast<unsigned long long>(slot.result));
+            AppendLine(line);
+        }
     }
     // A fatal fault that never reaches the unhandled filter still leaves the
     // start-up trace in the same block, so the report names the last file,

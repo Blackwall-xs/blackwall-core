@@ -1009,8 +1009,22 @@ struct TableSlotMetadata {
     bool rtas_structure_marker = false;
 };
 
+// The register the table-indirection metadata buffer is declared at in the host
+// root signature: t253 in register space 0, the register the alignment shift is
+// named for. Issue #772.
+inline constexpr std::uint32_t kTableIndirectionMetadataRegister = 253u;
+inline constexpr std::uint32_t kTableIndirectionMetadataRegisterSpace = 0u;
+// The words one slot's metadata record occupies in the buffer: the alignment
+// shift, the stride and the acceleration-structure marker, in that order.
+inline constexpr std::uint32_t kTableIndirectionWordsPerSlot = 3u;
+
 struct TableIndirectionPlan {
     std::vector<TableSlotMetadata> slots;
+    // Issue #772: the host root parameter the metadata buffer is bound at. A
+    // console signature keeps its own parameters in their console order, so the
+    // metadata parameter is appended after them and takes the slot one past the
+    // last console parameter. Only meaningful when `ok`.
+    std::uint32_t root_parameter = 0xFFFFFFFFu;
     bool ok = false;
     std::string diagnostic;
 };
@@ -1022,7 +1036,17 @@ struct TableIndirectionPlan {
 // because a table a shader indexes is a run of descriptors and not a run of
 // anything else. A slot count of zero, or a descriptor size that is neither 32
 // nor 64, is refused rather than published with metadata nothing means.
-TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes);
+// `console_parameters` is how many root parameters the console signature itself
+// declares; the plan names the root parameter the metadata buffer binds at as
+// the host slot after them, so no console parameter index moves.
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes,
+                                          std::uint32_t console_parameters = 0u);
+
+// Issue #772: the words the metadata buffer of a planned table carries, in
+// slot order and `kTableIndirectionWordsPerSlot` words per slot: the alignment
+// shift, the stride and the acceleration-structure marker (1 when set, 0 when
+// clear). An unplanned table encodes to no words.
+std::vector<std::uint32_t> EncodeTableIndirectionMetadata(const TableIndirectionPlan& plan);
 
 // ---------------------------------------------------------------------------
 // F71: cross-dimension SRVs, console-only formats and derived pipeline states

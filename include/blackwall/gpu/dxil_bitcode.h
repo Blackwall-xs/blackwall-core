@@ -192,6 +192,13 @@ public:
     /// it here, moves it into a continuation block and terminates the block it
     /// came from (stage i354's loop counters).
     std::optional<Term> Terminator(size_t block) const;
+    /// Moves every body instruction and the terminator of `from` to `to`,
+    /// leaving `from`'s phis in place and its body and terminator empty.  A
+    /// loop guard that has to sit ahead of the loop body splits the header this
+    /// way: the guard keeps the header block (and its phis, and the edges that
+    /// enter it), and the moved body becomes the continuation the guard's exit
+    /// test branches to (issue #840).
+    void MoveBody(size_t from, size_t to);
 
     Md MdStr(const std::string& s);
     Md MdValue(V v);
@@ -238,6 +245,29 @@ public:
         uint32_t loops_with_multiple_exits = 0;
     };
     size_t NormalizeLoopShape(LoopShapeReport* report = nullptr);
+
+    /// Issue #644: the RDNA 2 pixel discard gate (gate 2 of 4). `dx.op.discard`
+    /// calls that end a return block are moved into one shared exit block, and
+    /// every return block branches there instead of returning, so a pixel
+    /// program has one exit block and the killed lanes stay alive through the
+    /// program's remaining work. A return block whose last instruction is not
+    /// the discard call (an observable side effect after the discard) keeps its
+    /// call where it is. Returns how many discard calls were moved; a program
+    /// with fewer than two return blocks, or with no discard call to move,
+    /// answers 0 and is left unchanged.
+    size_t UnifyPixelDiscardExits();
+
+    /// Issue #644: the AMD-only repeated-count test fold (gate 3 of 4). A join
+    /// block whose body is join phis, one integer comparison of a phi against a
+    /// constant, and the conditional branch that comparison decides, is
+    /// bypassed on every incoming edge whose phi value is a constant: the edge
+    /// goes straight to the branch side the constant takes. The fold only
+    /// fires when the module makes the same comparison against the same
+    /// constant somewhere else (the repeated count test), and only for an edge
+    /// that can be redirected without breaking the graph: the destination must
+    /// carry no phis, the join must keep at least one predecessor, and no other
+    /// block may read the join's phis. Returns how many edges were bypassed.
+    size_t FoldRepeatedCountTest();
 
     /// Whether the module carries a function declaration (a body-less
     /// function) with this exact name.  Diagnostics for the sweep's tests, in

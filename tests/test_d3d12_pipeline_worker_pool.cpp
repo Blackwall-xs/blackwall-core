@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -341,6 +342,279 @@ void ABadStateIsSkipped() {
     const std::vector<uint64_t> bad = pool.BadKeys();
     SX_REQUIRE(bad.size() == 1u);
     SX_REQUIRE(bad[0] == key);
+}
+
+// Issue #838: a failed compile is attributed to device loss when the compile's
+// device-lost query says the device is gone, and to the pipeline otherwise. A
+// device-lost failure records no strike, leaves the key not bad and marks it
+// excluded for the run only; a pipeline fault marks only the key being
+// compiled while another in-flight key stays clean.
+void DeviceLostFailuresAreNotPipelineFaults() {
+    // Pure classification: a success never asks the query, a failure asks it
+    // once, and a query that throws leaves the failure on the pipeline.
+    int asked = 0;
+    const PipelineDeviceLostQuery gone = [&asked]() {
+        ++asked;
+        return true;
+    };
+    const PipelineDeviceLostQuery throwing = []() -> bool { throw 1; };
+    SX_REQUIRE(ClassifyPipelineCompileFailure(Status::Ok(), gone) ==
+               PipelineCompileFailure::kNone);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(Status::Ok(), throwing) ==
+               PipelineCompileFailure::kNone);
+    SX_REQUIRE(asked == 0);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), gone) ==
+               PipelineCompileFailure::kDeviceLost);
+    SX_REQUIRE(asked == 1);
+    const PipelineDeviceLostQuery healthy = []() { return false; };
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), healthy) ==
+               PipelineCompileFailure::kPipelineFault);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::ShaderError, "synthetic failure"),
+                   PipelineDeviceLostQuery{}) == PipelineCompileFailure::kPipelineFault);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), throwing) ==
+               PipelineCompileFailure::kPipelineFault);
+
+    // A device-lost failure leaves the key not bad, records no strike and marks
+    // it excluded for the rest of the run.
+    PipelineWorkerPool pool(1, 100);
+    std::atomic<bool> device_lost{true};
+    std::atomic<int> calls{0};
+    const uint64_t key = 0xd838ull;
+    SX_REQUIRE(pool.Submit(
+        key,
+        [&calls]() {
+            calls.fetch_add(1);
+            return Status::Error(StatusCode::DeviceError, "synthetic device lost");
+        },
+        [&device_lost]() { return device_lost.load(); }));
+    SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kBad);
+    pool.Drain();
+    SX_REQUIRE(calls.load() == 1);
+    SX_REQUIRE(!pool.IsBad(key));
+    SX_REQUIRE(pool.BadKeys().empty());
+    SX_REQUIRE(pool.IsDeviceLostExcluded(key));
+    const std::vector<uint64_t> excluded = pool.DeviceLostExcludedKeys();
+    SX_REQUIRE(excluded.size() == 1u);
+    SX_REQUIRE(excluded[0] == key);
+    SX_REQUIRE(!pool.Submit(key, []() { return Status::Ok(); }));
+    const Status refused = pool.CompileNow(key, [&calls]() {
+        calls.fetch_add(1);
+        return Status::Ok();
+    });
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(calls.load() == 1);
+    PipelinePoolStats stats = pool.Stats();
+    SX_REQUIRE(stats.failed == 1u);
+    SX_REQUIRE(stats.bad_marks == 0u);
+    SX_REQUIRE(stats.pipeline_faults == 0u);
+    SX_REQUIRE(stats.device_lost_failures == 1u);
+    SX_REQUIRE(stats.device_lost_excluded == 1u);
+    SX_REQUIRE(stats.device_lost_skips == 2u);
+
+    // A genuine pipeline fault marks only the key being compiled, while a second
+    // compile still in flight stays clean and finishes ready.
+    PipelineWorkerPool two(2, 5000);
+    std::atomic<int> entered{0};
+    std::atomic<bool> release{false};
+    std::atomic<bool> other_done{false};
+    const uint64_t faulty = 0xd839ull;
+    const uint64_t other = 0xd83aull;
+    SX_REQUIRE(two.Submit(
+        faulty,
+        [&entered, &release]() -> Status {
+            entered.fetch_add(1);
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) std::this_thread::yield();
+            return Status::Error(StatusCode::ShaderError, "synthetic pipeline fault");
+        },
+        []() { return false; }));
+    SX_REQUIRE(two.Submit(
+        other,
+        [&entered, &other_done]() -> Status {
+            entered.fetch_add(1);
+            other_done.store(true);
+            return Status::Ok();
+        },
+        []() { return false; }));
+    // Let both compiles run together before either answers, so the clean one is
+    // genuinely in flight when the faulty one is charged.
+    const auto enter_deadline = Clock::now() + std::chrono::seconds(5);
+    while (entered.load() < 2 && Clock::now() < enter_deadline) std::this_thread::yield();
+    SX_REQUIRE(entered.load() == 2);
+    SX_REQUIRE(other_done.load());
+    release.store(true);
+    two.Drain();
+    SX_REQUIRE(two.IsBad(faulty));
+    SX_REQUIRE(!two.IsBad(other));
+    SX_REQUIRE(!two.IsDeviceLostExcluded(faulty));
+    SX_REQUIRE(!two.IsDeviceLostExcluded(other));
+    SX_REQUIRE(two.IsDone(other));
+    stats = two.Stats();
+    SX_REQUIRE(stats.bad_marks == 1u);
+    SX_REQUIRE(stats.pipeline_faults == 1u);
+    SX_REQUIRE(stats.device_lost_failures == 0u);
+    SX_REQUIRE(stats.device_lost_excluded == 0u);
+    const std::vector<uint64_t> bad_keys = two.BadKeys();
+    SX_REQUIRE(bad_keys.size() == 1u);
+    SX_REQUIRE(bad_keys[0] == faulty);
+}
+
+// Issue #839: a thread waiting on a pooled compile polls a supplied
+// device-removed predicate, so a device removal wakes every waiting key with
+// the device-removed status as soon as the predicate answers true instead of
+// holding every waiter out to the compile timeout. A clean compile wakes as it
+// always did with no poll, and a pool with no compile in flight polls nothing.
+void DeviceRemovalWakesWaitersBeforeTheTimeout() {
+    const auto elapsed_us = [](Clock::time_point start) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    };
+
+    // 1. One waiter whose predicate answers true on its third poll wakes with
+    // the device-removed status far below the 2000 ms wait bound, and both the
+    // poll iterations and the removal wake are counted.
+    {
+        PipelineWorkerPool pool(1, 2000);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        const uint64_t key = 0xd8390ull;
+        SX_REQUIRE(pool.Submit(key, [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        }));
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult woken =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 >= 3; }, 10);
+        const uint64_t awake_us = elapsed_us(started);
+        SX_REQUIRE(woken.outcome == PipelineWait::kDeviceLost);
+        SX_REQUIRE(awake_us < 1500000ull);
+        SX_REQUIRE(polls.load() == 3);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.removal_wakes == 1u);
+        SX_REQUIRE(stats.poll_iterations == 3u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        SX_REQUIRE(stats.waits == 1u);
+        release.store(true);
+        pool.Drain();
+        SX_REQUIRE(pool.IsDone(key));
+    }
+
+    // 2. Every waiter parked on the pool is woken: one waiter polls a predicate
+    // that answers true on its second poll, the other carries no predicate of
+    // its own, and both answer the device-removed status at once.
+    {
+        PipelineWorkerPool pool(2, 2000);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        std::atomic<int> other_outcome{-1};
+        const uint64_t key = 0xd8391ull;
+        const uint64_t other = 0xd8392ull;
+        const auto blocker = [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        };
+        SX_REQUIRE(pool.Submit(key, blocker));
+        SX_REQUIRE(pool.Submit(other, blocker));
+        std::thread parked([&pool, other, &other_outcome]() {
+            other_outcome.store(static_cast<int>(pool.Await(other).outcome));
+        });
+        // Let the second waiter park before the first waiter's poll answers.
+        SleepMicros(100000);
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult woken =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 >= 2; }, 10);
+        parked.join();
+        const uint64_t awake_us = elapsed_us(started);
+        SX_REQUIRE(woken.outcome == PipelineWait::kDeviceLost);
+        SX_REQUIRE(other_outcome.load() == static_cast<int>(PipelineWait::kDeviceLost));
+        SX_REQUIRE(awake_us < 1500000ull);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.removal_wakes == 2u);
+        SX_REQUIRE(stats.poll_iterations == 2u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        release.store(true);
+        pool.Drain();
+    }
+
+    // 3. A clean compile wakes exactly as today with no poll: the compile
+    // finishes before the first poll interval, so the predicate is never asked,
+    // and a key with no compile in flight and an already-done key ask nothing
+    // either. With no wait in flight nothing polls in the background.
+    {
+        PipelineWorkerPool pool(1, 2000);
+        std::atomic<int> polls{0};
+        std::atomic<bool> go{false};
+        const uint64_t key = 0xd8393ull;
+        SX_REQUIRE(pool.Submit(key, [&go]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!go.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        }));
+        std::thread finisher([&go]() {
+            SleepMicros(20000);
+            go.store(true);
+        });
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult ready =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 > 0; }, 300);
+        finisher.join();
+        const uint64_t ready_us = elapsed_us(started);
+        SX_REQUIRE(ready.outcome == PipelineWait::kReady);
+        SX_REQUIRE(ready_us < 1500000ull);
+        SX_REQUIRE(polls.load() == 0);
+        SX_REQUIRE(pool.Await(0xd8394ull, [&polls]() { return true; }, 10).outcome ==
+                   PipelineWait::kSkipped);
+        SX_REQUIRE(pool.Await(key, [&polls]() { return true; }, 10).outcome ==
+                   PipelineWait::kReady);
+        SX_REQUIRE(polls.load() == 0);
+        SleepMicros(80000);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.poll_iterations == 0u);
+        SX_REQUIRE(stats.removal_wakes == 0u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        SX_REQUIRE(stats.compiled == 1u);
+    }
+
+    // 4. A predicate that never answers true, and one that throws, are both read
+    // as "device present": the wait runs out at its bound after a bounded set of
+    // polls, counts the timeout and no removal wake.
+    {
+        PipelineWorkerPool pool(2, 150);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        const auto blocker = [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        };
+        const uint64_t healthy_key = 0xd8395ull;
+        const uint64_t throwing_key = 0xd8396ull;
+        SX_REQUIRE(pool.Submit(healthy_key, blocker));
+        SX_REQUIRE(pool.Submit(throwing_key, blocker));
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult healthy =
+            pool.Await(healthy_key, [&polls]() { polls.fetch_add(1); return false; }, 20);
+        const uint64_t waited_us = elapsed_us(started);
+        SX_REQUIRE(healthy.outcome == PipelineWait::kTimedOut);
+        SX_REQUIRE(waited_us >= 100000ull);
+        SX_REQUIRE(polls.load() >= 2);
+        const PipelineAwaitResult thrown = pool.Await(
+            throwing_key, [&polls]() -> bool { polls.fetch_add(1); throw 1; }, 20);
+        SX_REQUIRE(thrown.outcome == PipelineWait::kTimedOut);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.timeouts == 2u);
+        SX_REQUIRE(stats.removal_wakes == 0u);
+        SX_REQUIRE(stats.poll_iterations == static_cast<uint64_t>(polls.load()));
+        SX_REQUIRE(stats.poll_iterations <= 24u);
+        release.store(true);
+        pool.Drain();
+    }
 }
 
 // A compile that takes longer than the threshold is remembered as slow, so a run
@@ -852,6 +1126,590 @@ void TheBookWarmupKeepsTheCeilingFromItsOptions() {
     SX_REQUIRE(summary.skipped_no_blob == 2u);
 }
 
+// Issue #576: the preload switch is exact "1" and nothing else arms it.
+void TheWarmupSwitchIsExactOne() {
+    SX_REQUIRE(PipelineWarmupFromValue("1"));
+    SX_REQUIRE(!PipelineWarmupFromValue(nullptr));
+    SX_REQUIRE(!PipelineWarmupFromValue(""));
+    SX_REQUIRE(!PipelineWarmupFromValue("0"));
+    SX_REQUIRE(!PipelineWarmupFromValue("true"));
+    SX_REQUIRE(!PipelineWarmupFromValue("on"));
+    SX_REQUIRE(!PipelineWarmupFromValue("10"));
+    SX_REQUIRE(!PipelineWarmupFromValue(" 1"));
+}
+
+// Issue #576: the planner and admission driven with a fake compile sink. It
+// covers the ceiling stop, the refusals (bad key, no recorded blob, a failed
+// compile sink) and the duplicate record, and a second run proves a state the
+// pool already holds is never compiled again.
+void ThePreloadPlansAdmissionAndRefusal() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    PipelineWorkerPool pool(2, 100);
+    // A key the pool remembers as bad, so the plan refuses it before the sink.
+    pool.MarkBad(0x7105ull);
+    SX_REQUIRE(pool.IsBad(0x7105ull));
+
+    auto make_entry = [](uint64_t key, uint64_t bytes, bool vs_blob, bool ps_blob) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = bytes;
+        if (vs_blob) entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x5a5aull);
+        if (ps_blob) entry.ps_blob = PipelineBookShaderBlobName(key ^ 0xa5a5ull);
+        return entry;
+    };
+    std::vector<PipelineBookEntry> book;
+    book.push_back(make_entry(0x7101ull, 100, true, true));
+    book.push_back(make_entry(0x7101ull, 100, true, true));  // duplicate key
+    book.push_back(make_entry(0x7102ull, 100, true, false));
+    book.push_back(make_entry(0x7105ull, 100, true, true));  // remembered bad
+    book.push_back(make_entry(0x7103ull, 100, false, false));  // no blob
+    book.push_back(make_entry(0x7104ull, 100, false, true));
+    book.push_back(make_entry(0x7106ull, 200, true, false));
+    book.push_back(make_entry(0x7107ull, 200, true, false));  // over the ceiling
+    book.push_back(make_entry(0x7108ull, 50, true, false));   // latched deferred
+
+    PreloadCeilingLimits limits;
+    PreloadMemoryFacts facts;
+    facts.card_budget_bytes = 1000u;
+    facts.card_used_bytes = 0u;  // 600 bytes of card room at six tenths
+    facts.free_physical_ram_bytes = 8 * gib;
+    facts.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling ceiling(limits, facts);
+
+    std::atomic<int> compiled{0};
+    auto run = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry& entry) -> Status {
+            compiled.fetch_add(1);
+            if (entry.key == 0x7104ull) {
+                return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+            }
+            return Status::Ok();
+        },
+        &ceiling);
+    SX_REQUIRE(run != nullptr);
+    run->Wait();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.entries == 9u);
+    SX_REQUIRE(stats.unique == 8u);
+    // 0x7101, 0x7102, 0x7104 and 0x7106 fit under the 600-byte ceiling: 500 bytes.
+    SX_REQUIRE(stats.admitted == 4u);
+    SX_REQUIRE(stats.submitted == 4u);
+    SX_REQUIRE(stats.admitted_bytes == 500u);
+    // One sink call failed, so three preloaded and three refused (the bad key,
+    // the record with no blob and the failed lift).
+    SX_REQUIRE(stats.preloaded == 3u);
+    SX_REQUIRE(stats.refused == 3u);
+    SX_REQUIRE(stats.deferred == 2u);
+    SX_REQUIRE(stats.cancelled == 0u);
+    SX_REQUIRE(stats.preloaded + stats.refused + stats.deferred + stats.cancelled ==
+               stats.unique);
+    SX_REQUIRE(stats.stop == PreloadStopReason::kCardBudget);
+    // The duplicate record never reached the sink, so four calls for eight keys.
+    SX_REQUIRE(compiled.load() == 4);
+    // Issue #576 fix round 1 (B1): the preload runs in its own key space. The
+    // frame pool the plan read for its bad set neither built the keys nor
+    // remembers the failed lift as bad.
+    SX_REQUIRE(!pool.IsDone(0x7101ull));
+    SX_REQUIRE(!pool.IsBad(0x7104ull));
+
+    // Issue #576 fix round 1 (B3): a second run fills the cache it was started
+    // for, so it submits the same states again instead of counting the first
+    // run's work as its own.
+    compiled.store(0);
+    WarmStartPreloadCeiling second_ceiling(limits, facts);
+    auto second = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry& entry) -> Status {
+            compiled.fetch_add(1);
+            if (entry.key == 0x7104ull) {
+                return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+            }
+            return Status::Ok();
+        },
+        &second_ceiling);
+    second->Wait();
+    const PipelinePreloadStats again = second->Stats();
+    SX_REQUIRE(again.unique == 8u);
+    SX_REQUIRE(again.admitted == 4u);
+    SX_REQUIRE(again.submitted == 4u);
+    SX_REQUIRE(again.preloaded == 3u);
+    SX_REQUIRE(again.refused == 3u);
+    SX_REQUIRE(again.deferred == 2u);
+    SX_REQUIRE(again.stop == PreloadStopReason::kCardBudget);
+    SX_REQUIRE(compiled.load() == 4);
+}
+
+// Issue #576: a cancellation request stops admission at the next state; the
+// states already planned stay with the pool and nothing is compiled twice.
+void ThePreloadCancelsBeforeAdmission() {
+    PipelineWorkerPool pool(2, 100);
+    std::vector<PipelineBookEntry> book;
+    for (uint32_t i = 0; i < 5; ++i) {
+        PipelineBookEntry entry;
+        entry.key = 0x7200ull + i;
+        entry.kind = "graphics";
+        entry.shader_bytes = 64u;
+        entry.vs_blob = PipelineBookShaderBlobName(entry.key);
+        book.push_back(entry);
+    }
+    // The request arrives after the first state was checked, so one state is
+    // admitted and the remaining four count as cancelled.
+    std::atomic<int> polls{0};
+    std::atomic<int> compiled{0};
+    auto run = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry&) -> Status {
+            compiled.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, [&polls]() { return polls.fetch_add(1) > 0; });
+    run->Wait();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.unique == 5u);
+    SX_REQUIRE(stats.admitted == 1u);
+    SX_REQUIRE(stats.submitted == 1u);
+    SX_REQUIRE(stats.preloaded == 1u);
+    SX_REQUIRE(stats.cancelled == 4u);
+    SX_REQUIRE(stats.deferred == 0u);
+    SX_REQUIRE(stats.refused == 0u);
+    SX_REQUIRE(stats.stop == PreloadStopReason::kNone);
+    SX_REQUIRE(compiled.load() == 1);
+
+    // Cancel() latches the same request on the run itself.
+    run->Cancel();
+    SX_REQUIRE(run->cancelled());
+
+    // A plan with no ceiling admits every state with a blob.
+    PipelineWorkerPool open_pool(2, 100);
+    const PipelinePreloadPlan open = PlanPipelinePreload(book, open_pool, nullptr);
+    SX_REQUIRE(open.stats.unique == 5u);
+    SX_REQUIRE(open.stats.admitted == 5u);
+    SX_REQUIRE(open.admitted.size() == 5u);
+}
+
+// Issue #576: the book preload helper is an empty run for a directory with no
+// book and does not error when the switch is off or the directory is missing.
+void TheBookPreloadHandlesAMissingBook() {
+    TempDirectory temp("bw-pipeline-preload-empty");
+    PipelineWorkerPool pool(2, 100);
+    std::atomic<int> compiled{0};
+    auto run = StartPipelineBookPreload(
+        temp.path(), pool,
+        [&compiled](const PipelineBookEntry&) -> Status {
+            compiled.fetch_add(1);
+            return Status::Ok();
+        },
+        PreloadMemoryFacts{});
+    SX_REQUIRE(run != nullptr);
+    run->Wait();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.entries == 0u);
+    SX_REQUIRE(stats.unique == 0u);
+    SX_REQUIRE(stats.preloaded == 0u);
+    SX_REQUIRE(compiled.load() == 0);
+}
+
+// Issue #576 fix round 1 (B1): the preload rides a pool of its own, so a
+// successful preload never answers the frame pool's compile for the same key
+// (which would push the frame compile onto the title thread) and a failed
+// preload never marks the key bad in the frame pool (which would make the
+// frame's own creation fail without compiling). The frame's pooled flow for
+// the key still builds the state on a worker, after both a successful and a
+// failed preload of the same key.
+void ThePreloadKeepsFramePoolKeysSeparate() {
+    PipelineWorkerPool frame(2, 1000);
+    auto make_entry = [](uint64_t key) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = 64u;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x1111ull);
+        return entry;
+    };
+
+    // 1. A preload of key A succeeds in the preload pool.
+    std::vector<PipelineBookEntry> book_a{make_entry(0x8101ull)};
+    std::atomic<int> preload_compiles{0};
+    auto ok_run = PipelinePreloadRun::Start(
+        book_a, frame,
+        [&preload_compiles](const PipelineBookEntry&) -> Status {
+            preload_compiles.fetch_add(1);
+            return Status::Ok();
+        });
+    ok_run->Wait();
+    SX_REQUIRE(preload_compiles.load() == 1);
+    SX_REQUIRE(ok_run->Stats().preloaded == 1u);
+    // The frame pool sees nothing of it: not done, not bad.
+    SX_REQUIRE(!frame.IsDone(0x8101ull));
+    SX_REQUIRE(!frame.IsBad(0x8101ull));
+    // The frame's own pooled compile for key A is accepted, runs on the frame
+    // pool and answers ready with its own result, so it is not pushed onto the
+    // calling thread by the preload.
+    std::atomic<int> frame_compiles{0};
+    SX_REQUIRE(frame.Submit(0x8101ull, [&frame_compiles]() -> Status {
+        frame_compiles.fetch_add(1);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult ready_a = frame.Await(0x8101ull);
+    SX_REQUIRE(ready_a.outcome == PipelineWait::kReady);
+    SX_REQUIRE(frame_compiles.load() == 1);
+    SX_REQUIRE(frame.IsDone(0x8101ull));
+    SX_REQUIRE(!frame.IsBad(0x8101ull));
+
+    // 2. A preload of key B fails in the preload pool.
+    std::vector<PipelineBookEntry> book_b{make_entry(0x8102ull)};
+    auto failed_run = PipelinePreloadRun::Start(
+        book_b, frame,
+        [](const PipelineBookEntry&) -> Status {
+            return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+        });
+    failed_run->Wait();
+    SX_REQUIRE(failed_run->Stats().refused == 1u);
+    SX_REQUIRE(failed_run->Stats().preloaded == 0u);
+    // The failed preload leaves the frame pool clean, so the frame's own
+    // pooled compile for key B still runs and succeeds.
+    SX_REQUIRE(!frame.IsBad(0x8102ull));
+    SX_REQUIRE(!frame.IsDone(0x8102ull));
+    SX_REQUIRE(frame.Submit(0x8102ull, [&frame_compiles]() -> Status {
+        frame_compiles.fetch_add(1);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult ready_b = frame.Await(0x8102ull);
+    SX_REQUIRE(ready_b.outcome == PipelineWait::kReady);
+    SX_REQUIRE(frame_compiles.load() == 2);
+    SX_REQUIRE(frame.IsDone(0x8102ull));
+    SX_REQUIRE(!frame.IsBad(0x8102ull));
+}
+
+// Issue #642: the shader-family pre-request. Three states sharing a vertex
+// shader identity: the first submission queues the other two once each and
+// never twice; a 65th family member is counted and dropped; a sibling already
+// remembered bad is not queued; with the switch off nothing queues.
+void TheFamilyPrefetchQueuesSiblingsOnce() {
+    // The switch is exact 1, off for every other spelling and for unset.
+    SX_REQUIRE(!PipelineFamilyPrefetchFromValue(nullptr));
+    SX_REQUIRE(!PipelineFamilyPrefetchFromValue(""));
+    SX_REQUIRE(!PipelineFamilyPrefetchFromValue("0"));
+    SX_REQUIRE(!PipelineFamilyPrefetchFromValue("yes"));
+    SX_REQUIRE(PipelineFamilyPrefetchFromValue("1"));
+
+    // The standalone index: the book records graphics states under their vertex
+    // digest, ignores a non-graphics record, and bounds a family at 64.
+    {
+        std::vector<PipelineBookEntry> book;
+        for (uint64_t i = 0; i < 65; ++i) {
+            PipelineBookEntry entry;
+            entry.key = 0x642000ull + i;
+            entry.kind = "graphics";
+            entry.vs_digest = 0x642f00ull;
+            book.push_back(entry);
+        }
+        PipelineBookEntry shader_record;
+        shader_record.key = 0x642fff00ull;
+        shader_record.kind = "shader";
+        shader_record.vs_digest = 0x642f00ull;
+        book.push_back(shader_record);
+        PipelineFamilyIndex index;
+        SX_REQUIRE(index.cap() == kMaxShaderFamilySiblings);
+        SX_REQUIRE(index.RecordBook(book) == kMaxShaderFamilySiblings);
+        SX_REQUIRE(index.FamilySize(0x642f00ull) == kMaxShaderFamilySiblings);
+        SX_REQUIRE(index.pipeline_count() == kMaxShaderFamilySiblings);
+        SX_REQUIRE(index.cap_spilled() == 1u);
+        SX_REQUIRE(index.ShaderOf(0x642000ull) == 0x642f00ull);
+        SX_REQUIRE(index.ShaderOf(0x642fff00ull) == 0u);
+        const std::vector<uint64_t> siblings = index.Siblings(0x642f00ull, 0x642000ull);
+        SX_REQUIRE(siblings.size() == kMaxShaderFamilySiblings - 1);
+        for (uint64_t key : siblings) SX_REQUIRE(key != 0x642000ull);
+    }
+
+    // Three states sharing one shader identity: submitting one queues the two
+    // siblings once each, and a second submission in the family queues nothing.
+    {
+        PipelineWorkerPool pool(2, 5000);
+        pool.SetFamilyPrefetchArmed(true);
+        SX_REQUIRE(pool.FamilyPrefetchArmed());
+        const uint64_t identity = 0x6421a0ull;
+        const uint64_t primary = 0x642101ull;
+        const uint64_t sibling_one = 0x642102ull;
+        const uint64_t sibling_two = 0x642103ull;
+        SX_REQUIRE(pool.RecordFamily({primary, identity}));
+        SX_REQUIRE(pool.RecordFamily({sibling_one, identity}));
+        SX_REQUIRE(pool.RecordFamily({sibling_two, identity}));
+        // A duplicate record is ignored and moves no counter.
+        SX_REQUIRE(!pool.RecordFamily({primary, identity}));
+        std::mutex calls_mutex;
+        std::unordered_map<uint64_t, int> sibling_calls;
+        const PipelineWorkerPool::FamilyCompileFactory factory =
+            [&calls_mutex, &sibling_calls](uint64_t sibling_key)
+            -> PipelineWorkerPool::Compile {
+            return [&calls_mutex, &sibling_calls, sibling_key]() -> Status {
+                std::lock_guard<std::mutex> lock(calls_mutex);
+                ++sibling_calls[sibling_key];
+                return Status::Ok();
+            };
+        };
+        std::atomic<int> primary_calls{0};
+        SX_REQUIRE(pool.SubmitWithFamily(primary,
+                                         [&primary_calls]() -> Status {
+                                             primary_calls.fetch_add(1);
+                                             return Status::Ok();
+                                         },
+                                         factory));
+        pool.Drain();
+        PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(primary_calls.load() == 1);
+        SX_REQUIRE(stats.family_hits == 1u);
+        SX_REQUIRE(stats.family_queued == 2u);
+        SX_REQUIRE(stats.family_queue_refused == 0u);
+        SX_REQUIRE(stats.family_cap_spilled == 0u);
+        SX_REQUIRE(stats.submitted == 3u);
+        SX_REQUIRE(stats.compiled == 3u);
+        SX_REQUIRE(pool.IsDone(primary));
+        // The sibling lift jobs sit in their own job-key namespace, so they do
+        // not stand in for the states' own pooled compiles.
+        SX_REQUIRE(!pool.IsDone(sibling_one));
+        SX_REQUIRE(!pool.IsDone(sibling_two));
+        {
+            std::lock_guard<std::mutex> lock(calls_mutex);
+            SX_REQUIRE(sibling_calls.size() == 2u);
+            SX_REQUIRE(sibling_calls[sibling_one] == 1);
+            SX_REQUIRE(sibling_calls[sibling_two] == 1);
+        }
+        // A second submission in the same family (even a fresh key added to
+        // it) queues nothing again.
+        const uint64_t late_sibling = 0x642104ull;
+        SX_REQUIRE(pool.RecordFamily({late_sibling, identity}));
+        std::atomic<int> late_calls{0};
+        SX_REQUIRE(pool.SubmitWithFamily(late_sibling,
+                                         [&late_calls]() -> Status {
+                                             late_calls.fetch_add(1);
+                                             return Status::Ok();
+                                         },
+                                         factory));
+        pool.Drain();
+        stats = pool.Stats();
+        SX_REQUIRE(late_calls.load() == 1);
+        SX_REQUIRE(stats.family_hits == 1u);
+        SX_REQUIRE(stats.family_queued == 2u);
+        {
+            std::lock_guard<std::mutex> lock(calls_mutex);
+            SX_REQUIRE(sibling_calls.size() == 2u);
+        }
+    }
+
+    // The 65th member of one family is counted and dropped, and never queued.
+    {
+        PipelineWorkerPool pool(1, 5000);
+        pool.SetFamilyPrefetchArmed(true);
+        const uint64_t identity = 0x6422a0ull;
+        uint64_t dropped_key = 0;
+        for (uint64_t i = 0; i < 65; ++i) {
+            const uint64_t key = 0x642200ull + i;
+            if (!pool.RecordFamily({key, identity})) dropped_key = key;
+        }
+        SX_REQUIRE(dropped_key == 0x642240ull);
+        std::atomic<int> factory_calls{0};
+        const uint64_t primary = 0x642200ull;
+        SX_REQUIRE(pool.SubmitWithFamily(
+            primary, []() -> Status { return Status::Ok(); },
+            [&factory_calls](uint64_t) -> PipelineWorkerPool::Compile {
+                return [&factory_calls]() -> Status {
+                    factory_calls.fetch_add(1);
+                    return Status::Ok();
+                };
+            }));
+        pool.Drain();
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.family_cap_spilled == 1u);
+        SX_REQUIRE(stats.family_hits == 1u);
+        SX_REQUIRE(stats.family_queued == kMaxShaderFamilySiblings - 1);
+        SX_REQUIRE(factory_calls.load() == static_cast<int>(kMaxShaderFamilySiblings - 1));
+        SX_REQUIRE(!pool.IsDone(dropped_key));
+    }
+
+    // A sibling already bad in the journal is not queued; the clean sibling is.
+    {
+        TempDirectory temp("bw-family-journal");
+        const std::string journal = temp.child("pipeline-journal.txt");
+        const uint64_t identity = 0x6423a0ull;
+        const uint64_t primary = 0x642301ull;
+        const uint64_t bad_sibling = 0x642302ull;
+        const uint64_t good_sibling = 0x642303ull;
+        {
+            PipelineWorkerPool writer(1, 100);
+            writer.MarkBad(bad_sibling);
+            SX_REQUIRE(writer.SaveJournal(journal));
+        }
+        PipelineWorkerPool pool(1, 5000);
+        SX_REQUIRE(pool.LoadJournal(journal));
+        pool.SetFamilyPrefetchArmed(true);
+        SX_REQUIRE(pool.IsBad(bad_sibling));
+        SX_REQUIRE(pool.RecordFamily({primary, identity}));
+        SX_REQUIRE(pool.RecordFamily({bad_sibling, identity}));
+        SX_REQUIRE(pool.RecordFamily({good_sibling, identity}));
+        std::atomic<int> bad_compile_calls{0};
+        std::atomic<int> good_compile_calls{0};
+        const PipelineWorkerPool::FamilyCompileFactory factory =
+            [&bad_compile_calls, &good_compile_calls, bad_sibling, good_sibling](
+                uint64_t sibling_key) -> PipelineWorkerPool::Compile {
+            if (sibling_key == bad_sibling) {
+                return [&bad_compile_calls]() -> Status {
+                    bad_compile_calls.fetch_add(1);
+                    return Status::Ok();
+                };
+            }
+            if (sibling_key == good_sibling) {
+                return [&good_compile_calls]() -> Status {
+                    good_compile_calls.fetch_add(1);
+                    return Status::Ok();
+                };
+            }
+            return {};
+        };
+        SX_REQUIRE(pool.SubmitWithFamily(
+            primary, []() -> Status { return Status::Ok(); }, factory));
+        pool.Drain();
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.family_hits == 1u);
+        SX_REQUIRE(stats.family_queued == 1u);
+        SX_REQUIRE(stats.family_queue_refused == 1u);
+        SX_REQUIRE(bad_compile_calls.load() == 0);
+        SX_REQUIRE(good_compile_calls.load() == 1);
+        SX_REQUIRE(!pool.IsDone(bad_sibling));
+        // The lift job does not occupy the manifest key of the good sibling.
+        SX_REQUIRE(!pool.IsDone(good_sibling));
+    }
+
+    // With the switch off the same submission queues nothing and moves no
+    // family counter.
+    {
+        PipelineWorkerPool pool(1, 5000);
+        SX_REQUIRE(!pool.FamilyPrefetchArmed());
+        const uint64_t identity = 0x6424a0ull;
+        const uint64_t primary = 0x642401ull;
+        const uint64_t sibling_one = 0x642402ull;
+        const uint64_t sibling_two = 0x642403ull;
+        SX_REQUIRE(pool.RecordFamily({primary, identity}));
+        SX_REQUIRE(pool.RecordFamily({sibling_one, identity}));
+        SX_REQUIRE(pool.RecordFamily({sibling_two, identity}));
+        std::atomic<int> factory_calls{0};
+        const PipelineWorkerPool::FamilyCompileFactory factory =
+            [&factory_calls](uint64_t) -> PipelineWorkerPool::Compile {
+            return [&factory_calls]() -> Status {
+                factory_calls.fetch_add(1);
+                return Status::Ok();
+            };
+        };
+        SX_REQUIRE(pool.SubmitWithFamily(
+            primary, []() -> Status { return Status::Ok(); }, factory));
+        pool.Drain();
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(factory_calls.load() == 0);
+        SX_REQUIRE(stats.family_hits == 0u);
+        SX_REQUIRE(stats.family_queued == 0u);
+        SX_REQUIRE(stats.family_queue_refused == 0u);
+        SX_REQUIRE(stats.submitted == 1u);
+        SX_REQUIRE(stats.compiled == 1u);
+        SX_REQUIRE(pool.IsDone(primary));
+        SX_REQUIRE(!pool.IsDone(sibling_one));
+        SX_REQUIRE(!pool.IsDone(sibling_two));
+    }
+}
+
+// Issue #642: a pre-requested sibling's lift job must not hold the sibling's
+// own manifest pipeline key. After the lift job has finished, the state's own
+// submission is accepted and its compile runs once on a pool worker instead of
+// being refused and falling back to the calling thread.
+void AFamilySiblingIsCompiledByThePoolAfterItsLiftJob() {
+    PipelineWorkerPool pool(1, 5000);
+    pool.SetFamilyPrefetchArmed(true);
+    const uint64_t identity = 0x6425a0ull;
+    const uint64_t primary = 0x642501ull;
+    const uint64_t sibling = 0x642502ull;
+    SX_REQUIRE(pool.RecordFamily({primary, identity}));
+    SX_REQUIRE(pool.RecordFamily({sibling, identity}));
+    std::atomic<int> lift_calls{0};
+    std::atomic<int> lift_on_worker{0};
+    const PipelineWorkerPool::FamilyCompileFactory factory =
+        [&lift_calls, &lift_on_worker, sibling](uint64_t sibling_key)
+        -> PipelineWorkerPool::Compile {
+        if (sibling_key != sibling) return {};
+        return [&lift_calls, &lift_on_worker]() -> Status {
+            lift_calls.fetch_add(1);
+            if (OnPipelineWorkerThread()) lift_on_worker.fetch_add(1);
+            return Status::Ok();
+        };
+    };
+    SX_REQUIRE(pool.SubmitWithFamily(
+        primary, []() -> Status { return Status::Ok(); }, factory));
+    pool.Drain();
+    SX_REQUIRE(lift_calls.load() == 1);
+    SX_REQUIRE(lift_on_worker.load() == 1);
+    std::atomic<int> real_calls{0};
+    std::atomic<int> real_on_worker{0};
+    SX_REQUIRE(pool.SubmitWithFamily(
+        sibling,
+        [&real_calls, &real_on_worker]() -> Status {
+            real_calls.fetch_add(1);
+            if (OnPipelineWorkerThread()) real_on_worker.fetch_add(1);
+            return Status::Ok();
+        },
+        factory));
+    const PipelineAwaitResult awaited = pool.Await(sibling);
+    SX_REQUIRE(awaited.outcome == PipelineWait::kReady);
+    SX_REQUIRE(real_calls.load() == 1);
+    SX_REQUIRE(real_on_worker.load() == 1);
+    SX_REQUIRE(pool.IsDone(sibling));
+    const PipelinePoolStats stats = pool.Stats();
+    SX_REQUIRE(stats.family_hits == 1u);
+    SX_REQUIRE(stats.family_queued == 1u);
+    SX_REQUIRE(stats.family_queue_refused == 0u);
+    SX_REQUIRE(stats.submitted == 3u);
+    SX_REQUIRE(stats.compiled == 3u);
+}
+
+// Issue #642: a sibling lift compile captures its device's lift cache through a
+// shared pointer. The pool keeps a queued or running compile alive after the
+// submitter drops its own reference, and releases it once the job finishes.
+void AQueuedFamilyLiftJobKeepsItsCacheAlive() {
+    PipelineWorkerPool pool(1, 5000);
+    pool.SetFamilyPrefetchArmed(true);
+    const uint64_t identity = 0x6426a0ull;
+    const uint64_t primary = 0x642601ull;
+    const uint64_t sibling = 0x642602ull;
+    SX_REQUIRE(pool.RecordFamily({primary, identity}));
+    SX_REQUIRE(pool.RecordFamily({sibling, identity}));
+    auto cache = std::make_shared<int>(0x642);
+    std::weak_ptr<int> watch = cache;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    {
+        const PipelineWorkerPool::FamilyCompileFactory factory =
+            [cache, &entered, &release, sibling](uint64_t sibling_key)
+            -> PipelineWorkerPool::Compile {
+            if (sibling_key != sibling) return {};
+            return [cache, &entered, &release]() -> Status {
+                (void)cache;
+                entered.store(true);
+                while (!release.load()) SleepMicros(100);
+                return Status::Ok();
+            };
+        };
+        SX_REQUIRE(pool.SubmitWithFamily(
+            primary, []() -> Status { return Status::Ok(); }, factory));
+    }
+    // The factory is gone; only the pool's queued job holds the capture now.
+    cache.reset();
+    for (int i = 0; i < 500 && !entered.load(); ++i) SleepMicros(100);
+    SX_REQUIRE(entered.load());
+    SX_REQUIRE(!watch.expired());
+    release.store(true);
+    pool.Drain();
+    SX_REQUIRE(watch.expired());
+}
+
 }  // namespace
 
 int main() {
@@ -864,6 +1722,8 @@ int main() {
     ACompileMayCreateAnotherState();
     TheDisabledWaitLeavesTheCallerItsOwnCompile();
     ABadStateIsSkipped();
+    DeviceLostFailuresAreNotPipelineFaults();
+    DeviceRemovalWakesWaitersBeforeTheTimeout();
     ASlowStateIsRemembered();
     TheJournalSurvivesTheProcess();
     TheBookIsRecordedAndSharded();
@@ -877,6 +1737,14 @@ int main() {
     ThePreloadCeilingStopsAtSixTenthsWithFloors();
     TheWarmupStopsPreloadingAtTheCeiling();
     TheBookWarmupKeepsTheCeilingFromItsOptions();
+    TheWarmupSwitchIsExactOne();
+    ThePreloadPlansAdmissionAndRefusal();
+    ThePreloadCancelsBeforeAdmission();
+    TheBookPreloadHandlesAMissingBook();
+    ThePreloadKeepsFramePoolKeysSeparate();
+    TheFamilyPrefetchQueuesSiblingsOnce();
+    AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
+    AQueuedFamilyLiftJobKeepsItsCacheAlive();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

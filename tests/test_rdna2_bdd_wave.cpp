@@ -37,9 +37,12 @@
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/rdna2_wave.h"
 
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -57,6 +60,7 @@ namespace {
 using blackwall::StatusCode;
 using blackwall::rdna2::AnalyzeControlFlow;
 using blackwall::rdna2::AnalyzeLaneIndependence;
+using blackwall::rdna2::BddLimits;
 using blackwall::rdna2::BddOp;
 using blackwall::rdna2::BddTable;
 using blackwall::rdna2::BuildSsaIr;
@@ -69,6 +73,8 @@ using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::MaskBranchProof;
 using blackwall::rdna2::MaskState;
 using blackwall::rdna2::MaskStructurisation;
+using blackwall::rdna2::MaskStructurisationOptions;
+using blackwall::rdna2::MaskTermOrder;
 using blackwall::rdna2::NativeProgram;
 using blackwall::rdna2::RecoverWaveReductions;
 using blackwall::rdna2::StructuriseMasks;
@@ -270,6 +276,73 @@ std::vector<uint8_t> NarrowedMaskCode() {
     return a.code;
 }
 
+/// Issue #945: a nested-branch program whose mask is narrowed once per level by
+/// a term nothing knows, with a provable whole-wave write at entry so the two
+/// orderings have a redundant write to agree on as well as the symbolic terms.
+///
+///   s_or_saveexec_b64 s[2:3], -1   ; the mask stays whole: one elided write
+/// level 0:
+///   s_and_saveexec_b64 s[4:5], s1  ; exec &= term 0
+///   if (exec) goto body            ; symbolic: not decided
+///   goto end
+/// body 0:
+/// level 1:
+///   s_and_saveexec_b64 s[4:5], s1  ; exec &= term 1
+///   ...
+/// end:
+///   scratch_store_dword v0
+std::vector<uint8_t> NestedBranchMaskCode(size_t depth) {
+    Asm a;
+    a.sop1(kSop1OrSaveexecB64, 2u, kInlineNegOne);
+    std::vector<Asm::Branch> to_end;
+    for (size_t i = 0; i < depth; ++i) {
+        // Each level reads a different scalar input, so every level narrows the
+        // mask with a term of its own.
+        a.sop1(kSop1AndSaveexecB64, 6u, Sgpr(static_cast<uint32_t>(1u + i)));
+        const Asm::Branch to_body = a.sopp(kSoppCbranchExecnz);
+        to_end.push_back(a.sopp(kSoppBranch));
+        // The taken edge lands on the body, which is the next level's block.
+        a.bind(to_body, a.pc());
+    }
+    const size_t end = a.pc();
+    a.scratch_store(0u, 0u);
+    a.stop();
+    for (const Asm::Branch& branch : to_end) a.bind(branch, end);
+    return a.code;
+}
+
+/// Issue #945: a large synthetic program whose mask is narrowed once per term
+/// and never widened again.  The oldest-term-at-root order copies the whole
+/// reach expression under every new term, so its table grows quadratically in
+/// the term count while the newest-term-at-root order grows linearly.  It is
+/// the CPU-only program the translation-time measurement times.
+std::vector<uint8_t> LargeMaskChainCode(size_t terms) {
+    Asm a;
+    for (size_t i = 0; i < terms; ++i) {
+        // A fresh scalar value per iteration (`s_mov_b32 s5, s1` writes a new
+        // SSA value) is the operand the narrowing reads, so each step adds its
+        // own term and the mask becomes their conjunction.
+        a.sop1(kSop1MovB32, 5u, 1u);
+        a.sop1(kSop1AndSaveexecB64, 6u, 5u);
+    }
+    a.scratch_store(0u, 0u);
+    a.stop();
+    return a.code;
+}
+
+/// Issue #945: set or clear a runner switch for an in-process lift.
+void SetEnvSwitch(const char* name, const char* value) {
+#ifdef _MSC_VER
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
 /// A whole-wave `v_add_f32` reduction written as the loop the console writes:
 /// one lane's copy of the accumulator is read per iteration and combined into it,
 /// and the exit block's phi carries the result out.
@@ -428,16 +501,24 @@ LiftOptions Unoptimized() {
 
 /// The mask structurisation of a program, on the same IR and control flow the
 /// lift uses.
-bool AnalyseMasks(const std::vector<uint8_t>& code, bool wave64, MaskStructurisation& out_masks,
-                  WaveReductionReport& out_reductions, LaneIndependenceReport& out_lanes) {
+bool AnalyseMasksWith(const std::vector<uint8_t>& code, bool wave64,
+                      const MaskStructurisationOptions& options,
+                      MaskStructurisation& out_masks, WaveReductionReport& out_reductions,
+                      LaneIndependenceReport& out_lanes) {
     IrProgram ir;
     if (!BuildSsaIr(code.data(), code.size(), wave64, 32, ir).ok()) return false;
     ControlFlow flow;
     if (!AnalyzeControlFlow(ir, flow).ok()) return false;
-    if (!StructuriseMasks(ir, flow, out_masks).ok()) return false;
+    if (!StructuriseMasks(ir, flow, out_masks, options).ok()) return false;
     if (!RecoverWaveReductions(ir, flow, out_masks, out_reductions).ok()) return false;
     if (!AnalyzeLaneIndependence(ir, flow, out_lanes).ok()) return false;
     return true;
+}
+
+bool AnalyseMasks(const std::vector<uint8_t>& code, bool wave64, MaskStructurisation& out_masks,
+                  WaveReductionReport& out_reductions, LaneIndependenceReport& out_lanes) {
+    return AnalyseMasksWith(code, wave64, MaskStructurisationOptions{}, out_masks,
+                            out_reductions, out_lanes);
 }
 
 }  // namespace
@@ -610,6 +691,12 @@ int main() {
         SX_CHECK(LiftAndValidate(MakeCompute(ReduceF32Code(), false), Unoptimized(),
                                  "a whole-wave f32 reduction", dxbc, report));
         SX_CHECK(report.wave_reductions == 1u);
+        // Issue #573: the collapse is only the reduction it claims to be when
+        // the latch back edge is the constant false too.  A header that emitted
+        // the intrinsic while the latch still looped left the exit carrying the
+        // intrinsic of the last iteration's accumulator, not of the value the
+        // loop entered with, and the report counts that edge as not elided.
+        SX_CHECK(report.wave_reduction_back_edges_elided == 1u);
 
         // The negative control: the same loop with the accumulator published
         // inside the body is a prefix scan, not a whole-wave reduction, so the
@@ -621,6 +708,7 @@ int main() {
         SX_CHECK(LiftAndValidate(MakeCompute(ReduceF32ScanCode(), false), Unoptimized(),
                                  "a prefix scan", scan_dxbc, scan_report));
         SX_CHECK(scan_report.wave_reductions == 0u);
+        SX_CHECK(scan_report.wave_reduction_back_edges_elided == 0u);
         SX_CHECK(scan_dxbc != dxbc);
     }
 
@@ -722,6 +810,241 @@ int main() {
         // One module carries a barrier the other does not, so the two are not the
         // same module.
         SX_CHECK(shared_dxbc != light_dxbc);
+    }
+
+    // 8. Issue #945: the bounded build mode of the decision-diagram table.  A
+    //    table with no limits set behaves as before; a table whose node, apply
+    //    step or cache cap is reached stops and answers the overflow id rather
+    //    than false, and the same boolean expression built under the two
+    //    variable numberings evaluates identically.
+    {
+        // The unbounded table is the one every earlier stage used.
+        BddTable unbounded;
+        const int32_t p0 = unbounded.Variable(0u);
+        const int32_t q0 = unbounded.Variable(1u);
+        const int32_t both0 = unbounded.Apply(BddOp::kAnd, p0, q0);
+        SX_CHECK(!unbounded.Overflowed());
+        SX_CHECK(both0 != BddTable::kOverflow);
+        SX_CHECK(unbounded.ApplySteps() > 0u);
+
+        // The node cap: two variable nodes are allowed, the third node is not.
+        BddTable node_capped;
+        node_capped.SetLimits(BddLimits{2u, 0u, 0u});
+        const int32_t p1 = node_capped.Variable(0u);
+        const int32_t q1 = node_capped.Variable(1u);
+        const int32_t both1 = node_capped.Apply(BddOp::kAnd, p1, q1);
+        SX_CHECK(node_capped.Overflowed());
+        SX_CHECK(both1 == BddTable::kOverflow);
+        SX_CHECK(node_capped.NodeCount() <= 2u);
+        bool overflow_constant = false;
+        // An overflow is neither terminal: nothing may read it as false.
+        SX_CHECK(!BddTable::IsConstant(both1, overflow_constant));
+        SX_CHECK(node_capped.Variable(2u) == BddTable::kOverflow);
+
+        // The apply-step cap: one step is not enough to combine two variables.
+        BddTable step_capped;
+        step_capped.SetLimits(BddLimits{0u, 1u, 0u});
+        const int32_t p2 = step_capped.Variable(0u);
+        const int32_t q2 = step_capped.Variable(1u);
+        SX_CHECK(step_capped.Apply(BddOp::kAnd, p2, q2) == BddTable::kOverflow);
+        SX_CHECK(step_capped.Overflowed());
+        SX_CHECK(step_capped.ApplySteps() == 1u);
+
+        // The cache cap: the first Apply fills the one cache slot, the second
+        // needs a new entry and overflows.
+        BddTable cache_capped;
+        cache_capped.SetLimits(BddLimits{0u, 0u, 1u});
+        const int32_t p3 = cache_capped.Variable(0u);
+        const int32_t q3 = cache_capped.Variable(1u);
+        const int32_t and3 = cache_capped.Apply(BddOp::kAnd, p3, q3);
+        SX_CHECK(!cache_capped.Overflowed());
+        SX_CHECK(and3 != BddTable::kOverflow);
+        const int32_t or3 = cache_capped.Apply(BddOp::kOr, p3, q3);
+        SX_CHECK(or3 == BddTable::kOverflow);
+        SX_CHECK(cache_capped.Overflowed());
+        SX_CHECK(cache_capped.CacheEntries() <= 1u);
+
+        // The same nested expression under the historical ascending numbering
+        // and under the descending numbering the newest-at-root walk uses: the
+        // two tables hold different node ids, and every one of the 16 term
+        // assignments evaluates them to the same answer.
+        BddTable ascending;
+        const int32_t a0 = ascending.Variable(0u);
+        const int32_t a1 = ascending.Variable(1u);
+        const int32_t a2 = ascending.Variable(2u);
+        const int32_t a3 = ascending.Variable(3u);
+        const int32_t left_a = ascending.Apply(BddOp::kAnd, a0, a1);
+        const int32_t right_a = ascending.Apply(BddOp::kAnd, a2, ascending.Not(a3));
+        const int32_t expr_a = ascending.Apply(BddOp::kOr, left_a, right_a);
+
+        BddTable descending;
+        const uint32_t base = 0x80000000u;
+        const int32_t d0 = descending.Variable(base - 0u);
+        const int32_t d1 = descending.Variable(base - 1u);
+        const int32_t d2 = descending.Variable(base - 2u);
+        const int32_t d3 = descending.Variable(base - 3u);
+        const int32_t left_d = descending.Apply(BddOp::kAnd, d0, d1);
+        const int32_t right_d = descending.Apply(BddOp::kAnd, d2, descending.Not(d3));
+        const int32_t expr_d = descending.Apply(BddOp::kOr, left_d, right_d);
+        for (uint32_t mask = 0; mask < 16u; ++mask) {
+            const bool t0 = (mask & 1u) != 0u;
+            const bool t1 = (mask & 2u) != 0u;
+            const bool t2 = (mask & 4u) != 0u;
+            const bool t3 = (mask & 8u) != 0u;
+            const std::map<uint32_t, bool> asc{{0u, t0}, {1u, t1}, {2u, t2}, {3u, t3}};
+            const std::map<uint32_t, bool> desc{{base - 0u, t0}, {base - 1u, t1},
+                                                {base - 2u, t2}, {base - 3u, t3}};
+            SX_CHECK(ascending.Evaluate(expr_a, asc) == descending.Evaluate(expr_d, desc));
+        }
+    }
+
+    // 9. Issue #945: the synthetic nested-branch program yields the same
+    //    outgoing mask states, branch proofs, elided writes and structured
+    //    program in both orders, and the lift report carries the node count and
+    //    a zero fallback count for the bounded build that stayed inside its caps.
+    {
+        using blackwall::rdna2::kMaskBddNewestAtRootEnvVar;
+        const std::vector<uint8_t> code = NestedBranchMaskCode(5u);
+
+        MaskStructurisation old_masks;
+        WaveReductionReport old_reductions;
+        LaneIndependenceReport old_lanes;
+        SX_CHECK(AnalyseMasksWith(code, false, MaskStructurisationOptions{}, old_masks,
+                                  old_reductions, old_lanes));
+
+        MaskStructurisationOptions newest_options;
+        newest_options.term_order = MaskTermOrder::kNewestAtRoot;
+        newest_options.limits.max_nodes = blackwall::rdna2::kMaskBddNodeCap;
+        newest_options.limits.max_apply_steps = blackwall::rdna2::kMaskBddApplyStepCap;
+        newest_options.limits.max_cache_entries = blackwall::rdna2::kMaskBddCacheEntryCap;
+        newest_options.fallback_on_overflow = true;
+        MaskStructurisation new_masks;
+        WaveReductionReport new_reductions;
+        LaneIndependenceReport new_lanes;
+        SX_CHECK(AnalyseMasksWith(code, false, newest_options, new_masks, new_reductions,
+                                  new_lanes));
+        SX_CHECK(new_masks.fallbacks == 0u);
+        SX_CHECK(old_masks.mask_state == new_masks.mask_state);
+        SX_CHECK(old_masks.terms == new_masks.terms);
+        SX_CHECK(old_masks.terms >= 5u);
+        SX_CHECK(old_masks.writes_elided == new_masks.writes_elided);
+        SX_CHECK(old_masks.writes_elided >= 1u);
+        SX_CHECK(old_masks.branches.size() == new_masks.branches.size());
+        for (size_t i = 0; i < old_masks.branches.size(); ++i) {
+            SX_CHECK(old_masks.branches[i].block == new_masks.branches[i].block);
+            SX_CHECK(old_masks.branches[i].instruction == new_masks.branches[i].instruction);
+            SX_CHECK(old_masks.branches[i].always_active == new_masks.branches[i].always_active);
+        }
+
+        // The structured program is the same module bytes in both orders, and
+        // the lift report carries the node and fallback counts from the walk.
+        std::vector<uint8_t> old_dxbc;
+        LiftReport old_report;
+        SetEnvSwitch(kMaskBddNewestAtRootEnvVar, nullptr);
+        SX_CHECK(LiftAndValidate(MakeCompute(code, false), Unoptimized(),
+                                 "a nested-branch mask, historical order", old_dxbc,
+                                 old_report));
+        std::vector<uint8_t> new_dxbc;
+        LiftReport new_report;
+        SetEnvSwitch(kMaskBddNewestAtRootEnvVar, "1");
+        const bool lifted_new = LiftAndValidate(MakeCompute(code, false), Unoptimized(),
+                                                "a nested-branch mask, newest-at-root",
+                                                new_dxbc, new_report);
+        SetEnvSwitch(kMaskBddNewestAtRootEnvVar, nullptr);
+        SX_CHECK(lifted_new);
+        SX_CHECK(old_dxbc == new_dxbc);
+        SX_CHECK(old_report.mask_branches_proven == new_report.mask_branches_proven);
+        SX_CHECK(old_report.mask_writes_elided == new_report.mask_writes_elided);
+        SX_CHECK(old_report.mask_bdd_nodes == old_masks.mask_functions);
+        SX_CHECK(new_report.mask_bdd_nodes == new_masks.mask_functions);
+        SX_CHECK(old_report.mask_bdd_fallbacks == 0u);
+        SX_CHECK(new_report.mask_bdd_fallbacks == 0u);
+        SX_CHECK(new_report.mask_bdd_nodes > 0u);
+    }
+
+    // 10. Issue #945: a program forced over a cap falls back to the historical
+    //     order and succeeds, the node and fallback counters match, and with
+    //     the fallback off an overflow stops with an error rather than
+    //     answering any proof from the partial table.
+    {
+        const std::vector<uint8_t> code = LargeMaskChainCode(64u);
+        IrProgram ir;
+        SX_CHECK(BuildSsaIr(code.data(), code.size(), false, 32, ir).ok());
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+
+        MaskStructurisation old_masks;
+        SX_CHECK(StructuriseMasks(ir, flow, old_masks, MaskStructurisationOptions{}).ok());
+        SX_CHECK(old_masks.fallbacks == 0u);
+
+        MaskStructurisationOptions forced;
+        forced.term_order = MaskTermOrder::kNewestAtRoot;
+        forced.limits.max_nodes = 2u;
+        forced.fallback_on_overflow = true;
+        MaskStructurisation fallback_masks;
+        SX_CHECK(StructuriseMasks(ir, flow, fallback_masks, forced).ok());
+        SX_CHECK(fallback_masks.fallbacks == 1u);
+        SX_CHECK(fallback_masks.mask_functions == old_masks.mask_functions);
+        SX_CHECK(fallback_masks.bdd_nodes == old_masks.bdd_nodes);
+        SX_CHECK(fallback_masks.mask_state == old_masks.mask_state);
+        SX_CHECK(fallback_masks.branches.size() == old_masks.branches.size());
+        SX_CHECK(fallback_masks.writes_elided == old_masks.writes_elided);
+        SX_CHECK(fallback_masks.terms == old_masks.terms);
+
+        // With no fallback the overflow is an error: the walk stops instead of
+        // publishing a proof from a table it cut short.
+        forced.fallback_on_overflow = false;
+        MaskStructurisation stopped;
+        const blackwall::Status st = StructuriseMasks(ir, flow, stopped, forced);
+        SX_CHECK(!st.ok());
+        SX_CHECK(st.code == StatusCode::OutOfMemory);
+        SX_CHECK(stopped.branches.empty());
+    }
+
+    // 11. Issue #945: a large synthetic program, timed in both orders on the
+    //     same machine in the same process.  The newest-at-root order builds a
+    //     linearly growing table where the historical order copies the reach
+    //     expression under every new term; both orders still agree on every
+    //     block's mask state and on the term and write counts.  The times are
+    //     printed for the report and not asserted, so a busy host cannot fail
+    //     the test.
+    {
+        constexpr size_t kTerms = 200u;
+        const std::vector<uint8_t> code = LargeMaskChainCode(kTerms);
+        IrProgram ir;
+        SX_CHECK(BuildSsaIr(code.data(), code.size(), false, 32, ir).ok());
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+
+        MaskStructurisation old_masks;
+        const auto old_start = std::chrono::steady_clock::now();
+        SX_CHECK(StructuriseMasks(ir, flow, old_masks, MaskStructurisationOptions{}).ok());
+        const auto old_stop = std::chrono::steady_clock::now();
+
+        MaskStructurisationOptions newest_options;
+        newest_options.term_order = MaskTermOrder::kNewestAtRoot;
+        MaskStructurisation new_masks;
+        const auto new_start = std::chrono::steady_clock::now();
+        SX_CHECK(StructuriseMasks(ir, flow, new_masks, newest_options).ok());
+        const auto new_stop = std::chrono::steady_clock::now();
+
+        const auto old_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(old_stop - old_start).count();
+        const auto new_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(new_stop - new_start).count();
+        std::cout << "[test_rdna2_bdd_wave] large mask walk (" << kTerms
+                  << " terms): historical=" << old_us << "us nodes=" << old_masks.mask_functions
+                  << " newest=" << new_us << "us nodes=" << new_masks.mask_functions << "\n";
+
+        SX_CHECK(old_masks.mask_state == new_masks.mask_state);
+        SX_CHECK(old_masks.branches.size() == new_masks.branches.size());
+        SX_CHECK(old_masks.writes_elided == new_masks.writes_elided);
+        SX_CHECK(old_masks.terms == new_masks.terms);
+        SX_CHECK(old_masks.terms == kTerms);
+        // The ordering is the compact build the stage is for: the newest-at-root
+        // table holds far fewer nodes than the historical order over the same
+        // terms.
+        SX_CHECK(new_masks.mask_functions < old_masks.mask_functions);
     }
 
     std::cout << "[test_rdna2_bdd_wave] BDD mask structurisation, whole-wave "

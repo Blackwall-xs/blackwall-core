@@ -459,10 +459,11 @@ int TestVtableSlotTelemetry() {
 
     SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
 
-    // The device's slot 33 (OpenSharedHandleByName) is one the host has no
-    // method for on this proxy. Slot 42 is wired by #145's COM parity, so it is
-    // no longer an unimplemented slot to probe.
-    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 33)(guest, 0, 0, 0);
+    // The device's slot 46 is an intentional probe (the slot map of issue #635
+    // marks it as one): the host has no method there. The private-data trio at
+    // 3 to 5 and the shared-handle trio at 31 to 33 are wired now, and slot 42
+    // is wired by #145's COM parity, so none of those is a slot to probe.
+    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 46)(guest, 0, 0, 0);
     SX_CHECK_EQ(static_cast<int32_t>(device_result), static_cast<int32_t>(0x80004001u));
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -515,7 +516,7 @@ int TestVtableSlotTelemetry() {
         if (entries[i].InterfaceKind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) list_entry = &entries[i];
     }
     SX_CHECK(device_entry && queue_entry && list_entry);
-    SX_CHECK_EQ(device_entry->Slot, uint32_t{33});
+    SX_CHECK_EQ(device_entry->Slot, uint32_t{46});
     SX_CHECK_EQ(queue_entry->Slot, uint32_t{21});
     SX_CHECK_EQ(list_entry->Slot, uint32_t{70});
     SX_CHECK_EQ(device_entry->CallCount, uint64_t{1});
@@ -542,7 +543,7 @@ int TestVtableSlotTelemetry() {
     GuestSlot<FourArgFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     std::cout << "[test_title_bringup_tdr] the extended device/queue/cmdlist slots answered "
-                 "E_NOTIMPL and the telemetry named slots 33/21/70 with one hit each\n";
+                 "E_NOTIMPL and the telemetry named slots 46/21/70 with one hit each\n";
     return 0;
 }
 
@@ -568,6 +569,13 @@ int TestTdrCapture() {
     }
     SX_CHECK(created);
 
+    // Issue #846: the title-facing guest proxy over this device, so the host
+    // refusal can be driven through the COM command-allocator slot once the
+    // device is removed.
+    void* guest = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest), 0);
+    SX_CHECK(guest != nullptr);
+
     std::vector<uint8_t> compute;
     SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
     uint64_t graphics_root = 0;
@@ -589,11 +597,17 @@ int TestTdrCapture() {
     D3D12XBOX_TDR_DIAGNOSTICS healthy{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &healthy), 0);
     SX_CHECK_EQ(healthy.DeviceRemoved, uint32_t{0});
+    // Issue #837: a healthy device captures no DRED output at all.
+    SX_CHECK_EQ(healthy.DredCaptured, uint32_t{0});
+    SX_CHECK_EQ(healthy.DredSkippedAlreadyCaptured, uint32_t{0});
+    SX_CHECK_EQ(healthy.DredFailed, uint32_t{0});
     SX_CHECK(healthy.BreadcrumbsRecorded >= 2);
     SX_CHECK_EQ(healthy.LastCommandKind, uint32_t{D3D12XBOX_COMMAND_KIND_DISPATCH});
     SX_CHECK_EQ(healthy.LastPipelineStateHandle, compute_pso);
 
-    // The removal itself: this device only, through the host's own simulation.
+    // Issue #837: a new removal record for this test, then the removal itself:
+    // this device only, through the host's own simulation.
+    blackwall::gpu::ResetDeviceRemovalState();
     void* native = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
     SX_CHECK(native != nullptr);
@@ -604,12 +618,45 @@ int TestTdrCapture() {
     device5->Release();
     host_device->Release();
 
+    // Issue #837: the first removal report comes from a present call with the
+    // debug-print trap unset. It latches the one DRED capture and publishes the
+    // reason process-wide; the diagnostics read after it must return the stored
+    // copy without issuing a second DRED query.
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS removed_present{};
+    SX_CHECK_EQ(D3D12XboxPresentX(device, &removed_present),
+                static_cast<int32_t>(0x887A0005u));
+    blackwall::gpu::DeviceRemovalStateFixed published_removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&published_removal);
+    SX_CHECK(published_removal.readable);
+    SX_CHECK(published_removal.removed);
+    SX_CHECK_EQ(published_removal.hresult, static_cast<int32_t>(0x887A0005u));
+
     D3D12XBOX_TDR_DIAGNOSTICS removed{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &removed), 0);
     SX_CHECK_EQ(removed.DeviceRemoved, uint32_t{1});
     SX_CHECK_EQ(removed.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
     SX_CHECK(removed.BreadcrumbsRecorded >= 2);
     SX_CHECK_EQ(removed.LastCommandKind, uint32_t{D3D12XBOX_COMMAND_KIND_DISPATCH});
+    // One DRED capture, one skipped later report, and the stored capture is what
+    // the second diagnostics read returns.
+    SX_CHECK_EQ(removed.DredSkippedAlreadyCaptured, uint32_t{1});
+    if (removed.DredSupported) {
+        SX_CHECK_EQ(removed.DredCaptured, uint32_t{1});
+        SX_CHECK_EQ(removed.DredFailed, uint32_t{0});
+    } else {
+        SX_CHECK_EQ(removed.DredCaptured, uint32_t{0});
+        SX_CHECK_EQ(removed.DredFailed, uint32_t{1});
+    }
+    D3D12XBOX_TDR_DIAGNOSTICS stored_again{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &stored_again), 0);
+    SX_CHECK_EQ(stored_again.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(stored_again.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(stored_again.DredCaptured, removed.DredCaptured);
+    SX_CHECK_EQ(stored_again.DredFailed, removed.DredFailed);
+    SX_CHECK_EQ(stored_again.DredSkippedAlreadyCaptured, uint32_t{2});
+    SX_CHECK_EQ(stored_again.DredAutoBreadcrumbNodes, removed.DredAutoBreadcrumbNodes);
+    SX_CHECK_EQ(stored_again.DredPageFaultAddress, removed.DredPageFaultAddress);
+    SX_CHECK_EQ(stored_again.DredDeviceState, removed.DredDeviceState);
     std::cout << "[test_title_bringup_tdr] the removed device reports "
               << blackwall::runtime::DeviceRemovalReasonName(removed.DeviceRemovedReason)
               << ", " << removed.BreadcrumbsRecorded << " breadcrumbs, DRED "
@@ -634,6 +681,39 @@ int TestTdrCapture() {
                                  sizeof(after));
     SX_CHECK_EQ(refusal, static_cast<int32_t>(0x887A0005u));
 
+    // Issue #846: a host device that has been removed refuses a title-facing
+    // command-allocator creation with its removal code, leaves the out pointer
+    // null, and records the refusal with the code on the device's removal ring.
+    D3D12XBOX_TDR_DIAGNOSTICS before_allocator{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &before_allocator), 0);
+    using CreateAllocFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    const IID allocator_refusal_iid = __uuidof(ID3D12CommandAllocator);
+    void* refused_allocator = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+    const intptr_t allocator_refusal = GuestSlot<CreateAllocFn>(guest, 9)(
+        guest, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        reinterpret_cast<uintptr_t>(&allocator_refusal_iid),
+        reinterpret_cast<uintptr_t>(&refused_allocator));
+    SX_CHECK_EQ(static_cast<uint32_t>(static_cast<int32_t>(allocator_refusal)), 0x887A0005u);
+    SX_CHECK(refused_allocator == nullptr);
+    D3D12XBOX_TDR_DIAGNOSTICS after_allocator{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &after_allocator), 0);
+    SX_CHECK_EQ(after_allocator.BreadcrumbsRecorded, before_allocator.BreadcrumbsRecorded + 1);
+    SX_CHECK_EQ(after_allocator.LastCommandKind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(after_allocator.LastCommandReserved, uint32_t{0x887A0005u});
+    D3D12XBOX_COMMAND_BREADCRUMB refusal_crumbs[D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY] = {};
+    uint32_t refusal_crumb_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetCommandBreadcrumbs(device, refusal_crumbs,
+                                               D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY,
+                                               &refusal_crumb_count),
+                0);
+    SX_CHECK(refusal_crumb_count >= 1);
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].Kind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].ArgumentCount,
+                uint32_t{D3D12_COMMAND_LIST_TYPE_DIRECT});
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].Reserved, uint32_t{0x887A0005u});
+
     // The formatted summary is the same diagnostics as text. Its length is
     // answered whether or not a buffer is given.
     const int32_t needed = D3D12XboxFormatTdrDiagnostics(device, nullptr, 0);
@@ -646,11 +726,20 @@ int TestTdrCapture() {
     SX_CHECK(summary.find("device removed: yes") != std::string::npos);
     SX_CHECK(summary.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     SX_CHECK(summary.find("dispatch") != std::string::npos);
+    SX_CHECK(summary.find("create-command-allocator-refused") != std::string::npos);
+    // Issue #837: the removal reason is the formatted block's last line.
+    const size_t last_newline = summary.rfind('\n');
+    SX_CHECK(last_newline != std::string::npos);
+    const std::string last_line = summary.substr(last_newline + 1);
+    SX_CHECK(last_line.find("removal reason:") != std::string::npos);
+    SX_CHECK(last_line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     // A buffer one byte short is truncated and still terminated.
     char short_text[8] = {};
     SX_CHECK_EQ(D3D12XboxFormatTdrDiagnostics(device, short_text, sizeof(short_text)), needed);
     SX_CHECK_EQ(std::strlen(short_text), sizeof(short_text) - 1u);
 
+    using ReleaseFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    GuestSlot<ReleaseFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     std::cout << "[test_title_bringup_tdr] the TDR capture: removal reason, breadcrumb ring and "
                  "formatted summary agree, and the next submission was refused with the removal "
@@ -916,6 +1005,93 @@ int TestDredForensics() {
     const std::string plain =
         blackwall::runtime::FormatTdrSnapshot(diagnostics, nullptr, 0, nullptr);
     SX_CHECK(plain.find("DRED forensics") == std::string::npos);
+
+    // Issue #766: the capture state the crash evidence record reads back. The
+    // shim publishes what a device creation applied; the fixed read returns it
+    // with `armed` from BLACKWALL_DRED, and a held page lock marks the section
+    // unreadable instead of waiting.
+    {
+        blackwall::gpu::DredCaptureState published;
+        published.capture_requested = true;
+        published.settings = true;
+        published.settings1 = true;
+        published.auto_breadcrumbs = true;
+        published.page_fault = true;
+        published.breadcrumb_context = true;
+        blackwall::gpu::PublishDredCaptureState(published);
+        blackwall::gpu::DredCaptureStateFixed read_back;
+        blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+        SX_CHECK(read_back.readable);
+        SX_CHECK(read_back.armed == blackwall::gpu::DredEnabled());
+        SX_CHECK(read_back.capture_requested);
+        SX_CHECK(read_back.settings);
+        SX_CHECK(read_back.settings1);
+        SX_CHECK(read_back.auto_breadcrumbs);
+        SX_CHECK(read_back.page_fault);
+        SX_CHECK(read_back.breadcrumb_context);
+#if defined(_WIN32)
+        const std::wstring name =
+            L"Local\\BlackwallDredState-" + std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+        SX_CHECK(mapping != nullptr);
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+            SX_CHECK(view != nullptr);
+            if (view != nullptr) {
+                volatile LONG* lock = static_cast<volatile LONG*>(view);
+                InterlockedExchange(lock, 1);
+                const ULONGLONG start = GetTickCount64();
+                blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+                const ULONGLONG elapsed = GetTickCount64() - start;
+                InterlockedExchange(lock, 0);
+                SX_CHECK(!read_back.readable);
+                SX_CHECK(!read_back.capture_requested);
+                SX_CHECK(elapsed < 1000);
+                UnmapViewOfFile(view);
+            }
+            CloseHandle(mapping);
+        }
+#endif
+        // The read goes back to the published values once the lock is free.
+        blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+        SX_CHECK(read_back.readable);
+        SX_CHECK(read_back.capture_requested);
+    }
+
+    // Issue #837: the removal state publication keeps the first reason and
+    // resets cleanly for a new boot.
+    {
+        blackwall::gpu::ResetDeviceRemovalState();
+        blackwall::gpu::DeviceRemovalStateFixed removal;
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(removal.readable);
+        SX_CHECK(!removal.removed);
+        SX_CHECK_EQ(removal.hresult, int32_t{0});
+        blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0005u));
+        blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0006u));
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(removal.readable);
+        SX_CHECK(removal.removed);
+        SX_CHECK_EQ(removal.hresult, static_cast<int32_t>(0x887A0005u));
+        blackwall::gpu::ResetDeviceRemovalState();
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(!removal.removed);
+        SX_CHECK_EQ(removal.hresult, int32_t{0});
+    }
+
+    // Issue #837: the formatted snapshot ends with the removal reason line.
+    {
+        D3D12XBOX_TDR_DIAGNOSTICS tail_diagnostics{};
+        tail_diagnostics.DeviceRemoved = 1;
+        tail_diagnostics.DeviceRemovedReason = static_cast<int32_t>(0x887A0005u);
+        const std::string snapshot =
+            blackwall::runtime::FormatTdrSnapshot(tail_diagnostics, nullptr, 0, nullptr);
+        const size_t last_newline = snapshot.rfind('\n');
+        SX_CHECK(last_newline != std::string::npos);
+        const std::string last_line = snapshot.substr(last_newline + 1);
+        SX_CHECK(last_line.find("removal reason:") != std::string::npos);
+        SX_CHECK(last_line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
+    }
 
     std::cout << "[test_title_bringup_tdr] F49 DRED forensics: "
               << forensics.breadcrumbs.size() << " node(s), last completed "

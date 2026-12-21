@@ -99,6 +99,85 @@ std::vector<PassInterval> ListPassJournal::TakeClosed() {
     return taken;
 }
 
+// Issue #757: the device-free half of the per-frame GPU execution time pair.
+// The ticks are injected, so the conversion and the bounded pair are tested
+// with no device and no clock.
+std::optional<uint64_t> ResolveFrameGpuUs(uint64_t begin_ticks, uint64_t end_ticks,
+                                          uint64_t frequency_hz) {
+    if (frequency_hz == 0 || end_ticks <= begin_ticks) return std::nullopt;
+    const uint64_t delta = end_ticks - begin_ticks;
+    // A whole-second span is refused before any multiplication can overflow.
+    const uint64_t seconds = delta / frequency_hz;
+    if (seconds >= kFrameGpuMaxUs / 1000000) return std::nullopt;
+    const uint64_t remainder = delta % frequency_hz;
+    uint64_t remainder_us = 0;
+    if (remainder <= UINT64_MAX / 1000000) {
+        remainder_us = (remainder * 1000000) / frequency_hz;
+    } else {
+        remainder_us = static_cast<uint64_t>((static_cast<long double>(remainder) * 1000000.0L) /
+                                             static_cast<long double>(frequency_hz));
+    }
+    const uint64_t us = seconds * 1000000 + remainder_us;
+    if (us >= kFrameGpuMaxUs) return std::nullopt;
+    return us;
+}
+
+bool FrameGpuTimestampPair::Begin(const FrameGpuTicks& tick) {
+    if (open_ || tick.frequency_hz == 0) return false;
+    SlotPair pair{};
+    if (!ring_.Allocate(&pair)) return false;
+    pair_ = pair;
+    begin_ = tick;
+    open_ = true;
+    return true;
+}
+
+std::optional<uint64_t> FrameGpuTimestampPair::End(const FrameGpuTicks& tick) {
+    if (!open_) return std::nullopt;
+    open_ = false;
+    ring_.Release(pair_);
+    pair_ = SlotPair{};
+    if (tick.frequency_hz != begin_.frequency_hz) return std::nullopt;
+    return ResolveFrameGpuUs(begin_.ticks, tick.ticks, tick.frequency_hz);
+}
+
+// Issue #922: the device-free half of the live frame GPU tick adapter.
+bool FrameGpuTickAdapter::SampleBegin(FrameGpuQueryPort* port, FrameGpuTicks* out) {
+    has_pending_ = false;
+    FrameGpuQueryResult result;
+    const bool resolved = port != nullptr && port->TryReadPrevious(&result) && result.available;
+    // Record the new frame's begin only after the previous pair was read, so
+    // the two query slots are never overwritten while a pair is in flight.
+    if (port != nullptr) port->RecordBegin();
+    if (!resolved) {
+        ++refused_total_;
+        return false;
+    }
+    // The bounded pair answers the frequency, disjoint and ceiling refusals.
+    if (!pair_.Begin(result.begin)) {
+        ++refused_total_;
+        return false;
+    }
+    if (!pair_.End(result.end).has_value()) {
+        ++refused_total_;
+        return false;
+    }
+    begin_ = result.begin;
+    end_ = result.end;
+    has_pending_ = true;
+    ++resolved_total_;
+    if (out != nullptr) *out = begin_;
+    return true;
+}
+
+bool FrameGpuTickAdapter::SampleEnd(FrameGpuQueryPort* port, FrameGpuTicks* out) {
+    if (port != nullptr) port->RecordEnd();
+    if (!has_pending_) return false;
+    has_pending_ = false;
+    if (out != nullptr) *out = end_;
+    return true;
+}
+
 namespace {
 
 // A pass whose edges did not both come back is untimed, never a guess.

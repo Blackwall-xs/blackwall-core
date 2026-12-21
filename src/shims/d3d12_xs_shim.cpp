@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -29,6 +31,7 @@
 #include <condition_variable>
 #include <queue>
 #include <thread>
+#include <type_traits>
 
 #include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/async_submit.h"
@@ -39,18 +42,23 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
+#include "blackwall/gpu/d3d12_xs_vtable_map.h"
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/deferred_cmdlist.h"
 #include "blackwall/gpu/state_shadow_wiring.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/commit_headroom.h"
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
+#include "blackwall/gpu/mip_residency_guard.h"
+#include "blackwall/gpu/residency_policy.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_stall.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
@@ -58,6 +66,8 @@
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
@@ -69,15 +79,23 @@
 #include "blackwall/gpu/dxbc_linkage.h"
 #include "blackwall/gpu/dxil_metadata.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/structural_validators.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/submission_split.h"
+#include "blackwall/gpu/execute_hazards.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
+#include "blackwall/gpu/live_frame_capture.h"
+#include "blackwall/gpu/diagnostic_hud_feed.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/seh_call.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
@@ -103,8 +121,196 @@
 #define BLACKWALL_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
 
+namespace {
+
+// Issue #747: a child process that loads this shim marks the parent's
+// child-process run-state page ready when the module loads, so a child that
+// loaded the shim and presented nothing leaves a ready page with zero frames,
+// while a child that never loaded the shim leaves the page not ready. Inert
+// when BLACKWALL_CHILD_RUN_STATE is unset or names no page.
+struct ChildRunStateModuleReady {
+    ChildRunStateModuleReady() { blackwall::runtime::ChildRunStateMarkReady(); }
+} g_child_run_state_module_ready;
+
+}  // namespace
+
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
+
+#if defined(_WIN32)
+// Issue #578: the process-wide card-memory residency priority policy state.
+// The policy itself is the device-free ResidencyPriorityPolicy; this wiring
+// keeps the host pageable each tracked resource proxy maps to, so a creation,
+// a title SetResidencyPriority request and a frame boundary can forward the
+// priority to the host object. One mutex guards the policy and the table, and
+// is held across the host call so a concurrent release cannot free a pageable
+// that is being forwarded.
+struct ResidencyPolicyPageable {
+    ID3D12Device* device = nullptr;
+    ID3D12Pageable* pageable = nullptr;
+};
+
+struct ResidencyPolicyState {
+    std::mutex mutex;
+    blackwall::gpu::ResidencyPriorityPolicy policy;
+    std::unordered_map<uint64_t, ResidencyPolicyPageable> pageables;
+};
+
+ResidencyPolicyState& SharedResidencyPolicyState() {
+    static ResidencyPolicyState* state = new ResidencyPolicyState();
+    return *state;
+}
+
+// ID3D12Device1 carries SetResidencyPriority; a host device that does not
+// expose it answers E_NOINTERFACE, which the policy counts as a host failure.
+HRESULT ForwardResidencyPriority(ID3D12Device* device, UINT count,
+                                 ID3D12Pageable* const* objects,
+                                 const D3D12_RESIDENCY_PRIORITY* priorities) {
+    if (!device) return E_INVALIDARG;
+    ID3D12Device1* device1 = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device1),
+                                      reinterpret_cast<void**>(&device1))) ||
+        !device1) {
+        return E_NOINTERFACE;
+    }
+    const HRESULT hr = device1->SetResidencyPriority(count, objects, priorities);
+    device1->Release();
+    return hr;
+}
+
+bool ResidencyPolicyArmed() {
+    return blackwall::gpu::ResidencyPriorityPolicyEnabled();
+}
+
+uint64_t ResidencyPolicyIdFor(void* object) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(object));
+}
+
+uint64_t ResidencyPolicyBytesForDesc(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return desc.Width;
+    if (!device) return 0;
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == ~0ull) return 0;
+    return info.SizeInBytes;
+}
+
+void RegisterResidencyPolicyObject(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                   blackwall::gpu::ResidencyResourceClass resource_class,
+                                   uint64_t bytes) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    blackwall::gpu::ResidencyPriority applied =
+        blackwall::gpu::PriorityForClass(resource_class);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.RegisterResource(id, resource_class, bytes);
+        blackwall::gpu::ResidencyResourceRecord record;
+        if (state.policy.GetResource(id, &record)) {
+            applied = record.applied_priority;
+        }
+        state.pageables[id] = ResidencyPolicyPageable{device, pageable};
+        ID3D12Pageable* const objects[1] = {pageable};
+        D3D12_RESIDENCY_PRIORITY host_priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(blackwall::gpu::ResidencyPriorityRaw(applied));
+        if (FAILED(ForwardResidencyPriority(device, 1, objects, &host_priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+void RegisterResidencyPolicyResource(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                     const D3D12_RESOURCE_DESC& desc, uint32_t orig_flags,
+                                     D3D12_HEAP_TYPE heap_type, bool tiled) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    blackwall::gpu::ResidencyResourceInputs inputs;
+    inputs.allow_render_target =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0;
+    inputs.allow_depth_stencil =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    inputs.is_buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    inputs.upload_heap = heap_type == D3D12_HEAP_TYPE_UPLOAD;
+    inputs.tiled = tiled;
+    inputs.mip_levels = desc.MipLevels;
+    inputs.bytes = ResidencyPolicyBytesForDesc(device, desc);
+    const blackwall::gpu::ResidencyResourceClass resource_class =
+        blackwall::gpu::ClassifyResidencyResource(inputs);
+    RegisterResidencyPolicyObject(object, device, pageable, resource_class, inputs.bytes);
+}
+
+void RegisterResidencyPolicyHeap(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                 uint64_t bytes) {
+    RegisterResidencyPolicyObject(object, device, pageable,
+                                  blackwall::gpu::ResidencyResourceClass::kOther, bytes);
+}
+
+void UnregisterResidencyPolicyObject(void* object) {
+    if (!object) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.policy.HasResource(id) || state.pageables.find(id) != state.pageables.end()) {
+        state.policy.UnregisterResource(id);
+        state.pageables.erase(id);
+    }
+}
+
+bool QueryResidencyPolicyBudget(ID3D12Device* device, uint64_t* budget_bytes,
+                                uint64_t* used_bytes) {
+    if (!device || !budget_bytes || !used_bytes) return false;
+    IDXGIDevice* dxgi_device = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice),
+                                      reinterpret_cast<void**>(&dxgi_device))) ||
+        !dxgi_device) {
+        return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    const HRESULT adapter_hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(adapter_hr) || !adapter) return false;
+    IDXGIAdapter3* adapter3 = nullptr;
+    const HRESULT adapter3_hr =
+        adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3));
+    adapter->Release();
+    if (FAILED(adapter3_hr) || !adapter3) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    const HRESULT query_hr =
+        adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    adapter3->Release();
+    if (FAILED(query_hr)) return false;
+    *budget_bytes = info.Budget;
+    *used_bytes = info.CurrentUsage;
+    return true;
+}
+
+void ServiceResidencyPolicyFrameBoundary(ID3D12Device* device) {
+    if (!ResidencyPolicyArmed() || !device) return;
+    uint64_t budget_bytes = 0;
+    uint64_t used_bytes = 0;
+    const bool has_budget = QueryResidencyPolicyBudget(device, &budget_bytes, &used_bytes);
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const blackwall::gpu::ResidencyPolicyDecision decision = state.policy.OnFrameBoundary(
+        has_budget ? budget_bytes : 0, has_budget ? used_bytes : 0);
+    for (const blackwall::gpu::ResidencyPriorityChange& change : decision.changes) {
+        auto it = state.pageables.find(change.resource_id);
+        if (it == state.pageables.end() || !it->second.pageable) continue;
+        ID3D12Device* call_device = it->second.device ? it->second.device : device;
+        ID3D12Pageable* const objects[1] = {it->second.pageable};
+        D3D12_RESIDENCY_PRIORITY priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(change.to_raw);
+        if (FAILED(ForwardResidencyPriority(call_device, 1, objects, &priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+blackwall::gpu::ResidencyPriorityStats ResidencyPolicyStatsSnapshot() {
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.policy.GetStats();
+}
+#endif
 
 namespace {
 // Each thread gets its own ring for each heap type, eliminating mutex contention
@@ -281,6 +487,14 @@ struct RootParameterBinding {
     uint32_t constants_offset = 0;
     uint32_t applied_count = 0;
     uint32_t stale_resyncs = 0;
+    // Issue #772: the upload buffer that carries this table's indirection
+    // metadata words and the GPU address the signature's metadata root
+    // parameter is bound at. Zero while the switch is off or the plan refused
+    // the table.
+    uint64_t metadata_gpu_address = 0;
+#if defined(_WIN32)
+    ID3D12Resource* metadata_buffer = nullptr;
+#endif
 };
 
 struct RootSignatureEntry {
@@ -298,10 +512,25 @@ struct RootSignatureEntry {
     // build the same signature reach the same library entry while nothing about
     // the handle the signature is known by in this session does.
     uint64_t blob_digest = 0;
+    // Issue #576: the lift contract digest of the same serialized signature,
+    // hashed with HashShaderBytes. It is the one contract digest the handle lift
+    // paths, the pipeline book record and the preload use, and the same function
+    // the COM proxy root signature surface keys its lifts with (F46), so a
+    // module preloaded from the book is answered on both surfaces.
+    uint64_t lift_contract_digest = 0;
     // Set when the signature came from D3D12XboxCreateBindlessRootSignature: the
     // console's own slot order is kept, so `remap[i]` is the host slot of the
     // console's parameter `i`, and `bindings[i]` is what it is bound to.
     bool bindless = false;
+    // Issue #575: the signature carries a descriptor table parameter, so a
+    // compute pipeline under it has the descriptor-table shape the compiler
+    // containment records beside a contained fault.
+    bool uses_descriptor_table = false;
+    // Issue #772: the host root parameter the table-indirection metadata
+    // buffer is bound at, one past the console's own parameters, or -1 when
+    // BLACKWALL_TABLE_INDIRECTION_METADATA is off, the signature names no
+    // table, or the host's 64-DWORD budget had no room for the extra parameter.
+    int32_t table_indirection_param_idx = -1;
     std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remap;
     std::vector<RootParameterBinding> bindings;
 #if defined(_WIN32)
@@ -317,6 +546,12 @@ struct RootSignatureEntry {
     // built the first time a state under the plain signature is refused.
     std::vector<uint8_t> serialized;
     ~RootSignatureEntry() {
+        for (RootParameterBinding& b : bindings) {
+            if (b.metadata_buffer) {
+                b.metadata_buffer->Release();
+                b.metadata_buffer = nullptr;
+            }
+        }
         if (native_extended) native_extended->Release();
         if (native) native->Release();
     }
@@ -355,6 +590,10 @@ struct PipelineStateEntry {
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
     uint64_t pso_key = 0;
+    // Issue #746: the digest the pipeline book names a compute state by, which
+    // is the digest a dispatch bind records in the drawn hot set. Zero on a
+    // state that never reached a book key space.
+    uint64_t state_digest = 0;
     uint32_t max_payload_bytes = 0;
     uint32_t max_attribute_bytes = 0;
     uint32_t max_recursion_depth = 0;
@@ -471,7 +710,13 @@ struct TdrTracker {
     // Stage F49: the DRED capture as a value. It is filled only once the device is
     // removed, because that is when the runtime fills its own structures in, and it
     // is what the formatted report and the learned-fallback table both read.
+    // Issue #837: the capture happens in the removal latch, exactly once, claimed
+    // under this tracker's mutex before any DRED query is issued.
     blackwall::gpu::DredForensics dred;
+    bool dred_capture_claimed = false;
+    uint32_t dred_captured = 0;
+    uint32_t dred_skipped_already_captured = 0;
+    uint32_t dred_failed = 0;
     // Stage F49: the pixel shader each graphics pipeline state was built from, by
     // the console container's own hash. A removal names a state, and the state
     // names the shader, which is the entry the next boot lifts differently. The
@@ -521,7 +766,7 @@ struct TdrTracker {
     // Appends a command to the ring, keeping the newest
     // `D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY` entries.
     void Record(uint32_t kind, uint32_t command_list_id, uint64_t pso, uint64_t root_sig,
-                uint32_t argument_count) {
+                uint32_t argument_count, uint32_t reserved = 0) {
         std::lock_guard<std::mutex> lock(mutex);
         CommandBreadcrumbRecord& slot = ring[ring_write];
         slot.sequence = next_sequence++;
@@ -530,9 +775,18 @@ struct TdrTracker {
         slot.pipeline_state_handle = pso;
         slot.root_signature_handle = root_sig;
         slot.argument_count = argument_count;
-        slot.reserved = 0;
+        slot.reserved = reserved;
         ring_write = (ring_write + 1) % ring.size();
         ++recorded;
+    }
+
+    // Issue #846: appends a host command-allocator refusal to the same ring a
+    // command takes. The list type the title asked for rides the argument-count
+    // word and the HRESULT the host answered rides the reserved word, so both
+    // the breadcrumb export and the formatted block carry the code.
+    void RecordAllocatorRefusal(uint32_t list_type, int32_t failure_code) {
+        Record(D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED, 0, 0, 0, list_type,
+               static_cast<uint32_t>(failure_code));
     }
 
     // A submission is the point after which the ring is what a removed device was
@@ -545,10 +799,44 @@ struct TdrTracker {
     }
 
     void MarkRemoved(int32_t reason) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (removed == 0) {
+                removed = 1;
+                removed_reason = reason;
+            }
+        }
+        // Issue #837: the first removal reason is published process-wide so the
+        // runner reads it at boot end without the debug-print trap; a later
+        // reason never overwrites the first.
+        if (reason != 0) {
+            blackwall::gpu::PublishDeviceRemoval(reason);
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
+                          static_cast<unsigned>(static_cast<uint32_t>(reason)));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+    }
+
+    // Issue #837: the once-flag that guards the DRED capture, under the tracker
+    // mutex. The first caller claims it; every later removal report counts a
+    // skip and issues no DRED query and writes nothing to `dred`.
+    bool ClaimDredCapture() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (removed == 0) {
-            removed = 1;
-            removed_reason = reason;
+        if (dred_capture_claimed) {
+            ++dred_skipped_already_captured;
+            return false;
+        }
+        dred_capture_claimed = true;
+        return true;
+    }
+
+    void RecordDredCaptureResult(bool captured) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (captured) {
+            ++dred_captured;
+        } else {
+            ++dred_failed;
         }
     }
 
@@ -580,7 +868,15 @@ struct TdrTracker {
         dred_nodes = 0;
         dred_last_completed = -1;
         dred_page_fault_address = 0;
-        dred = blackwall::gpu::DredForensics{};
+        // Issue #837: once a removal latched the capture, a diagnostics reset
+        // keeps the stored copy and counters the on-demand read returns.
+        if (removed == 0) {
+            dred = blackwall::gpu::DredForensics{};
+            dred_capture_claimed = false;
+            dred_captured = 0;
+            dred_skipped_already_captured = 0;
+            dred_failed = 0;
+        }
         pixel_shader_of_pso.clear();
         learned_recorded = 0;
     }
@@ -633,6 +929,7 @@ DredSettingsApplied EnableDredSettings() {
             __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
             reinterpret_cast<void**>(&settings))) ||
         !settings) {
+        blackwall::gpu::PublishDredCaptureState(blackwall::gpu::DredCaptureState{});
         return applied;
     }
     applied.settings = 1;
@@ -652,6 +949,17 @@ DredSettingsApplied EnableDredSettings() {
         settings1->Release();
     }
     settings->Release();
+    // Issue #766: publish what this device creation applied so the runner's
+    // crash evidence record carries the DRED capture state beside the AV trace
+    // ring. The record is written in the runner's module on a fault.
+    blackwall::gpu::DredCaptureState state;
+    state.capture_requested = applied.settings != 0;
+    state.settings = applied.settings != 0;
+    state.settings1 = applied.settings1 != 0;
+    state.auto_breadcrumbs = applied.auto_breadcrumbs != 0;
+    state.page_fault = applied.page_fault != 0;
+    state.breadcrumb_context = applied.breadcrumb_context != 0;
+    blackwall::gpu::PublishDredCaptureState(state);
     return applied;
 }
 
@@ -786,7 +1094,10 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
             dred->Release();
         }
     }
-    if (!captured) return;
+    if (!captured) {
+        tdr.RecordDredCaptureResult(false);
+        return;
+    }
     // The state the runtime saw the device in (hung, fault, page fault) is only on
     // the second interface.
     ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
@@ -808,9 +1119,26 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
         tdr.dred_page_fault_address = page_fault_address;
         tdr.dred = forensics;
     }
+    tdr.RecordDredCaptureResult(true);
     // F49: the evidence is what a learned fallback is made of, so the capture ends
     // by turning it into one entry.
     LearnFromTdrRemoval(tdr);
+}
+
+// Issue #837: the removal latch. The first failure report records the reason,
+// publishes it process-wide and claims the one DRED capture; every later report
+// from any caller (another draw, a fence, a present or the diagnostics read)
+// counts a skipped capture and overwrites nothing.
+void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
+    if (reason == 0) return;
+    if (tdr == nullptr) {
+        blackwall::gpu::PublishDeviceRemoval(reason);
+        return;
+    }
+    tdr->MarkRemoved(reason);
+    if (device == nullptr) return;
+    if (!tdr->ClaimDredCapture()) return;
+    CaptureDredOutput(device, *tdr);
 }
 #endif  // defined(_WIN32)
 
@@ -857,6 +1185,11 @@ uint32_t ShimPsoResidentCeiling();
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    // Issue #576: this device's in-run preload of the recorded pipeline book.
+    // Declared after the backends so it is destroyed first, waiting for its
+    // workers before the lift cache they write into goes away. Null with the
+    // switch off or with no book named.
+    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
     // Stage F53: the live present path on the Vulkan backend. The presenter
     // holds objects of `vk_backend`, so it is declared after it and is
     // destroyed before it.
@@ -915,6 +1248,10 @@ struct D3D12XsDeviceState {
     // says which of those states the device still holds in host memory, so a
     // graphics state whose blob is on disk can be dropped and rebuilt from it.
     blackwall::gpu::PsoBlobCache pso_blobs;
+    // Issue #575: compute states whose driver compile faulted, refused by the
+    // guard. A repeat request is answered with the named refusal and no driver
+    // call, so the title cannot drive the compiler in a tight loop.
+    blackwall::gpu::PsoRefusalTable pso_refused;
     blackwall::gpu::PsoResidencyTracker pso_residency{ShimPsoResidentCeiling(),
                                                       blackwall::gpu::kDefaultPsoColdSweeps};
     bool pso_blob_scope_set = false;
@@ -993,6 +1330,14 @@ std::mutex g_mutex;
 uint64_t g_next_handle = 0x12000001ull;
 std::unordered_map<uint64_t, std::unique_ptr<D3D12XsDeviceState>> g_devices;
 std::atomic<uint32_t> g_process_debug_flags{0};
+
+// Issue #754: the process-wide shared-memory spill guard consulted by the VRAM
+// slab pool and reported on the memory [STATS] line while the switch is on.
+blackwall::gpu::SharedMemorySpillGuard& SharedSpillGuard() {
+    static blackwall::gpu::SharedMemorySpillGuard* guard =
+        new blackwall::gpu::SharedMemorySpillGuard();
+    return *guard;
+}
 
 // ---------------------------------------------------------------------------
 // F49: the learned pixel-shader fallback
@@ -1110,7 +1455,9 @@ bool PreferWarpFromEnv(bool fallback) {
 // when it does not. The schedule and its telemetry are the `PresentPacer` of
 // src/gpu/present_pacing.cpp, which a test drives with an injected clock and no
 // device; what lives here is the host clock, the host timer, the output and the
-// counters the ABI hands out.
+// counters the ABI hands out. Issue #851: the pacer runs the blocking vblank
+// call on its own bounded waiter, so the output call stops being a wait with no
+// deadline, and it delivers the scheduled frame event from its own timer.
 // ---------------------------------------------------------------------------
 struct PresentPacingState {
     std::mutex mutex;
@@ -1122,12 +1469,14 @@ struct PresentPacingState {
     // What the title asked for, and whether it asked at all.
     uint32_t title_interval_us = 0;
     uint32_t title_period = 1;
+    uint32_t title_interval_flags = 0;
     bool title_stated = false;
     // What the pacer was last configured with, so a title that restates the same
     // interval every frame does not restart the counters.
     bool applied = false;
     uint32_t applied_interval_us = 0;
     uint32_t applied_period = 0;
+    uint32_t applied_interval_flags = 0;
     uint32_t applied_refresh_hz = 0;
     bool applied_hardware_vblank = false;
     uint32_t applied_pace_mode = 0;
@@ -1135,8 +1484,9 @@ struct PresentPacingState {
 #if defined(_WIN32)
     // The output the swap chain presents to. Every output ever attached is kept
     // alive for the life of the process: a vblank wait can be in flight on the
-    // presenting thread while another thread re-attaches, and the count of
-    // outputs a run makes is the count of swap chains a title makes.
+    // pacer's waiter thread (issue #851) while another thread re-attaches, and
+    // the count of outputs a run makes is the count of swap chains a title
+    // makes.
     std::atomic<IDXGIOutput*> output{nullptr};
     uint32_t refresh_hz = 0;
 #endif
@@ -1147,9 +1497,357 @@ PresentPacingState& PresentPacing() {
     return state;
 }
 
+#if defined(_WIN32)
+// Issue #922: the live GPU timestamp tick source behind the frame log's
+// `gpu_us`. One bounded two-slot D3D12 timestamp query heap pair on the shim
+// device, a readback buffer, a fence and two short command lists that bracket
+// the frame in submission order: the begin list records slot 0 at the head of
+// the frame's work, the end list records slot 1 after the frame's submissions,
+// resolves both slots into the readback buffer and signals the fence. The next
+// frame polls that fence and maps the readback only after the GPU has finished,
+// so the present path never waits on the GPU. The pair answered on frame N is
+// the pair frame N-1 recorded. Any refusal (no timestamp frequency, a heap,
+// resource, allocator, list or fence that did not come up, or a pair still in
+// flight) answers no reading and releases what it made.
+class LiveFrameGpuSource final : public blackwall::gpu::passes::FrameGpuQueryPort {
+public:
+    std::mutex mutex;
+    blackwall::gpu::passes::FrameGpuTickAdapter adapter;
+    bool expect_begin = true;
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    bool owns_queue = false;
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* begin_alloc = nullptr;
+    ID3D12GraphicsCommandList* begin_list = nullptr;
+    ID3D12CommandAllocator* end_alloc = nullptr;
+    ID3D12GraphicsCommandList* end_list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 0;
+    uint64_t pending_fence = 0;
+    uint64_t pending_begin_frequency = 0;
+    uint64_t pending_end_frequency = 0;
+    bool begin_recorded = false;
+    bool pending = false;
+    bool attempted = false;
+    bool unavailable = false;
+
+    void ReleasePairResources() {
+        if (begin_list) {
+            begin_list->Release();
+            begin_list = nullptr;
+        }
+        if (begin_alloc) {
+            begin_alloc->Release();
+            begin_alloc = nullptr;
+        }
+        if (end_list) {
+            end_list->Release();
+            end_list = nullptr;
+        }
+        if (end_alloc) {
+            end_alloc->Release();
+            end_alloc = nullptr;
+        }
+        if (readback) {
+            readback->Release();
+            readback = nullptr;
+        }
+        if (heap) {
+            heap->Release();
+            heap = nullptr;
+        }
+        if (fence) {
+            fence->Release();
+            fence = nullptr;
+        }
+        begin_recorded = false;
+        pending = false;
+    }
+
+    void ReleaseQueue() {
+        if (queue) {
+            queue->Release();
+            queue = nullptr;
+        }
+        owns_queue = false;
+    }
+
+    void Unbind() {
+        ReleasePairResources();
+        ReleaseQueue();
+        if (device) {
+            device->Release();
+            device = nullptr;
+        }
+        fence_value = 0;
+        pending_fence = 0;
+        pending_begin_frequency = 0;
+        pending_end_frequency = 0;
+        attempted = false;
+        unavailable = false;
+        expect_begin = true;
+        adapter = blackwall::gpu::passes::FrameGpuTickAdapter{};
+    }
+
+    void Bind(ID3D12Device* native_device, ID3D12CommandQueue* frame_queue) {
+        if (native_device == nullptr) return;
+        if (device == native_device && (frame_queue == nullptr || queue == frame_queue)) return;
+        if (device != nullptr) Unbind();
+        device = native_device;
+        device->AddRef();
+        if (frame_queue != nullptr) {
+            queue = frame_queue;
+            queue->AddRef();
+            owns_queue = false;
+        }
+    }
+
+    bool EnsureCreated() {
+        if (attempted) return !unavailable;
+        attempted = true;
+        if (device == nullptr) {
+            unavailable = true;
+            return false;
+        }
+        if (queue == nullptr) {
+            D3D12_COMMAND_QUEUE_DESC queue_desc{};
+            queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+            ID3D12CommandQueue* made = nullptr;
+            if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&made))) || made == nullptr) {
+                unavailable = true;
+                return false;
+            }
+            queue = made;
+            owns_queue = true;
+        }
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) {
+            unavailable = true;
+            ReleaseQueue();
+            return false;
+        }
+        const auto fail = [this]() {
+            unavailable = true;
+            ReleasePairResources();
+            if (owns_queue) ReleaseQueue();
+            return false;
+        };
+        D3D12_QUERY_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        heap_desc.Count = blackwall::gpu::passes::kFrameGpuQueryCapacity;
+        heap_desc.NodeMask = 0;
+        if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap))) || heap == nullptr) {
+            heap = nullptr;
+            return fail();
+        }
+        D3D12_HEAP_PROPERTIES readback_heap{};
+        readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readback_desc{};
+        readback_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        readback_desc.Width =
+            static_cast<uint64_t>(blackwall::gpu::passes::kFrameGpuQueryCapacity) * sizeof(uint64_t);
+        readback_desc.Height = 1;
+        readback_desc.DepthOrArraySize = 1;
+        readback_desc.MipLevels = 1;
+        readback_desc.SampleDesc.Count = 1;
+        readback_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE,
+                                                   &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&readback))) ||
+            readback == nullptr) {
+            readback = nullptr;
+            return fail();
+        }
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&begin_alloc))) ||
+            begin_alloc == nullptr ||
+            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, begin_alloc,
+                                             nullptr, IID_PPV_ARGS(&begin_list))) ||
+            begin_list == nullptr) {
+            return fail();
+        }
+        begin_list->Close();
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&end_alloc))) ||
+            end_alloc == nullptr ||
+            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, end_alloc,
+                                             nullptr, IID_PPV_ARGS(&end_list))) ||
+            end_list == nullptr) {
+            return fail();
+        }
+        end_list->Close();
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+            fence == nullptr) {
+            fence = nullptr;
+            return fail();
+        }
+        return true;
+    }
+
+    bool RecordBegin() override {
+        if (!EnsureCreated()) return false;
+        if (pending || begin_recorded) return false;
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) return false;
+        if (FAILED(begin_alloc->Reset())) return false;
+        if (FAILED(begin_list->Reset(begin_alloc, nullptr))) return false;
+        begin_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (FAILED(begin_list->Close())) return false;
+        ID3D12CommandList* lists[] = {begin_list};
+        queue->ExecuteCommandLists(1, lists);
+        pending_begin_frequency = frequency;
+        begin_recorded = true;
+        return true;
+    }
+
+    void RecordEnd() override {
+        if (!begin_recorded || pending) return;
+        if (!EnsureCreated()) {
+            begin_recorded = false;
+            return;
+        }
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) {
+            begin_recorded = false;
+            return;
+        }
+        if (FAILED(end_alloc->Reset())) {
+            begin_recorded = false;
+            return;
+        }
+        if (FAILED(end_list->Reset(end_alloc, nullptr))) {
+            begin_recorded = false;
+            return;
+        }
+        end_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        end_list->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                   blackwall::gpu::passes::kFrameGpuQueryCapacity, readback, 0);
+        if (FAILED(end_list->Close())) {
+            begin_recorded = false;
+            return;
+        }
+        ID3D12CommandList* lists[] = {end_list};
+        queue->ExecuteCommandLists(1, lists);
+        ++fence_value;
+        if (FAILED(queue->Signal(fence, fence_value))) {
+            begin_recorded = false;
+            return;
+        }
+        pending_fence = fence_value;
+        pending_end_frequency = frequency;
+        pending = true;
+        begin_recorded = false;
+    }
+
+    bool TryReadPrevious(blackwall::gpu::passes::FrameGpuQueryResult* out) override {
+        if (out != nullptr) *out = blackwall::gpu::passes::FrameGpuQueryResult{};
+        if (!EnsureCreated() || !pending) return false;
+        // Poll once, never wait: a pair the GPU has not finished stays pending
+        // and no new pair is recorded over its slots this frame.
+        if (fence->GetCompletedValue() < pending_fence) return false;
+        uint64_t values[blackwall::gpu::passes::kFrameGpuQueryCapacity] = {};
+        D3D12_RANGE range{0, sizeof(values)};
+        void* data = nullptr;
+        const HRESULT hr = readback->Map(0, &range, &data);
+        if (FAILED(hr) || data == nullptr) {
+            pending = false;
+            return false;
+        }
+        std::memcpy(values, data, sizeof(values));
+        D3D12_RANGE no_write{0, 0};
+        readback->Unmap(0, &no_write);
+        pending = false;
+        if (out == nullptr) return true;
+        out->available = true;
+        out->begin.ticks = values[0];
+        out->begin.frequency_hz = pending_begin_frequency;
+        out->end.ticks = values[1];
+        out->end.frequency_hz = pending_end_frequency;
+        return true;
+    }
+};
+
+LiveFrameGpuSource& SharedFrameGpuSource() {
+    static LiveFrameGpuSource* source = new LiveFrameGpuSource();
+    return *source;
+}
+
+// The present pacer's GPU tick callback: the begin tick at the frame origin and
+// the end tick at frame close.
+bool ShimFrameGpuTickSample(blackwall::gpu::passes::FrameGpuTicks* tick) {
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.expect_begin) {
+        source.expect_begin = false;
+        return source.adapter.SampleBegin(&source, tick);
+    }
+    source.expect_begin = true;
+    return source.adapter.SampleEnd(&source, tick);
+}
+
+void PresentPacingInstallFrameGpuTicks() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pacer.SetGpuTicks(&ShimFrameGpuTickSample);
+}
+
+// Arms and binds the live tick source on the present pacer when the class B
+// frame-log GPU-time switch is on; with the switch off no pair is made.
+void ArmLiveFrameGpuTicks(void* native_device, void* frame_queue) {
+    if (!blackwall::gpu::FrameGpuUsCaptureArmed()) return;
+    static std::atomic<bool> installed{false};
+    if (!installed.exchange(true, std::memory_order_acq_rel)) PresentPacingInstallFrameGpuTicks();
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    source.Bind(static_cast<ID3D12Device*>(native_device),
+                static_cast<ID3D12CommandQueue*>(frame_queue));
+}
+
+void ArmLiveFrameGpuTicksForHandleDevice(uint64_t device_handle, void* frame_queue) {
+    if (!blackwall::gpu::FrameGpuUsCaptureArmed()) return;
+    ID3D12Device* native = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it != g_devices.end() && it->second->backend) {
+            native = static_cast<ID3D12Device*>(it->second->backend->NativeDevice());
+        }
+    }
+    if (native == nullptr) return;
+    native->AddRef();
+    ArmLiveFrameGpuTicks(native, frame_queue);
+    native->Release();
+}
+
+void ReleaseLiveFrameGpuTicks(void* native_device) {
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.device != nullptr && source.device != native_device) return;
+    source.Unbind();
+}
+#endif
+
 // `--fcap N` (the `BLACKWALL_FCAP` the runner publishes) states a frame rate to
 // hold instead of the title's own: a positive N is that rate, `0` turns pacing
 // off, and the runner's default `-1` leaves the title's interval alone.
+// Issue #762: the documented timeout result of D3D12XboxWaitFrameEventXEx,
+// HRESULT_FROM_WIN32(WAIT_TIMEOUT). A timed-out wait leaves the output token
+// and the schedule alone.
+constexpr int32_t kFrameEventWaitTimeout = static_cast<int32_t>(0x80070102u);
+
+// Issue #762: frame-event pacing is class C, on by default on the present path.
+// Exact `0` restores the immediate frame event signal and immediate wait the
+// runner had before this stage; absent, empty or any other value leaves it on.
+// Read at use, like the present VSync switch beside it.
+bool FrameEventPacingEnabled() {
+    const char* v = std::getenv("BLACKWALL_FRAME_EVENT_PACING");
+    return !(v && v[0] == '0');
+}
+
 constexpr int64_t kFcapUnstated = -1;
 int64_t FcapIntervalUs() {
     static const int64_t value = []() -> int64_t {
@@ -1296,8 +1994,10 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         0u;
 #endif
     const PresentPaceChoice pace = ReadPresentPace();
+    const uint32_t interval_flags = state.title_interval_flags;
     if (state.applied && state.applied_interval_us == static_cast<uint32_t>(interval_us) &&
-        state.applied_period == period && state.applied_refresh_hz == refresh_hz &&
+        state.applied_period == period && state.applied_interval_flags == interval_flags &&
+        state.applied_refresh_hz == refresh_hz &&
         state.applied_hardware_vblank == hardware_vblank &&
         state.applied_pace_mode == static_cast<uint32_t>(pace.mode) &&
         state.applied_fixed_interval_us == pace.fixed_interval_us) {
@@ -1313,10 +2013,24 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         state.pacer.SetTimerWait(&PresentPacingTimerWait);
         state.pacer.SetVblankWait(&PresentPacingVblankWait);
 #endif
+        // Issue #762: the scheduled frame event's handle is the title's Win32
+        // event, signaled from the pacer's timer thread at origin plus offset
+        // (issue #851). `SetEvent` is thread-safe, so the title thread is never
+        // held inside the frame-event wait for the offset.
+        state.pacer.SetFrameEventSignal([](uintptr_t event_handle) {
+#if defined(_WIN32)
+            if (event_handle != 0) {
+                SetEvent(static_cast<HANDLE>(reinterpret_cast<void*>(event_handle)));
+            }
+#else
+            (void)event_handle;
+#endif
+        });
     }
     blackwall::gpu::PacingConfig config{};
     config.interval_us = static_cast<uint32_t>(interval_us);
     config.max_latency_intervals = period;
+    config.interval_flags = interval_flags;
     config.refresh_hz = refresh_hz;
     config.hardware_vblank = hardware_vblank;
     config.mode = pace.mode;
@@ -1325,6 +2039,7 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
     state.applied = true;
     state.applied_interval_us = config.interval_us;
     state.applied_period = period;
+    state.applied_interval_flags = config.interval_flags;
     state.applied_refresh_hz = refresh_hz;
     state.applied_hardware_vblank = hardware_vblank;
     state.applied_pace_mode = static_cast<uint32_t>(config.mode);
@@ -1336,18 +2051,31 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
               << (effective_interval == 0 ? " (uncapped)" : "") << "\n";
 }
 
-void PresentPacingSetInterval(uint32_t interval_us, uint32_t period) {
+void PresentPacingSetInterval(uint32_t interval_us, uint32_t period, uint32_t flags = 0) {
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] pacing interval set to " << interval_us
-                  << " us (period " << period << ", fcap " << FcapIntervalUs() << ")"
+                  << " us (period " << period << ", flags " << flags << ", fcap "
+                  << FcapIntervalUs() << ")"
                   << "\n";
     }
     state.title_interval_us = interval_us <= 1000000 ? interval_us : 0;
     state.title_period = period == 0 ? 1u : period;
+    state.title_interval_flags = flags;
     state.title_stated = true;
     PresentPacingApplyLocked(state);
+}
+
+// Issue #762: ScheduleFrameEventX records the event handle, its kind and the
+// offset from the frame origin; the pacer signals the handle when the origin
+// slot opens, offset microseconds later.
+void PresentPacingScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
+                                     uintptr_t event_handle, uint32_t flags) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    state.pacer.ScheduleFrameEvent(event_kind, offset_us, event_handle, flags);
 }
 
 #if defined(_WIN32)
@@ -1418,14 +2146,22 @@ void PresentPacingAttachSwapChain(IDXGISwapChain* swap_chain) {
 #endif
 
 // Waits for the frame origin: one slot per call, because a title that asks for
-// two frame origins in a row is asking for two frames. Blocks for as long as the
-// schedule says, which is why no other lock is held across it.
-void PresentPacingWaitFrameOrigin() {
+// two frame origins in a row is asking for two frames. A finite timeout that
+// expires before the slot returns false and leaves the schedule and slot state
+// untouched. Issue #762.
+bool PresentPacingWaitFrameOriginTimeout(uint32_t timeout_ms) {
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.applied) PresentPacingApplyLocked(state);
-    state.pacer.BeginFrame();
+    const blackwall::gpu::FrameWaitResult result =
+        state.pacer.BeginFrameWithTimeout(timeout_ms, nullptr);
+    if (result == blackwall::gpu::FrameWaitResult::TimedOut) return false;
     state.slot_open = true;
+    return true;
+}
+
+void PresentPacingWaitFrameOrigin() {
+    (void)PresentPacingWaitFrameOriginTimeout(0xFFFFFFFFu);
 }
 
 // Takes the present's slot, unless the frame already has one: a title that waited
@@ -1440,13 +2176,153 @@ void PresentPacingPresentBegin() {
     state.slot_open = true;
 }
 
+// Issue #625: the diagnostic HUD feed at frame end, defined below where the
+// shim's counters are in scope.
+void NoteDiagnosticHudFrame();
+
 // Closes the frame's slot and records the frame against it.
 void PresentPacingEndFrame(bool presented, bool timed_out = false) {
+    // Issue #617: the present path feeds the shared frame-stall counter. With
+    // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
+    if (presented) blackwall::runtime::FrameStallNotePresented();
+    // Issue #747: a refused present is published to the child-process run-state
+    // page. A presented frame is published by InputEvidenceNotePresentedFrame on
+    // the present paths that call it, and by the queue present path directly.
+    if (!presented) blackwall::runtime::ChildRunStateNoteRefused();
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.slot_open) return;
     state.pacer.EndFrame(presented, timed_out);
     state.slot_open = false;
+    // Issue #625: the diagnostic HUD is fed at frame end from the counters the
+    // shim already keeps. With BLACKWALL_HUD unset this is one cached branch.
+    if (presented) NoteDiagnosticHudFrame();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #834: the published maximum-frames cap in the present path.
+//
+// The switch BLACKWALL_MAX_FRAMES is read once per shim module, only when it
+// names a plain decimal above zero. With it set the present path counts every
+// successful presented frame and, on the Nth, raises one stop request: one
+// named log line, one increment of the max-frames counter, the child-process
+// page note and the clean wind-down. The clean wind-down is the exit code 0
+// the synthetic titles get by returning from their guest entry: an in-process
+// run raises kGuestCleanStopExceptionCode which SehCallGuest answers as a
+// return of 0, and a child-process run exits with code 0, so the runner writes
+// the boot report as Clean with the presented frame count. With the switch
+// unset every hook is one cached zero check and the paths are unchanged.
+// ---------------------------------------------------------------------------
+std::atomic<int64_t> g_frame_cap_limit{-1};  // -1 unread, 0 disabled, >0 limit
+std::atomic<uint64_t> g_frame_cap_presented{0};
+std::atomic<uint64_t> g_frame_cap_stops{0};
+std::atomic<bool> g_frame_cap_stop_requested{false};
+// The thread the runner entered the guest on, published by
+// BlackwallSetFrameCapGuestThread. Zero when no runner stated it. A stop on
+// this thread unwinds the guest call through its SEH frame; a stop on any
+// other thread is held until the runner observes it and ends the boot cleanly.
+std::atomic<uint32_t> g_frame_cap_guest_thread{0};
+
+uint32_t FrameCapLimit() {
+    int64_t cached = g_frame_cap_limit.load(std::memory_order_acquire);
+    if (cached >= 0) return static_cast<uint32_t>(cached);
+    uint32_t parsed_limit = 0;
+    const char* value = std::getenv("BLACKWALL_MAX_FRAMES");
+    if (value != nullptr && value[0] != '\0') {
+        bool digits = true;
+        for (const char* p = value; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+        }
+        if (digits) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(value, &end, 10);
+            if (end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull) {
+                parsed_limit = static_cast<uint32_t>(parsed);
+            }
+        }
+    }
+    g_frame_cap_limit.store(static_cast<int64_t>(parsed_limit), std::memory_order_release);
+    return parsed_limit;
+}
+
+struct FrameCapStop {
+    bool requested = false;
+    uint32_t limit = 0;
+    uint64_t presented = 0;
+};
+
+// Counts one successful presented frame while the cap is set. The Nth frame
+// asks for the stop once, increments the max-frames counter and returns the
+// event for the caller to log and act on after releasing its locks.
+FrameCapStop FrameCapNotePresented() {
+    FrameCapStop event;
+    const uint32_t limit = FrameCapLimit();
+    if (limit == 0) return event;
+    const uint64_t count =
+        g_frame_cap_presented.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count != limit) return event;
+    bool expected = false;
+    if (!g_frame_cap_stop_requested.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return event;
+    }
+    g_frame_cap_stops.fetch_add(1, std::memory_order_relaxed);
+    event.requested = true;
+    event.limit = limit;
+    event.presented = count;
+    return event;
+}
+
+void FrameCapApplyStop(const FrameCapStop& stop) {
+    if (!stop.requested) return;
+    blackwall::runtime::ChildRunStateNoteFrameCapStop();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::cerr << "[Blackwall][frame-cap] stop_requested max_frames=" << stop.limit
+              << " frames_presented=" << stop.presented << std::endl;
+#if defined(_WIN32)
+    const char* in_process = std::getenv("BLACKWALL_IN_PROCESS");
+    if (in_process != nullptr && std::strcmp(in_process, "1") == 0) {
+        const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
+        const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
+        if (guest_thread != 0 && guest_thread == self) {
+            // Tear down every device the run's frames left open before the clean
+            // stop unwinds the guest call, the way a synthetic title's own wind-down
+            // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
+            // its process-wide pool in static teardown.
+            std::vector<uint64_t> handles;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                handles.reserve(g_devices.size());
+                for (const auto& entry : g_devices) handles.push_back(entry.first);
+            }
+            for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+            RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+            return;
+        }
+        // Issue #834 review: the present happened on a thread the guest entry's
+        // SEH frame does not cover (a title render thread), so raising the clean
+        // stop here would escape as an unhandled exception. Hold this thread at
+        // the stop point so no further frame is presented; the runner watches
+        // MaxFramesStops through D3D12XboxGetFrameCapStats, writes the Clean boot
+        // report from its monitor thread and ends the process with exit code 0.
+        // Unknown guest thread (no runner handshake) takes this path too: never
+        // let the stop escape unhandled.
+        for (;;) ::Sleep(1000);
+    }
+    if (in_process != nullptr && std::strcmp(in_process, "0") == 0) {
+        // Child-process run: stamp the clean exit code a synthetic title's
+        // return 0 produces. TerminateProcess, not ExitProcess, because the
+        // shim's worker threads may still be alive and DLL detach would replace
+        // the code with a fast-fail; stdio is flushed first.
+        std::fflush(nullptr);
+        ::TerminateProcess(::GetCurrentProcess(), 0);
+        ::ExitProcess(0);
+        return;
+    }
+#endif
 }
 
 // The console-to-PC translation layer is a class B change: off unless a run
@@ -1700,6 +2576,45 @@ bool DescriptorMirrorArmed() {
     return armed;
 }
 
+// Issue #772: the table-indirection metadata buffer. A class B change, so it is
+// off unless the run asks for it (exact 1). Read fresh on every consultation so
+// a test or a run can arm it before a bindless signature is built: the switch
+// decides whether the host signature carries the metadata root parameter, and
+// with it off no buffer is allocated, written or bound.
+bool TableIndirectionMetadataArmed() {
+    const char* v = std::getenv("BLACKWALL_TABLE_INDIRECTION_METADATA");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Issue #833: the console sampler-create slot decodes the 27-dword console
+// sampler description instead of answering with the linear-wrap stand-in.
+// Class B, off unless exact 1, read fresh on every consultation: with it off
+// the slot stages the stand-in and no counter moves.
+bool ConsoleSamplerDecodeArmed() {
+    const char* v = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Issue #833: the most recent console sampler description decoded, for the
+// runtime-coverage static samplers an extended root signature appends. Root
+// signature twins are built on guest threads, so the record is mutex-guarded.
+std::mutex g_console_sampler_mutex;
+bool g_console_sampler_available = false;
+blackwall::gpu::HostSamplerDesc g_console_sampler_decoded{};
+
+void RememberConsoleSamplerDescription(const blackwall::gpu::HostSamplerDesc& desc) {
+    std::lock_guard<std::mutex> lock(g_console_sampler_mutex);
+    g_console_sampler_decoded = desc;
+    g_console_sampler_available = true;
+}
+
+bool RememberedConsoleSamplerDescription(blackwall::gpu::HostSamplerDesc& out) {
+    std::lock_guard<std::mutex> lock(g_console_sampler_mutex);
+    if (!g_console_sampler_available) return false;
+    out = g_console_sampler_decoded;
+    return true;
+}
+
 // The host's own ceiling on a shader-visible heap. A run that knows the
 // adapter's limit publishes it; a run that does not gets the Tier 3 number the
 // mirror is built around. Issue #531: it is read from the process view-heap
@@ -1875,6 +2790,249 @@ std::uint64_t GraphicsShaderBytecodeBytes(const D3D12_GRAPHICS_PIPELINE_STATE_DE
 // ---------------------------------------------------------------------------
 using ComVtableFn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
 
+// ---------------------------------------------------------------------------
+// Issue #936: the guest-call exception boundary over every shim proxy slot
+// ---------------------------------------------------------------------------
+//
+// Every handler a guest reaches through a proxy vtable slot runs inside the
+// shared boundary of include/blackwall/gdk/xgameruntime_abi.h. One wrapper per
+// (family, slot) keeps the handler's own parameter list, so arguments past the
+// fourth are forwarded unchanged, and holds the one contained-exception counter
+// of that helper call site beside the process-wide total. A call that does not
+// throw takes one relaxed atomic load, no lock, no allocation and no
+// formatting; a throw is contained, counted, logged as one named line and
+// answered E_FAIL.
+constexpr size_t kProxySlotFamilyCount =
+    static_cast<size_t>(D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT);
+constexpr size_t kProxySlotLimit = 160;  // D3D12XBOX_VTABLE_SLOT_LIMIT
+
+// Named after D3D12XBOX_PROXY_VTABLE_FAMILY, in enum order.
+constexpr const char* kProxyFamilyDisplayNames[kProxySlotFamilyCount] = {
+    "XboxID3D12Device",         "XboxID3D12CommandQueue",
+    "XboxID3D12GraphicsCommandList", "XboxID3D12DmaCommandList",
+    "XboxIDXGIDevice",           "XboxID3D12PipelineLibrary",
+    "XboxIDXGIOutput",           "XboxIDXGIAdapter",
+    "XboxID3D12DescriptorHeap",  "XboxID3D12Fence",
+    "XboxID3D12CommandAllocator", "XboxID3D12Object",
+    "XboxID3D12Heap",            "XboxID3D12Resource",
+};
+
+// A fixed-size set of atomic counters, zeroed before any guest call can run.
+template <size_t N>
+struct ContainedCounterSet {
+    std::atomic<uint64_t> counters[N];
+    ContainedCounterSet() noexcept {
+        for (size_t i = 0; i < N; ++i) counters[i].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<uint64_t>& operator[](size_t index) noexcept { return counters[index]; }
+};
+
+// Issue #830: host exceptions contained at the guest-call boundary, counted
+// once per contained throw and shown on the [STATS] line as hostexc=.
+std::atomic<uint64_t> g_contained_host_exceptions{0};
+// Issue #936: the four callbacks converted by issue #830, one counter each.
+ContainedCounterSet<static_cast<size_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT)>
+    g_contained_callback_sites;
+// Issue #936: one contained-exception counter per proxy vtable slot.
+std::array<ContainedCounterSet<kProxySlotLimit>, kProxySlotFamilyCount>
+    g_proxy_slot_contained;
+
+uint64_t ContainedCallbackSiteCount(uint32_t site) noexcept {
+    if (site >= static_cast<uint32_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT)) return 0;
+    return g_contained_callback_sites[site].load(std::memory_order_relaxed);
+}
+
+uint64_t ProxySlotFamilyContainedCount(uint32_t family) noexcept {
+    if (family >= kProxySlotFamilyCount) return 0;
+    uint64_t sum = 0;
+    for (size_t slot = 0; slot < kProxySlotLimit; ++slot) {
+        sum += g_proxy_slot_contained[family][slot].load(std::memory_order_relaxed);
+    }
+    return sum;
+}
+
+// Issue #936: the per-call-site contained-exception fields the [STATS] line
+// carries beside hostexc=<total>: the four converted callbacks and one total
+// per proxy vtable family.
+void FormatGuestCallSiteExceptionFields(char* out, size_t capacity) noexcept {
+    using blackwall::gdk::ContainedHostExceptionSite;
+    const ContainedHostExceptionSite sites[] = {
+        {"hostexc_gfxpso",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE)},
+        {"hostexc_comppso",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_COMPUTE_PIPELINE_STATE)},
+        {"hostexc_libcreate",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_LIBRARY)},
+        {"hostexc_cachedesc",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_STATE_CACHE_DESC)},
+        {"hostexc_dev", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DEVICE)},
+        {"hostexc_queue", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE)},
+        {"hostexc_list",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST)},
+        {"hostexc_dma", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST)},
+        {"hostexc_dxgidev", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE)},
+        {"hostexc_lib",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY)},
+        {"hostexc_out", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT)},
+        {"hostexc_adapter", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER)},
+        {"hostexc_dsheap",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP)},
+        {"hostexc_fence", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_FENCE)},
+        {"hostexc_alloc",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR)},
+        {"hostexc_simple",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT)},
+        {"hostexc_heap", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_HEAP)},
+        {"hostexc_rsrc", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_RESOURCE)},
+    };
+    blackwall::gdk::FormatContainedHostExceptionSiteFields(
+        out, capacity, sites, sizeof(sites) / sizeof(sites[0]));
+}
+
+// Test-only injection of a throwing implementation on one proxy slot. An
+// ordinary run never arms it, so the guard reads the one armed_count atomic,
+// sees zero and skips the slot lookup.
+constexpr uint32_t kProxySlotThrowArmFree = 0xFFFFFFFFu;
+constexpr size_t kProxySlotThrowArmCapacity = 8;
+constexpr uint32_t kProxySlotThrowModeStd = 1;
+constexpr uint32_t kProxySlotThrowModeUnknown = 2;
+
+struct ProxySlotThrowArm {
+    std::atomic<uint32_t> family;
+    std::atomic<uint32_t> slot;
+    std::atomic<uint32_t> mode;
+};
+
+struct ProxySlotThrowArmTable {
+    ProxySlotThrowArm entries[kProxySlotThrowArmCapacity];
+    std::atomic<uint32_t> armed_count{0};
+    ProxySlotThrowArmTable() noexcept {
+        for (auto& entry : entries) {
+            entry.family.store(kProxySlotThrowArmFree, std::memory_order_relaxed);
+            entry.slot.store(0, std::memory_order_relaxed);
+            entry.mode.store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+ProxySlotThrowArmTable g_proxy_slot_throw_arms;
+
+// The mode armed for one slot, or 0 when it is not armed.
+uint32_t ArmedProxySlotThrowMode(uint32_t family, uint32_t slot) noexcept {
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        if (entry.family.load(std::memory_order_relaxed) == family &&
+            entry.slot.load(std::memory_order_relaxed) == slot) {
+            return entry.mode.load(std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
+// A std::exception-derived throw value that carries no allocation itself.
+struct ProxySlotInjectedException : std::exception {
+    const char* what() const noexcept override { return "injected proxy slot throw"; }
+};
+
+// Raises the armed throw, if any, inside the boundary body.
+template <uint32_t Family, uint32_t Slot>
+void RaiseArmedProxySlotThrow() {
+    if (g_proxy_slot_throw_arms.armed_count.load(std::memory_order_relaxed) == 0) return;
+    const uint32_t mode = ArmedProxySlotThrowMode(Family, Slot);
+    if (mode == kProxySlotThrowModeStd) throw ProxySlotInjectedException{};
+    if (mode == kProxySlotThrowModeUnknown) throw 0x936u;
+}
+
+// The call-site name a guarded handler logs when it contains a throw: the
+// handler's own name as source text, as a structural template parameter.
+template <size_t N>
+struct ProxySlotCallSiteName {
+    char text[N]{};
+    constexpr ProxySlotCallSiteName(const char* source) {
+        for (size_t i = 0; i < N; ++i) text[i] = source[i];
+    }
+};
+
+// One guarded wrapper per handler signature: the wrapper's parameter list is
+// the handler's own, so every argument reaches the handler unchanged.
+template <typename FnType>
+struct ProxySlotWrapperFor;
+
+template <typename R, typename... Args>
+struct ProxySlotWrapperFor<R (*)(Args...)> {
+    template <uint32_t Family, uint32_t Slot, auto Fn, ProxySlotCallSiteName Name>
+    struct Wrapper {
+        static R BLACKWALL_GDK_CALLBACK Call(Args... args) noexcept {
+            static_assert(Family < kProxySlotFamilyCount, "proxy family out of range");
+            static_assert(Slot < kProxySlotLimit, "proxy slot out of range");
+            const intptr_t answer = blackwall::gdk::RunGuestCallBoundary(
+                Name.text, g_contained_host_exceptions,
+                [&]() -> intptr_t {
+                    RaiseArmedProxySlotThrow<Family, Slot>();
+                    if constexpr (std::is_void_v<R>) {
+                        (*Fn)(args...);
+                        return 0;
+                    } else {
+                        return static_cast<intptr_t>((*Fn)(args...));
+                    }
+                },
+                stderr, &g_proxy_slot_contained[Family][Slot]);
+            if constexpr (std::is_void_v<R>) {
+                (void)answer;
+                return;
+            } else {
+                return static_cast<R>(answer);
+            }
+        }
+    };
+};
+
+// Builds the guarded handler pointer for one wired slot. `entry_type` is the
+// table's function pointer type (ComVtableFn, or PipelineLibraryFn for the
+// pipeline library table).
+template <typename Entry, uint32_t Family, uint32_t Slot, auto Fn, ProxySlotCallSiteName Name>
+Entry GuardedProxySlot() noexcept {
+    using Wrapper =
+        typename ProxySlotWrapperFor<decltype(Fn)>::template Wrapper<Family, Slot, Fn, Name>;
+    return reinterpret_cast<Entry>(&Wrapper::Call);
+}
+
+#define BW_GUARD_PROXY_SLOT(entry_type, family, slot, fn)                                   \
+    GuardedProxySlot<entry_type, static_cast<uint32_t>(family),                             \
+                     static_cast<uint32_t>(slot), &fn,                                      \
+                     ProxySlotCallSiteName<sizeof(#fn)>{#fn}>()
+
+// Issue #936: the three IUnknown slots (0 QueryInterface, 1 AddRef, 2 Release)
+// of every proxy table go through the same guard as the rest of its wired
+// slots, so a throw raised there is contained and answered with E_FAIL too.
+
+// Runs one counted probe slot body inside the boundary. Probe slots answer
+// E_NOTIMPL, so the formatted name costs nothing on a hot path.
+template <uint32_t Family, uint32_t Slot, typename Body>
+intptr_t RunProxySlotProbeBoundary(Body&& body) noexcept {
+    static_assert(Family < kProxySlotFamilyCount, "proxy family out of range");
+    static_assert(Slot < kProxySlotLimit, "proxy slot out of range");
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s::vtable[%u]", kProxyFamilyDisplayNames[Family],
+                  static_cast<unsigned>(Slot));
+    return blackwall::gdk::RunGuestCallBoundary(
+        name, g_contained_host_exceptions,
+        [&]() -> intptr_t {
+            RaiseArmedProxySlotThrow<Family, Slot>();
+            return static_cast<intptr_t>(body());
+        },
+        stderr, &g_proxy_slot_contained[Family][Slot]);
+}
+
+// Runs one of the four converted callbacks inside the boundary against its own
+// call-site counter beside the process-wide total.
+template <typename Body>
+intptr_t RunShimGuestCallBoundary(const char* call_name, size_t callback_site,
+                                  Body&& body) noexcept {
+    return blackwall::gdk::RunGuestCallBoundary(
+        call_name, g_contained_host_exceptions, std::forward<Body>(body), stderr,
+        &g_contained_callback_sites[callback_site]);
+}
+
 struct ProxyGuid {
     uint32_t d1;
     uint16_t d2;
@@ -1895,6 +3053,126 @@ constexpr ProxyGuid kIidIDXGIAdapter1 = {
     0x29038F61u, 0x3839u, 0x4626u, {0x91, 0xFD, 0x08, 0x68, 0x79, 0x01, 0x1A, 0x05}};
 constexpr ProxyGuid kIidIDXGIDevice1 = {
     0x77DB970Fu, 0x6276u, 0x48BAu, {0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C}};
+
+// Issue #635: the shared private-data trio every COM object exposes (slots 3
+// to 5 of ID3D12Object and IDXGIObject). The host interfaces a proxy wraps all
+// place GetPrivateData, SetPrivateData and SetPrivateDataInterface at those
+// three positions, so one forwarder serves every proxy. Each proxy still names
+// its own three callbacks, so the slot map can say which table answers what.
+struct XboxD3D12DeviceProxy;
+struct XboxD3D12GraphicsCommandListProxy;
+struct XboxD3D12CommandQueueProxy;
+struct XboxD3D12ResourceProxy;
+struct XboxD3D12HeapProxy;
+struct XboxDXGIAdapterProxy;
+struct XboxD3D12DescriptorHeapProxy;
+struct XboxD3D12FenceProxy;
+struct XboxD3D12CommandAllocatorProxy;
+struct XboxD3D12SimpleObjectProxy;
+// Issue #844: the remaining proxies whose tables now carry the private-data trio.
+struct XboxDXGIDeviceProxy;
+
+void* PrivateDataHost(XboxD3D12DeviceProxy* proxy);
+void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy);
+void* PrivateDataHost(XboxD3D12CommandQueueProxy* proxy);
+void* PrivateDataHost(XboxD3D12ResourceProxy* proxy);
+void* PrivateDataHost(XboxD3D12HeapProxy* proxy);
+void* PrivateDataHost(XboxDXGIAdapterProxy* proxy);
+void* PrivateDataHost(XboxD3D12DescriptorHeapProxy* proxy);
+void* PrivateDataHost(XboxD3D12FenceProxy* proxy);
+void* PrivateDataHost(XboxD3D12CommandAllocatorProxy* proxy);
+void* PrivateDataHost(XboxD3D12SimpleObjectProxy* proxy);
+void* PrivateDataHost(XboxDXGIDeviceProxy* proxy);
+void* PrivateDataHost(XboxD3D12PipelineLibraryProxy* proxy);
+
+enum class PrivateDataOp : uint8_t { Get = 0, Set = 1, SetInterface = 2 };
+
+#if defined(_WIN32)
+// ID3D12Object declares GetPrivateData, SetPrivateData, SetPrivateDataInterface
+// and SetName at slots 3 to 6, which is the order the D3D12 proxy tables keep.
+// The host object is asked through its own interface so the call cannot land on
+// another method by accident.
+intptr_t ForwardD3d12PrivateData(void* host, PrivateDataOp op, uintptr_t a1, uintptr_t a2,
+                                 uintptr_t a3) {
+    if (!host || !a1) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* object = reinterpret_cast<ID3D12Object*>(host);
+    switch (op) {
+        case PrivateDataOp::Get:
+            if (!a2) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->GetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<UINT*>(a2),
+                reinterpret_cast<void*>(a3)));
+        case PrivateDataOp::Set:
+            if (a2 != 0 && a3 == 0) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->SetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), static_cast<UINT>(a2),
+                reinterpret_cast<const void*>(a3)));
+        case PrivateDataOp::SetInterface:
+            return static_cast<intptr_t>(object->SetPrivateDataInterface(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<const IUnknown*>(a2)));
+    }
+    return static_cast<intptr_t>(E_INVALIDARG);
+}
+
+// IDXGIObject declares its members at slots 3 to 6 in a different order:
+// SetPrivateData, SetPrivateDataInterface, GetPrivateData, GetParent. The DXGI
+// proxy tables (adapter, output) follow that order.
+intptr_t ForwardDxgiPrivateData(void* host, PrivateDataOp op, uintptr_t a1, uintptr_t a2,
+                                uintptr_t a3) {
+    if (!host || !a1) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* object = reinterpret_cast<IDXGIObject*>(host);
+    switch (op) {
+        case PrivateDataOp::Get:
+            if (!a2) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->GetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<UINT*>(a2),
+                reinterpret_cast<void*>(a3)));
+        case PrivateDataOp::Set:
+            if (a2 != 0 && a3 == 0) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->SetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), static_cast<UINT>(a2),
+                reinterpret_cast<const void*>(a3)));
+        case PrivateDataOp::SetInterface:
+            return static_cast<intptr_t>(object->SetPrivateDataInterface(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<const IUnknown*>(a2)));
+    }
+    return static_cast<intptr_t>(E_INVALIDARG);
+}
+#endif
+
+template <typename Proxy>
+intptr_t PrivateDataCall(Proxy* obj, PrivateDataOp op, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    return ForwardD3d12PrivateData(PrivateDataHost(obj), op, a1, a2, a3);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+// Emits the three callbacks a D3D12 proxy table installs at slots 3, 4 and 5,
+// in ID3D12Object order: GetPrivateData, SetPrivateData, SetPrivateDataInterface.
+#define BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Prefix, ProxyType)                          \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##GetPrivateData(void* self, uintptr_t a1,     \
+                                                           uintptr_t a2, uintptr_t a3) { \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::Get, a1,    \
+                               a2, a3);                                                  \
+    }                                                                                    \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##SetPrivateData(void* self, uintptr_t a1,     \
+                                                           uintptr_t a2, uintptr_t a3) { \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::Set, a1,    \
+                               a2, a3);                                                  \
+    }                                                                                    \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##SetPrivateDataInterface(                     \
+        void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {                          \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::SetInterface, \
+                               a1, a2, a3);                                               \
+    }
 
 // ---------------------------------------------------------------------------
 // F27: the Agility SDK's byte-offset buffer views
@@ -2012,7 +3290,145 @@ void WriteNullBufferSrv(ID3D12Device* device, uint32_t format, uint32_t structur
 struct XboxDXGIOutputProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
+#if defined(_WIN32)
+    // The host output, when the host adapter has one. A headless adapter has no
+    // output to forward private data to, so the fallback store below keeps it.
+    IDXGIOutput* pc_output = nullptr;
+    struct PrivateDataValue {
+        std::vector<uint8_t> bytes;
+        IUnknown* interface_ptr = nullptr;
+    };
+    using PrivateDataKey = std::array<uint8_t, 16>;
+    std::mutex private_data_mutex;
+    std::vector<std::pair<PrivateDataKey, PrivateDataValue>> private_data;
+    ~XboxDXGIOutputProxy() {
+        if (pc_output) pc_output->Release();
+        for (auto& entry : private_data) {
+            if (entry.second.interface_ptr) entry.second.interface_ptr->Release();
+        }
+    }
+#endif
 };
+
+// Issue #635: the IDXGIObject private-data trio on the output proxy. A host
+// output forwards to its own methods; with no host output the proxy keeps the
+// same store itself, with the interface reference counted the way the host's
+// store counts it.
+intptr_t OutputProxyPrivateDataSlot(XboxDXGIOutputProxy* obj, PrivateDataOp op, uintptr_t a1,
+                                    uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    if (obj->pc_output) return ForwardDxgiPrivateData(obj->pc_output, op, a1, a2, a3);
+    const auto* guid = reinterpret_cast<const uint8_t*>(a1);
+    if (!guid) return static_cast<intptr_t>(E_INVALIDARG);
+    XboxDXGIOutputProxy::PrivateDataKey key{};
+    std::memcpy(key.data(), guid, key.size());
+    std::lock_guard<std::mutex> lock(obj->private_data_mutex);
+    auto find_entry = [obj, &key]() {
+        for (auto it = obj->private_data.begin(); it != obj->private_data.end(); ++it) {
+            if (it->first == key) return it;
+        }
+        return obj->private_data.end();
+    };
+    if (op == PrivateDataOp::Get) {
+        auto* size = reinterpret_cast<UINT*>(a2);
+        if (!size) return static_cast<intptr_t>(E_INVALIDARG);
+        auto it = find_entry();
+        if (it == obj->private_data.end()) return static_cast<intptr_t>(DXGI_ERROR_NOT_FOUND);
+        const UINT bytes = it->second.interface_ptr
+                               ? static_cast<UINT>(sizeof(IUnknown*))
+                               : static_cast<UINT>(it->second.bytes.size());
+        if (a3 == 0) {
+            *size = bytes;
+            return 0;
+        }
+        if (*size < bytes) {
+            *size = bytes;
+            return static_cast<intptr_t>(DXGI_ERROR_MORE_DATA);
+        }
+        if (it->second.interface_ptr) {
+            IUnknown* ptr = it->second.interface_ptr;
+            ptr->AddRef();
+            std::memcpy(reinterpret_cast<void*>(a3), &ptr, sizeof(ptr));
+        } else if (!it->second.bytes.empty()) {
+            std::memcpy(reinterpret_cast<void*>(a3), it->second.bytes.data(),
+                        it->second.bytes.size());
+        }
+        *size = bytes;
+        return 0;
+    }
+    if (op == PrivateDataOp::Set) {
+        const UINT bytes = static_cast<UINT>(a2);
+        const auto* data = reinterpret_cast<const uint8_t*>(a3);
+        if (bytes != 0 && !data) return static_cast<intptr_t>(E_INVALIDARG);
+        auto it = find_entry();
+        if (bytes == 0) {
+            if (it != obj->private_data.end()) {
+                if (it->second.interface_ptr) it->second.interface_ptr->Release();
+                obj->private_data.erase(it);
+            }
+            return 0;
+        }
+        XboxDXGIOutputProxy::PrivateDataValue value;
+        value.bytes.assign(data, data + bytes);
+        if (it != obj->private_data.end()) {
+            if (it->second.interface_ptr) it->second.interface_ptr->Release();
+            it->second = std::move(value);
+        } else {
+            obj->private_data.emplace_back(key, std::move(value));
+        }
+        return 0;
+    }
+    if (op == PrivateDataOp::SetInterface) {
+        auto* unknown = reinterpret_cast<IUnknown*>(a2);
+        auto it = find_entry();
+        if (!unknown) {
+            if (it != obj->private_data.end()) {
+                if (it->second.interface_ptr) it->second.interface_ptr->Release();
+                obj->private_data.erase(it);
+            }
+            return 0;
+        }
+        unknown->AddRef();
+        if (it != obj->private_data.end()) {
+            if (it->second.interface_ptr) it->second.interface_ptr->Release();
+            it->second.bytes.clear();
+            it->second.interface_ptr = unknown;
+        } else {
+            XboxDXGIOutputProxy::PrivateDataValue value;
+            value.interface_ptr = unknown;
+            obj->private_data.emplace_back(key, std::move(value));
+        }
+        return 0;
+    }
+    return static_cast<intptr_t>(E_NOTIMPL);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+// IDXGIObject order: slot 3 SetPrivateData, slot 4 SetPrivateDataInterface,
+// slot 5 GetPrivateData.
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxySetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self), PrivateDataOp::Set,
+                                      a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                   uintptr_t a2, uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self),
+                                      PrivateDataOp::SetInterface, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self), PrivateDataOp::Get,
+                                      a1, a2, a3);
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2036,22 +3452,25 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintpt
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxIDXGIOutput", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        // Formatted into a local buffer and written with one call, for the same
-        // reason the device's traced slot is: std::cerr's hex/dec manipulators
-        // are shared state, and a second thread logging a decimal count while
-        // they are set prints that count as hexadecimal.
-        char line[128];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[%d](a1=0x%llx, a2=0x%llx, "
-                      "a3=0x%llx) -> E_NOTIMPL\n",
-                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                      static_cast<unsigned long long>(a3));
-        std::fputs(line, stderr);
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxIDXGIOutput", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            // Formatted into a local buffer and written with one call, for the same
+            // reason the device's traced slot is: std::cerr's hex/dec manipulators
+            // are shared state, and a second thread logging a decimal count while
+            // they are set prints that count as hexadecimal.
+            char line[128];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                          "a3=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3));
+            std::fputs(line, stderr);
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 // The console's display-mode description: the host's DXGI_MODE_DESC fields and
@@ -2119,11 +3538,11 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetDisplayModeListX(
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
     return {
-        &OutputProxyQueryInterface,
-        &OutputProxyAddRef,
-        &OutputProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 0, OutputProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 1, OutputProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 2, OutputProxyRelease),
         &OutputProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -2133,7 +3552,10 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::
 // not the last: it is overridden below with the console's mode-list query.
 std::array<ComVtableFn, 24> BuildOutputProxyVtable() {
     auto vtbl = MakeOutputProxyVtable(std::make_index_sequence<21>{});
-    vtbl[21] = reinterpret_cast<ComVtableFn>(&OutputProxyGetDisplayModeListX);  // +0xa8
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 3, OutputProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 4, OutputProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 5, OutputProxyGetPrivateData);
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 21, OutputProxyGetDisplayModeListX);  // +0xa8
     return vtbl;
 }
 
@@ -2146,6 +3568,46 @@ struct XboxDXGIAdapterProxy {
     IDXGIAdapter1* pc_adapter = nullptr;
 #endif
 };
+
+void* PrivateDataHost(XboxDXGIAdapterProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_adapter : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+intptr_t AdapterProxyPrivateDataCall(XboxDXGIAdapterProxy* obj, PrivateDataOp op, uintptr_t a1,
+                                     uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    return ForwardDxgiPrivateData(PrivateDataHost(obj), op, a1, a2, a3);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+// IDXGIObject order: slot 3 SetPrivateData, slot 4 SetPrivateDataInterface,
+// slot 5 GetPrivateData.
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxySetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::Set, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                   uintptr_t a2, uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::SetInterface, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::Get, a1, a2, a3);
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
@@ -2201,44 +3663,59 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc
 }
 
 // IDXGIAdapter::EnumOutputs (+0x38), observed in a title: one output.
-intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* self, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppOutput);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     *out = nullptr;
     if (static_cast<uint32_t>(index) != 0) return static_cast<intptr_t>(static_cast<int32_t>(0x887A0002u));
     auto* output = new XboxDXGIOutputProxy();
     output->lpVtbl = kXboxDXGIOutputProxyVtbl.data();
+#if defined(_WIN32)
+    auto* adapter = static_cast<XboxDXGIAdapterProxy*>(self);
+    if (adapter && adapter->pc_adapter) {
+        IDXGIOutput* host_output = nullptr;
+        if (SUCCEEDED(adapter->pc_adapter->EnumOutputs(static_cast<UINT>(index), &host_output))) {
+            output->pc_output = host_output;
+        }
+    }
+#endif
     *out = output;
     return 0;
 }
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxIDXGIAdapter", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxIDXGIAdapter", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
     return {
-        &AdapterProxyQueryInterface,
-        &AdapterProxyAddRef,
-        &AdapterProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 0, AdapterProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 1, AdapterProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 2, AdapterProxyRelease),
         &AdapterProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
 std::array<ComVtableFn, 24> BuildAdapterProxyVtable() {
     auto vtbl = MakeAdapterProxyVtable(std::make_index_sequence<21>{});
-    vtbl[7] = &AdapterProxyEnumOutputs;
-    vtbl[8] = &AdapterProxyGetDesc;
-    vtbl[10] = &AdapterProxyGetDesc1;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 3, AdapterProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 4, AdapterProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 5, AdapterProxyGetPrivateData);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 7, AdapterProxyEnumOutputs);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 8, AdapterProxyGetDesc);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 10, AdapterProxyGetDesc1);
     return vtbl;
 }
 
@@ -2287,6 +3764,16 @@ struct XboxD3D12DescriptorHeapProxy {
     uint64_t title_memory_bytes = 0;
 #endif
 };
+
+void* PrivateDataHost(XboxD3D12DescriptorHeapProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_heap : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(DescHeapProxy, XboxD3D12DescriptorHeapProxy)
 
 #if defined(_WIN32)
 // The heap proxies of this run. Every live proxy is in here, mirrored or not,
@@ -2382,6 +3869,11 @@ bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
 // registry's lock, so a title with no heap at all pays one atomic load per
 // descriptor rather than a lock.
 std::atomic<uint32_t> g_heap_proxy_count{0};
+// Issue #647: how many registered heap proxies own a twinned mirror. The release
+// path and the execute-time sync read it before the registry's lock, so a run
+// whose mirrors are untwinned (the default off switch) does no lock or loop
+// work there.
+std::atomic<uint32_t> g_twinned_mirror_count{0};
 // F44: the bulk descriptor copies that were staged one descriptor at a time and
 // those that were refused, so a run can say the staging path was really taken
 // and a refused copy is not a silent no-op.
@@ -2405,9 +3897,16 @@ D3D12_CPU_DESCRIPTOR_HANDLE AllocateVirtualDescriptorBase(uint32_t console_slots
     return base;
 }
 
+bool HeapProxyMirrorIsTwinned(const XboxD3D12DescriptorHeapProxy* heap) {
+    return heap != nullptr && heap->mirror != nullptr && heap->mirror->twin_slots();
+}
+
 void RegisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     g_heap_proxies.push_back(heap);
+    if (HeapProxyMirrorIsTwinned(heap)) {
+        g_twinned_mirror_count.fetch_add(1, std::memory_order_release);
+    }
     g_heap_proxy_count.fetch_add(1, std::memory_order_release);
 }
 
@@ -2415,6 +3914,9 @@ void UnregisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (auto it = g_heap_proxies.begin(); it != g_heap_proxies.end(); ++it) {
         if (*it == heap) {
+            if (HeapProxyMirrorIsTwinned(heap)) {
+                g_twinned_mirror_count.fetch_sub(1, std::memory_order_release);
+            }
             g_heap_proxies.erase(it);
             g_heap_proxy_count.fetch_sub(1, std::memory_order_release);
             return;
@@ -2621,15 +4123,94 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
 }
 
 // Issue #583: records a completed descriptor write into a mirrored heap: the
-// dirty mark and the slot's kind in the mirror's side table.
+// dirty mark and the slot's kind in the mirror's side table. Issue #647: a view
+// that names a resource also records its opaque token, so the resource's
+// destroy can mark the slot stale and the next execute-time sync copies it
+// again. The binding records the same UAV form the kind side table holds, so
+// one write records one kind update.
 void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_slot,
-                           blackwall::gpu::DescriptorSlotKind kind) {
+                           blackwall::gpu::DescriptorSlotKind kind,
+                           uint64_t resource_token = blackwall::gpu::kNoKeptDescriptorResource) {
     if (heap == nullptr || heap->mirror == nullptr ||
         console_slot == blackwall::gpu::kInvalidDescriptorSlot) {
         return;
     }
     heap->mirror->CommitWrite(console_slot);
     heap->mirror->NoteSlotKind(console_slot, kind);
+    // Issue #647: the resource token is recorded only for a twinned mirror; the
+    // untwinned mirror the off switch builds keeps no token for this path. A
+    // write that names no resource still records the null token, which clears
+    // the token an overwritten view left behind (a CBV, a sampler or a null
+    // view over a slot that used to name a resource).
+    if (heap->mirror->twin_slots()) {
+        heap->mirror->NoteBinding(console_slot, resource_token,
+                                  blackwall::gpu::DescriptorUavKindOfSlotKind(kind));
+    }
+}
+
+// Issue #647: a resource was released, so every mirrored slot that still named
+// it is marked stale and the next execute-time sync copies it again. Only a
+// twinned mirror has a read view to refresh, so a run with no twinned mirror
+// answers on one atomic load, before the registry's lock.
+void MarkMirroredResourceStale(uint64_t resource_token) {
+    if (resource_token == blackwall::gpu::kNoKeptDescriptorResource) return;
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (HeapProxyMirrorIsTwinned(heap)) {
+            heap->mirror->MarkResourceStale(resource_token);
+        }
+    }
+}
+
+// Issue #647: the one copy of a sync pass runs for one entry, with the entry's
+// pair protected by the mirror (the shard's mutex is held across the copy).
+struct MirrorSyncCopyContext {
+    ID3D12Device* device = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_start{};
+    uint32_t increment = 0;
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+};
+
+void CopySyncedMirrorDescriptor(void* context, const blackwall::gpu::DescriptorMirrorSync& entry) {
+    auto* copy = static_cast<MirrorSyncCopyContext*>(context);
+    if (copy == nullptr || copy->device == nullptr) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = copy->cpu_start;
+    dst.ptr += static_cast<SIZE_T>(entry.read_slot) * copy->increment;
+    D3D12_CPU_DESCRIPTOR_HANDLE src = copy->cpu_start;
+    src.ptr += static_cast<SIZE_T>(entry.twin_slot) * copy->increment;
+    copy->device->CopyDescriptorsSimple(1, dst, src, copy->heap_type);
+}
+
+// Issue #647: the one re-sync an execute call runs, before any list of the
+// submission is executed. Each twinned mirrored heap drains its dirty bitset
+// once and the slots whose generation changed since the last sync are copied
+// from their write twin into their read view, one descriptor at a time. A heap
+// whose mirror is not built with twins is skipped and a run with no twinned
+// mirror answers on one atomic load, so an unarmed run behaves as it did
+// before; a sync refused because another was already in progress is counted by
+// the mirror. Each copy runs through the mirror with the pair protected, so a
+// pair recycled between the pass and its copy is refused and stays stale for
+// the next sync rather than copying into another owner's slot.
+void SyncMirroredHeapsBeforeExecute() {
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (!HeapProxyMirrorIsTwinned(heap) || heap->native_device == nullptr ||
+            heap->increment == 0) {
+            continue;
+        }
+        const blackwall::gpu::DescriptorMirrorSyncPass pass = heap->mirror->SyncBeforeExecute();
+        if (pass.refused || pass.slots.empty()) continue;
+        MirrorSyncCopyContext copy;
+        copy.device = heap->native_device;
+        copy.cpu_start = heap->cpu_start;
+        copy.increment = heap->increment;
+        copy.heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type);
+        for (const blackwall::gpu::DescriptorMirrorSync& entry : pass.slots) {
+            heap->mirror->CopySyncedSlot(entry, &CopySyncedMirrorDescriptor, &copy);
+        }
+    }
 }
 #endif  // _WIN32
 
@@ -2757,34 +4338,40 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12DescriptorHeap", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12DescriptorHeap", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DescHeapProxyQueryInterface,
-        &DescHeapProxyAddRef,
-        &DescHeapProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 0, DescHeapProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 1, DescHeapProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 2, DescHeapProxyRelease),
         &DescHeapProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
 std::array<ComVtableFn, 16> BuildDescHeapProxyVtable() {
     auto vtbl = MakeDescHeapProxyVtable(std::make_index_sequence<13>{});
-    vtbl[6] = &DescHeapProxySetName;      // +0x30
-    vtbl[7] = &DescHeapProxyGetDevice;    // +0x38 (ID3D12DeviceChild)
-    vtbl[8] = &DescHeapProxyGetDesc;      // +0x40 (ID3D12DescriptorHeap)
-    vtbl[9] = &DescHeapProxyGetCPUStart;  // +0x48 (verified in ConceptDestruction.exe: returns SIZE_T in RAX)
-    vtbl[10] = &DescHeapProxyGetGPUStart; // +0x50
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 3, DescHeapProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 4, DescHeapProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 5, DescHeapProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 6, DescHeapProxySetName);  // +0x30
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 7, DescHeapProxyGetDevice);  // +0x38 (ID3D12DeviceChild)
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8, DescHeapProxyGetDesc);  // +0x40 (ID3D12DescriptorHeap)
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 9, DescHeapProxyGetCPUStart);  // +0x48 (verified in ConceptDestruction.exe: returns SIZE_T in RAX)
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 10, DescHeapProxyGetGPUStart);  // +0x50
     return vtbl;
 }
 
@@ -2797,6 +4384,16 @@ struct XboxD3D12FenceProxy {
     ID3D12Fence* pc_fence = nullptr;
 #endif
 };
+
+void* PrivateDataHost(XboxD3D12FenceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_fence : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(FenceProxy, XboxD3D12FenceProxy)
 
 intptr_t BLACKWALL_GDK_CALLBACK FenceProxyQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
@@ -2851,25 +4448,36 @@ intptr_t BLACKWALL_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uint
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Fence", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_FENCE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Fence", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
-    return {&FenceProxyQueryInterface, &FenceProxyAddRef, &FenceProxyRelease, &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 0, FenceProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 1, FenceProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 2, FenceProxyRelease),
+        &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildFenceProxyVtable() {
     auto vtbl = MakeFenceProxyVtable(std::make_index_sequence<13>{});
-    vtbl[6] = &FenceProxySetName;
-    vtbl[8] = &FenceProxyGetCompletedValue;
-    vtbl[9] = &FenceProxySetEventOnCompletion;
-    vtbl[10] = &FenceProxySignal;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 3, FenceProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 4, FenceProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 5, FenceProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 6, FenceProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 8, FenceProxyGetCompletedValue);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 9, FenceProxySetEventOnCompletion);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 10, FenceProxySignal);
     return vtbl;
 }
 const auto kXboxFenceProxyVtbl = BuildFenceProxyVtable();
@@ -2881,6 +4489,15 @@ struct XboxD3D12CommandAllocatorProxy {
     ID3D12CommandAllocator* pc_alloc = nullptr;
 #endif
 };
+void* PrivateDataHost(XboxD3D12CommandAllocatorProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_alloc : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(AllocProxy, XboxD3D12CommandAllocatorProxy)
 intptr_t BLACKWALL_GDK_CALLBACK AllocProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2920,24 +4537,35 @@ intptr_t BLACKWALL_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12CommandAllocator", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12CommandAllocator", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
-    return {&AllocProxyQueryInterface, &AllocProxyAddRef, &AllocProxyRelease, &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 0, AllocProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 1, AllocProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 2, AllocProxyRelease),
+        &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildAllocProxyVtable() {
     auto vtbl = MakeAllocProxyVtable(std::make_index_sequence<13>{});
-    vtbl[6] = &AllocProxySetName;
-    vtbl[8] = &AllocProxyReset;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 3, AllocProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 4, AllocProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 5, AllocProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 6, AllocProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 8, AllocProxyReset);
     return vtbl;
 }
 const auto kXboxCommandAllocatorProxyVtbl = BuildAllocProxyVtable();
@@ -3029,12 +4657,27 @@ struct XboxD3D12SimpleObjectProxy {
     // answered for another.  Zero on every object that is not a root
     // signature.
     uint64_t root_sig_blob_digest = 0;
+    // Issue #575: whether the serialized blob this root signature was created
+    // from carries a descriptor table parameter.
+    bool root_sig_uses_table = false;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, the CacheDigest of the serialized blob (the same value the
+    // handle path's root signature entry keeps as its blob_digest). The
+    // manifest pipeline key folds it, so a state built on this surface names
+    // the state the handle-created book entry names. Zero on every object that
+    // is not a root signature.
+    uint64_t root_sig_manifest_digest = 0;
     // F29: the stable digest of the state, and the handle of the handle-based device
     // that built it. Both are zero on an object that is not a pipeline state and on
     // a state built by a COM device this shim does not track, which is then never a
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #852: the manifest pipeline key of the state this proxy wraps, the
+    // identity the pipeline book and the warm manifest name it by. Zero on a
+    // state whose key is unknown and on every object that is not a pipeline
+    // state.
+    uint64_t pso_manifest_key = 0;
     uint64_t owner_device_handle = 0;
     // A command signature's indirect arguments (Tier 3, Track 3): the bytes
     // of one record and what the record runs, so that the command list can
@@ -3092,6 +4735,15 @@ struct XboxD3D12SimpleObjectProxy {
     std::vector<std::pair<uint32_t, ID3D12PipelineState*>> mask_variants;
 #endif
 };
+void* PrivateDataHost(XboxD3D12SimpleObjectProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_obj : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(SimpleObj, XboxD3D12SimpleObjectProxy)
 // i311: declared here, built below beside the coverage ranges they wrap. The
 // first state a signature's plain form is refused for builds the twin once.
 void EnsureRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device);
@@ -3141,28 +4793,39 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr,
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    if (blackwall::ImpactStatsEnabled()) {
-        auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
-        const char* kind = obj ? obj->kind : "Object";
-        RecordSlotImpactNamed(std::string("XboxID3D12") + kind, static_cast<uint32_t>(Slot),
-                              kImpactNotImplemented,
-                              reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    }
-    if (TraceEnabled()) {
-        auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        if (blackwall::ImpactStatsEnabled()) {
+            auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
+            const char* kind = obj ? obj->kind : "Object";
+            RecordSlotImpactNamed(std::string("XboxID3D12") + kind, static_cast<uint32_t>(Slot),
+                                  kImpactNotImplemented,
+                                  reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        }
+        if (TraceEnabled()) {
+            auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
-    return {&SimpleObjQueryInterface, &SimpleObjAddRef, &SimpleObjRelease, &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 0, SimpleObjQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 1, SimpleObjAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 2, SimpleObjRelease),
+        &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildSimpleObjVtable() {
     auto vtbl = MakeSimpleObjVtable(std::make_index_sequence<13>{});
-    vtbl[6] = &SimpleObjSetName;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 3, SimpleObjGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 4, SimpleObjSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 5, SimpleObjSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 6, SimpleObjSetName);
     return vtbl;
 }
 const auto kXboxSimpleObjProxyVtbl = BuildSimpleObjVtable();
@@ -3237,12 +4900,28 @@ struct XboxD3D12PipelineLibraryProxy {
 #endif
 };
 
+// Issue #844: the host library the proxy wraps is the object its private-data
+// trio forwards to.
+void* PrivateDataHost(XboxD3D12PipelineLibraryProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->native : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+
 // F9: the pipeline journal is written back when the device goes away. The
 // definitions are below, beside the pool they belong to; the device's own
 // teardown runs above the pool it waits for.
 void SavePipelineJournalFor(const std::string& directory);
 bool PipelinePoolArmed();
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool();
+// Issue #576: the preload helpers defined beside the preload itself, declared
+// here because the device and proxy teardowns wait on their own run.
+blackwall::gpu::PipelinePreloadStats ShimPreloadStatsFor(
+    const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run);
+void WaitShimPipelinePreload(const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run);
 blackwall::gpu::PipelineCompileJobGate& DriverCompileGate();
 uint32_t ShimPipelineStallMs();
 blackwall::gpu::PipelineCompileDispatcher& ShimPipelineStallDispatcher();
@@ -3255,6 +4934,11 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
     // i378: armed workers drain before the device goes away. A compile still
     // running or still queued holds the host device pointer this teardown is
     // about to release, and a queued one would run against a dead device.
+    // Issue #576: wait for this device's preload workers before the lift cache
+    // they write into is torn down with the backend. With no preload this is
+    // the no-op it was.
+    WaitShimPipelinePreload(preload_run);
+    preload_run.reset();
     if (PipelinePoolArmed()) {
         ShimPipelinePool().Drain();
         // The pool's own record of the run, one line at teardown: what was
@@ -3302,8 +4986,10 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
 // one rule covers both caches.
 // Diagnostic: a per-thread tag every instrumented diagnostic line carries, so
 // lines from concurrent compiles can be paired in the trace.
-static std::string DiagTag() {
-    char tag[24];
+// Issue #830: formatted into a fixed per-thread buffer, so reading the tag
+// allocates nothing on a trace path.
+static const char* DiagTag() {
+    static thread_local char tag[24];
     std::snprintf(tag, sizeof(tag), "t%lu", (unsigned long)GetCurrentThreadId());
     return tag;
 }
@@ -3324,6 +5010,48 @@ uint64_t CacheFold(uint64_t h, uint64_t value) {
     h ^= value;
     h *= 1099511628211ull;
     return h;
+}
+
+// Issue #575: whether a serialized root signature blob carries at least one
+// descriptor table parameter. Used to name the compute shape beside a contained
+// compiler fault; a blob that does not deserialize answers false.
+bool RootSignatureBlobUsesDescriptorTable(const void* blob, size_t blob_len) {
+#if defined(_WIN32)
+    if (blob == nullptr || blob_len == 0) return false;
+    ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(
+            blob, blob_len, __uuidof(ID3D12VersionedRootSignatureDeserializer),
+            reinterpret_cast<void**>(&deserializer))) ||
+        deserializer == nullptr) {
+        return false;
+    }
+    bool uses_table = false;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc =
+        deserializer->GetUnconvertedRootSignatureDesc();
+    if (desc != nullptr) {
+        if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+            for (UINT i = 0; i < desc->Desc_1_1.NumParameters; ++i) {
+                if (desc->Desc_1_1.pParameters[i].ParameterType ==
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                    uses_table = true;
+                }
+            }
+        } else if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+            for (UINT i = 0; i < desc->Desc_1_0.NumParameters; ++i) {
+                if (desc->Desc_1_0.pParameters[i].ParameterType ==
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                    uses_table = true;
+                }
+            }
+        }
+    }
+    deserializer->Release();
+    return uses_table;
+#else
+    (void)blob;
+    (void)blob_len;
+    return false;
+#endif
 }
 
 // The name a pipeline is stored in the library under, as the wide string the
@@ -3418,10 +5146,22 @@ uint32_t ShimPipelineWorkers() {
 // it off with `BLACKWALL_PIPELINE_WAIT_MS=0`.
 bool PipelinePoolArmed() { return ShimPipelineWaitMs() > 0; }
 
+// Issue #642: the shader-family pre-request switch, read once per process.
+bool ShimPipelineFamilyPrefetchArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPipelineFamilyPrefetchEnvVar);
+        return blackwall::gpu::PipelineFamilyPrefetchFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     static blackwall::gpu::PipelineWorkerPool pool(
         ShimPipelineWorkers(), ShimPipelineWaitMs(),
         blackwall::gpu::kDefaultSlowPipelineMicros, blackwall::gpu::kDefaultBadPipelineStrikes);
+    static const bool family_armed =
+        (pool.SetFamilyPrefetchArmed(ShimPipelineFamilyPrefetchArmed()), true);
+    (void)family_armed;
     // i378: the arming decision is logged once, at the pool's first use.
     static const bool logged = []() {
         const blackwall::gpu::PipelinePoolSizing& sizing = ShimPipelineSizing();
@@ -3444,6 +5184,54 @@ blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     }();
     (void)logged;
     return pool;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+//
+// The switches are class B and off by default: unset, empty, zero or an
+// unparsable value leaves both limits at zero, the gate answers as if it were
+// absent, and every wait and compile is the call it was. A presented frame or a
+// headless frame boundary starts a new frame in the gate, which refreshes the
+// wait budget and clears the deferral list.
+
+blackwall::gpu::PipelineFrameGate& ShimPipelineFrameGate() {
+    static blackwall::gpu::PipelineFrameGate gate([]() {
+        blackwall::gpu::PipelineFrameGateLimits limits;
+        const std::string budget_name(blackwall::gpu::kPipelineFrameBudgetEnvVar);
+        const std::string reserve_name(blackwall::gpu::kPipelineMemoryReserveEnvVar);
+        const std::string large_name(blackwall::gpu::kPipelineLargeCompileEnvVar);
+        limits.frame_budget_ms =
+            blackwall::gpu::PipelineFrameBudgetMsFromValue(std::getenv(budget_name.c_str()));
+        limits.memory_reserve_bytes =
+            static_cast<uint64_t>(blackwall::gpu::PipelineMemoryReserveMbFromValue(
+                std::getenv(reserve_name.c_str()))) *
+            1024ull * 1024ull;
+        limits.large_compile_bytes = blackwall::gpu::PipelineLargeCompileBytesFromValue(
+            std::getenv(large_name.c_str()));
+        return limits;
+    }());
+    return gate;
+}
+
+// One capped line per gate event (16 of them per run), naming the state, the
+// compile's size, the free and reserve figures and the gate's own reason.
+void LogPipelineGateEvent(const char* event, uint64_t state, uint64_t compile_bytes,
+                          blackwall::gpu::CompileGateReason reason, uint64_t free_bytes,
+                          uint64_t reserve_bytes) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    char hex[24] = {};
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(state));
+    std::fprintf(stderr,
+                 "[Blackwall][pipeline] compile_gate event=%s state=%s bytes=%llu free_mb=%llu "
+                 "reserve_mb=%llu reason=%s\n",
+                 event, hex, static_cast<unsigned long long>(compile_bytes),
+                 static_cast<unsigned long long>(free_bytes / (1024ull * 1024ull)),
+                 static_cast<unsigned long long>(reserve_bytes / (1024ull * 1024ull)),
+                 blackwall::gpu::CompileGateReasonName(reason));
+    std::fflush(stderr);
 }
 
 // ---------------------------------------------------------------------------
@@ -3525,6 +5313,229 @@ void SavePipelineJournalFor(const std::string& directory) {
     const auto path = std::filesystem::path(directory) /
                       std::string(blackwall::gpu::kPipelineJournalFileName);
     ShimPipelinePool().SaveJournal(path.string());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #576: the in-run preload of recorded pipeline states
+// ---------------------------------------------------------------------------
+//
+// A previous run that named `BLACKWALL_PIPELINE_BOOK` left a pipeline book and
+// the console shader blobs its states were built from. With
+// `BLACKWALL_PIPELINE_WARMUP=1` device creation reads that book, plans the
+// recorded states against the frame pool's bad set (read only) and the
+// warm-start preload ceiling, and submits the admitted states to a preload pool
+// of its own, where the workers lift them through one compile-job gate slot
+// each into the device's lifted-DXIL cache. The preload never touches the
+// frame pool's key space or the faulted store: a preload that succeeds or
+// fails cannot change how the frame's own pooled compile answers. Each device
+// keeps its own run and its own lift cache, so a second or guest device fills
+// its own cache. The switch is class B: unset, empty or any other value leaves
+// device creation as it was.
+
+std::atomic<bool> g_pipeline_warmup_armed{false};
+
+bool ShimPipelineWarmupArmed() {
+    return g_pipeline_warmup_armed.load(std::memory_order_relaxed);
+}
+
+// The switch, resolved once per device creation so a PSO creation never reads
+// the environment again.
+void ResolveShimPipelineWarmup() {
+    const std::string name(blackwall::gpu::kPipelineWarmupEnvVar);
+    g_pipeline_warmup_armed.store(
+        blackwall::gpu::PipelineWarmupFromValue(std::getenv(name.c_str())),
+        std::memory_order_relaxed);
+}
+
+std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& stats) {
+    char text[256] = {};
+    std::snprintf(text, sizeof(text),
+                  "entries=%llu unique=%llu admitted=%llu submitted=%llu preloaded=%llu "
+                  "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s",
+                  static_cast<unsigned long long>(stats.entries),
+                  static_cast<unsigned long long>(stats.unique),
+                  static_cast<unsigned long long>(stats.admitted),
+                  static_cast<unsigned long long>(stats.submitted),
+                  static_cast<unsigned long long>(stats.preloaded),
+                  static_cast<unsigned long long>(stats.deferred),
+                  static_cast<unsigned long long>(stats.refused),
+                  static_cast<unsigned long long>(stats.cancelled),
+                  static_cast<unsigned long long>(stats.admitted_bytes /
+                                                  blackwall::gpu::kPreloadBytesPerMiB),
+                  blackwall::gpu::PreloadStopReasonName(stats.stop));
+    return std::string(text);
+}
+
+// Reads one recorded shader blob. A missing or unreadable file is a refusal of
+// that state and never ends the device creation.
+bool ReadRecordedShaderBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    in.seekg(0, std::ios::beg);
+    if (size <= 0) return false;
+    out.resize(static_cast<size_t>(size));
+    in.read(reinterpret_cast<char*>(out.data()), size);
+    return in.good() || in.eof();
+}
+
+// One compile-job slot held around each preload lift, so the preload runs under
+// the same in-flight bound as the title's own compile jobs.
+struct PreloadCompileGateSlot {
+    blackwall::gpu::PipelineCompileJobGate& gate;
+    explicit PreloadCompileGateSlot(blackwall::gpu::PipelineCompileJobGate& g) : gate(g) {
+        gate.Acquire();
+    }
+    ~PreloadCompileGateSlot() { gate.Release(); }
+    PreloadCompileGateSlot(const PreloadCompileGateSlot&) = delete;
+    PreloadCompileGateSlot& operator=(const PreloadCompileGateSlot&) = delete;
+};
+
+// The preload sink: every recorded state's shader blobs are read from the book
+// directory, checked against the digest the book recorded for them (the
+// book-to-blob identity check: a blob that does not hash to the record is a
+// different shader and is refused), and lifted into `lift_cache` under the
+// book's root signature digest as the lift contract, the same contract the
+// frame's creation path keys its lift by.
+blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& directory,
+                                                const blackwall::gpu::PipelineBookEntry& entry,
+                                                blackwall::rdna2::LiftCache& lift_cache) {
+    struct Blob {
+        const std::string* name;
+        uint64_t digest;
+    };
+    const Blob blobs[3] = {{&entry.vs_blob, entry.vs_digest},
+                           {&entry.ps_blob, entry.ps_digest},
+                           {&entry.cs_blob, entry.cs_digest}};
+    bool translated_any = false;
+    for (const Blob& blob : blobs) {
+        if (blob.name->empty()) continue;
+        std::vector<uint8_t> bytes;
+        if (!ReadRecordedShaderBlob(directory / *blob.name, bytes)) {
+            return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                            "recorded pipeline shader blob is missing");
+        }
+        if (blackwall::HashShaderBytes(bytes.data(), bytes.size()) != blob.digest) {
+            return blackwall::Status::Error(
+                blackwall::StatusCode::IoError,
+                "recorded pipeline shader blob does not match its book record");
+        }
+        PreloadCompileGateSlot slot(DriverCompileGate());
+        blackwall::ShaderTranslationResult translated{};
+        const blackwall::Status status = blackwall::TranslateXboxShaderToPc(
+            bytes, translated, &lift_cache, entry.root_signature_digest);
+        if (!status.ok()) return status;
+        translated_any = true;
+    }
+    if (!translated_any) {
+        return blackwall::Status::Error(blackwall::StatusCode::InvalidArgument,
+                                        "pipeline book entry names no shader blob");
+    }
+    return blackwall::Status::Ok();
+}
+
+// Issue #642: the book entries the family pre-request can lift, keyed by the
+// manifest pipeline key the family index records. Loaded once, only while the
+// switch is armed; with no book named it holds nothing and no sibling queues.
+struct ShimPipelineFamilyBook {
+    std::string directory;
+    std::unordered_map<uint64_t, blackwall::gpu::PipelineBookEntry> by_key;
+};
+
+std::shared_ptr<const ShimPipelineFamilyBook> ShimPipelineFamilyBookEntries() {
+    if (!ShimPipelineFamilyPrefetchArmed()) return nullptr;
+    static const std::shared_ptr<const ShimPipelineFamilyBook> book = []() {
+        auto loaded = std::make_shared<ShimPipelineFamilyBook>();
+        loaded->directory = ShimPipelineBookDirectory();
+        if (loaded->directory.empty()) {
+            return std::shared_ptr<const ShimPipelineFamilyBook>(loaded);
+        }
+        const std::filesystem::path path =
+            std::filesystem::path(loaded->directory) /
+            std::string(blackwall::gpu::kPipelineBookFileName);
+        const std::vector<blackwall::gpu::PipelineBookEntry> entries =
+            blackwall::gpu::ReadPipelineBook(path.string());
+        blackwall::gpu::PipelineWorkerPool& pool = ShimPipelinePool();
+        for (const blackwall::gpu::PipelineBookEntry& entry : entries) {
+            if (entry.kind.empty() || entry.kind == "graphics") {
+                pool.RecordFamily(blackwall::gpu::PipelineFamilyKey{entry.key, entry.vs_digest});
+                if (entry.key != 0) loaded->by_key.emplace(entry.key, entry);
+            }
+        }
+        return std::shared_ptr<const ShimPipelineFamilyBook>(loaded);
+    }();
+    return book;
+}
+
+// Issue #642: the compile a pre-requested sibling gets on the pool. It lifts
+// the sibling's recorded shader blobs into the device's lift cache so the
+// state's own creation later answers from the cache instead of lifting on the
+// title thread. A lift that is refused is logged and answered Ok: the sibling
+// pre-request must never mark the state bad in the frame pool, because the
+// state's own creation still has to compile it.
+blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory ShimFamilyCompileFactory(
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache) {
+    if (!ShimPipelineFamilyPrefetchArmed() || !lift_cache) return {};
+    const std::shared_ptr<const ShimPipelineFamilyBook> book = ShimPipelineFamilyBookEntries();
+    if (!book || book->by_key.empty()) return {};
+    const std::string directory = book->directory;
+    // The cache is captured by shared ownership, so a pre-requested sibling's
+    // lift job keeps it alive even after its device is torn down.
+    return [book, directory, lift_cache](uint64_t sibling_key)
+               -> blackwall::gpu::PipelineWorkerPool::Compile {
+        const auto it = book->by_key.find(sibling_key);
+        if (it == book->by_key.end()) return {};
+        const blackwall::gpu::PipelineBookEntry entry = it->second;
+        return [directory, entry, lift_cache, sibling_key]() -> blackwall::Status {
+            const blackwall::Status lifted = TranslateRecordedPreloadEntry(
+                std::filesystem::path(directory), entry, *lift_cache);
+            if (!lifted.ok()) {
+                std::fprintf(stderr,
+                             "[Blackwall][d3d12_xs] pipeline family prefetch refused "
+                             "state=%016llx: %s\n",
+                             static_cast<unsigned long long>(sibling_key),
+                             lifted.message.c_str());
+                std::fflush(stderr);
+            }
+            return blackwall::Status::Ok();
+        };
+    };
+}
+
+// Starts the in-run preload into `lift_cache`. Does nothing and returns null
+// with the switch off or with no book directory named. The frame pool is
+// passed as a read-only bad-set source; the run compiles in its own pool.
+std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
+    blackwall::rdna2::LiftCache& lift_cache) {
+    if (!ShimPipelineWarmupArmed()) return nullptr;
+    const std::string directory = ShimPipelineBookDirectory();
+    if (directory.empty()) return nullptr;
+    LoadPipelineJournalFor(directory);
+    const std::filesystem::path book_dir(directory);
+    const blackwall::gpu::PreloadMemoryFacts facts =
+        blackwall::gpu::QueryHostPreloadMemoryFacts();
+    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> run =
+        blackwall::gpu::StartPipelineBookPreload(
+            directory, ShimPipelinePool(),
+            [book_dir, &lift_cache](const blackwall::gpu::PipelineBookEntry& entry) {
+                return TranslateRecordedPreloadEntry(book_dir, entry, lift_cache);
+            },
+            facts, ShimPipelineWorkers());
+    const blackwall::gpu::PipelinePreloadStats stats = run->Stats();
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] pipeline preload: %s\n",
+                 ShimPipelinePreloadLine(stats).c_str());
+    std::fflush(stderr);
+    return run;
+}
+
+blackwall::gpu::PipelinePreloadStats ShimPreloadStatsFor(
+    const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run) {
+    return run ? run->Stats() : blackwall::gpu::PipelinePreloadStats{};
+}
+
+void WaitShimPipelinePreload(const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run) {
+    if (run) run->Wait();
 }
 
 #if defined(_WIN32)
@@ -3640,6 +5651,35 @@ bool PsoCompilerGuardEnabled() {
     return enabled;
 }
 
+// Issue #575: the compute compiler containment switch, read once per process
+// the way the guard switch is. Exact "1" arms the containment; anything else
+// leaves every compute compile the call it was before.
+bool ComputeFaultContainmentEnabled() {
+    static const bool enabled = []() {
+        const std::string name(blackwall::gpu::kComputeFaultContainmentEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        const bool on = blackwall::gpu::ComputeFaultContainmentFromValue(raw);
+        if (on) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] compute fault containment: %s=%s -> on\n",
+                         name.c_str(), raw != nullptr ? raw : "(unset)");
+            std::fflush(stderr);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// Issue #575: the compute shape a compile records beside a fault. The bits
+// combine, so a lifted program that spills and reads a descriptor table carries
+// both. A graphics compile passes the plain shape and no containment.
+uint32_t ComputeShapeFrom(bool spill_arena, bool descriptor_table) {
+    uint32_t shape = BW_PSO_COMPUTE_SHAPE_PLAIN;
+    if (spill_arena) shape |= BW_PSO_COMPUTE_SHAPE_SPILL_ARENA;
+    if (descriptor_table) shape |= BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE;
+    return shape;
+}
+
 // Issue #525: the one process-wide in-flight driver compile job gate. Every
 // title pipeline-creation path in this shim takes a slot before the driver call
 // (the runner's own present-compose state is built once and direct), so a pool
@@ -3672,10 +5712,11 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
 // its slot, and the bounded path's job runs it on its compile thread while the
 // dispatcher holds the slot for it.
 long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
-                       uint64_t state_digest, uint64_t shader_hash, BwPsoCompileFault* fault,
-                       bool guard_enabled) {
+                       uint64_t state_digest, uint64_t shader_hash, uint32_t compute_shape,
+                       int32_t contain, BwPsoCompileFault* fault, bool guard_enabled) {
     if (guard_enabled) {
-        return BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
+        return BwPsoGuardedComputeCompile(body, context, what, state_digest, shader_hash,
+                                          compute_shape, contain, fault);
     }
     return body(context);
 }
@@ -3688,20 +5729,21 @@ long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
 // slots for the rest of the run. Scalars only, so MSVC allows the __try block.
 long RunCompileUnderJobSlot(BwPsoCompileBody body, void* context, const char* what,
                             uint64_t state_digest, uint64_t shader_hash,
-                            BwPsoCompileFault* fault, bool guard_enabled) {
+                            uint32_t compute_shape, int32_t contain, BwPsoCompileFault* fault,
+                            bool guard_enabled) {
     long result = BW_PSO_SEH_E_FAIL;
     blackwall::gpu::PipelineCompileJobGate& gate = DriverCompileGate();
     gate.Acquire();
 #if defined(_WIN32)
     __try {
-        result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
-                                   guard_enabled);
+        result = RunCompileGuarded(body, context, what, state_digest, shader_hash, compute_shape,
+                                   contain, fault, guard_enabled);
     } __finally {
         gate.Release();
     }
 #else
-    result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
-                               guard_enabled);
+    result = RunCompileGuarded(body, context, what, state_digest, shader_hash, compute_shape,
+                               contain, fault, guard_enabled);
     gate.Release();
 #endif
     return result;
@@ -3743,6 +5785,10 @@ struct BoundedComputeJob {
     std::shared_ptr<ID3D12RootSignature> root_ref;
     uint64_t state_digest = 0;
     uint64_t shader_hash = 0;
+    // Issue #575: the compute shape the job records beside a contained fault,
+    // and whether the containment policy is armed for this job.
+    uint32_t compute_shape = BW_PSO_COMPUTE_SHAPE_PLAIN;
+    bool contain = false;
     BwPsoCompileFault fault{};
 };
 
@@ -3802,7 +5848,8 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
         const long guarded = RunCompileGuarded(&GraphicsCompileBody, &call,
                                                "CreateGraphicsPipelineState",
                                                owned->state_digest, owned->shader_hash,
-                                               &owned->fault, PsoCompilerGuardEnabled());
+                                               BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &owned->fault,
+                                               PsoCompilerGuardEnabled());
         blackwall::gpu::PipelineCompileAnswer answer;
         answer.hr = static_cast<int32_t>(guarded);
         answer.value = built;
@@ -3837,7 +5884,8 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
 HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
-                                     uint64_t shader_hash) {
+                                     uint64_t shader_hash, uint32_t compute_shape, bool contain,
+                                     blackwall::gpu::PsoRefusalTable* refused) {
     auto owned = std::make_shared<BoundedComputeJob>();
     owned->device = device;
     owned->desc = desc;
@@ -3852,6 +5900,8 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
     owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
     owned->state_digest = state_digest;
     owned->shader_hash = shader_hash;
+    owned->compute_shape = compute_shape;
+    owned->contain = contain;
 
     blackwall::gpu::PipelineCompileDispatcher::Job job;
     // The same device retention the graphics job takes.
@@ -3865,6 +5915,7 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
         const long guarded = RunCompileGuarded(&ComputeCompileBody, &call,
                                                "CreateComputePipelineState",
                                                owned->state_digest, owned->shader_hash,
+                                               owned->compute_shape, owned->contain ? 1 : 0,
                                                &owned->fault, PsoCompilerGuardEnabled());
         blackwall::gpu::PipelineCompileAnswer answer;
         answer.hr = static_cast<int32_t>(guarded);
@@ -3886,7 +5937,14 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         if (built != nullptr) built->Release();
         *out = nullptr;
-        return E_FAIL;
+        // Issue #575: a contained compute fault answers the named refusal and
+        // records the failed state as refused so a repeat request never drives
+        // the driver again.
+        if (contain && refused != nullptr) {
+            refused->Record(state_digest,
+                            blackwall::gpu::MakePsoRefusalRecord(state_digest, owned->fault));
+        }
+        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
     }
     *out = built;
     return static_cast<HRESULT>(dispatched.hr);
@@ -3916,9 +5974,9 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded =
-        RunCompileUnderJobSlot(&GraphicsCompileBody, &call, "CreateGraphicsPipelineState",
-                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
+    const long guarded = RunCompileUnderJobSlot(
+        &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
+        BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -3932,31 +5990,73 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     return hr;
 }
 
-// One compute compile, under the same guard and the same compile-job slot.
+// One compute compile, under the same guard and the same compile-job slot, with
+// the compute shape the state names and the per-device refusal table of issue
+// #575. With BLACKWALL_COMPUTE_FAULT_CONTAINMENT off every compile is the call
+// it was before; with it armed a caught fault answers the named refusal and the
+// state is recorded refused so a repeat request drives no driver compile.
 HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
-                                     uint64_t shader_hash) {
+                                     uint64_t shader_hash, uint32_t compute_shape,
+                                     blackwall::gpu::PsoRefusalTable* refused) {
     if (out == nullptr) return E_INVALIDARG;
+    const bool contain = ComputeFaultContainmentEnabled();
+    if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
+        *out = nullptr;
+        return static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT);
+    }
     // Issue #616: the same bound the graphics call takes, when the switch arms
     // it; off by default.
     if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash);
+        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash,
+                                            compute_shape, contain, refused);
     }
     ComputeCompileCall call;
     call.device = device;
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded =
-        RunCompileUnderJobSlot(&ComputeCompileBody, &call, "CreateComputePipelineState",
-                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
+    const long guarded = RunCompileUnderJobSlot(
+        &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
+        compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
-        return E_FAIL;
+        if (contain && refused != nullptr) {
+            refused->Record(state_digest,
+                            blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+        }
+        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
     }
     return static_cast<HRESULT>(guarded);
+}
+
+// N7: the one shader-heap ceiling decision, shared by the graphics and the
+// compute pipeline builds on both device entries. `bytecode_bytes` is what the
+// state charges against the ceiling: every stage a graphics description names,
+// or the compute shader alone. `compile` is the guarded driver call the ceiling
+// stands in front of, and `retry` is the runtime-coverage twin attempt; both
+// update the caller's `hr` and output, and each answers that a state exists
+// only when one does. The order is the graphics path's: the ceiling is checked
+// before the driver, a compile that built nothing gets the twin retry, and only
+// a state still missing after the retry answers E_OUTOFMEMORY (the ceiling
+// refused) or the driver's own failure. Returns S_OK when a state exists, else
+// the code to return to the title.
+HRESULT CompilePipelineUnderShaderHeapCeiling(std::uint64_t bytecode_bytes,
+                                              const blackwall::gpu::ShaderDriverCompile& compile,
+                                              const blackwall::gpu::ShaderDriverRetry& retry,
+                                              HRESULT* hr) {
+    const blackwall::Status compiled =
+        blackwall::gpu::CompileShaderWithRetry(ShimShaderHeap(), bytecode_bytes, compile, retry);
+    if (compiled.ok()) {
+        return S_OK;
+    }
+    std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+    if (compiled.code == blackwall::StatusCode::ShaderError) {
+        return E_OUTOFMEMORY;
+    }
+    return *hr;
 }
 
 // Whether `bytes` behind `p` sit in committed, readable memory.  Defined
@@ -4198,77 +6298,205 @@ struct DeferredGraphicsPipeline {
     }
 };
 
+// Issue #932: the deferred graphics builds, keyed by pipeline key. A state the
+// frame wait budget deferred has its build with the worker pool and its holder
+// kept here until a later frame answers ready from it; the retry adopts the
+// holder instead of compiling the state inline on the calling thread. The
+// store is bounded (kDefaultDeferredBuildsCap): past the cap the oldest holder
+// is dropped and a later retry falls back to the compile-inline path it had
+// before. One per process.
+blackwall::gpu::PipelineDeferredBuilds& ShimDeferredGraphicsBuilds() {
+    static blackwall::gpu::PipelineDeferredBuilds builds;
+    return builds;
+}
+
 // The pool's answer to one graphics compile: the state it built when the wait
 // covered it, and the calling thread's own compile when it did not. A failed
 // compile leaves `*out` null and returns the driver's error.
-HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
-                                        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-                                        uint64_t key, ID3D12PipelineState** out) {
+HRESULT CompileGraphicsPipelineWithPool(
+    ID3D12Device* native_dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t key,
+    ID3D12PipelineState** out,
+    const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {},
+    uint64_t family_key = 0) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
-    const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
-        if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
-            return std::vector<uint8_t>();
-        }
-        const auto* first = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
-        return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
+    // Issue #932: a state the frame budget deferred keeps its holder under its
+    // pipeline key, so a retry of the same state adopts that holder and waits
+    // on the key's own worker build. The retry submits nothing and never
+    // compiles the state inline on the calling thread: while the worker still
+    // runs it answers pending again, and the frame that finds the key done
+    // answers ready from it. A key with no kept holder is the call it was.
+    auto deferred = std::static_pointer_cast<DeferredGraphicsPipeline>(
+        ShimDeferredGraphicsBuilds().Find(key));
+    const bool deferred_retry = deferred != nullptr;
+    // Issue #932: true when this call's own fresh background compile was
+    // accepted by the pool. A refused submission (the key still carries an
+    // earlier job) leaves this false, so its fresh holder is never kept.
+    bool submitted = false;
+    // Issue #838: the device-removal query the pool asks only when this compile
+    // fails. `GetDeviceRemovedReason()` is safe at any point and answers S_OK
+    // until the device is gone, so a failure while it names a removal is
+    // attributed to device loss rather than to the pipeline being compiled.
+    const blackwall::gpu::PipelineDeviceLostQuery device_gone = [native_dev]() -> bool {
+        return native_dev == nullptr || native_dev->GetDeviceRemovedReason() != S_OK;
     };
-    auto deferred = std::make_shared<DeferredGraphicsPipeline>();
-    deferred->desc = desc;
-    deferred->vs = stage(desc.VS);
-    deferred->ps = stage(desc.PS);
-    deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
-    deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
-    // The worker may run after the caller's own element storage is gone, so
-    // the deferred description owns what its input layout names.
-    CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
-    std::shared_ptr<ID3D12RootSignature> root_ref;
-    if (desc.pRootSignature) {
-        desc.pRootSignature->AddRef();
-        root_ref = std::shared_ptr<ID3D12RootSignature>(
-            desc.pRootSignature,
-            [](ID3D12RootSignature* root) {
-                if (root) root->Release();
-            });
+    // Issue #593: the free-memory gate for large compiles, armed only when the
+    // reserve switch names a reserve. A compile at or above the size class while
+    // free memory is below the reserve is refused before anything is queued,
+    // counted on the gate and named on one capped line. With the switch off the
+    // gate is never asked and nothing is logged. Issue #932: a deferred retry is
+    // not asked again, because the compile it adopts was already admitted.
+    blackwall::gpu::PipelineFrameGate& frame_gate = ShimPipelineFrameGate();
+    if (!deferred_retry && frame_gate.memory_gate_armed()) {
+        const uint64_t compile_bytes = GraphicsShaderBytecodeBytes(desc);
+        const uint64_t free_bytes = blackwall::gpu::QueryHostPipelineFreeMemoryBytes();
+        const blackwall::gpu::CompileGateReason reason =
+            frame_gate.AdmitCompileWithFreeMemory(compile_bytes, free_bytes);
+        if (reason != blackwall::gpu::CompileGateReason::kNone) {
+            LogPipelineGateEvent("refused", key, compile_bytes, reason, free_bytes,
+                                 frame_gate.memory_reserve_bytes());
+            return E_OUTOFMEMORY;
+        }
     }
-    ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref, key]() -> blackwall::Status {
-        ID3D12PipelineState* built = nullptr;
-        // F29: the worker's compile is guarded like the caller's, because a driver
-        // compiler fault on a worker thread ends the process just as surely.
-        const HRESULT hr = GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
-        {
-            std::lock_guard<std::mutex> lock(deferred->mutex);
-            deferred->hr = hr;
-            deferred->result = built;
+    if (!deferred_retry) {
+        const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
+            if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
+                return std::vector<uint8_t>();
+            }
+            const auto* first = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
+            return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
+        };
+        deferred = std::make_shared<DeferredGraphicsPipeline>();
+        deferred->desc = desc;
+        deferred->vs = stage(desc.VS);
+        deferred->ps = stage(desc.PS);
+        deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
+        deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
+        // The worker may run after the caller's own element storage is gone, so
+        // the deferred description owns what its input layout names.
+        CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
+        std::shared_ptr<ID3D12RootSignature> root_ref;
+        if (desc.pRootSignature) {
+            desc.pRootSignature->AddRef();
+            root_ref = std::shared_ptr<ID3D12RootSignature>(
+                desc.pRootSignature,
+                [](ID3D12RootSignature* root) {
+                    if (root) root->Release();
+                });
         }
-        if (FAILED(hr) || built == nullptr) {
-            return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
-                                            "background CreateGraphicsPipelineState failed");
+        const auto background_compile =
+            [native_dev, deferred, root_ref, key]() -> blackwall::Status {
+            ID3D12PipelineState* built = nullptr;
+            // F29: the worker's compile is guarded like the caller's, because a
+            // driver compiler fault on a worker thread ends the process just as
+            // surely.
+            const HRESULT hr =
+                GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
+            {
+                std::lock_guard<std::mutex> lock(deferred->mutex);
+                deferred->hr = hr;
+                deferred->result = built;
+            }
+            if (FAILED(hr) || built == nullptr) {
+                return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                "background CreateGraphicsPipelineState failed");
+            }
+            return blackwall::Status::Ok();
+        };
+        // Issue #642: a non-empty family factory takes the family submission
+        // path, which queues the recorded shader siblings on this pool with the
+        // same bounded wait. An empty factory leaves the call the one it was.
+        if (family_compile) {
+            submitted = ShimPipelinePool().SubmitWithFamily(key, background_compile,
+                                                            family_compile, device_gone, family_key);
+        } else {
+            submitted = ShimPipelinePool().Submit(key, background_compile, device_gone);
         }
-        return blackwall::Status::Ok();
-    });
-    const blackwall::gpu::PipelineAwaitResult awaited = ShimPipelinePool().Await(key);
+    }
+    // Issue #839: the same device-removal query wakes this wait as soon as the
+    // device is gone, instead of holding the title's thread out to the pool's
+    // wait bound before it compiles the state on a dead device. Issue #593: the
+    // wait is also bounded by the frame's remaining compile wait budget; with
+    // the budget switch off it is the Await it was. Issue #932: a deferred
+    // retry awaits the same key here, the adopted holder being the one the
+    // key's worker compile writes its result into.
+    const blackwall::gpu::PipelineAwaitResult awaited =
+        ShimPipelinePool().AwaitInFrame(key, frame_gate, device_gone);
+    bool result_ready = false;
     {
         std::lock_guard<std::mutex> lock(deferred->mutex);
         // A ready answer only belongs to this call when this call's compile is
         // the one that produced it. A key the pool already held answers ready
         // with nothing here, and that build is not this call's to take.
-        if (awaited.outcome == blackwall::gpu::PipelineWait::kReady &&
-            deferred->result != nullptr) {
+        result_ready = awaited.outcome == blackwall::gpu::PipelineWait::kReady &&
+                       deferred->result != nullptr;
+    }
+    // Issue #932: the adopt/keep policy lives in DecideDeferredBuild so it is
+    // testable without a device. Only a fresh holder this call submitted is
+    // kept: a refused submission leaves nothing kept, and a later retry falls
+    // back to the inline compile below.
+    const blackwall::gpu::DeferredBuildAction action = blackwall::gpu::DecideDeferredBuild(
+        awaited.outcome, result_ready, deferred_retry, submitted);
+    if (awaited.outcome == blackwall::gpu::PipelineWait::kDeferred) {
+        LogPipelineGateEvent("deferred", key, 0, blackwall::gpu::CompileGateReason::kWaitBudget,
+                             0, 0);
+    }
+    switch (action) {
+        case blackwall::gpu::DeferredBuildAction::kTakeReady: {
+            std::lock_guard<std::mutex> lock(deferred->mutex);
+            if (deferred->result == nullptr) {
+                // A concurrent retry of the same key took the result after this
+                // call saw it ready: answer pending, as an adopted retry does.
+                return E_PENDING;
+            }
             *out = deferred->result;
             deferred->result = nullptr;
+            ShimDeferredGraphicsBuilds().Take(key);
             return deferred->hr;
         }
-    }
-    if (awaited.outcome == blackwall::gpu::PipelineWait::kBad) {
-        // i378: the worker's compile already ran and failed, so the caller is
-        // handed the driver's own HRESULT rather than a rewritten E_FAIL. The
-        // caller's refusal handling names E_INVALIDARG (the runtime-coverage
-        // twin retry), and a state skipped as bad by the journal carries the
-        // E_FAIL the deferred result started with, which is what the caller
-        // saw before this path existed.
-        std::lock_guard<std::mutex> lock(deferred->mutex);
-        return deferred->hr;
+        case blackwall::gpu::DeferredBuildAction::kFailBad: {
+            // i378: the worker's compile already ran and failed, so the caller
+            // is handed the driver's own HRESULT rather than a rewritten
+            // E_FAIL. The caller's refusal handling names E_INVALIDARG (the
+            // runtime-coverage twin retry), and a state skipped as bad by the
+            // journal carries the E_FAIL the deferred result started with,
+            // which is what the caller saw before this path existed.
+            std::lock_guard<std::mutex> lock(deferred->mutex);
+            const HRESULT failed_hr = deferred->hr;
+            ShimDeferredGraphicsBuilds().Forget(key);
+            return failed_hr;
+        }
+        case blackwall::gpu::DeferredBuildAction::kFailDeviceLost: {
+            // Issue #839: the device was removed while this call waited, so the
+            // wait woke with the device-removed status. Answer the device's own
+            // removal reason, or the DXGI device-removed code when the query
+            // saw no reason, rather than compiling the state on a removed
+            // device.
+            const HRESULT reason = native_dev->GetDeviceRemovedReason();
+            ShimDeferredGraphicsBuilds().Forget(key);
+            return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
+        }
+        case blackwall::gpu::DeferredBuildAction::kKeepAndPending:
+            // Issue #593: the frame's wait budget is spent and the compile is
+            // still running on its worker. The state is deferred to a later
+            // frame: the wait is not paid now, the worker finishes the compile
+            // in the background, and the title is answered the pending code so
+            // it can ask again next frame instead of the frame stalling here.
+            // Issue #932: the holder stays kept under the key, so the next
+            // call adopts it and waits on this same worker compile.
+            ShimDeferredGraphicsBuilds().Keep(key, deferred);
+            return E_PENDING;
+        case blackwall::gpu::DeferredBuildAction::kPending:
+            // Issue #932: an adopted retry never falls back to compiling
+            // inline. The build is still with the pool (its own wait bound
+            // ended this wait, or the key's one wait is spent), so the retry
+            // answers pending again and a later frame waits on the key until
+            // the worker finished. A fresh holder the pool refused was not
+            // kept, so the next retry re-tries the key and can fall through to
+            // the inline compile below once the earlier job is done.
+            return E_PENDING;
+        case blackwall::gpu::DeferredBuildAction::kCompileInline:
+            break;
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
@@ -4278,7 +6506,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
 
 // Records one built state in the pipeline book, with the console shader blobs it
 // was built from beside it, so the offline warm-up can translate them without
-// the title. A run that named no book writes nothing.
+// the title. A run that named no book writes nothing. A stage the state does not
+// carry (issue #832: a depth-only graphics state has no pixel shader) is recorded
+// with digest 0 and an empty blob name, and names no file, so the book never
+// holds a phantom hash of an empty buffer or a zero-byte blob and both readers
+// skip the absent stage instead of failing the entry.
 void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
@@ -4304,19 +6536,37 @@ void RecordGraphicsPipelineInBook(
     blackwall::gpu::PipelineBookEntry entry;
     entry.key = digest;
     entry.kind = "graphics";
-    entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
-    entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+    if (!vs_raw.empty()) {
+        entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
+        entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
+    }
+    if (!ps_raw.empty()) {
+        entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+        entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
+    }
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes =
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
-    entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
     blackwall::gpu::AppendPipelineBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
         entry);
+}
+
+// Issue #746: records one built compute state in the pipeline book, beside the
+// graphics recorder above. A compute state carries one translated shader blob,
+// written in the compute slot, and one entry is written per distinct state
+// digest, so a state built again is not appended twice. A run that named no
+// book writes nothing.
+void RecordComputePipelineInBook(
+    const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
+    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
+    blackwall::gpu::RecordComputePipelineBookEntry(
+        book_directory, digest, cs_raw,
+        blackwall::HashShaderBytes(cs_raw.data(), cs_raw.size()),
+        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -4356,6 +6606,26 @@ bool PsoBlobCacheArmed() {
         const char* value = std::getenv(name.c_str());
         if (value == nullptr || value[0] == '\0') return true;
         return !(value[0] == '0' && value[1] == '\0');
+    }();
+    return armed;
+}
+
+// Issue #577: whether blob stores are queued to the bounded writer thread. Exact
+// "1", read once per process; any other value or unset keeps the inline store.
+bool PsoBlobAsyncArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoBlobAsyncEnvVar);
+        return blackwall::gpu::PsoBlobSwitchFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// Issue #577: whether the bounded read-ahead prefetch of the recorded per-state
+// blobs is armed from the warm manifest. Exact "1", read once per process.
+bool PsoBlobPrefetchArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoBlobPrefetchEnvVar);
+        return blackwall::gpu::PsoBlobSwitchFromValue(std::getenv(name.c_str()));
     }();
     return armed;
 }
@@ -4482,6 +6752,18 @@ void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
     }
     dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
     dev.pso_blobs.SetScope(scope);
+    // Issue #577: both options are off unless their switch is armed, so with
+    // them unset the cache reads and writes as it did. The prefetch reads the
+    // recorded per-state blobs of the warm manifest in the cache directory ahead
+    // of the loads, bounded by the default byte budget and checked against the
+    // manifest and the blob header.
+    if (PsoBlobAsyncArmed()) {
+        dev.pso_blobs.EnableAsyncWriter(blackwall::gpu::kDefaultPsoBlobPendingBytes);
+    }
+    if (PsoBlobPrefetchArmed()) {
+        dev.pso_blobs.EnablePrefetch(blackwall::gpu::kDefaultPsoBlobPrefetchBytes);
+        dev.pso_blobs.PrefetchFromWarmManifest();
+    }
     dev.pso_blob_scope_set = true;
 }
 
@@ -4703,13 +6985,15 @@ void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
 }
 
 // Marks one state of a device as bound or drawn with, which is what keeps a state a
-// title uses out of a sweep. A key this shim never tracked is ignored.
-void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+// title uses out of a sweep. A key this shim never tracked is ignored. Issue
+// #852: the manifest pipeline key rides beside the draw-time digest into the
+// hot set line so coverage can match on either identity.
+void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     // F57: the hot path's record lands before any lock is taken: two atomic
     // stores are the whole cost of knowing what the run drew with, and the
     // marks the tracker keeps under its own lock are the flusher's business.
     if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
-        ShimDrawnHotset().RecordDrawn(key);
+        ShimDrawnHotset().RecordDrawn(key, manifest_key);
     }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4752,12 +7036,35 @@ intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryRelease(void* self, uintptr_t, ui
     return static_cast<intptr_t>(remaining);
 }
 
-// The private-data slots and SetName are the object's, not the library's: they
-// are answered here rather than forwarded, because only SetName has a meaning the
-// host can serve.
+// The default handler of any slot BuildPipelineLibraryVtable leaves unassigned.
+// The table wires all 13 of its slots, so this answers only the probe template
+// the slot map compares against.
 intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryPrivateData(void*, uintptr_t, uintptr_t, uintptr_t,
                                                          uintptr_t) {
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+}
+
+// Issue #844: the private-data trio the pipeline-library table wires at slots 3
+// to 5 (ID3D12Object order). The table's slot type takes four payload words, so
+// the three callbacks carry that arity and still hand the call to the shared
+// PrivateDataCall forwarder and its host hook.
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryGetPrivateData(void* self, uintptr_t a1,
+                                                             uintptr_t a2, uintptr_t a3,
+                                                             uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self), PrivateDataOp::Get,
+                           a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetPrivateData(void* self, uintptr_t a1,
+                                                             uintptr_t a2, uintptr_t a3,
+                                                             uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self), PrivateDataOp::Set,
+                           a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                      uintptr_t a2, uintptr_t a3,
+                                                                      uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self),
+                           PrivateDataOp::SetInterface, a1, a2, a3);
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetName(void* self, uintptr_t name, uintptr_t,
@@ -4921,16 +7228,19 @@ intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryLoadComputePipeline(void* self, u
 std::array<PipelineLibraryFn, 13> BuildPipelineLibraryVtable() {
     std::array<PipelineLibraryFn, 13> vtbl{};
     for (auto& slot : vtbl) slot = &PipelineLibraryPrivateData;
-    vtbl[0] = &PipelineLibraryQueryInterface;
-    vtbl[1] = &PipelineLibraryAddRef;
-    vtbl[2] = &PipelineLibraryRelease;
-    vtbl[6] = &PipelineLibrarySetName;
-    vtbl[7] = &PipelineLibraryGetDevice;
-    vtbl[8] = &PipelineLibraryStorePipeline;
-    vtbl[9] = &PipelineLibraryLoadGraphicsPipeline;
-    vtbl[10] = &PipelineLibraryLoadComputePipeline;
-    vtbl[11] = &PipelineLibraryGetSerializedSize;
-    vtbl[12] = &PipelineLibrarySerialize;
+    vtbl[0] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 0, PipelineLibraryQueryInterface);
+    vtbl[1] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 1, PipelineLibraryAddRef);
+    vtbl[2] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 2, PipelineLibraryRelease);
+    vtbl[3] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 3, PipelineLibraryGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 4, PipelineLibrarySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 5, PipelineLibrarySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 6, PipelineLibrarySetName);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 7, PipelineLibraryGetDevice);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 8, PipelineLibraryStorePipeline);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 9, PipelineLibraryLoadGraphicsPipeline);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 10, PipelineLibraryLoadComputePipeline);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 11, PipelineLibraryGetSerializedSize);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 12, PipelineLibrarySerialize);
     return vtbl;
 }
 
@@ -4980,6 +7290,15 @@ struct XboxD3D12HeapProxy {
     void* owner_device = nullptr;
 #endif
 };
+void* PrivateDataHost(XboxD3D12HeapProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_heap : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Heap, XboxD3D12HeapProxy)
 const ProxyGuid kIidID3D12Heap = {0x6b3b2502u, 0x6e51u, 0x45b3u, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3}};
 const ProxyGuid kIidIUnknownForHeap = {0x00000000u, 0x0000u, 0x0000u, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
@@ -5024,6 +7343,8 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->pc_heap));
         }
+        // Issue #578: the released heap leaves the residency priority table.
+        UnregisterResidencyPolicyObject(obj);
         // The reference taken in ProxyCreateHeap, through the proxy's own
         // vtable because the device is the title's object and not a host one.
         if (obj->owner_device) {
@@ -5036,19 +7357,34 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Heap", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
-                  << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_HEAP, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Heap", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
+                      << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
-    return {&HeapQueryInterface, &HeapAddRef, &HeapRelease, &HeapTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 0, HeapQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 1, HeapAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 2, HeapRelease),
+        &HeapTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
-const auto kXboxHeapProxyVtbl = MakeHeapVtable(std::make_index_sequence<13>{});
+std::array<ComVtableFn, 16> BuildHeapProxyVtable() {
+    auto vtbl = MakeHeapVtable(std::make_index_sequence<13>{});
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 3, HeapGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 4, HeapSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 5, HeapSetPrivateDataInterface);
+    return vtbl;
+}
+const auto kXboxHeapProxyVtbl = BuildHeapProxyVtable();
 
 struct GuestTextureMemory;
 struct GuestBufferShadow;
@@ -5108,6 +7444,15 @@ struct XboxD3D12ResourceProxy {
 #endif
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
+void* PrivateDataHost(XboxD3D12ResourceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_res : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(ResProxy, XboxD3D12ResourceProxy)
 #if defined(_WIN32)
 // I295: the host-buffer GPU-VA registry's functions. The struct is complete
 // here, so the members a record and an erase read are in scope.
@@ -6472,6 +8817,135 @@ bool MergedDirtySubresources(const GuestTextureMemory& mem, const D3D12_RESOURCE
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #764: the streamed texture mip-residency guard
+//   (BLACKWALL_MIP_RESIDENCY_GUARD)
+// ---------------------------------------------------------------------------
+// The decision layer is MipResidencyGuard / StreamedMipResidency in
+// mip_residency_guard.h. This is the shim side: one guard per tracked streamed
+// texture, a host allocator hook that commits a host buffer for every mip a
+// promotion stages and releases it when the guard retires the mip, and the
+// residency decision inside the texture flush, which already owns what the
+// dirty state of a streamed texture uploads. With the switch off (the default)
+// no texture is tracked, no hook is called and the flush is the one it was.
+
+blackwall::gpu::StreamedMipResidency& SharedStreamedMipResidency() {
+    // Never destroyed, like the texture pressure wiring beside it: tracked
+    // guards hold host resources that belong to a device the title made.
+    static blackwall::gpu::StreamedMipResidency* residency =
+        new blackwall::gpu::StreamedMipResidency();
+    return *residency;
+}
+
+std::atomic<ID3D12Device*> g_mip_residency_device{nullptr};
+std::atomic<uint64_t> g_mip_residency_view_ids{0};
+
+// Binds the host allocator hook to `device` once. The hook commits one host
+// buffer per mip a promotion stages; a failed create is the allocation failure
+// the guard rolls back on, so the previous resident mips stay whole. The device
+// reference lives for the process, like the wiring itself.
+void BindMipResidencyHostAllocator(ID3D12Device* device) {
+    if (!device) return;
+    if (g_mip_residency_device.load(std::memory_order_acquire) == device) return;
+    device->AddRef();
+    ID3D12Device* previous = g_mip_residency_device.exchange(device, std::memory_order_acq_rel);
+    if (previous != nullptr) previous->Release();
+    SharedStreamedMipResidency().SetHostAllocator(
+        [](const blackwall::gpu::MipAllocationRequest& request) {
+            blackwall::gpu::MipAllocationResult result;
+            ID3D12Device* host = g_mip_residency_device.load(std::memory_order_acquire);
+            if (host == nullptr || request.bytes == 0) return result;
+            D3D12_HEAP_PROPERTIES heap = {};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC buffer = {};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = request.bytes;
+            buffer.Height = 1;
+            buffer.DepthOrArraySize = 1;
+            buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ID3D12Resource* resource = nullptr;
+            if (FAILED(host->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                     IID_PPV_ARGS(&resource))) ||
+                resource == nullptr) {
+                if (resource != nullptr) resource->Release();
+                return result;  // ok stays false: the promotion is refused and rolled back
+            }
+            result.ok = true;
+            result.resource_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resource));
+            result.view_id =
+                g_mip_residency_view_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+            return result;
+        },
+        [](uint64_t, const blackwall::gpu::MipLevelAllocation& allocation) {
+            if (allocation.resource_id == 0) return;
+            auto* resource =
+                reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(allocation.resource_id));
+            resource->Release();
+        });
+}
+
+// The residency decision for one streamed texture's flush. `peek` names the
+// dirty byte ranges the flush is about to consume. With the switch off or no
+// device the flush proceeds unchanged (true). With the switch on the mips the
+// write needs resident are promoted (or, under high or critical budget
+// pressure, the resident chain is demoted to them) through the texture's own
+// guard. Answers false only when the promotion was refused: the previous
+// resident mips stay and the flush skips the texture with its dirty state
+// whole for a later flush.
+bool AdmitStreamedTextureResidency(ID3D12Device* device, uint64_t texture_id,
+                                   const GuestTextureMemory& mem, const D3D12_RESOURCE_DESC& d,
+                                   const std::vector<blackwall::gpu::DirtyRange>& peek,
+                                   bool allow_demote,
+                                   blackwall::gpu::VramPressureLevel level) {
+    auto& residency = SharedStreamedMipResidency();
+    if (!residency.ObserveSwitch() || device == nullptr) return true;
+    BindMipResidencyHostAllocator(device);
+    std::vector<blackwall::gpu::xg::DirtySubresource> subresources;
+    if (!MergedDirtySubresources(mem, d, peek, subresources) || subresources.empty()) {
+        return true;
+    }
+    const UINT mip_levels = d.MipLevels;
+    const UINT subresource_count = mip_levels * d.DepthOrArraySize;
+    if (mip_levels == 0 || subresource_count == 0) return true;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps(subresource_count);
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&d, 0, subresource_count, 0, fps.data(), nullptr, nullptr,
+                                  &total);
+    std::vector<uint64_t> mip_bytes(mip_levels, 0);
+    for (UINT s = 0; s < subresource_count; ++s) {
+        const UINT64 start = fps[s].Offset;
+        const UINT64 end = s + 1 < subresource_count ? fps[s + 1].Offset : total;
+        if (end > start) mip_bytes[s % mip_levels] += end - start;
+    }
+    for (const uint64_t bytes : mip_bytes) {
+        if (bytes == 0) return true;  // no usable footprint: the flush is unchanged
+    }
+    std::vector<uint32_t> dirty_mips;
+    dirty_mips.reserve(subresources.size());
+    for (const auto& entry : subresources) dirty_mips.push_back(entry.mip);
+    const blackwall::gpu::MipResidencyDecision decision =
+        residency.RequestResidency(texture_id, mip_bytes, dirty_mips, allow_demote);
+    if (decision.outcome == blackwall::gpu::MipResidencyOutcome::kRefusedOutOfMemory) {
+        static std::atomic<uint32_t> emitted{0};
+        if (emitted.fetch_add(1, std::memory_order_relaxed) < 16u) {
+            const blackwall::gpu::MipResidencyCounters counters = residency.GetCounters();
+            blackwall::gpu::MipResidencyPressureReport report;
+            report.active = true;
+            report.level = level;
+            report.promotions = counters.promotions;
+            report.demotions = counters.demotions;
+            report.out_of_memory_refusals = counters.oom_refusals;
+            std::fprintf(stderr, "[Blackwall][mip-residency] %s\n",
+                         blackwall::gpu::FormatMipResidencyPressureReport(report).c_str());
+        }
+        return false;
+    }
+    return decision.outcome != blackwall::gpu::MipResidencyOutcome::kRefusedInvalid;
+}
+
 // Uploads every guest-memory texture the title has written to since the last call.
 void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
@@ -6484,9 +8958,13 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     // are consumed.
     auto& pressure_wiring = SharedTexturePressureWiring();
     const bool pressure_on = TexturePressureActive();
+    const bool mip_guard_on = blackwall::gpu::MipResidencyGuardEnabled();
     ID3D12Device* flush_device = nullptr;
-    if (pressure_on && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&flush_device)))) {
-        SampleTexturePressureBudget(flush_device);
+    // Either switch takes the flush device: the mip-residency guard arms on its
+    // own switch, while the budget sample feeds the pressure ladder only.
+    if ((pressure_on || mip_guard_on) &&
+        SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&flush_device)))) {
+        if (pressure_on) SampleTexturePressureBudget(flush_device);
     }
     struct FlushDeviceGuard {
         ID3D12Device* device;
@@ -6541,6 +9019,25 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
             if (blackwall::gpu::d3d12x::PlanTextureUploadTiming(timing_request) !=
                 blackwall::gpu::d3d12x::TextureUploadTiming::UploadNow) {
                 continue;
+            }
+            // Issue #764: the streamed texture mip-residency decision. The
+            // switch is read fresh per texture. With it off the flush is
+            // unchanged; with it on, a promotion the host refused keeps the
+            // previous resident mips, is counted, and the texture keeps its
+            // dirty state whole for a later flush. Under high or critical
+            // budget pressure the resident chain is demoted to the mips this
+            // flush writes.
+            if (flush_device != nullptr) {
+                const blackwall::gpu::VramPressureLevel guard_level =
+                    pressure_on ? pressure_wiring.Level()
+                                : blackwall::gpu::VramPressureLevel::kNone;
+                const bool guard_allow_demote =
+                    static_cast<uint8_t>(guard_level) >=
+                    static_cast<uint8_t>(blackwall::gpu::VramPressureLevel::kHigh);
+                if (!AdmitStreamedTextureResidency(flush_device, tex->state_shadow_serial, mem,
+                                                   d, peek, guard_allow_demote, guard_level)) {
+                    continue;
+                }
             }
             if (pressure_on) {
                 // Critical pressure: nothing is staged this flush. The dirty
@@ -6880,6 +9377,22 @@ std::atomic<uint64_t> g_gpu_upload_fallbacks{0};
 std::atomic<uint64_t> g_gpu_upload_flushes{0};
 std::atomic<uint64_t> g_gpu_upload_flush_bytes{0};
 std::atomic<uint64_t> g_gpu_upload_flush_ranges{0};
+// Issue #765: the placed shadow slab allocator and the streamed range pool
+// counters, behind BLACKWALL_SHADOW_SLAB_ALLOCATOR. Carves are requests served
+// from a slab, fallbacks are requests that kept the per-buffer committed path,
+// and the byte counters are the bytes the live slabs hold.
+std::atomic<uint64_t> g_shadow_slab_carves{0};
+std::atomic<uint64_t> g_shadow_slab_fallbacks{0};
+std::atomic<uint64_t> g_shadow_slab_bytes{0};
+std::atomic<uint64_t> g_shadow_slabs{0};
+std::atomic<uint64_t> g_shadow_slab_creates{0};
+std::atomic<uint64_t> g_shadow_slab_releases{0};
+std::atomic<uint64_t> g_streamed_range_carves{0};
+std::atomic<uint64_t> g_streamed_range_fallbacks{0};
+std::atomic<uint64_t> g_streamed_range_slab_bytes{0};
+std::atomic<uint64_t> g_streamed_range_slabs{0};
+std::atomic<uint64_t> g_streamed_range_slab_creates{0};
+std::atomic<uint64_t> g_streamed_range_slab_releases{0};
 std::mutex g_buffer_shadows_mutex;
 std::unordered_map<uint64_t, XboxD3D12ResourceProxy*> g_buffer_shadows;
 
@@ -6983,7 +9496,11 @@ struct VramSlabArena {
 // would run. Releasing it then is a use of a destroyed device, which the debug
 // layer reports as the run ending in a fail-fast rather than as a leak.
 VramSlabArena& SharedVramSlabs() {
-    static VramSlabArena* arena = new VramSlabArena();
+    static VramSlabArena* arena = [] {
+        auto* made = new VramSlabArena();
+        made->pool.SetSpillGuard(&SharedSpillGuard());
+        return made;
+    }();
     return *arena;
 }
 
@@ -7019,6 +9536,199 @@ bool EnsureVramSlabLocked(ID3D12Device* device, size_t slot) {
     return true;
 }
 
+// Issue #765: the small shadow staging buffers are carved from placed shadow
+// slabs (PlacedShadowSlabAllocator) and the packed readback staging ranges
+// from the streamed buffer range pool (StreamedBufferRangePool), both behind
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR. A slab belongs to the device that created
+// its host resource, so each device gets its own lane and slab table; the
+// arenas are deliberately never freed at static destruction (like
+// SharedVramSlabs) and have their slab resources released once when the device
+// is destroyed.
+struct ShadowSlabResource {
+    ID3D12Resource* resource = nullptr;
+    uint64_t bytes = 0;
+    ID3D12Device* device = nullptr;
+};
+
+struct ShadowSlabDeviceArena {
+    std::mutex mutex;
+    blackwall::gpu::ShadowSlabWiring wiring;
+    std::unordered_map<std::int64_t, ShadowSlabResource> slabs;
+};
+
+std::mutex g_shadow_slab_arenas_mutex;
+std::unordered_map<ID3D12Device*, ShadowSlabDeviceArena*> g_shadow_slab_arenas;
+
+ShadowSlabDeviceArena* GetShadowSlabArena(ID3D12Device* device) {
+    if (!device) return nullptr;
+    std::lock_guard<std::mutex> lock(g_shadow_slab_arenas_mutex);
+    auto it = g_shadow_slab_arenas.find(device);
+    if (it != g_shadow_slab_arenas.end()) return it->second;
+    auto* arena = new ShadowSlabDeviceArena();
+    g_shadow_slab_arenas.emplace(device, arena);
+    return arena;
+}
+
+// Makes the committed upload resource one stable slab id stands for, once per
+// id and device. The slab is the allocator's own 16 MiB slab size; a carve is
+// an offset into this resource.
+ID3D12Resource* EnsureShadowSlabResourceLocked(ShadowSlabDeviceArena* arena,
+                                               ID3D12Device* device,
+                                               std::int64_t slab_id,
+                                               uint64_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!arena || !device) return nullptr;
+    auto it = arena->slabs.find(slab_id);
+    if (it != arena->slabs.end()) {
+        if (it->second.device != device) return nullptr;
+        if (out_bytes) *out_bytes = it->second.bytes;
+        return it->second.resource;
+    }
+    const uint64_t slab_bytes = blackwall::gpu::kDefaultShadowSlabBytes;
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = slab_bytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&resource))) ||
+        resource == nullptr) {
+        return nullptr;
+    }
+    arena->slabs.emplace(slab_id, ShadowSlabResource{resource, slab_bytes, device});
+    g_shadow_slabs.fetch_add(1, std::memory_order_relaxed);
+    g_shadow_slab_creates.fetch_add(1, std::memory_order_relaxed);
+    g_shadow_slab_bytes.fetch_add(slab_bytes, std::memory_order_relaxed);
+    if (out_bytes) *out_bytes = slab_bytes;
+    return resource;
+}
+
+// Releases the host resource of every slab the allocator retired, once each.
+// The caller holds `arena->mutex`.
+void ReleaseRetiredShadowSlabsLocked(ShadowSlabDeviceArena* arena) {
+    if (!arena) return;
+    for (auto it = arena->slabs.begin(); it != arena->slabs.end();) {
+        if (!arena->wiring.HasSlab(it->first)) {
+            if (it->second.resource) {
+                it->second.resource->Release();
+                g_shadow_slab_releases.fetch_add(1, std::memory_order_relaxed);
+                g_shadow_slabs.fetch_sub(1, std::memory_order_relaxed);
+                g_shadow_slab_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+            }
+            it = arena->slabs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Range pool arena for the packed readback staging ranges. One pool per device;
+// its slab factory makes one 4 MiB upload resource per slab and its destroy
+// callback releases it once.
+struct StreamedRangeDeviceArena {
+    std::unique_ptr<blackwall::gpu::StreamedRangeWiring> wiring;
+};
+
+std::mutex g_streamed_range_arenas_mutex;
+std::unordered_map<ID3D12Device*, StreamedRangeDeviceArena*> g_streamed_range_arenas;
+
+StreamedRangeDeviceArena* GetStreamedRangeArena(ID3D12Device* device) {
+    if (!device) return nullptr;
+    std::lock_guard<std::mutex> lock(g_streamed_range_arenas_mutex);
+    auto it = g_streamed_range_arenas.find(device);
+    if (it != g_streamed_range_arenas.end()) return it->second;
+    auto* arena = new StreamedRangeDeviceArena();
+    blackwall::gpu::StreamedBufferPoolConfig config;
+    config.slab_size_bytes = blackwall::gpu::kStreamedRangeSlabBytes;
+    config.default_alignment = blackwall::gpu::kStreamedRangeDefaultAlignment;
+    config.max_slabs = 0;
+    config.create_slab = [device](uint64_t, blackwall::gpu::StreamedBufferSlabHandle& out) {
+        const uint64_t slab_bytes = blackwall::gpu::kStreamedRangeSlabBytes;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = slab_bytes;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* resource = nullptr;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&resource))) ||
+            resource == nullptr) {
+            return false;
+        }
+        out.resource = resource;
+        out.gpu_va = static_cast<uint64_t>(resource->GetGPUVirtualAddress());
+        out.size_bytes = slab_bytes;
+        g_streamed_range_slabs.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slab_creates.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slab_bytes.fetch_add(slab_bytes, std::memory_order_relaxed);
+        return true;
+    };
+    config.destroy_slab = [](const blackwall::gpu::StreamedBufferSlabHandle& handle) {
+        if (handle.resource) {
+            static_cast<ID3D12Resource*>(handle.resource)->Release();
+        }
+        g_streamed_range_slab_releases.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slabs.fetch_sub(1, std::memory_order_relaxed);
+        g_streamed_range_slab_bytes.fetch_sub(handle.size_bytes, std::memory_order_relaxed);
+    };
+    arena->wiring = std::make_unique<blackwall::gpu::StreamedRangeWiring>(std::move(config));
+    g_streamed_range_arenas.emplace(device, arena);
+    return arena;
+}
+
+// Releases every slab a destroyed device's shadow lane still holds, once each.
+// The arena object itself is kept alive: a shadow record that outlived the
+// device still points at it.
+void ReleaseShadowSlabDevice(ID3D12Device* device) {
+    if (!device) return;
+    ShadowSlabDeviceArena* arena = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_shadow_slab_arenas_mutex);
+        auto it = g_shadow_slab_arenas.find(device);
+        if (it == g_shadow_slab_arenas.end()) return;
+        arena = it->second;
+        g_shadow_slab_arenas.erase(it);
+    }
+    std::lock_guard<std::mutex> lock(arena->mutex);
+    for (auto& entry : arena->slabs) {
+        if (entry.second.resource) {
+            entry.second.resource->Release();
+            g_shadow_slab_releases.fetch_add(1, std::memory_order_relaxed);
+            g_shadow_slabs.fetch_sub(1, std::memory_order_relaxed);
+            g_shadow_slab_bytes.fetch_sub(entry.second.bytes, std::memory_order_relaxed);
+        }
+    }
+    arena->slabs.clear();
+}
+
+// Destroys the destroyed device's streamed range pool, which releases every
+// slab the pool kept through its destroy callback once.
+void ReleaseStreamedRangeDevice(ID3D12Device* device) {
+    if (!device) return;
+    StreamedRangeDeviceArena* arena = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_streamed_range_arenas_mutex);
+        auto it = g_streamed_range_arenas.find(device);
+        if (it == g_streamed_range_arenas.end()) return;
+        arena = it->second;
+        g_streamed_range_arenas.erase(it);
+    }
+    delete arena;
+}
+
 // The staging bytes a shadow copies through, and the pool block they are. A
 // buffer that fits the pool takes a block and copies through the slab; the
 // staging a shadow needs past the largest class is the committed resource it
@@ -7049,6 +9759,12 @@ struct GuestBufferShadow {
     bool upload_pooled = false;
     uint64_t upload_offset = 0;
     blackwall::gpu::VramSlabBlock upload_block;
+    // Issue #765: the placed shadow slab carve this shadow's staging came from
+    // when BLACKWALL_SHADOW_SLAB_ALLOCATOR served it.
+    bool upload_slab_carved = false;
+    uint64_t upload_slab_bytes = 0;
+    blackwall::gpu::SlabAllocation upload_slab_alloc;
+    ShadowSlabDeviceArena* upload_slab_arena = nullptr;
     ID3D12Fence* upload_fence = nullptr;
     UINT64 upload_value = 0;
     // F30: when the title last touched the buffer, which is what orders the
@@ -7647,6 +10363,25 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
     }
     shadow->gpu_upload = false;
     shadow->gpu_map = nullptr;
+    // Issue #765: a carved slab block goes back to its lane; when nothing is
+    // live in the lane, its empty slabs retire and their host resources are
+    // released once each.
+    if (shadow->upload_slab_carved) {
+        if (shadow->upload_slab_arena) {
+            std::lock_guard<std::mutex> lock(shadow->upload_slab_arena->mutex);
+            (void)shadow->upload_slab_arena->wiring.Free(shadow->upload_slab_alloc);
+            if (shadow->upload_slab_arena->wiring.Stats().live_bytes == 0) {
+                (void)shadow->upload_slab_arena->wiring.RetireUnusedSlabs();
+                ReleaseRetiredShadowSlabsLocked(shadow->upload_slab_arena);
+            }
+        }
+        shadow->upload = nullptr;
+        shadow->upload_slab_carved = false;
+        shadow->upload_slab_arena = nullptr;
+        shadow->upload_slab_alloc = blackwall::gpu::SlabAllocation{};
+        shadow->upload_slab_bytes = 0;
+        shadow->upload_offset = 0;
+    }
     // F38: a pooled block goes back to the pool rather than the slab resource
     // being released - the slab is shared with other shadows and outlives them.
     if (shadow->upload_pooled) {
@@ -7732,12 +10467,48 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
     if (staging == 0) {
         return false;
     }
+    // Issue #765: with BLACKWALL_SHADOW_SLAB_ALLOCATOR on, a small staging
+    // need is carved from a per-device 16 MiB slab by the placed shadow slab
+    // allocator. A refusal, an oversized request or an exhausted slab is
+    // counted and the per-buffer path below is taken unchanged.
+    if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+        if (ShadowSlabDeviceArena* arena = GetShadowSlabArena(device)) {
+            std::lock_guard<std::mutex> lock(arena->mutex);
+            blackwall::gpu::SlabAllocation allocation;
+            if (arena->wiring.Allocate(staging,
+                                       blackwall::gpu::kShadowSlabStagingAlignmentBytes,
+                                       allocation)) {
+                uint64_t slab_bytes = 0;
+                ID3D12Resource* slab_resource =
+                    EnsureShadowSlabResourceLocked(arena, device, allocation.slab_id, &slab_bytes);
+                if (slab_resource != nullptr) {
+                    shadow->upload = slab_resource;
+                    shadow->upload_slab_carved = true;
+                    shadow->upload_slab_arena = arena;
+                    shadow->upload_slab_alloc = allocation;
+                    shadow->upload_slab_bytes = slab_bytes;
+                    shadow->upload_offset = allocation.offset;
+                    shadow->upload_bytes = staging;
+                    g_shadow_slab_carves.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                (void)arena->wiring.Free(allocation);
+            }
+            g_shadow_slab_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_shadow_slab_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // F38: a staging need that fits a pooled class is a block of a shared slab
     // rather than a committed resource of its own. A title with many small
     // buffers then pays for the slabs its peak use of each class needs, not one
     // resource per buffer.
     if (VramSlabsEnabled() && staging <= blackwall::gpu::kVramSlabMaxBlockBytes) {
         std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+        if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+                std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
+            SharedSpillGuard().SetLocalUsage(blackwall::SampleTrackedGpuAllocationBytes());
+        }
         blackwall::gpu::VramSlabBlock block;
         if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
             EnsureVramSlabLocked(device, block.slab)) {
@@ -7817,10 +10588,13 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
         // inside one four-mebibyte slab, and a committed staging buffer is
         // exactly its own size.
         const bool out_of_staging =
-            shadow->upload_pooled
+            shadow->upload_slab_carved
                 ? shadow->upload_offset + copy.staging_offset + copy.range.size >
-                      blackwall::gpu::kVramSlabBytes
-                : copy.staging_offset + copy.range.size > shadow->upload_bytes;
+                      shadow->upload_slab_bytes
+                : shadow->upload_pooled
+                      ? shadow->upload_offset + copy.staging_offset + copy.range.size >
+                            blackwall::gpu::kVramSlabBytes
+                      : copy.staging_offset + copy.range.size > shadow->upload_bytes;
         if (out_of_staging || copy.range.offset + copy.range.size > shadow->size) {
             shadow->upload->Unmap(0, nullptr);
             return nullptr;
@@ -7840,17 +10614,48 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
     return shadow->upload;
 }
 
-// Stages `ranges` into a temporary upload buffer packed to exactly the bytes they
+// Issue #765: what StageShadowPacked answered. Either a range carved from the
+// streamed buffer range pool (behind BLACKWALL_SHADOW_SLAB_ALLOCATOR) or a
+// committed upload resource of its own on the per-buffer fallback path.
+struct StagedShadowPacked {
+    ID3D12Resource* resource = nullptr;
+    uint64_t base_offset = 0;
+    bool range_carved = false;
+    bool owns_resource = false;
+    blackwall::gpu::StreamedBufferRange range;
+    StreamedRangeDeviceArena* arena = nullptr;
+};
+
+// Releases a staged upload once the copies reading it have completed: a carved
+// range goes back to its pool, a committed resource is released.
+void ReleaseStagedShadowPacked(StagedShadowPacked& staged, uint64_t fence_value) {
+    if (!staged.resource) {
+        return;
+    }
+    if (staged.range_carved && staged.arena && staged.arena->wiring) {
+        (void)staged.arena->wiring->Free(staged.range, fence_value);
+    } else if (staged.owns_resource) {
+        staged.resource->Release();
+    }
+    staged = StagedShadowPacked{};
+}
+
+// Stages `ranges` into a temporary upload range packed to exactly the bytes they
 // carry, and answers with it and the copies that read it. A readback is an
-// explicit, waited call rather than a per-frame one, so it takes a buffer of its
+// explicit, waited call rather than a per-frame one, so it takes a range of its
 // own instead of the shadow's bounded per-submission staging; the caller releases
-// it once the list that reads it has run.
-ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* device,
-                                  const std::vector<blackwall::gpu::ShadowUploadRange>& ranges,
-                                  std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+// it once the list that reads it has run. With the switch on the range is
+// carved from the per-device streamed buffer range pool; a refusal or an
+// exhausted slab falls back per request to a committed upload buffer and counts
+// the fallback.
+StagedShadowPacked StageShadowPacked(
+    GuestBufferShadow* shadow, ID3D12Device* device,
+    const std::vector<blackwall::gpu::ShadowUploadRange>& ranges,
+    std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+    StagedShadowPacked staged;
     copies.clear();
     if (!shadow || !device || ranges.empty()) {
-        return nullptr;
+        return staged;
     }
     uint64_t total = 0;
     for (const auto& range : ranges) {
@@ -7866,7 +10671,44 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
         copies.push_back(copy);
     }
     if (copies.empty() || total == 0) {
-        return nullptr;
+        return staged;
+    }
+    if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+        if (StreamedRangeDeviceArena* arena = GetStreamedRangeArena(device)) {
+            if (arena->wiring) {
+                blackwall::gpu::StreamedBufferRange range;
+                if (arena->wiring
+                        ->Allocate(total, blackwall::gpu::kStreamedRangeDefaultAlignment, range)
+                        .ok() &&
+                    range.valid()) {
+                    auto* resource = static_cast<ID3D12Resource*>(range.resource);
+                    void* mapped = nullptr;
+                    if (SUCCEEDED(resource->Map(0, nullptr, &mapped)) && mapped) {
+                        for (const auto& copy : copies) {
+                            std::memcpy(static_cast<uint8_t*>(mapped) + range.offset +
+                                            copy.staging_offset,
+                                        static_cast<const uint8_t*>(shadow->watch.base()) +
+                                            copy.range.offset,
+                                        static_cast<size_t>(copy.range.size));
+                        }
+                        const D3D12_RANGE written{static_cast<SIZE_T>(range.offset),
+                                                  static_cast<SIZE_T>(range.offset + total)};
+                        resource->Unmap(0, &written);
+                        staged.resource = resource;
+                        staged.base_offset = range.offset;
+                        staged.range_carved = true;
+                        staged.range = range;
+                        staged.arena = arena;
+                        g_streamed_range_carves.fetch_add(1, std::memory_order_relaxed);
+                        return staged;
+                    }
+                    (void)arena->wiring->Free(range, 0);
+                }
+            }
+            g_streamed_range_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_streamed_range_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -7884,13 +10726,13 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
                                                IID_PPV_ARGS(&staging))) ||
         !staging) {
         copies.clear();
-        return nullptr;
+        return staged;
     }
     void* mapped = nullptr;
     if (FAILED(staging->Map(0, nullptr, &mapped)) || !mapped) {
         staging->Release();
         copies.clear();
-        return nullptr;
+        return staged;
     }
     for (const auto& copy : copies) {
         std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
@@ -7899,7 +10741,10 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
     }
     const D3D12_RANGE written{0, static_cast<SIZE_T>(total)};
     staging->Unmap(0, &written);
-    return staging;
+    staged.resource = staging;
+    staged.base_offset = 0;
+    staged.owns_resource = true;
+    return staged;
 }
 
 // One queue's allocator, list and fence for the buffer-shadow copies. They are
@@ -8314,36 +11159,159 @@ void ReleaseXmemBacking(XboxD3D12ResourceProxy* obj) {
 }
 #endif
 
+// Destroys one resource proxy whose reference count has reached zero. This is
+// the teardown both the immediate release path and the deferred release path
+// (issue #581, below) run.
+void DestroyResourceProxy(XboxD3D12ResourceProxy* obj) {
+#if defined(_WIN32)
+    ReleaseBufferShadow(obj);
+    ReleaseGuestTextureMemory(obj);
+    ReleaseTiledResource(obj);
+    // i451: the texture's update guard state and any live stream page go
+    // with the resource, so a later texture never inherits them.
+    SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
+    // Issue #764: a released texture's resident mip chain goes with it.
+    SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
+    // Issue #578: the released proxy leaves the residency priority table.
+    UnregisterResidencyPolicyObject(obj);
+    // F8: the address this resource carried is no longer one the runner can
+    // resolve, so a bottom-of-pipe write to it is refused from here on.
+    ForgetBottomOfPipeRange(obj);
+    // I295: the CBV range registry and the address pool must not resolve a
+    // view against a resource that is being released here.
+    ForgetCbvBufferRange(obj);
+    ForgetAddressPoolOwner(obj);
+    // i443: the views made from this resource stop naming it, so a later
+    // clear cannot reach a tracker this resource left behind.
+    if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+        ForgetViewResourceSerial(obj->state_shadow_serial);
+    }
+    // Issue #647: a mirrored slot that still views this resource is marked
+    // stale, so the next execute-time sync copies it again.
+    MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
+    if (obj->pc_res) obj->pc_res->Release();
+    // The backing goes back to the title's allocator once the host resource
+    // is gone, so nothing under it is touched again.
+    ReleaseXmemBacking(obj);
+#endif
+    if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
+    delete obj;
+}
+
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// Issue #581: the deferred release of retired resource proxies
+// ---------------------------------------------------------------------------
+// A resource the title releases to zero may still be named by GPU work that
+// is in flight, and destroying it on the calling thread destroys it under
+// whatever lock that thread or the submission path holds. With
+// BLACKWALL_DEFERRED_RELEASE_QUEUE on (exact `1`, off by default, read fresh on
+// every retirement) the proxy is retired into the process-wide
+// DeferredReleaseWiring instead: its id goes to the queue with the sequence of
+// the last submission and the submissions still in flight, and the proxy is
+// destroyed only once the completed fence has run past that sequence, the
+// flights and the fixed margin, in retirement order, from a poll site that
+// holds no shim lock. The last device going drains what is still held.
+
+blackwall::gpu::DeferredReleaseWiring& SharedDeferredRelease() {
+    static blackwall::gpu::DeferredReleaseWiring* wiring =
+        new blackwall::gpu::DeferredReleaseWiring();
+    return *wiring;
+}
+
+// One queue submission on the process-wide sequence the deferred queue counts
+// in. The fence is held by one reference for as long as the record lives, so a
+// queue proxy released before its submission completed cannot take the fence
+// out from under the completion check.
+struct DeferredSubmission {
+    uint64_t sequence = 0;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 0;
+};
+
+std::mutex g_deferred_submissions_mutex;
+std::deque<DeferredSubmission> g_deferred_submissions;  // oldest first
+std::atomic<uint64_t> g_deferred_submission_sequence{0};
+std::atomic<uint64_t> g_deferred_completed_sequence{0};
+
+// Records one queue submission with the fence value it signaled.
+void RecordDeferredSubmission(ID3D12Fence* fence, uint64_t fence_value) {
+    if (!fence || fence_value == 0) return;
+    const uint64_t sequence =
+        g_deferred_submission_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    fence->AddRef();
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    g_deferred_submissions.push_back(DeferredSubmission{sequence, fence, fence_value});
+}
+
+// Drops the oldest submissions whose fences have completed and hands their
+// fence references back. Answers the highest sequence in the completed prefix:
+// a later submission whose fence already completed waits for every submission
+// ahead of it, which keeps the value monotonic across several queues.
+uint64_t AdvanceDeferredCompletedSequence() {
+    uint64_t completed = g_deferred_completed_sequence.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    while (!g_deferred_submissions.empty()) {
+        const DeferredSubmission& front = g_deferred_submissions.front();
+        if (!front.fence || front.fence->GetCompletedValue() < front.fence_value) break;
+        completed = front.sequence;
+        front.fence->Release();
+        g_deferred_submissions.pop_front();
+    }
+    g_deferred_completed_sequence.store(completed, std::memory_order_relaxed);
+    return completed;
+}
+
+// Retires one resource proxy under the current submission sequence, with the
+// recorded submissions still in flight passed as the flights.
+void RetireDeferredResource(XboxD3D12ResourceProxy* obj) {
+    const uint64_t current = g_deferred_submission_sequence.load(std::memory_order_relaxed);
+    uint64_t flights = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        flights = static_cast<uint64_t>(g_deferred_submissions.size());
+    }
+    SharedDeferredRelease().Retire([obj]() { DestroyResourceProxy(obj); }, current, flights);
+}
+
+// Runs the destroy actions of the retirements whose fence has passed. Called at
+// the top of a submission, before the submission path takes any shim lock, so
+// a destroy never lands inside the submission path's locked section.
+void PollDeferredRelease() {
+    if (!blackwall::gpu::DeferredReleaseQueueEnabled()) return;
+    const uint64_t completed = AdvanceDeferredCompletedSequence();
+    SharedDeferredRelease().Poll(completed, /*under_submission_lock=*/false);
+}
+
+// Runs every destroy action still held when the last device goes: no fence
+// will pass any more, and the submissions the resources were retired under are
+// forgotten with their fence references.
+void DrainDeferredRelease() {
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        for (DeferredSubmission& submission : g_deferred_submissions) {
+            if (submission.fence) submission.fence->Release();
+        }
+        g_deferred_submissions.clear();
+    }
+    SharedDeferredRelease().DrainAll(/*under_submission_lock=*/false);
+}
+#endif  // _WIN32
+
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
-        ReleaseBufferShadow(obj);
-        ReleaseGuestTextureMemory(obj);
-        ReleaseTiledResource(obj);
-        // i451: the texture's update guard state and any live stream page go
-        // with the resource, so a later texture never inherits them.
-        SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
-        // F8: the address this resource carried is no longer one the runner can
-        // resolve, so a bottom-of-pipe write to it is refused from here on.
-        ForgetBottomOfPipeRange(obj);
-        // I295: the CBV range registry and the address pool must not resolve a
-        // view against a resource that is being released here.
-        ForgetCbvBufferRange(obj);
-        ForgetAddressPoolOwner(obj);
-        // i443: the views made from this resource stop naming it, so a later
-        // clear cannot reach a tracker this resource left behind.
-        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
-            ForgetViewResourceSerial(obj->state_shadow_serial);
+        // Issue #581: with the deferred release switch on, the proxy is
+        // destroyed after its fence, outside the submission lock, instead of
+        // on the thread that dropped the last reference.
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            RetireDeferredResource(obj);
+            return static_cast<intptr_t>(rem);
         }
-        if (obj->pc_res) obj->pc_res->Release();
-        // The backing goes back to the title's allocator once the host resource
-        // is gone, so nothing under it is touched again.
-        ReleaseXmemBacking(obj);
 #endif
-        if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
-        delete obj;
+        DestroyResourceProxy(obj);
     }
     return static_cast<intptr_t>(rem);
 }
@@ -8517,32 +11485,43 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Resource", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_RESOURCE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Resource", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
-    return {&ResProxyQueryInterface, &ResProxyAddRef, &ResProxyRelease, &ResProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 0, ResProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 1, ResProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 2, ResProxyRelease),
+        &ResProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 24> BuildResProxyVtable() {
     auto vtbl = MakeResProxyVtable(std::make_index_sequence<21>{});
-    vtbl[6] = &ResProxySetName;
-    vtbl[7] = &ResProxyGetDevice;
-    vtbl[8] = &ResProxyMap;
-    vtbl[9] = &ResProxyUnmap;
-    vtbl[10] = &ResProxyGetDesc;
-    vtbl[11] = &ResProxyGetGPUVirtualAddress;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 3, ResProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 4, ResProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 5, ResProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 6, ResProxySetName);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 7, ResProxyGetDevice);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 8, ResProxyMap);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 9, ResProxyUnmap);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 10, ResProxyGetDesc);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 11, ResProxyGetGPUVirtualAddress);
     // The subresource read/write pair and the heap query sit where the host's
     // own ID3D12Resource puts them, right past the GPU address.
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&ResProxyWriteToSubresource);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&ResProxyReadFromSubresource);
-    vtbl[14] = reinterpret_cast<ComVtableFn>(&ResProxyGetHeapProperties);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 12, ResProxyWriteToSubresource);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 13, ResProxyReadFromSubresource);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 14, ResProxyGetHeapProperties);
     return vtbl;
 }
 const auto kXboxResourceProxyVtbl = BuildResProxyVtable();
@@ -8616,6 +11595,10 @@ struct XboxD3D12GraphicsCommandListProxy {
     // draw's breadcrumb names them without reading the host objects.
     uint64_t last_pso_token = 0;
     uint64_t last_root_signature_token = 0;
+    // Issue #763: the id the deferred command-list pool knows this list by,
+    // assigned the first time a draw or dispatch is recorded with the switch
+    // `BLACKWALL_DEFERRED_CMD_LISTS` on.
+    uint32_t deferred_list_id = 0;
     // What the guest last bound for compute: the root signature, the pipeline
     // state and the root arguments. A clamping pass binds a signature and a
     // state of its own and then hands the record to `ExecuteIndirect`, which
@@ -8689,8 +11672,30 @@ struct XboxD3D12GraphicsCommandListProxy {
     // surfaces were written.
     blackwall::gpu::barriers::BarrierKey bound_write_targets[8];
     uint8_t bound_write_target_count = 0;
+    // i751: the structure address of the last acceleration structure build or
+    // copy this list recorded, which is the structure a ray dispatch recorded
+    // on the same list names. Zero when the list recorded none.
+    uint64_t rt_structure_address = 0;
+    // Issue #628: the vertex and index views the guest last bound, kept for the
+    // live frame capture's resource snapshots. Only read while it is armed.
+    struct CaptureView {
+        uint64_t location = 0;
+        uint32_t size = 0;
+        uint32_t stride = 0;
+    };
+    CaptureView capture_vertex{};
+    CaptureView capture_index{};
 #endif
 };
+void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_list : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(CmdList, XboxD3D12GraphicsCommandListProxy)
 
 // F43: the header a title's inline command path reads is the one this struct
 // spells out. A field added or reordered ahead of them breaks the out-of-line
@@ -8709,6 +11714,230 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
 // immediately before the draw or the dispatch that reads them. Defined with the
 // binding machinery itself, further down the file.
 static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
+
+// ---------------------------------------------------------------------------
+// Issue #628: the live frame capture adapter. The command-list boundary calls
+// mirror themselves into `livecap::LiveFrameCapture::Process()` while
+// `BLACKWALL_CAPTURE_FRAMES` is armed; with the switch off every helper below
+// is one failed check and the shim path is the one it was.
+// ---------------------------------------------------------------------------
+namespace livecap = blackwall::gpu::capture;
+
+// The buffer proxy whose host GPU-VA range holds `address`, and the byte offset
+// of that address inside the range. Null when no buffer proxy holds it.
+XboxD3D12ResourceProxy* LiveCaptureResourceAt(uint64_t address, uint64_t* offset, uint64_t* size) {
+    if (address == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_cbv_buffer_ranges_mutex);
+    for (const CbvBufferRange& range : g_cbv_buffer_ranges) {
+        if (!range.owner || address < range.address) continue;
+        const uint64_t delta = address - range.address;
+        if (delta >= range.size) continue;
+        if (offset) *offset = delta;
+        if (size) *size = range.size;
+        return range.owner;
+    }
+    return nullptr;
+}
+
+// Copies up to the capture's per-resource cap of a buffer's bytes: from the
+// shim's CPU copy when it holds one, or from the host mapping when the heap is
+// one the CPU can map. A buffer nothing can read answers an empty vector, so
+// its snapshot is left out rather than filled with guesses.
+std::vector<std::uint8_t> LiveCaptureBufferBytes(XboxD3D12ResourceProxy* resource, uint64_t offset,
+                                                 uint64_t count) {
+    std::vector<std::uint8_t> bytes;
+    if (!resource || !resource->pc_res || count == 0) return bytes;
+    const uint64_t width = resource->pc_res->GetDesc().Width;
+    if (offset >= width) return bytes;
+    uint64_t take = count < livecap::kLiveCaptureResourceBytes ? count
+                                                                : livecap::kLiveCaptureResourceBytes;
+    if (take > width - offset) take = width - offset;
+    if (take == 0) return bytes;
+    if (resource->buffer_shadow) {
+        std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+        GuestBufferShadow* shadow = resource->buffer_shadow;
+        if (shadow && shadow->watch.base() && offset + take <= shadow->size) {
+            const auto* base = static_cast<const std::uint8_t*>(shadow->watch.base());
+            bytes.assign(base + offset, base + offset + take);
+        }
+        return bytes;
+    }
+    if (resource->cpu_mappable) {
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + take)};
+        if (SUCCEEDED(resource->pc_res->Map(0, &read_range, &mapped)) && mapped != nullptr) {
+            const auto* base = static_cast<const std::uint8_t*>(mapped);
+            bytes.assign(base + offset, base + offset + take);
+            const D3D12_RANGE wrote_nothing{0, 0};
+            resource->pc_res->Unmap(0, &wrote_nothing);
+        }
+    }
+    return bytes;
+}
+
+// Adds one buffer object to the live capture, from `offset` for `count` bytes,
+// keyed by the proxy the recorded call names. Answers the capture's id or 0.
+std::uint32_t LiveCaptureAddBuffer(livecap::LiveFrameCapture& capture, livecap::ResourceKind kind,
+                                   const char* name, XboxD3D12ResourceProxy* resource,
+                                   uint64_t offset, uint64_t count) {
+    if (!resource) return 0;
+    const std::vector<std::uint8_t> bytes = LiveCaptureBufferBytes(resource, offset, count);
+    return capture.AddResource(reinterpret_cast<std::uint64_t>(resource), kind, name, bytes.data(),
+                               bytes.size());
+}
+
+// The capture's resource state for a D3D12 resource state flag. A bitmask that
+// names several states at once (GENERIC_READ included) maps to the closest one,
+// and anything unrecognised to Common.
+livecap::ResourceState LiveCaptureState(uint32_t state) {
+    using livecap::ResourceState;
+    switch (state) {
+        case D3D12_RESOURCE_STATE_COMMON: return ResourceState::kCommon;
+        case D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
+        case D3D12_RESOURCE_STATE_INDEX_BUFFER: return ResourceState::kVertexAndIndexBuffer;
+        case D3D12_RESOURCE_STATE_UNORDERED_ACCESS: return ResourceState::kUnorderedAccess;
+        case D3D12_RESOURCE_STATE_DEPTH_WRITE: return ResourceState::kDepthWrite;
+        case D3D12_RESOURCE_STATE_DEPTH_READ: return ResourceState::kDepthRead;
+        case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
+            return ResourceState::kNonPixelShaderResource;
+        case D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: return ResourceState::kPixelShaderResource;
+        case D3D12_RESOURCE_STATE_STREAM_OUT: return ResourceState::kStreamOut;
+        case D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: return ResourceState::kIndirectArgument;
+        case D3D12_RESOURCE_STATE_COPY_DEST: return ResourceState::kCopyDest;
+        case D3D12_RESOURCE_STATE_COPY_SOURCE: return ResourceState::kCopySource;
+        case D3D12_RESOURCE_STATE_RESOLVE_DEST: return ResourceState::kResolveDest;
+        case D3D12_RESOURCE_STATE_RESOLVE_SOURCE: return ResourceState::kResolveSource;
+        case D3D12_RESOURCE_STATE_GENERIC_READ: return ResourceState::kGenericRead;
+        default: return ResourceState::kCommon;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #763: the deferred command-list pool called from the recording path
+//   (BLACKWALL_DEFERRED_CMD_LISTS)
+// ---------------------------------------------------------------------------
+// The pool and the recorder that feeds it (deferred_cmdlist.h) translate the
+// waiting draw and dispatch calls of a command list on the pool's workers and
+// apply the translated commands to the host command list in list order on the
+// recording thread. This is the shim side: each draw and dispatch proxy hands
+// its call to the recorder instead of calling the host list at once, every
+// proxy that touches the host list in another way drains the list's waiting
+// calls first (so the host list sees calls in record order), Close and the
+// queue ExecuteCommandLists proxies drain the lists they are handed before the
+// host executes them, a reset or released list drops what it was still
+// holding, and the pool's counters are published on the [STATS] line while
+// the switch is on. With the switch off (the default) nothing is recorded,
+// nothing is drained and the [STATS] line is the one it was.
+
+blackwall::gpu::DeferredCmdListRecorder& SharedDeferredCmdLists() {
+    static blackwall::gpu::DeferredCmdListRecorder recorder;
+    return recorder;
+}
+
+std::atomic<uint32_t> g_next_deferred_list_id{1};
+
+// The id the pool knows `obj` by. A command list records on one thread, so the
+// first reader of the field is the only one that assigns it.
+uint32_t DeferredListIdOf(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (obj->deferred_list_id == 0) {
+        obj->deferred_list_id = g_next_deferred_list_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    return obj->deferred_list_id;
+}
+
+// The worker-side translation of one recorded call. The recording thread has
+// already captured everything the host call needs (the pipeline state the call
+// runs under, as its object identity, and the draw or dispatch arguments packed
+// into the argument words), so the worker hands them back as the command the
+// applier issues. It never fails for a call the recorder accepted.
+bool TranslateShimDeferredCall(const blackwall::gpu::DeferredCall& call,
+                               blackwall::gpu::RecordedCommand& out) {
+    out = blackwall::gpu::RecordedCommand{};
+    out.kind = call.kind;
+    out.object_id = call.object_id;
+    out.arg0 = call.arg0;
+    out.arg1 = call.arg1;
+    out.arg2 = call.arg2;
+    return true;
+}
+
+// Applies one translated command to the host command list. The pool calls this
+// on the recording thread, in list order, when a batch drains.
+void ApplyDeferredShimCommand(XboxD3D12GraphicsCommandListProxy* obj,
+                              const blackwall::gpu::RecordedCommand& command) {
+    if (!obj || !obj->pc_list) return;
+    switch (command.kind) {
+        case blackwall::gpu::DeferredCallKind::kDraw: {
+            const UINT v_count = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT i_count = static_cast<UINT>(command.arg0 >> 32);
+            const UINT start_v = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            const UINT start_i = static_cast<UINT>(command.arg1 >> 32);
+            obj->pc_list->DrawInstanced(v_count, i_count, start_v, start_i);
+            break;
+        }
+        case blackwall::gpu::DeferredCallKind::kDrawIndexed: {
+            const UINT idx_count = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT inst_count = static_cast<UINT>(command.arg0 >> 32);
+            const UINT start_idx = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            const INT base_vertex = static_cast<INT>(static_cast<int32_t>(command.arg1 >> 32));
+            const UINT start_inst = static_cast<UINT>(command.arg2 & 0xFFFFFFFFull);
+            obj->pc_list->DrawIndexedInstanced(idx_count, inst_count, start_idx, base_vertex,
+                                               start_inst);
+            break;
+        }
+        case blackwall::gpu::DeferredCallKind::kDispatch: {
+            const UINT x = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT y = static_cast<UINT>(command.arg0 >> 32);
+            const UINT z = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            obj->pc_list->Dispatch(x, y, z);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// Drains the list's waiting calls through the pool, applying them to the host
+// command list in list order. Every proxy that touches the host list outside a
+// deferred draw or dispatch calls this before its own host call; with the
+// switch off it is one switch read and no host call.
+void DrainDeferredShimCalls(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || !obj->pc_list || !blackwall::gpu::DeferredCmdListEnabled()) return;
+    SharedDeferredCmdLists().Drain(
+        DeferredListIdOf(obj), &TranslateShimDeferredCall,
+        [obj](const blackwall::gpu::RecordedCommand& command) {
+            ApplyDeferredShimCommand(obj, command);
+        });
+}
+
+// Records a draw or a dispatch with the pool. Answers true when the call was
+// taken (the switch is on and the call waits for the list's next drain); a
+// false answer leaves the caller's inline host call to run as it does today.
+bool TryRecordDeferredShimCall(XboxD3D12GraphicsCommandListProxy* obj,
+                               blackwall::gpu::DeferredCallKind kind, uint64_t arg0,
+                               uint64_t arg1, uint64_t arg2) {
+    if (!obj || !obj->pc_list || !blackwall::gpu::DeferredCmdListEnabled()) return false;
+    blackwall::gpu::DeferredCall call;
+    call.kind = kind;
+    // The pipeline state the call runs under, as the guest object identity the
+    // worker translates against.
+    call.object_id = obj->last_pso_token;
+    call.arg0 = arg0;
+    call.arg1 = arg1;
+    call.arg2 = arg2;
+    return SharedDeferredCmdLists().Record(
+        DeferredListIdOf(obj), call, &TranslateShimDeferredCall,
+        [obj](const blackwall::gpu::RecordedCommand& command) {
+            ApplyDeferredShimCommand(obj, command);
+        });
+}
+
+// Drops what the list was still holding, without applying it: a reset or a
+// released list discards the recording it never finished.
+void ForgetDeferredShimCalls(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || obj->deferred_list_id == 0) return;
+    SharedDeferredCmdLists().Discard(obj->deferred_list_id);
+}
 
 // ---------------------------------------------------------------------------
 // i443: the resolve transition table, as the render paths consult it
@@ -9099,6 +12328,8 @@ static void BindRuntimeCoverageTable(XboxD3D12GraphicsCommandListProxy* obj, boo
     if (obj->pc_list == nullptr) return;
     const UINT slot = compute ? obj->coverage_compute_slot : obj->coverage_graphics_slot;
     if (slot == UINT32_MAX || !obj->has_coverage_heap) return;
+    // Issue #763: a host binding goes in front of the calls already waiting.
+    DrainDeferredShimCalls(obj);
     if (compute) {
         obj->pc_list->SetComputeRootDescriptorTable(slot, obj->coverage_heap_start);
     } else {
@@ -9234,6 +12465,8 @@ static void FlushPendingRootTables(XboxD3D12GraphicsCommandListProxy* obj) {
     if (!obj->pc_list || obj->pending_tables.empty()) {
         return;
     }
+    // Issue #763: the tables go in front of the calls already waiting.
+    DrainDeferredShimCalls(obj);
     for (const auto& t : obj->pending_tables) {
         if (t.compute) {
             obj->pc_list->SetComputeRootDescriptorTable(t.slot, t.handle);
@@ -9255,7 +12488,7 @@ inline bool DeviceRemovedFor(ID3D12Device* device, TdrTracker* tdr) {
     if (!device) return true;
     const HRESULT reason = device->GetDeviceRemovedReason();
     if (reason != S_OK) {
-        if (tdr) tdr->MarkRemoved(static_cast<int32_t>(reason));
+        MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
         return true;
     }
     return false;
@@ -9288,6 +12521,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
             if (r) r->Release();
         }
         ForgetComputeRootState(obj);
+        // Issue #763: what the list still deferred goes with it, never applied.
+        ForgetDeferredShimCalls(obj);
         if (obj->pc_list) obj->pc_list->Release();
 #endif
         // Stage F78: the list's pass journal goes with it.
@@ -9299,6 +12534,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && name_ptr) return static_cast<intptr_t>(obj->pc_list->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
@@ -9306,6 +12543,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, u
 intptr_t BLACKWALL_GDK_CALLBACK CmdListGetType(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) return static_cast<intptr_t>(obj->pc_list->GetType());
 #endif
     return 0;
@@ -9314,6 +12553,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, u
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        // Issue #763: the list's waiting calls reach the host list before it
+        // closes, so the closed list holds every call the title recorded.
+        DrainDeferredShimCalls(obj);
         const HRESULT hr = obj->pc_list->Close();
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] CmdList::Close(self=" << self << ") -> 0x"
@@ -9335,6 +12577,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
     obj->pending_tables.clear();
+    // Issue #763: a reset list discards the recording it never finished, so
+    // any call it was still holding is dropped and its numbering restarts.
+    ForgetDeferredShimCalls(obj);
     // i401: a reset list has transitioned nothing and copied nothing, so what it
     // believes about each key goes with the recording it described.
     obj->coherence.Reset();
@@ -9363,6 +12608,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     // F76: the graphics side's own record goes with the reset, for the same
     // reason the compute one does.
     obj->graphics_root_args.clear();
+    // Issue #628: a reset list has bound no views.
+    obj->capture_vertex = {};
+    obj->capture_index = {};
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
@@ -9377,6 +12625,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t num, uintptr_t ppHeaps, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj->pc_list || !ppHeaps || num == 0) return 0;
     // The tables a guest recorded name a handle inside the heap set that was
     // current when it recorded them. The set is being replaced here, so those
@@ -9430,8 +12680,33 @@ D3D12_RESOURCE_STATES SanitizePcResourceState(D3D12_RESOURCE_STATES state, D3D12
 intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num, uintptr_t pBarriers, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj->pc_list || !pBarriers || num == 0) return 0;
     const auto* in = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(pBarriers);
+    // Issue #628: the live capture mirrors the transitions of a resource it
+    // already carries a snapshot for; the host planning below is unchanged.
+    if (livecap::LiveCaptureArmed()) {
+        auto& capture = livecap::LiveFrameCapture::Process();
+        for (uintptr_t i = 0; i < num; ++i) {
+            const D3D12_RESOURCE_BARRIER& barrier = in[i];
+            if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+                !barrier.Transition.pResource) {
+                continue;
+            }
+            auto* proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(barrier.Transition.pResource);
+            livecap::Barrier mirrored;
+            mirrored.state_before =
+                LiveCaptureState(static_cast<uint32_t>(barrier.Transition.StateBefore));
+            mirrored.state_after =
+                LiveCaptureState(static_cast<uint32_t>(barrier.Transition.StateAfter));
+            if (proxy->pc_res) {
+                mirrored.image = proxy->pc_res->GetDesc().Dimension !=
+                                 D3D12_RESOURCE_DIMENSION_BUFFER;
+            }
+            capture.ResourceBarrier(reinterpret_cast<std::uint64_t>(proxy), mirrored);
+        }
+    }
     using blackwall::gpu::barriers::BarrierKey;
     using blackwall::gpu::barriers::CallBarrier;
     using blackwall::gpu::barriers::CallBarrierKind;
@@ -9685,6 +12960,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     uintptr_t countBufferOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pCommandSignature || !pArgumentBuffer) return 0;
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT, obj->command_list_id,
@@ -9703,6 +12980,22 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
         pc_counts = counts_proxy->pc_res;
     }
     if (!pc_sig || !pc_args) return 0;
+
+    if (livecap::LiveCaptureArmed()) {
+        auto& capture = livecap::LiveFrameCapture::Process();
+        const std::uint32_t argument_id = LiveCaptureAddBuffer(
+            capture, livecap::ResourceKind::kIndirectArgument, "ia",
+            reinterpret_cast<XboxD3D12ResourceProxy*>(pArgumentBuffer), 0,
+            pc_args->GetDesc().Width);
+        livecap::IndirectKind kind = livecap::IndirectKind::kDraw;
+        if (sig->has_indirect && sig->indirect_kind == 1u) kind = livecap::IndirectKind::kDispatch;
+        if (sig->has_indirect && sig->indirect_kind == 2u) {
+            kind = livecap::IndirectKind::kDispatchMesh;
+        }
+        capture.ExecuteIndirect(kind, argument_id, static_cast<std::uint64_t>(argumentBufferOffset),
+                                static_cast<std::uint32_t>(maxCount),
+                                static_cast<std::uint32_t>(sig->indirect_stride));
+    }
 
     // What the call is handed after the clamping: the title's own buffer by
     // default, or the runner's clamped copy of it.
@@ -9897,9 +13190,25 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     void* self, uintptr_t pDstBuf, uintptr_t dstOffset, uintptr_t pSrcBuf, uintptr_t srcOffset, uintptr_t numBytes) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pDstBuf || !pSrcBuf) return 0;
     auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDstBuf)->pc_res;
     auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcBuf)->pc_res;
+    if (livecap::LiveCaptureArmed()) {
+        auto& capture = livecap::LiveFrameCapture::Process();
+        const std::uint32_t source_id = LiveCaptureAddBuffer(
+            capture, livecap::ResourceKind::kBuffer, "copy-src",
+            reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcBuf), 0,
+            reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcBuf)->guest_bytes);
+        const std::uint32_t destination_id = LiveCaptureAddBuffer(
+            capture, livecap::ResourceKind::kBuffer, "copy-dst",
+            reinterpret_cast<XboxD3D12ResourceProxy*>(pDstBuf), 0,
+            reinterpret_cast<XboxD3D12ResourceProxy*>(pDstBuf)->guest_bytes);
+        capture.CopyBufferRegion(source_id, static_cast<std::uint64_t>(srcOffset), destination_id,
+                                 static_cast<std::uint64_t>(dstOffset),
+                                 static_cast<std::uint64_t>(numBytes));
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::CopyBufferRegion(self=" << self
                   << ", dst=" << reinterpret_cast<void*>(pDstBuf) << "+" << dstOffset
@@ -9919,6 +13228,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     g_copy_texture_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pDst || !pSrc) return 0;
     D3D12_TEXTURE_COPY_LOCATION dst = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pDst);
     D3D12_TEXTURE_COPY_LOCATION src = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pSrc);
@@ -10005,6 +13316,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         ID3D12PipelineState* pc_pso = nullptr;
         if (pPso) {
@@ -10038,6 +13351,39 @@ std::atomic<uint64_t> g_flush_count{0};
 std::atomic<uint64_t> g_flush_us{0};
 std::atomic<uint64_t> g_frame_epoch{0};
 std::atomic<uint64_t> g_flushed_epoch{~0ull};
+// Issue #748: the outcomes of the console's address-view creation (device slot
+// 70), cumulative since process start: a host SRV built over a backed console
+// address, the null view written for an address no range backs, and a
+// destination record that names no descriptor slot of any live heap.
+std::atomic<uint64_t> g_address_srv_created{0};
+std::atomic<uint64_t> g_address_srv_unbacked{0};
+std::atomic<uint64_t> g_address_srv_bad_handle{0};
+// Issue #846: the title-facing command-allocator creation outcomes, cumulative
+// since process start: allocators the host made, inert allocators handed to a
+// device with no host adapter (the null-device case), and creations a present
+// host device refused. The last two are printed on the [STATS] line as
+// cmdalloc_null_device= and cmdalloc_host_refused=.
+std::atomic<uint64_t> g_command_allocator_created{0};
+std::atomic<uint64_t> g_command_allocator_null_device{0};
+std::atomic<uint64_t> g_command_allocator_host_refused{0};
+std::atomic<int32_t> g_command_allocator_last_refusal{0};
+// Issue #831: the pipeline-cache records whose fixed-function block decoded at
+// least one host-valid field, and the ones that kept the documented defaults
+// (no block, a refused block, or a block stating no field), plus the field
+// totals each side cost.  Shown on the [STATS] line as cachedesc_decoded= and
+// cachedesc_defaulted= and on the pipeline-cache records line as desc_decoded=
+// and desc_defaulted=.
+std::atomic<uint64_t> g_pso_cache_fx_decoded{0};
+std::atomic<uint64_t> g_pso_cache_fx_defaulted{0};
+std::atomic<uint64_t> g_pso_cache_fx_fields_decoded{0};
+std::atomic<uint64_t> g_pso_cache_fx_fields_defaulted{0};
+
+// Issue #830: host exceptions contained at the guest-call boundary of the
+// pipeline-state creation and pipeline-cache description callbacks, counted
+// once per contained throw and shown on the [STATS] line as hostexc=. Issue
+// #936 moved the total and the per-call-site counters to the boundary section
+// near ComVtableFn, so every proxy slot and every converted callback counter
+// exists before the first vtable is built.
 
 bool StatsEnabled() {
     static const bool enabled = []() {
@@ -10088,6 +13434,12 @@ void MaybePrintStats(uint64_t frame) {
         // policy, cumulative since process start.
         const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
             blackwall::GetShaderUnsupportedOpcodeCounters();
+        // Issue #622: structural validation checks of translated modules and
+        // pipeline-cache records that diagnosed a failed rule or refused it
+        // under BLACKWALL_STRUCTURAL_POLICY=reject, cumulative since process
+        // start.
+        const blackwall::StructuralValidationCounters structural =
+            blackwall::GetStructuralValidationCounters();
         // Issue #616: the pipeline compiles the stall bound refused and the
         // compile threads it left parked, cumulative since process start. Both
         // fields are printed only when the bound was armed, so a run with
@@ -10100,13 +13452,205 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(stall.stalled),
                           static_cast<unsigned long long>(stall.parked_threads));
         }
+        // Issue #764: the streamed mip-residency counters, printed only while
+        // BLACKWALL_MIP_RESIDENCY_GUARD arms the wiring, so the line with the
+        // switch off is the one it was.
+        char mip_residency_fields[128] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::MipResidencyGuardEnabled()) {
+            const blackwall::gpu::MipResidencyCounters mip_residency =
+                SharedStreamedMipResidency().GetCounters();
+            std::snprintf(mip_residency_fields, sizeof(mip_residency_fields),
+                          "mipres_promote=%llu mipres_demote=%llu mipres_oom=%llu ",
+                          static_cast<unsigned long long>(mip_residency.promotions),
+                          static_cast<unsigned long long>(mip_residency.demotions),
+                          static_cast<unsigned long long>(mip_residency.oom_refusals));
+        }
+#endif
+        // Issue #593: the per-frame compile wait budget and free-memory gate
+        // counters, printed only while one of the gate's switches is armed, so
+        // the line with them off is the one it was.
+        char frame_gate_fields[256] = {};
+        {
+            const blackwall::gpu::PipelineFrameGate& frame_gate = ShimPipelineFrameGate();
+            if (frame_gate.wait_budget_armed() || frame_gate.memory_gate_armed()) {
+                const blackwall::gpu::PipelineFrameGateStats gate_stats = frame_gate.Stats();
+                std::snprintf(frame_gate_fields, sizeof(frame_gate_fields),
+                              "pipegate_waits=%llu pipegate_wait_us=%llu pipegate_deferred=%llu "
+                              "pipegate_checks=%llu pipegate_refused=%llu ",
+                              static_cast<unsigned long long>(gate_stats.waits),
+                              static_cast<unsigned long long>(gate_stats.wait_micros),
+                              static_cast<unsigned long long>(gate_stats.deferrals),
+                              static_cast<unsigned long long>(gate_stats.gate_checks),
+                              static_cast<unsigned long long>(gate_stats.gate_refusals));
+            }
+        }
+        // Issue #578: the residency priority policy counters, printed only while
+        // BLACKWALL_RESIDENCY_PRIORITY_POLICY arms the policy, so the line with
+        // the switch off is the one it was.
+        char residency_policy_fields[160] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::ResidencyPriorityPolicyEnabled()) {
+            const blackwall::gpu::ResidencyPriorityStats residency_stats =
+                ResidencyPolicyStatsSnapshot();
+            std::snprintf(residency_policy_fields, sizeof(residency_policy_fields),
+                          "resprio_applied=%llu resprio_demote=%llu resprio_refused=%llu ",
+                          static_cast<unsigned long long>(residency_stats.applied),
+                          static_cast<unsigned long long>(residency_stats.demotions),
+                          static_cast<unsigned long long>(residency_stats.invalid_requests +
+                                                         residency_stats.unknown_resources));
+        }
+#endif
+        // Issue #765: the placed shadow slab allocator and streamed range pool
+        // counters, printed only while BLACKWALL_SHADOW_SLAB_ALLOCATOR arms the
+        // wiring, so the line with the switch off is the one it was.
+        char shadow_slab_fields[256] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+            std::snprintf(shadow_slab_fields, sizeof(shadow_slab_fields),
+                          "shslab_carve=%llu shslab_fallback=%llu shslab_bytes=%llu "
+                          "rng_carve=%llu rng_fallback=%llu rng_bytes=%llu ",
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_carves.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_fallbacks.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_bytes.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_carves.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_fallbacks.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_slab_bytes.load(std::memory_order_relaxed)));
+        }
+#endif
+        // Issue #754: the shared-memory spill guard counters, printed only while
+        // BLACKWALL_SHARED_MEMORY_SPILL_GUARD arms the guard, so the line with
+        // the switch off is the one it was.
+        char spill_guard_fields[224] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+                std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
+            const blackwall::gpu::SharedMemorySpillGuardStats spill_guard =
+                SharedSpillGuard().GetStats();
+            std::snprintf(spill_guard_fields, sizeof(spill_guard_fields), "%s ",
+                          blackwall::gpu::FormatSharedMemorySpillGuardStats(spill_guard)
+                              .c_str());
+        }
+#endif
+        // Issue #581: the deferred release wiring counters, printed only while
+        // BLACKWALL_DEFERRED_RELEASE_QUEUE arms the wiring, so the line with
+        // the switch off is the one it was.
+        char deferred_release_fields[192] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            const blackwall::gpu::DeferredReleaseStats deferred_release =
+                SharedDeferredRelease().GetStats();
+            std::snprintf(deferred_release_fields, sizeof(deferred_release_fields), "%s ",
+                          blackwall::gpu::FormatDeferredReleaseStats(deferred_release).c_str());
+        }
+#endif
+        // Issue #763: the deferred command-list pool counters, printed only
+        // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
+        // line with the switch off is the one it was.
+        char deferred_cmd_fields[192] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::DeferredCmdListEnabled()) {
+            const blackwall::gpu::DeferredCmdListStats deferred =
+                SharedDeferredCmdLists().GetStats();
+            std::snprintf(deferred_cmd_fields, sizeof(deferred_cmd_fields),
+                          "defcmd_seen=%llu defcmd_deferred=%llu defcmd_applied=%llu "
+                          "defcmd_refused=%llu defcmd_fallbacks=%llu defcmd_max_depth=%llu ",
+                          static_cast<unsigned long long>(deferred.calls_seen),
+                          static_cast<unsigned long long>(deferred.calls_deferred),
+                          static_cast<unsigned long long>(deferred.calls_applied),
+                          static_cast<unsigned long long>(deferred.refused),
+                          static_cast<unsigned long long>(deferred.inline_fallbacks),
+                          static_cast<unsigned long long>(deferred.max_queue_depth));
+        }
+#endif
+        // Issue #846: the two command-allocator outcome counts, always present
+        // so a stats run states both the null-device fallback and the host
+        // refusal paths even when neither happened.
+        char command_allocator_fields[96] = {};
+        FormatCommandAllocatorStatsFields(
+            command_allocator_fields, sizeof(command_allocator_fields),
+            g_command_allocator_null_device.load(std::memory_order_relaxed),
+            g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #922: the live GPU timestamp tick source outcomes, always on the
+        // line so a stats run states whether the source answered or refused;
+        // both stay zero with the switch off, when no pair is ever made.
+        char frame_gpu_fields[96] = {};
+#if defined(_WIN32)
+        {
+            LiveFrameGpuSource& source = SharedFrameGpuSource();
+            std::lock_guard<std::mutex> lock(source.mutex);
+            FormatFrameGpuTickStatsFields(frame_gpu_fields, sizeof(frame_gpu_fields),
+                                          source.adapter.resolved_total(),
+                                          source.adapter.refused_total());
+        }
+#else
+        FormatFrameGpuTickStatsFields(frame_gpu_fields, sizeof(frame_gpu_fields), 0, 0);
+#endif
+        // Issue #830: the host exceptions contained at the guest-call boundary,
+        // also present when the count is still zero, so a stats run always says
+        // whether the boundary held.
+        char host_exception_fields[48] = {};
+        blackwall::gdk::FormatContainedHostExceptionStatsField(
+            host_exception_fields, sizeof(host_exception_fields),
+            g_contained_host_exceptions.load(std::memory_order_relaxed));
+        // Issue #936: the same count per helper call site, one field for each
+        // converted callback and one per proxy vtable family, always present
+        // so a stats run names every site even when all are zero.
+        char guest_call_site_fields[1024] = {};
+        FormatGuestCallSiteExceptionFields(guest_call_site_fields,
+                                           sizeof(guest_call_site_fields));
+        // Issue #833: the console sampler-create slot counters, printed only
+        // while BLACKWALL_CONSOLE_SAMPLER_DECODE arms the decode, so the line
+        // with the switch off is the one it was.
+        char sampler_slot_fields[112] = {};
+        if (ConsoleSamplerDecodeArmed()) {
+            const blackwall::gpu::ConsoleSamplerSlotCounters sampler_slot =
+                blackwall::gpu::GetConsoleSamplerSlotCounters();
+            std::snprintf(sampler_slot_fields, sizeof(sampler_slot_fields),
+                          "sampler_decoded=%llu sampler_fallback=%llu ",
+                          static_cast<unsigned long long>(sampler_slot.decoded),
+                          static_cast<unsigned long long>(sampler_slot.fallback));
+        }
+        // Issue #644: the RDNA 2 driver hazard gate counters, printed only
+        // while a gate is armed, so the line with the switch off is the one it
+        // was.
+        char hazard_gate_fields[192] = {};
+        if (blackwall::ActiveHazardGates() != 0u) {
+            const blackwall::HazardGateCounters hazard =
+                blackwall::GetHazardGateCounters();
+            std::snprintf(hazard_gate_fields, sizeof(hazard_gate_fields),
+                          "hz_compare=%llu hz_discard=%llu hz_countfold=%llu hz_readmask=%llu ",
+                          static_cast<unsigned long long>(hazard.compare_lists_separated),
+                          static_cast<unsigned long long>(hazard.discard_exits_unified),
+                          static_cast<unsigned long long>(hazard.count_tests_folded),
+                          static_cast<unsigned long long>(hazard.wave_reads_masked));
+        }
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+        // Issue #748: the console address-view outcomes, cumulative since
+        // process start, named on the line instead of a bare null-view note.
+        const uint64_t srv_addr_created = g_address_srv_created.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_unbacked = g_address_srv_unbacked.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_bad_handle =
+            g_address_srv_bad_handle.load(std::memory_order_relaxed);
+        const uint64_t cachedesc_decoded =
+            g_pso_cache_fx_decoded.load(std::memory_order_relaxed);
+        const uint64_t cachedesc_defaulted =
+            g_pso_cache_fx_defaulted.load(std::memory_order_relaxed);
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "%s%s\n",
+                     "structural=%llu structural_refused=%llu "
+                     "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
+                     "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10116,7 +13660,19 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
                      static_cast<unsigned long long>(unsupported.diagnosed),
-                     static_cast<unsigned long long>(unsupported.refused), stall_fields,
+                     static_cast<unsigned long long>(unsupported.refused),
+                     static_cast<unsigned long long>(structural.diagnosed),
+                     static_cast<unsigned long long>(structural.refused),
+                     static_cast<unsigned long long>(srv_addr_created),
+                     static_cast<unsigned long long>(srv_addr_unbacked),
+                     static_cast<unsigned long long>(srv_addr_bad_handle),
+                     static_cast<unsigned long long>(cachedesc_decoded),
+                     static_cast<unsigned long long>(cachedesc_defaulted),
+                     frame_gpu_fields, command_allocator_fields, host_exception_fields,
+                     guest_call_site_fields, stall_fields,
+                     frame_gate_fields, mip_residency_fields, residency_policy_fields,
+                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
+                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -10149,6 +13705,65 @@ void MaybePrintStats(uint64_t frame) {
     last_elided = g_writeback_elided.load();
     last_diff = g_gpu_diff_passes.load();
     last_dedup_hits = g_mip_dedup_hits.load();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #625: the diagnostic HUD feed at frame end.
+//
+// The present path notes one presented frame here while BLACKWALL_HUD arms the
+// HUD; with the switch unset NoteDiagnosticHudFrame returns after one cached
+// branch and samples nothing. While armed it samples the counters the shim
+// already keeps (draws from the draw counters, PSO states created and refused
+// from the process-wide counters the pipeline-state creation boundaries move,
+// unsupported opcode translations from the shader counters, the tracked GPU
+// bytes and local budget from memory_telemetry.h, and the audio buffer health
+// from the live sync page) and the frame period is the interval between two
+// presented frames. The work runs inside the feed, which times itself in its
+// microsecond counters.
+// ---------------------------------------------------------------------------
+std::atomic<uint64_t> g_hud_pso_created{0};
+std::atomic<uint64_t> g_hud_pso_refused{0};
+std::atomic<uint64_t> g_hud_vram_budget_bytes{0};
+
+// One pipeline-state creation outcome at the handle or guest COM boundary: a
+// created state counts in the HUD's created counter, a refusal in its refused
+// counter.
+void NoteHudPsoOutcome(bool created) {
+    if (created) {
+        g_hud_pso_created.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_hud_pso_refused.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteDiagnosticHudFrame() {
+    blackwall::gpu::DiagnosticHudFeed& feed = blackwall::gpu::DiagnosticHudFeed::Process();
+    if (!feed.armed()) return;
+    static std::atomic<uint64_t> last_ns{0};
+    const uint64_t now_ns = SteadyNowNs();
+    const uint64_t previous_ns = last_ns.exchange(now_ns, std::memory_order_relaxed);
+    const uint64_t period_us =
+        (previous_ns != 0 && now_ns > previous_ns) ? (now_ns - previous_ns) / 1000ull : 0ull;
+    blackwall::gpu::DiagnosticHudFrameCounters counters;
+    counters.draws = g_draw_instanced_count.load(std::memory_order_relaxed) +
+                     g_draw_indexed_count.load(std::memory_order_relaxed);
+    counters.pso_created = g_hud_pso_created.load(std::memory_order_relaxed);
+    counters.pso_refused = g_hud_pso_refused.load(std::memory_order_relaxed);
+    const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
+        blackwall::GetShaderUnsupportedOpcodeCounters();
+    counters.shader_fallbacks = unsupported.diagnosed;
+    counters.unsupported_opcodes = unsupported.diagnosed + unsupported.refused;
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    counters.vram_used_bytes = memory.tracked_gpu_bytes;
+    counters.vram_budget_bytes = g_hud_vram_budget_bytes.load(std::memory_order_relaxed);
+    if (counters.vram_budget_bytes != 0) {
+        const uint64_t percent =
+            (counters.vram_used_bytes * 100ull) / counters.vram_budget_bytes;
+        counters.vram_pressure_percent =
+            static_cast<uint32_t>(percent > 100ull ? 100ull : percent);
+    }
+    counters.audio_buffer_health_percent = blackwall::audio::LiveAudioBufferHealthPercent();
+    feed.NoteFrame(period_us, counters);
 }
 
 #if defined(_WIN32)
@@ -10309,13 +13924,26 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
                     return 0;
                 }
                 if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    // Issue #763: the topology goes in front of the list in host
+                    // order, so the calls already waiting drain before it.
+                    DrainDeferredShimCalls(obj);
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
-                                    static_cast<UINT>(startV), static_cast<UINT>(startI));
+        // Issue #763: with the switch on the draw waits in the list's deferred
+        // batch and reaches the host list in its own place at the next drain;
+        // with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDraw,
+                                       (static_cast<uint64_t>(vCount) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(iCount) << 32),
+                                       (static_cast<uint64_t>(startV) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(startI) << 32),
+                                       0)) {
+            obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
+                                        static_cast<UINT>(startV), static_cast<UINT>(startI));
+        }
     }
 #endif
     return 0;
@@ -10358,6 +13986,26 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         }
     }
     if (obj->pc_list) {
+        // Issue #628: the live capture mirrors the draw and snapshots only the
+        // vertex and index buffers it reads, each up to the per-resource cap.
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            uint64_t offset = 0;
+            uint64_t size = 0;
+            if (XboxD3D12ResourceProxy* vertex = LiveCaptureResourceAt(
+                    obj->capture_vertex.location, &offset, &size)) {
+                LiveCaptureAddBuffer(capture, livecap::ResourceKind::kVertexBuffer, "vb", vertex,
+                                     offset, obj->capture_vertex.size);
+            }
+            if (XboxD3D12ResourceProxy* index = LiveCaptureResourceAt(
+                    obj->capture_index.location, &offset, &size)) {
+                LiveCaptureAddBuffer(capture, livecap::ResourceKind::kIndexBuffer, "ib", index,
+                                     offset, obj->capture_index.size);
+            }
+            capture.DrawIndexedInstanced(
+                static_cast<std::uint32_t>(idxCount), static_cast<std::uint32_t>(instCount),
+                static_cast<std::uint32_t>(startIdx), static_cast<std::int32_t>(baseVertex),
+                static_cast<std::uint32_t>(startInst));
+        }
         ApplyGuestRootBindings(obj, /*compute=*/false);
         BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
@@ -10381,14 +14029,27 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
                     return 0;
                 }
                 if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    // Issue #763: the topology goes in front of the list in host
+                    // order, so the calls already waiting drain before it.
+                    DrainDeferredShimCalls(obj);
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
-                                           static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
-                                           static_cast<UINT>(startInst));
+        // Issue #763: with the switch on the draw waits in the list's deferred
+        // batch and reaches the host list in its own place at the next drain;
+        // with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDrawIndexed,
+                                       (static_cast<uint64_t>(idxCount) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(instCount) << 32),
+                                       (static_cast<uint64_t>(startIdx) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(static_cast<uint32_t>(baseVertex)) << 32),
+                                       static_cast<uint64_t>(startInst) & 0xFFFFFFFFull)) {
+            obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
+                                               static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
+                                               static_cast<UINT>(startInst));
+        }
     }
 #endif
     return 0;
@@ -10403,6 +14064,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
     }
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
+        // Issue #628: the live capture mirrors the dispatch.
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            capture.Dispatch(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+                             static_cast<std::uint32_t>(z));
+        }
         ApplyGuestRootBindings(obj, /*compute=*/true);
         BindRuntimeCoverageTable(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
@@ -10410,7 +14076,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
         // i443: a dispatch writes the bound targets too, so the table ends
         // their fast clear the same way a draw does.
         NoteBoundWriteTargets(obj);
-        obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+        // Issue #763: with the switch on the dispatch waits in the list's
+        // deferred batch and reaches the host list in its own place at the next
+        // drain; with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDispatch,
+                                       (static_cast<uint64_t>(x) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(y) << 32),
+                                       static_cast<uint64_t>(z) & 0xFFFFFFFFull, 0)) {
+            obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+        }
     }
 #endif
     return 0;
@@ -10418,6 +14092,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, uintptr_t pSrc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pDst && pSrc) {
         auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDst);
         auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
@@ -10438,6 +14114,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintpt
     const uint64_t n = topo_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 8) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetPrimitiveTopology(#" << n
                   << ", self=" << self << ", topo=" << topo << ")\n";
@@ -10462,8 +14140,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num,
     const uint64_t n = g_set_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pViewports && num > 0) {
         auto* vp = reinterpret_cast<const D3D12_VIEWPORT*>(pViewports);
+        // Issue #628: the recorded frame takes its size from the viewport.
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            capture.SetFrameSize(static_cast<std::uint32_t>(vp[0].Width + 0.5f),
+                                 static_cast<std::uint32_t>(vp[0].Height + 0.5f));
+        }
         if (TraceEnabled() && n <= 4) {
             std::cerr << "[Blackwall][d3d12_xs] CmdList::RSSetViewports(#" << n
                       << ", num=" << num << ", vp0=(" << vp[0].TopLeftX << "," << vp[0].TopLeftY
@@ -10487,6 +14172,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
     const uint64_t n = sc_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pRects && num > 0) {
         auto* r = reinterpret_cast<const D3D12_RECT*>(pRects);
         if (TraceEnabled() && n <= 4) {
@@ -10507,6 +14194,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
 intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pFactor, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
             0x4246ull, pFactor ? reinterpret_cast<const void*>(pFactor) : nullptr,
@@ -10521,6 +14210,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pF
 intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t stencilRef, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kOutputMerger, 1u,
                                              static_cast<uint64_t>(stencilRef))) {
@@ -10536,7 +14227,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
     g_set_pso_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_pso_token = static_cast<uint64_t>(pPso);
+    if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+        capture.SetPipelineState(static_cast<std::uint64_t>(pPso));
+    }
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE, obj->command_list_id,
                                static_cast<uint64_t>(pPso), obj->last_root_signature_token, 0);
@@ -10596,7 +14292,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
             // are what a sweep consults, so a state that was built once and never
             // bound is the first to go.
             if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
-                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest);
+                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
+                             pso->pso_manifest_key);
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -10611,6 +14308,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_root_signature_token = static_cast<uint64_t>(pRs);
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_COMPUTE_ROOT_SIGNATURE,
@@ -10659,6 +14358,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
     g_set_grs_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_root_signature_token = static_cast<uint64_t>(pRs);
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE,
@@ -10705,6 +14406,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     void* self, uintptr_t rootParamIdx, uintptr_t baseDesc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
@@ -10728,12 +14431,19 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     const uint64_t n = g_set_gdt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 8) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::SetGraphicsRootDescTable(#" << n
                   << ", param=" << rootParamIdx << ", gpu=0x" << std::hex << baseDesc << std::dec << ")\n";
     }
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            capture.SetGraphicsRootDescriptorTable(static_cast<std::uint32_t>(rootParamIdx),
+                                                   static_cast<std::uint32_t>(baseDesc), 0,
+                                                   livecap::DescriptorKind::kNone);
+        }
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/false);
         // F10: see the compute table above.
         if (UavWritebackEnabled()) {
@@ -10748,6 +14458,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
@@ -10762,6 +14474,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
@@ -10778,6 +14492,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pSrcData) {
         obj->pc_list->SetComputeRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
@@ -10793,10 +14509,18 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pSrcData) {
         obj->pc_list->SetGraphicsRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
             reinterpret_cast<const void*>(pSrcData), static_cast<UINT>(destOffset));
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            capture.SetGraphicsRoot32BitConstants(
+                static_cast<std::uint32_t>(rootParamIdx), static_cast<std::uint32_t>(destOffset),
+                reinterpret_cast<const std::uint32_t*>(pSrcData),
+                static_cast<std::uint32_t>(numVals));
+        }
         TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
                            reinterpret_cast<const uint32_t*>(pSrcData),
                            static_cast<UINT>(numVals), /*compute=*/false);
@@ -10807,6 +14531,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
@@ -10820,6 +14546,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
@@ -10833,6 +14561,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
@@ -10846,6 +14576,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
@@ -10859,6 +14591,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         // F10: the buffer this root descriptor names may be written by the shader,
         // so the shadow it belongs to has a writeback waiting.
@@ -10875,6 +14609,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     // F10: a render target a shader may write through a UAV is a write the
     // writeback has to see, the same as a compute one.
     NoteUavBindingAddress(static_cast<uint64_t>(loc));
@@ -10892,6 +14628,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pV
     const uint64_t n = g_set_ib_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
+    if (pView) {
+        const auto* bound = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView);
+        obj->capture_index = {bound->BufferLocation, bound->SizeInBytes, 0};
+    }
     if (TraceEnabled() && n <= 4 && pView) {
         auto* ib = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView);
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetIndexBuffer(#" << n
@@ -10914,6 +14656,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetVertexBuffers(
     const uint64_t n = g_set_vb_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
+    if (pViews && numViews > 0 && startSlot == 0) {
+        const auto* bound = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews);
+        obj->capture_vertex = {bound[0].BufferLocation, bound[0].SizeInBytes,
+                               bound[0].StrideInBytes};
+        livecap::LiveFrameCapture::Process().NoteVertexStride(bound[0].StrideInBytes);
+    }
     if (TraceEnabled() && n <= 4 && pViews && numViews > 0) {
         auto* vb = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews);
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetVertexBuffers(#" << n
@@ -10940,6 +14690,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
     const uint64_t n = g_om_set_rt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 6) {
         uintptr_t rtv0 = (pRTVs && numRTVs > 0) ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pRTVs)[0].ptr : 0;
         uintptr_t dsv0 = pDSV ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDSV)->ptr : 0;
@@ -11035,6 +14787,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilView(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dsv)};
         // Note: on Win64 ABI float arg3 is passed in XMM3; use ClearDepthStencilView with
@@ -11052,6 +14806,8 @@ void BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
     uint32_t numRects, const void* pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dsv)};
         const auto plan = obj->state_shadow.PlanClear(
@@ -11070,6 +14826,8 @@ void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     const uint64_t n = g_clear_rtv_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 5 && colorRgba) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::ClearRTV(#" << n
                   << ", rtv=0x" << std::hex << rtv << std::dec
@@ -11078,6 +14836,10 @@ void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     }
     if (obj->pc_list && colorRgba) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(rtv)};
+        // Issue #628: the recorded frame takes its clear colour from the clear.
+        if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+            capture.SetClearColor(colorRgba[0], colorRgba[1], colorRgba[2], colorRgba[3]);
+        }
         // i443: a full clear with the value the surface already holds through
         // its fast-clear metadata is suppressed; a rect clear, and a clear of a
         // surface that was written since, are both recorded.
@@ -11105,7 +14867,19 @@ intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_
                         blackwall::gpu::pix3::EventKind kind) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj == nullptr) return 0;
+    // Issue #628: the live capture keeps the decoded marker name when one decodes.
+    if (livecap::LiveCaptureArmed()) {
+        blackwall::gpu::pix3::DecodedEvent captured;
+        if (blackwall::gpu::pix3::Decode(static_cast<uint32_t>(metadata),
+                                         reinterpret_cast<const void*>(data),
+                                         static_cast<size_t>(size), kind, &captured) &&
+            !captured.name.empty()) {
+            livecap::LiveFrameCapture::Process().SetMarker(captured.name);
+        }
+    }
     // Both switches off is the no-op the slots were before this stage: no
     // decode, no journal, no cost beyond the two cached switch reads.
     const bool events = blackwall::gpu::pix3::EventsEnabled();
@@ -11183,6 +14957,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flag
     }
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     // i401: the drain stays whole. Neither the address nor `flags` says which
     // resource the flush is about; the reasoning is at `RecordWholeGpuUavDrain`.
     RecordWholeGpuUavDrain(obj);
@@ -11288,41 +15064,49 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitOnAddress(
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended command-list slot, counted and answered
-    // `E_NOTIMPL`.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12GraphicsCommandList", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::ostringstream line;
-        line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
-             << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-             << ", caller=0x" << reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS())
-             << std::dec << ") -> E_NOTIMPL";
-#if defined(_WIN32)
-        // Unknown slot: show what a pointer argument refers to, to help identify it.
-        MEMORY_BASIC_INFORMATION mbi = {};
-        if (a1 > 0x10000 && VirtualQuery(reinterpret_cast<void*>(a1), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            a1 + 0x80 <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-            line << " [a1:" << std::hex;
-            for (int i = 0; i < 16; ++i) {
-                uint64_t q = 0;
-                std::memcpy(&q, reinterpret_cast<const void*>(a1 + i * 8), 8);
-                line << ' ' << q;
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended command-list slot, counted and answered
+        // `E_NOTIMPL`.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::ostringstream line;
+            line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
+                 << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                 << ", caller=0x" << reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS())
+                 << std::dec << ") -> E_NOTIMPL";
+    #if defined(_WIN32)
+            // Unknown slot: show what a pointer argument refers to, to help identify it.
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (a1 > 0x10000 && VirtualQuery(reinterpret_cast<void*>(a1), &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                a1 + 0x80 <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                line << " [a1:" << std::hex;
+                for (int i = 0; i < 16; ++i) {
+                    uint64_t q = 0;
+                    std::memcpy(&q, reinterpret_cast<const void*>(a1 + i * 8), 8);
+                    line << ' ' << q;
+                }
+                line << std::dec << ']';
             }
-            line << std::dec << ']';
+    #endif
+            line << "\n";
+            std::cerr << line.str();
         }
-#endif
-        line << "\n";
-        std::cerr << line.str();
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
-    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease, &CmdListTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 2, CmdListRelease),
+        &CmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 // ID3D12GraphicsCommandList::CopyTiles. The tiles the region names are copied
 // from a buffer that has to hold a 64 KiB tile for each of them, so a region and
@@ -11333,6 +15117,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTiles(
     uintptr_t buffer_offset, uintptr_t flags) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* tiled_res = reinterpret_cast<XboxD3D12ResourceProxy*>(pTiledResource);
     auto* buffer = reinterpret_cast<XboxD3D12ResourceProxy*>(pBuffer);
     if (!obj || !obj->pc_list || !tiled_res || !tiled_res->pc_res || !buffer || !buffer->pc_res) {
@@ -11434,6 +15220,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     uintptr_t srcSubresource, uintptr_t format, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
     if (!obj || !obj->pc_list || !dst || !src) return static_cast<intptr_t>(E_INVALIDARG);
@@ -11457,6 +15245,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteBundle(void* self, uintptr_t pList, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* bundle = reinterpret_cast<XboxD3D12GraphicsCommandListProxy*>(pList);
     if (!obj || !obj->pc_list || !bundle || !bundle->pc_list) {
         return static_cast<intptr_t>(E_INVALIDARG);
@@ -11479,6 +15269,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginQuery(
     void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->BeginQuery(heap, static_cast<D3D12_QUERY_TYPE>(type), static_cast<UINT>(index));
@@ -11493,6 +15285,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEndQuery(
     void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->EndQuery(heap, static_cast<D3D12_QUERY_TYPE>(type),
@@ -11509,6 +15303,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveQueryData(
     uintptr_t pDst, uintptr_t alignedOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     ID3D12Resource* dst = HostResourceOf(pDst);
     if (!obj || !obj->pc_list || !heap || !dst) return static_cast<intptr_t>(E_INVALIDARG);
@@ -11527,6 +15323,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPredication(
     void* self, uintptr_t pBuffer, uintptr_t offset, uintptr_t operation, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->SetPredication(HostResourceOf(pBuffer), static_cast<UINT64>(offset),
                                  static_cast<D3D12_PREDICATION_OP>(operation));
@@ -11543,6 +15341,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewUint(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     gpu.ptr = static_cast<UINT64>(viewGpu);
@@ -11563,6 +15363,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewFloat(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     gpu.ptr = static_cast<UINT64>(viewGpu);
@@ -11582,6 +15384,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDiscardResource(
     void* self, uintptr_t pRes, uintptr_t pRegion, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12Resource* res = HostResourceOf(pRes);
     if (!obj || !obj->pc_list || !res) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->DiscardResource(res, reinterpret_cast<const D3D12_DISCARD_REGION*>(pRegion));
@@ -11598,6 +15402,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginRenderPass(
     void* self, uintptr_t numRts, uintptr_t pRtDescs, uintptr_t pDsDesc, uintptr_t rtFlags) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (numRts != 0 && !pRtDescs) {
@@ -11620,6 +15426,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginRenderPass(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListEndRenderPass(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->EndRenderPass();
@@ -11637,6 +15445,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetDepthBounds(
     void* self, float min_bound, float max_bound, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->OMSetDepthBounds(min_bound, max_bound);
@@ -11653,6 +15463,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     uintptr_t pSrc, uintptr_t srcSub, uintptr_t pSrcRect, uintptr_t format, uintptr_t mode) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
@@ -11714,20 +15526,93 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
 // host GPU virtual address, because the resources it names are host resources,
 // so the description is forwarded unchanged once the list is known to expose
 // ID3D12GraphicsCommandList4.
+#if defined(_WIN32)
+namespace {
+
+// Whether `bytes` at `address` can be read here (committed, not guarded), so a
+// build description's instances can be inspected before the host is handed the
+// build.
+bool HostRangeReadable(const void* address, size_t bytes) {
+    if (address == nullptr || bytes == 0) return false;
+    uintptr_t cursor = reinterpret_cast<uintptr_t>(address);
+    uintptr_t remaining = bytes;
+    while (remaining > 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            return false;
+        }
+        const uintptr_t region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = region_start + mbi.RegionSize;
+        if (region_end <= cursor) return false;
+        const uintptr_t step = (region_end - cursor) < remaining ? (region_end - cursor) : remaining;
+        cursor += step;
+        remaining -= step;
+    }
+    return true;
+}
+
+// i751: the first structure address a top-level build names that has no recorded
+// build generation, or 0 when the build names none (a bottom-level build over
+// geometry), when the instances are not readable here or when the count is past
+// the bound the check reads.
+uint64_t FirstUnbuiltRtBuildInput(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc) {
+    if (desc == nullptr) return 0;
+    if (desc->Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) return 0;
+    if (desc->Inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY) return 0;
+    const UINT count = desc->Inputs.NumDescs;
+    if (count == 0 || count > 4096) return 0;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+    const void* instances = reinterpret_cast<const void*>(static_cast<uintptr_t>(desc->Inputs.InstanceDescs));
+    if (!HostRangeReadable(instances, bytes)) return 0;
+    const auto* descs = static_cast<const D3D12_RAYTRACING_INSTANCE_DESC*>(instances);
+    for (UINT i = 0; i < count; ++i) {
+        const uint64_t blas = descs[i].AccelerationStructure;
+        if (blas != 0 && blackwall::RtBuildGeneration(blas) == 0) return blas;
+    }
+    return 0;
+}
+
+}  // namespace
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
     void* self, uintptr_t pDesc, uintptr_t numPostbuild, uintptr_t pPostbuild) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list || !pDesc) {
         if (list) list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    const auto* desc =
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc);
+    // i751: with the policy armed, a build that names a structure nothing has
+    // built is dropped: the host build is never recorded and the destination
+    // keeps its unbuilt generation, so a dispatch naming it is dropped too.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop) {
+        const uint64_t unbuilt = FirstUnbuiltRtBuildInput(desc);
+        if (unbuilt != 0 &&
+            blackwall::ConsultRtUnbuiltPolicy(unbuilt, true, rt_policy,
+                                              "CmdListBuildRaytracingAccelerationStructure")
+                .drop) {
+            list->Release();
+            return 0;
+        }
+    }
     list->BuildRaytracingAccelerationStructure(
-        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc),
-        static_cast<UINT>(numPostbuild),
+        desc, static_cast<UINT>(numPostbuild),
         reinterpret_cast<const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*>(
             pPostbuild));
+    // The build is recorded whether or not the policy is armed: the record is
+    // the bookkeeping a later armed dispatch consults.
+    blackwall::RecordRtBuildGeneration(desc->DestAccelerationStructureData);
+    obj->rt_structure_address = desc->DestAccelerationStructureData;
     list->Release();
     return 0;
 #else
@@ -11740,6 +15625,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEmitRaytracingAccelerationStructurePostbu
     void* self, uintptr_t pDesc, uintptr_t num, uintptr_t pSrc) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (pDesc == 0) {
@@ -11761,16 +15648,30 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
     void* self, uintptr_t dst, uintptr_t src, uintptr_t mode, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (dst == 0 || src == 0) {
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // i751: with the policy armed, a copy whose source nothing has built is
+    // dropped rather than handed the host driver as an empty source structure.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(static_cast<uint64_t>(src), true, rt_policy,
+                                          "CmdListCopyRaytracingAccelerationStructure")
+            .drop) {
+        list->Release();
+        return 0;
+    }
     list->CopyRaytracingAccelerationStructure(
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(dst),
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(src),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    blackwall::RecordRtBuildGeneration(static_cast<uint64_t>(dst));
+    obj->rt_structure_address = static_cast<uint64_t>(dst);
     list->Release();
     return 0;
 #else
@@ -11783,6 +15684,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState1(
     void* self, uintptr_t pStateObject, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (pStateObject == 0) {
@@ -11812,10 +15715,22 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchRays(
     void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list || !pDesc) {
         if (list) list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    // i751: with the policy armed, a dispatch naming a structure the list has
+    // no build generation for is dropped: no host DispatchRays is recorded.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(obj->rt_structure_address, false, rt_policy,
+                                          "CmdListDispatchRays")
+            .drop) {
+        list->Release();
+        return 0;
     }
     list->DispatchRays(reinterpret_cast<const D3D12_DISPATCH_RAYS_DESC*>(pDesc));
     list->Release();
@@ -11830,6 +15745,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRate(
     void* self, uintptr_t base, uintptr_t pCombiners, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->RSSetShadingRate(static_cast<D3D12_SHADING_RATE>(base),
@@ -11846,6 +15763,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRateImage(
     void* self, uintptr_t pImage, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->RSSetShadingRateImage(HostResourceOf(pImage));
@@ -11869,11 +15788,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchMesh(
     void* self, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList6>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (obj->last_pso_token == 0) {
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
+        capture.DispatchMesh(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+                             static_cast<std::uint32_t>(z));
     }
     list->DispatchMesh(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     list->Release();
@@ -11892,6 +15817,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
     void* self, uintptr_t numGroups, uintptr_t pGroups, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList7>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     const auto* groups = reinterpret_cast<const D3D12_BARRIER_GROUP*>(pGroups);
@@ -12007,6 +15934,8 @@ intptr_t CmdListSyncPointXImpl(void* self, uintptr_t sync, uintptr_t control,
                                uintptr_t address, uintptr_t size, const char* name) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
     if (TraceEnabled()) {
         char line[160];
@@ -12101,100 +16030,106 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitForValue(
 // out of bounds.
 std::array<ComVtableFn, 150> BuildCmdListVtable() {
     auto vtbl = MakeCmdListVtable(std::make_index_sequence<147>{});
-    vtbl[6] = &CmdListSetName;
-    vtbl[8] = &CmdListGetType;
-    vtbl[9] = &CmdListClose;
-    vtbl[10] = &CmdListReset;
-    vtbl[11] = &CmdListClearState;
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&CmdListDrawInstanced);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&CmdListDrawIndexedInstanced);
-    vtbl[14] = &CmdListDispatch;
-    vtbl[15] = reinterpret_cast<ComVtableFn>(&CmdListCopyBufferRegion);
-    vtbl[16] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 3, CmdListGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 4, CmdListSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 5, CmdListSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 6, CmdListSetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 8, CmdListGetType);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 9, CmdListClose);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 10, CmdListReset);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 11, CmdListClearState);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 12, CmdListDrawInstanced);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 13, CmdListDrawIndexedInstanced);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 14, CmdListDispatch);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 15, CmdListCopyBufferRegion);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 16, CmdListCopyTextureRegion);
     // Slot 83 (+0x298) is CopyTextureRegionX: the argument list of slot 16
     // plus copy flags (0 at every observed call). Titles upload textures
-    // with it.
-    vtbl[83] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);
-    vtbl[17] = &CmdListCopyResource;
+    // with it. It shares slot 16's guarded wrapper so both slots keep the
+    // one handler address they carried before issue #936 and share its
+    // contained-exception counter.
+    vtbl[83] = vtbl[16];
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 17, CmdListCopyResource);
     // The console's list carries the host's own order a fixed distance on, so
     // CopyTiles, six slots past CopyResource, sits at 18.
-    vtbl[18] = reinterpret_cast<ComVtableFn>(&CmdListCopyTiles);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 18, CmdListCopyTiles);
     // F28: the host-order slots the shared prefix left as stubs, 19 through 31.
-    vtbl[19] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresource);
-    vtbl[27] = reinterpret_cast<ComVtableFn>(&CmdListExecuteBundle);
-    vtbl[28] = reinterpret_cast<ComVtableFn>(&CmdListBeginQuery);
-    vtbl[29] = reinterpret_cast<ComVtableFn>(&CmdListEndQuery);
-    vtbl[30] = reinterpret_cast<ComVtableFn>(&CmdListResolveQueryData);
-    vtbl[31] = reinterpret_cast<ComVtableFn>(&CmdListSetPredication);
-    vtbl[20] = &CmdListIASetPrimitiveTopology;
-    vtbl[21] = &CmdListRSSetViewports;
-    vtbl[22] = &CmdListRSSetScissorRects;
-    vtbl[23] = &CmdListOMSetBlendFactor;
-    vtbl[24] = &CmdListOMSetStencilRef;
-    vtbl[25] = &CmdListSetPipelineState;
-    vtbl[26] = &CmdListResourceBarrier;
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 19, CmdListResolveSubresource);
+    vtbl[27] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 27, CmdListExecuteBundle);
+    vtbl[28] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 28, CmdListBeginQuery);
+    vtbl[29] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 29, CmdListEndQuery);
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 30, CmdListResolveQueryData);
+    vtbl[31] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 31, CmdListSetPredication);
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 20, CmdListIASetPrimitiveTopology);
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 21, CmdListRSSetViewports);
+    vtbl[22] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 22, CmdListRSSetScissorRects);
+    vtbl[23] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 23, CmdListOMSetBlendFactor);
+    vtbl[24] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 24, CmdListOMSetStencilRef);
+    vtbl[25] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 25, CmdListSetPipelineState);
+    vtbl[26] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 26, CmdListResourceBarrier);
     // The console's list puts every method the PC orders at 28 or later four
     // slots further on, which the map below follows.
-    vtbl[32] = &CmdListSetDescriptorHeaps;
-    vtbl[33] = &CmdListSetComputeRootSignature;
-    vtbl[34] = &CmdListSetGraphicsRootSignature;
-    vtbl[35] = &CmdListSetComputeRootDescriptorTable;
-    vtbl[36] = &CmdListSetGraphicsRootDescriptorTable;
-    vtbl[37] = &CmdListSetComputeRoot32BitConstant;
-    vtbl[38] = &CmdListSetGraphicsRoot32BitConstant;
-    vtbl[39] = reinterpret_cast<ComVtableFn>(&CmdListSetComputeRoot32BitConstants);
-    vtbl[40] = reinterpret_cast<ComVtableFn>(&CmdListSetGraphicsRoot32BitConstants);
-    vtbl[41] = &CmdListSetComputeRootCBV;
-    vtbl[42] = &CmdListSetGraphicsRootCBV;
-    vtbl[43] = &CmdListSetComputeRootSRV;
-    vtbl[44] = &CmdListSetGraphicsRootSRV;
-    vtbl[45] = &CmdListSetComputeRootUAV;
-    vtbl[46] = &CmdListSetGraphicsRootUAV;
-    vtbl[47] = &CmdListIASetIndexBuffer;
-    vtbl[48] = &CmdListIASetVertexBuffers;
-    vtbl[50] = reinterpret_cast<ComVtableFn>(&CmdListOMSetRenderTargets);
-    vtbl[51] = reinterpret_cast<ComVtableFn>(&CmdListClearDepthStencilViewTyped);
-    vtbl[52] = reinterpret_cast<ComVtableFn>(&CmdListClearRenderTargetViewTyped);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 32, CmdListSetDescriptorHeaps);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 33, CmdListSetComputeRootSignature);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 34, CmdListSetGraphicsRootSignature);
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 35, CmdListSetComputeRootDescriptorTable);
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 36, CmdListSetGraphicsRootDescriptorTable);
+    vtbl[37] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 37, CmdListSetComputeRoot32BitConstant);
+    vtbl[38] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 38, CmdListSetGraphicsRoot32BitConstant);
+    vtbl[39] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 39, CmdListSetComputeRoot32BitConstants);
+    vtbl[40] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 40, CmdListSetGraphicsRoot32BitConstants);
+    vtbl[41] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 41, CmdListSetComputeRootCBV);
+    vtbl[42] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 42, CmdListSetGraphicsRootCBV);
+    vtbl[43] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 43, CmdListSetComputeRootSRV);
+    vtbl[44] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 44, CmdListSetGraphicsRootSRV);
+    vtbl[45] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 45, CmdListSetComputeRootUAV);
+    vtbl[46] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 46, CmdListSetGraphicsRootUAV);
+    vtbl[47] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 47, CmdListIASetIndexBuffer);
+    vtbl[48] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 48, CmdListIASetVertexBuffers);
+    vtbl[50] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 50, CmdListOMSetRenderTargets);
+    vtbl[51] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 51, CmdListClearDepthStencilViewTyped);
+    vtbl[52] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 52, CmdListClearRenderTargetViewTyped);
     // F28: the clears, the discard and the render pass, in the host's order.
-    vtbl[53] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewUint);
-    vtbl[54] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewFloat);
-    vtbl[55] = reinterpret_cast<ComVtableFn>(&CmdListDiscardResource);
-    vtbl[56] = reinterpret_cast<ComVtableFn>(&CmdListBeginRenderPass);
-    vtbl[57] = reinterpret_cast<ComVtableFn>(&CmdListEndRenderPass);
+    vtbl[53] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 53, CmdListClearUnorderedAccessViewUint);
+    vtbl[54] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 54, CmdListClearUnorderedAccessViewFloat);
+    vtbl[55] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 55, CmdListDiscardResource);
+    vtbl[56] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 56, CmdListBeginRenderPass);
+    vtbl[57] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 57, CmdListEndRenderPass);
     // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
     // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
-    vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
-    vtbl[61] = reinterpret_cast<ComVtableFn>(&CmdListSetMarker);
-    vtbl[62] = reinterpret_cast<ComVtableFn>(&CmdListBeginEvent);
-    vtbl[63] = reinterpret_cast<ComVtableFn>(&CmdListEndEvent);
-    vtbl[67] = &CmdListFlushPipelineX;
+    vtbl[60] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 60, CmdListExecuteIndirect);
+    vtbl[61] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 61, CmdListSetMarker);
+    vtbl[62] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 62, CmdListBeginEvent);
+    vtbl[63] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 63, CmdListEndEvent);
+    vtbl[67] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 67, CmdListFlushPipelineX);
     // F8: the console's own list methods, past the shared prefix. A rectangle
     // list and a quad list are topologies, not slots, and are handled at
     // IASetPrimitiveTopology and at the draw.
-    vtbl[84] = &CmdListOMSetSampleMaskX;
-    vtbl[85] = reinterpret_cast<ComVtableFn>(&CmdListWriteValueImmediate);
-    vtbl[86] = reinterpret_cast<ComVtableFn>(&CmdListWaitOnAddress);
+    vtbl[84] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 84, CmdListOMSetSampleMaskX);
+    vtbl[85] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 85, CmdListWriteValueImmediate);
+    vtbl[86] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 86, CmdListWaitOnAddress);
     // F28: the later-interface group. Slots 65 onward are free in this table,
     // so each method keeps its host-order position offset by the two console
     // markers the table already carries, and the last two slots Close the set.
-    vtbl[65] = reinterpret_cast<ComVtableFn>(&CmdListOMSetDepthBounds);
-    vtbl[66] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresourceRegion);
-    vtbl[71] = reinterpret_cast<ComVtableFn>(&CmdListBuildRaytracingAccelerationStructure);
-    vtbl[72] = reinterpret_cast<ComVtableFn>(
-        &CmdListEmitRaytracingAccelerationStructurePostbuildInfo);
-    vtbl[73] = reinterpret_cast<ComVtableFn>(&CmdListCopyRaytracingAccelerationStructure);
-    vtbl[74] = reinterpret_cast<ComVtableFn>(&CmdListSetPipelineState1);
-    vtbl[75] = reinterpret_cast<ComVtableFn>(&CmdListDispatchRays);
-    vtbl[76] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRate);
-    vtbl[77] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRateImage);
-    vtbl[78] = reinterpret_cast<ComVtableFn>(&CmdListDispatchMesh);
-    vtbl[79] = reinterpret_cast<ComVtableFn>(&CmdListEnhancedBarrier);
-    vtbl[87] = reinterpret_cast<ComVtableFn>(&CmdListWaitForValue);
+    vtbl[65] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 65, CmdListOMSetDepthBounds);
+    vtbl[66] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 66, CmdListResolveSubresourceRegion);
+    vtbl[71] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 71, CmdListBuildRaytracingAccelerationStructure);
+    vtbl[72] = BW_GUARD_PROXY_SLOT(
+        ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 72,
+        CmdListEmitRaytracingAccelerationStructurePostbuildInfo);
+    vtbl[73] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 73, CmdListCopyRaytracingAccelerationStructure);
+    vtbl[74] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 74, CmdListSetPipelineState1);
+    vtbl[75] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 75, CmdListDispatchRays);
+    vtbl[76] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 76, CmdListRSSetShadingRate);
+    vtbl[77] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 77, CmdListRSSetShadingRateImage);
+    vtbl[78] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 78, CmdListDispatchMesh);
+    vtbl[79] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 79, CmdListEnhancedBarrier);
+    vtbl[87] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 87, CmdListWaitForValue);
     // The console's pipeline sync points, at the earlier table's 0x408/0x410.
     // The later table picks them up two slots further on through the shift
     // below, at 0x418/0x420, which is where a later kit's title calls them.
-    vtbl[129] = reinterpret_cast<ComVtableFn>(&CmdListSyncTopOfPipeX);
-    vtbl[130] = reinterpret_cast<ComVtableFn>(&CmdListSyncBottomOfPipeX);
+    vtbl[129] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 129, CmdListSyncTopOfPipeX);
+    vtbl[130] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 130, CmdListSyncBottomOfPipeX);
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -12213,15 +16148,55 @@ std::array<ComVtableFn, 150> BuildCmdListVtableV4() {
     return vtbl;
 }
 const auto kXboxCmdListProxyVtblV4 = BuildCmdListVtableV4();
+// Issue #844: the DMA command-list table has a counted probe of its own, so a
+// slot it leaves unassigned is counted under the DMA interface kind in the
+// slot telemetry instead of under the graphics command list's.
+template <int Slot>
+intptr_t BLACKWALL_GDK_CALLBACK DmaCmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12DmaCommandList", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            // Formatted into a local buffer and written with one call, so the shared
+            // hex/dec manipulators of std::cerr cannot leak into another thread's line.
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxID3D12DmaCommandList::vtable[%d](a1=0x%llx, "
+                          "a2=0x%llx, a3=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3));
+            std::cerr << line;
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
+}
+template <size_t... Is>
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
+    std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 2, CmdListRelease),
+        &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
+}
 std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
-    auto vtbl = MakeCmdListVtable(std::make_index_sequence<93>{});
-    vtbl[6] = &CmdListSetName;
-    vtbl[8] = &CmdListGetType;
-    vtbl[9] = &CmdListClose;
-    vtbl[10] = &CmdListReset;
-    vtbl[11] = reinterpret_cast<ComVtableFn>(&CmdListCopyBufferRegion);   // +0x58
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);  // +0x60
-    vtbl[15] = &CmdListResourceBarrier;                                   // +0x78
+    auto vtbl = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
+    // Issue #844: the shared private-data trio and SetName the list object
+    // carries, before the copy-list methods.
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 3, CmdListGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 4, CmdListSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 5, CmdListSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 6, CmdListSetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 8, CmdListGetType);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 9, CmdListClose);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 10, CmdListReset);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 11, CmdListCopyBufferRegion);  // +0x58
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 12, CmdListCopyTextureRegion);  // +0x60
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 15, CmdListResourceBarrier);  // +0x78
     return vtbl;
 }
 const auto kXboxDmaCmdListProxyVtbl = BuildDmaCmdListVtable();
@@ -12275,6 +16250,15 @@ struct XboxD3D12CommandQueueProxy {
     D3D12_CPU_DESCRIPTOR_HANDLE present_rtv_handle = {};
 #endif
 };
+void* PrivateDataHost(XboxD3D12CommandQueueProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_queue : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(QueueProxy, XboxD3D12CommandQueueProxy)
 
 #if defined(_WIN32)
 void StopPresentWindow(XboxD3D12CommandQueueProxy* obj);
@@ -12440,7 +16424,16 @@ void ApplyBottomOfPipeWaits(XboxD3D12CommandQueueProxy* obj,
             g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        const HRESULT hr = obj->pc_queue->Wait(fence, armed.value);
+        HRESULT hr = E_FAIL;
+        {
+            // Issue #617: name the command-queue wait while the watchdog is
+            // armed; with the switch off this enters nothing.
+            blackwall::runtime::FrameStallWaitScope frame_stall_wait(
+                blackwall::runtime::StallWaitKind::CommandQueueWait, armed.value,
+                "queue wait");
+            (void)frame_stall_wait;
+            hr = obj->pc_queue->Wait(fence, armed.value);
+        }
         fence->Release();
         if (SUCCEEDED(hr)) g_bop_waits_ordered.fetch_add(1, std::memory_order_relaxed);
     }
@@ -12577,25 +16570,28 @@ void ApplyBottomOfPipeWrites(XboxD3D12CommandQueueProxy* obj,
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12CommandQueue", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12CommandQueue", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
     return {
-        &QueueProxyQueryInterface,
-        &QueueProxyAddRef,
-        &QueueProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 0, QueueProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 1, QueueProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 2, QueueProxyRelease),
         &QueueProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -12626,12 +16622,29 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
     }
     if (!obj->pc_queue || !ppLists || num == 0) return 0;
+    // Issue #581: the retire-actions whose fence has passed are destroyed here,
+    // at the top of the submission and before the submission path takes any
+    // shim lock, so the destruction never lands under the submission lock.
+    PollDeferredRelease();
     // Stage CORE-E3: a submission that would reach a removed device is dropped
     // and recorded where the removal is read. The commands it carried stay in the
     // ring, which is the record of what the device was last asked to run.
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
+    // Issue #647: one re-sync of every mirrored heap, once per submission and
+    // before any list of it is submitted: the title's writes landed in the
+    // write twins, and only the slots whose generation changed are copied into
+    // the read views the submitted lists name.
+    SyncMirroredHeapsBeforeExecute();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
+    // Issue #763: every call a submitted list still holds deferred reaches its
+    // host list, in that list's order, before the queue executes the list. A
+    // list that was closed already drained at Close, so this is a no-op for it.
+    if (blackwall::gpu::DeferredCmdListEnabled()) {
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (guest_lists[i]) DrainDeferredShimCalls(guest_lists[i]);
+        }
+    }
     // Stage F78: the closed pass intervals the submitted lists bracketed are
     // adopted once this submission is on the queue, and the queue's timestamp
     // queries are resolved into the per-pass breakdown. Off unless
@@ -12694,6 +16707,40 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
             if (split_plan.groups[group].begin == index) return true;
         }
         return false;
+    };
+    // Issue #644: the RDNA 2 compare-list separation gate. Each submitted
+    // list's compare set and write set are recorded off its bottom-of-pipe
+    // commands at this execute call. With the gate on, a list whose compare set
+    // meets the write set of a list submitted ahead of it in this batch is kept
+    // in an ExecuteCommandLists call of its own, so a buffer an earlier list
+    // promoted to a copy destination is never read as a root SRV by the same
+    // call; with the gate off, the plan is one call for the whole batch.
+    blackwall::gpu::ExecuteCallPlan hazard_plan;
+    const uint32_t hazard_gates = blackwall::ActiveHazardGates();
+    const bool hazard_compare_gate =
+        (hazard_gates & static_cast<uint32_t>(blackwall::HazardGate::kCompareListSeparate)) != 0u;
+    if (hazard_compare_gate) {
+        std::vector<blackwall::gpu::ExecuteListHazardSet> hazard_sets(
+            static_cast<size_t>(num));
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (!guest_lists[i]) continue;
+            hazard_sets[static_cast<size_t>(i)] =
+                blackwall::gpu::RecordExecuteListHazards(guest_lists[i]->bottom_of_pipe);
+        }
+        hazard_plan = blackwall::gpu::PlanExecuteCalls(hazard_sets, true);
+        if (hazard_plan.separated_lists != 0) {
+            blackwall::AddHazardGateCount(blackwall::HazardGate::kCompareListSeparate,
+                                          hazard_plan.separated_lists);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] compare-list gate: "
+                          << hazard_plan.separated_lists
+                          << " list(s) separated into their own execute call\n";
+            }
+        }
+    }
+    auto hazard_boundary_at = [&hazard_compare_gate, &hazard_plan](uintptr_t index) {
+        if (!hazard_compare_gate || index == 0) return false;
+        return hazard_plan.StartsCall(static_cast<uint32_t>(index));
     };
     // F8/F28: what the submitted lists recorded for the bottom of the pipe. A
     // wait recorded by `WaitOnAddress` is ordered on this queue before the
@@ -12793,11 +16840,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         const bool splits_here =
             any_split && ExtendedSlotsEnabled() &&
             !list_plans[i].waits.empty();
-        if (splits_here || split_boundary_at(i)) {
+        if (splits_here || split_boundary_at(i) || hazard_boundary_at(i)) {
             // Everything ahead of this list is submitted first, then the wait
             // it named is honoured on this queue (F28), then its own commands
-            // are recorded after the wait; a splitter boundary (F81) closes
-            // the segment the same way, without a wait of its own.
+            // are recorded after the wait; a splitter boundary (F81) or the
+            // compare-list gate (issue #644) closes the segment the same way,
+            // without a wait of its own.
             if (!prepared) {
                 prepare_gpu_side();
                 prepared = true;
@@ -12839,6 +16887,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
         obj->pc_queue->Signal(obj->fence, obj->submission_fence_value);
     }
+    // Issue #581: this submission joins the process-wide deferred release
+    // sequence, so a resource retired from here on is held until the fence has
+    // run past this submission, the flights in flight and the fixed margin.
+    if (obj->fence && blackwall::gpu::DeferredReleaseQueueEnabled()) {
+        RecordDeferredSubmission(obj->fence, obj->submission_fence_value);
+    }
     // Advance the device's completion point for delayed slot recycling.
     if (obj->fence) {
         const uint64_t completed = obj->fence->GetCompletedValue();
@@ -12865,6 +16919,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         blackwall::gpu::passes::GpuPassProfiler::Global().AdoptAndResolve(
             obj->pc_device, obj->pc_queue, queue_kind, frequency, std::move(pix3_intervals));
     }
+    // Issue #628: the submission closes the live capture frame when one is open.
+    livecap::LiveFrameCapture::Process().FinishFrame();
 #endif
     return 0;
 }
@@ -13882,6 +17938,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // Issue #593: a presented frame starts a new frame for the compile wait budget.
+    ShimPipelineFrameGate().BeginFrame();
     // F76: the frame's fault readback. The GPU side of a frame's translated
     // shaders has had its whole run by present, so the pages it faulted on are
     // known and the next frame's dispatches resolve them.
@@ -13889,6 +17947,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
 #if defined(_WIN32)
     // Issue #580: the commit-headroom valve is consulted at the frame boundary.
     ServiceCommitValve();
+    // Issue #922: bind the live GPU timestamp pair to this queue when the
+    // frame-log GPU-time switch is armed, so the frame bracket is submitted on
+    // the queue the frame runs on.
+    if (auto* queue_obj = static_cast<XboxD3D12CommandQueueProxy*>(self)) {
+        if (queue_obj->pc_device != nullptr) {
+            ArmLiveFrameGpuTicks(queue_obj->pc_device, queue_obj->pc_queue);
+        }
+    }
 #endif
     // F21: the frame's slot. A title that waited for the frame origin through
     // WaitFrameEventX already took it there; a title that presents straight from
@@ -13901,6 +17967,19 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     bool pacing_timed_out = false;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // Issue #837: a present after a removal latches it once and refuses the
+    // frame with the host's reason instead of calling into the removed device.
+    if (obj->pc_device != nullptr) {
+        const HRESULT removed = obj->pc_device->GetDeviceRemovedReason();
+        if (removed != S_OK) {
+            MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
+            PresentPacingEndFrame(false, true);
+            return static_cast<intptr_t>(removed);
+        }
+        // Issue #578: a frame boundary consults the card-memory residency
+        // priority policy while the class B switch is on.
+        ServiceResidencyPolicyFrameBoundary(obj->pc_device);
+    }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
     // Reading it by role is what keeps this file free of raw offsets.
@@ -14173,6 +18252,20 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                             }
                         }
                         if (!presented) {
+                            // Issue #744: a present the host refused with a
+                            // device-removal HRESULT records the process-wide
+                            // device-lost flag and its fault line for the live
+                            // run evidence record. Inert with the writer unset.
+                            if (blackwall::runtime::BootCodeNamesDeviceLost(
+                                    static_cast<uint32_t>(present_hr))) {
+                                char fault_line[96];
+                                std::snprintf(fault_line, sizeof(fault_line),
+                                              "device lost: present returned 0x%08X",
+                                              static_cast<unsigned>(present_hr));
+                                blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                                MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr,
+                                                      static_cast<int32_t>(present_hr));
+                            }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
                             const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -14219,9 +18312,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
+    // Issue #747: this queue present path does not call the input evidence
+    // counter, so it publishes the presented frame itself. Inert when the page
+    // name is unset.
+    if (presented) blackwall::runtime::ChildRunStateNotePresented();
     PresentPacingEndFrame(presented, pacing_timed_out || !presented);
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
+    if (presented) FrameCapApplyStop(FrameCapNotePresented());
     return 0;
 }
 
@@ -14509,25 +18607,28 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyEnableLiveDebuggingX(
 
 std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
-    vtbl[6] = &QueueProxySetName;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 3, QueueProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 4, QueueProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 5, QueueProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 6, QueueProxySetName);
     // The console's queue names the two tile methods ahead of the submission, as
     // the host's table does: they sit three slots past the host's own index.
-    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
-    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
-    vtbl[10] = &QueueProxyExecuteCommandLists;
-    vtbl[11] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[14] = &QueueProxySignal;
-    vtbl[15] = &QueueProxyWait;
-    vtbl[16] = &QueueProxyGetTimestampFrequency;
-    vtbl[17] = &QueueProxyGetClockCalibration;
-    vtbl[18] = &QueueProxyGetDesc;
-    vtbl[30] = &QueueProxyPresentX;
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 8, QueueProxyUpdateTileMappings);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 9, QueueProxyCopyTileMappings);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 10, QueueProxyExecuteCommandLists);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 11, QueueProxySetMarker);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 12, QueueProxyBeginEvent);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 13, QueueProxyEndEvent);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14, QueueProxySignal);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 15, QueueProxyWait);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 16, QueueProxyGetTimestampFrequency);
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 17, QueueProxyGetClockCalibration);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 18, QueueProxyGetDesc);
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 30, QueueProxyPresentX);
     // The console's own submission and debugging pair, at the earlier table's
     // positions (0x108/0x110).
-    vtbl[33] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);
-    vtbl[34] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 33, QueueProxyExecuteCommandLists2X);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 34, QueueProxyEnableLiveDebuggingX);
     return vtbl;
 }
 
@@ -14538,27 +18639,30 @@ const auto kXboxCommandQueueProxyVtbl = BuildQueueProxyVtable();
 // Signal. Only the slots a title was seen calling have a name here.
 std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
-    vtbl[6] = &QueueProxySetName;
-    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
-    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
-    vtbl[10] = &QueueProxyExecuteCommandLists;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 3, QueueProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 4, QueueProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 5, QueueProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 6, QueueProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 8, QueueProxyUpdateTileMappings);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 9, QueueProxyCopyTileMappings);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 10, QueueProxyExecuteCommandLists);
     // F28: the two methods the later SDK inserted ahead of Signal move every
     // method after them two slots on, so the shared pair and the timestamp
     // group that used to sit at 11..18 are wired at 13..20 here.
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
-    vtbl[14] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
-    vtbl[15] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[16] = &QueueProxySignal;    // +0x80, observed slot
-    vtbl[17] = &QueueProxyWait;
-    vtbl[18] = &QueueProxyGetTimestampFrequency;
-    vtbl[19] = &QueueProxyGetClockCalibration;
-    vtbl[20] = &QueueProxyGetDesc;
-    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed slot
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 13, QueueProxySetMarker);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14, QueueProxyBeginEvent);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 15, QueueProxyEndEvent);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 16, QueueProxySignal);  // +0x80, observed slot
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 17, QueueProxyWait);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 18, QueueProxyGetTimestampFrequency);
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 19, QueueProxyGetClockCalibration);
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 20, QueueProxyGetDesc);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 32, QueueProxyPresentX);  // +0x100, observed slot
     // The same pair two slots further on, at the later table's 0x118/0x120: the
     // submission a later kit's title makes instead of slot 10, and the switch
     // beside it.
-    vtbl[35] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);  // +0x118
-    vtbl[36] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);   // +0x120
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 35, QueueProxyExecuteCommandLists2X);  // +0x118
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 36, QueueProxyEnableLiveDebuggingX);  // +0x120
     return vtbl;
 }
 
@@ -14691,6 +18795,9 @@ struct XboxD3D12DeviceProxy {
     // twice.
     std::mutex indirect_clamp_mutex;
     std::unique_ptr<blackwall::indirect::gpu::Clamper> indirect_clamper;
+    // Issue #575: the compute states this COM device's driver compile faulted
+    // on and the guard contained, keyed by the state's own digest.
+    blackwall::gpu::PsoRefusalTable pso_refused;
     blackwall::indirect::gpu::Clamper* IndirectClamper() {
         if (!pc_device) return nullptr;
         std::lock_guard<std::mutex> lock(indirect_clamp_mutex);
@@ -14870,12 +18977,30 @@ struct XboxD3D12DeviceProxy {
     // the module a state becomes is worth not lifting again, and a run that wants
     // it on disk answers through the pipeline library instead.
     std::mutex lift_cache_mutex;
-    std::unique_ptr<blackwall::rdna2::LiftCache> lift_cache;
+    // Issue #642: the cache is held through a shared pointer because a queued
+    // or running family pre-request lift job keeps the cache alive after this
+    // proxy has been released.
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache;
+    // Issue #576: this proxy's in-run preload of the recorded pipeline book.
+    // Declared after the lift cache so its workers are waited on before the
+    // cache they write into is destroyed.
+    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
 
-    blackwall::rdna2::LiftCache& LiftCacheRef() {
+    std::shared_ptr<blackwall::rdna2::LiftCache> LiftCacheRef() {
         std::lock_guard<std::mutex> lock(lift_cache_mutex);
-        if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
-        return *lift_cache;
+        if (!lift_cache) lift_cache = std::make_shared<blackwall::rdna2::LiftCache>();
+        return lift_cache;
+    }
+
+    // The proxy lift cache's own hit and miss counts, or false when no lift has
+    // touched the cache yet. Read by the synthetic harness API only.
+    bool LiftCacheStats(uint64_t* out_hits, uint64_t* out_misses) {
+        std::lock_guard<std::mutex> lock(lift_cache_mutex);
+        if (!lift_cache) return false;
+        const blackwall::rdna2::LiftCacheStats stats = lift_cache->Stats();
+        if (out_hits) *out_hits = stats.hits;
+        if (out_misses) *out_misses = stats.misses;
+        return true;
     }
 
     // F71: the retained descriptions and deduplicated shader blobs the
@@ -15090,6 +19215,10 @@ std::atomic<uint64_t> g_srv_translation_refusals{0};
 std::atomic<uint64_t> g_rt_format_standins{0};
 std::atomic<uint64_t> g_placed_resource_count{0};
 std::atomic<uint64_t> g_placed_fallback_count{0};
+// Issue #767: the placed-resource path over an opened XMem heap.
+std::atomic<uint64_t> g_opened_heap_placed_resources{0};
+std::atomic<uint64_t> g_opened_heap_placement_refusals{0};
+std::atomic<uint64_t> g_opened_heap_placement_fallbacks{0};
 std::atomic<uint64_t> g_aliased_placement_count{0};
 std::atomic<uint64_t> g_aliased_bytes{0};
 std::atomic<uint64_t> g_heap_refusals{0};
@@ -15125,8 +19254,19 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     if (!device || size == 0 || !XMemOpenedHeapsEnabled()) {
         return nullptr;
     }
+    // Issue #767: only attempt the opened heap when the adapter reports the
+    // feature. The support probe is cached per device by the live probe; an
+    // unsupported adapter or missing interface falls through to the existing
+    // host heap and copy path and is counted.
+    const blackwall::XMemProbeOutcome support_outcome =
+        blackwall::XMemProbeExistingHeapSupport(device, nullptr);
+    if (support_outcome != blackwall::XMemProbeOutcome::Ok) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
     ID3D12Device3* device3 = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F38: named as the type it is rather than `auto`, because the pages this
@@ -15141,6 +19281,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok() ||
         !range) {
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     if (!runtime.Allocator()
@@ -15148,6 +19289,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok()) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // The range is its own whole allocation, committed, one protection, a buffer,
@@ -15168,6 +19310,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         blackwall::XMemRung::OpenedHeap) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F71: the promotion path first. The span's pages are promoted into a
@@ -15227,6 +19370,8 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         if (FAILED(hr) || !heap) {
             device3->Release();
             runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+            g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
     }
@@ -15459,6 +19604,12 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         RecordCbvBufferRange(proxy);
     }
+#if defined(_WIN32)
+    // Issue #578: behind the class B switch the proxy is classified and gets
+    // its class residency priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj ? obj->pc_device : nullptr, pc_res, desc,
+                                     orig_flags, heap_type, /*tiled=*/false);
+#endif
     return proxy;
 }
 
@@ -15490,6 +19641,21 @@ struct XboxDXGIDeviceProxy {
     std::atomic<uint32_t> ref_count{1};
     XboxD3D12DeviceProxy* parent_device = nullptr;
 };
+
+// Issue #844: the DXGI device proxy is an interface of the console device its
+// parent proxy wraps, so its private data forwards to that device's host
+// object. The host device answers the trio at the ID3D12Object positions, which
+// is what PrivateDataCall forwards to; the proxy table below installs the same
+// trio in IDXGIObject order.
+void* PrivateDataHost(XboxDXGIDeviceProxy* proxy) {
+#if defined(_WIN32)
+    return (proxy && proxy->parent_device) ? proxy->parent_device->pc_device : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(DxgiDevProxy, XboxDXGIDeviceProxy)
 
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIDeviceProxy*>(self);
@@ -15558,30 +19724,40 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppA
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DxgiDevProxyQueryInterface,
-        &DxgiDevProxyAddRef,
-        &DxgiDevProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 0, DxgiDevProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 1, DxgiDevProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 2, DxgiDevProxyRelease),
         &DxgiDevProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
 std::array<ComVtableFn, 24> BuildDxgiDevProxyVtable() {
     auto vtbl = MakeDxgiDevProxyVtable(std::make_index_sequence<21>{});
-    vtbl[6] = &DxgiDevProxyGetParent;  // IDXGIObject::GetParent (+0x30)
-    vtbl[7] = &DxgiDevProxyGetAdapter;
+    // Issue #844: IDXGIObject order at slots 3 to 5: SetPrivateData,
+    // SetPrivateDataInterface, GetPrivateData. IDXGIObject declares no SetName
+    // (slot 6 is GetParent), so no name-setting slot exists on this table.
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 3, DxgiDevProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 4, DxgiDevProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 5, DxgiDevProxyGetPrivateData);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 6, DxgiDevProxyGetParent);  // IDXGIObject::GetParent (+0x30)
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 7, DxgiDevProxyGetAdapter);
     return vtbl;
 }
 
@@ -15631,7 +19807,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             obj->null_view_buffer->Release();
             obj->null_view_buffer = nullptr;
         }
-        if (obj->pc_device) obj->pc_device->Release();
+        // Issue #576: a preload worker may still hold this proxy's lift cache,
+        // so the run is waited on before the proxy (and its cache) is freed.
+        WaitShimPipelinePreload(obj->preload_run);
+        obj->preload_run.reset();
+        if (obj->pc_device) {
+            if (obj->owner_device_handle == 0) {
+                blackwall::XMemClearProcessDevice(obj->pc_device);
+            }
+            // Issue #922: the live GPU timestamp pair holds a reference to the
+            // device and the present queue, so it lets them go before the proxy
+            // releases the device.
+            ReleaseLiveFrameGpuTicks(obj->pc_device);
+            obj->pc_device->Release();
+        }
         if (obj->pc_adapter) obj->pc_adapter->Release();
         // Stage F78: the device's query heap, readback buffer and resolve list
         // go with the last proxy over it.
@@ -15642,6 +19831,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
     return static_cast<intptr_t>(rem);
 }
 
+void* PrivateDataHost(XboxD3D12DeviceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_device : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Proxy, XboxD3D12DeviceProxy)
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -15650,6 +19849,142 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uin
     }
 #endif
     return 0;
+}
+
+// Issue #635: the shared-handle trio at the device's host-order positions 31
+// to 33. CreateSharedHandle unwraps the title's resource proxy to its host
+// resource and forwards; OpenSharedHandle opens the handle on the host and
+// wraps the returned resource in a resource proxy of this shim, so the title
+// never holds a raw host interface. OpenSharedHandleByName forwards the name
+// lookup and returns the host handle. Every refusal, including a host that
+// has no shared-handle support (E_NOTIMPL or a failed call), is counted and
+// recorded in the impact counter under the device interface.
+std::atomic<uint32_t> g_shared_handle_created{0};
+std::atomic<uint32_t> g_shared_handle_opened{0};
+std::atomic<uint32_t> g_shared_handle_named_opened{0};
+std::atomic<uint32_t> g_shared_handle_refusals{0};
+
+void CountSharedHandleRefusal(uint32_t slot, uint32_t result, uintptr_t a1, uintptr_t a2,
+                              uintptr_t a3) {
+    g_shared_handle_refusals.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t impact_result =
+        result != 0 ? result : static_cast<uint32_t>(static_cast<int32_t>(0x80004005u));
+    RecordSlotImpact("XboxID3D12Device", slot, impact_result,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSharedHandle(
+    void* self, uintptr_t pObject, uintptr_t pAttributes, uintptr_t access, uintptr_t name,
+    uintptr_t pHandle) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* res = reinterpret_cast<XboxD3D12ResourceProxy*>(pObject);
+    auto* handle_out = reinterpret_cast<HANDLE*>(pHandle);
+    if (!obj || !obj->pc_device || !res || res->lpVtbl != kXboxResourceProxyVtbl.data() ||
+        !res->pc_res || !handle_out) {
+        CountSharedHandleRefusal(31u, static_cast<uint32_t>(E_INVALIDARG), pObject, access, name);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *handle_out = nullptr;
+    const HRESULT hr = obj->pc_device->CreateSharedHandle(
+        res->pc_res, reinterpret_cast<const SECURITY_ATTRIBUTES*>(pAttributes),
+        static_cast<DWORD>(access), reinterpret_cast<LPCWSTR>(name), handle_out);
+    if (FAILED(hr)) {
+        CountSharedHandleRefusal(31u, static_cast<uint32_t>(hr), pObject, access, name);
+        return static_cast<intptr_t>(hr);
+    }
+    g_shared_handle_created.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)pObject;
+    (void)pAttributes;
+    (void)access;
+    (void)name;
+    (void)pHandle;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyOpenSharedHandle(
+    void* self, uintptr_t nt_handle, uintptr_t riid, uintptr_t ppv_objects) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppv_objects);
+    if (!obj || !obj->pc_device || !nt_handle || !out) {
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(E_INVALIDARG), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    const IID& requested = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const bool resource_iid =
+        requested == __uuidof(ID3D12Resource) || requested == __uuidof(ID3D12Pageable) ||
+        requested == __uuidof(ID3D12DeviceChild) || requested == __uuidof(ID3D12Object) ||
+        requested == __uuidof(IUnknown);
+    if (!resource_iid) {
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(E_NOINTERFACE), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(E_NOINTERFACE);
+    }
+    ID3D12Resource* pc_res = nullptr;
+    const HRESULT hr = obj->pc_device->OpenSharedHandle(
+        reinterpret_cast<HANDLE>(nt_handle), __uuidof(ID3D12Resource),
+        reinterpret_cast<void**>(&pc_res));
+    if (FAILED(hr) || !pc_res) {
+        const HRESULT failed = FAILED(hr) ? hr : static_cast<HRESULT>(E_FAIL);
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(failed), nt_handle, riid, ppv_objects);
+        return static_cast<intptr_t>(failed);
+    }
+    const D3D12_RESOURCE_DESC desc = pc_res->GetDesc();
+    D3D12_HEAP_PROPERTIES heap_props{};
+    D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;
+    const HRESULT props_hr = pc_res->GetHeapProperties(&heap_props, &heap_flags);
+    if (FAILED(props_hr)) {
+        pc_res->Release();
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(props_hr), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(props_hr);
+    }
+    *out = BuildResourceProxy(obj, pc_res, desc, desc.Format, heap_props.Type,
+                              D3D12_RESOURCE_STATE_COMMON, false,
+                              static_cast<uint32_t>(desc.Flags));
+    g_shared_handle_opened.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)nt_handle;
+    (void)riid;
+    (void)ppv_objects;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyOpenSharedHandleByName(
+    void* self, uintptr_t name, uintptr_t access, uintptr_t pHandle) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* handle_out = reinterpret_cast<HANDLE*>(pHandle);
+    if (!obj || !obj->pc_device || !name || !handle_out) {
+        CountSharedHandleRefusal(33u, static_cast<uint32_t>(E_INVALIDARG), name, access, pHandle);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *handle_out = nullptr;
+    const HRESULT hr = obj->pc_device->OpenSharedHandleByName(
+        reinterpret_cast<LPCWSTR>(name), static_cast<DWORD>(access), handle_out);
+    if (FAILED(hr)) {
+        CountSharedHandleRefusal(33u, static_cast<uint32_t>(hr), name, access, pHandle);
+        return static_cast<intptr_t>(hr);
+    }
+    g_shared_handle_named_opened.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)name;
+    (void)access;
+    (void)pHandle;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetNodeCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
@@ -15885,8 +20220,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
                                 proxy->increment, heap_plan.host_descriptors);
         // The pool is the host slots before the null bank; the console keeps
         // every slot it asked for and the mirror decides where each one lives.
+        // Issue #647: with the mirror switch armed the pool is split into read
+        // slots and write twins, so a title write never changes a read view a
+        // submitted list still names and one sync before each execute copies
+        // only the slots that changed. With the switch off the mirror behaves
+        // as it did before.
         proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
-            guest_desc->NumDescriptors, heap_plan.pool_slots);
+            guest_desc->NumDescriptors, heap_plan.pool_slots,
+            blackwall::gpu::kDescriptorMirrorShardCount, DescriptorMirrorArmed());
     }
     // Every heap proxy is registered, mirrored or not: the handle checks below
     // need the direct-index heaps too, to tell a real host descriptor slot from
@@ -15934,43 +20275,46 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySlot69XboxSetting(void* /*self*/, uintptr_t
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended slot the host has no method for. It is counted
-    // before the trace line so the count is right whether or not tracing is on,
-    // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12Device", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        uintptr_t norm_ret = 0;
-#if defined(_WIN32)
-        const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
-        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        if (ret >= base && ret < base + blackwall::kMainModuleSpan) {
-            norm_ret = blackwall::kGuestBase + (ret - base);
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DEVICE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended slot the host has no method for. It is counted
+        // before the trace line so the count is right whether or not tracing is on,
+        // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12Device", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            uintptr_t norm_ret = 0;
+    #if defined(_WIN32)
+            const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
+            const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            if (ret >= base && ret < base + blackwall::kMainModuleSpan) {
+                norm_ret = blackwall::kGuestBase + (ret - base);
+            }
+    #endif
+            // The line is formatted into a local buffer with snprintf. Building it
+            // through std::cerr's hex/dec manipulators mutates the stream's shared
+            // format flags, and a second thread logging a decimal count on the same
+            // stream then prints that count as hexadecimal, which reads as a
+            // different slot than the one that was called.
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                          "a3=0x%llx, ret=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3), static_cast<unsigned long long>(norm_ret));
+            std::fputs(line, stderr);
         }
-#endif
-        // The line is formatted into a local buffer with snprintf. Building it
-        // through std::cerr's hex/dec manipulators mutates the stream's shared
-        // format flags, and a second thread logging a decimal count on the same
-        // stream then prints that count as hexadecimal, which reads as a
-        // different slot than the one that was called.
-        char line[160];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[%d](a1=0x%llx, a2=0x%llx, "
-                      "a3=0x%llx, ret=0x%llx) -> E_NOTIMPL\n",
-                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                      static_cast<unsigned long long>(a3), static_cast<unsigned long long>(norm_ret));
-        std::fputs(line, stderr);
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
     return {
-        &ProxyQueryInterface,
-        &ProxyAddRef,
-        &ProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 0, ProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 1, ProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 2, ProxyRelease),
         &ProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -15998,38 +20342,74 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         type != D3D12_COMMAND_LIST_TYPE_COPY) {
         type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
-    ID3D12CommandAllocator* pc_alloc = nullptr;
-    HRESULT hr = E_FAIL;
-    if (obj->pc_device) {
-        hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
+    if (obj->pc_device == nullptr) {
+        // Issue #846: this proxy carries no host device at all (the null-device
+        // case). A synthetic device that was never bound to an adapter still has
+        // to answer its title, so it keeps the inert proxy allocator and success.
+        // The failure stays in the trace instead of faulting on a null vtable;
+        // the stub answers S_OK-shaped calls and refuses the rest. This path is
+        // counted apart from a host refusal and is unchanged from before.
+        auto* stub = new XboxD3D12CommandAllocatorProxy();
+        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
+        stub->pc_alloc = nullptr;
+        *out = stub;
+        g_command_allocator_null_device.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
+                     static_cast<unsigned>(E_FAIL), static_cast<void*>(nullptr));
+        std::fflush(stderr);
+        return 0;
     }
+    ID3D12CommandAllocator* pc_alloc = nullptr;
+    const HRESULT hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << ", pc_alloc=" << pc_alloc;
-        if (obj->pc_device && FAILED(hr)) {
+        if (FAILED(hr)) {
             std::cerr << ", removed_reason=0x"
                       << static_cast<uint32_t>(obj->pc_device->GetDeviceRemovedReason());
         }
         std::cerr << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_alloc) {
-        // The host refused the allocator (device-removed or an unsupported list
-        // type), or this proxy carries no host device at all - the null-device
-        // case leaves `hr` at E_FAIL on purpose, because a synthetic device that
-        // was never bound to an adapter still has to answer its title. Either
-        // way the title gets an inert proxy allocator, so initialization runs on
-        // and the failure stays in the trace instead of faulting on a null
-        // vtable. The stub answers S_OK-shaped calls and refuses the rest.
-        auto* stub = new XboxD3D12CommandAllocatorProxy();
-        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
-        stub->pc_alloc = nullptr;
-        *out = stub;
-        std::fprintf(stderr, "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
-                     static_cast<unsigned>(hr), obj->pc_device ? (void*)obj->pc_device : nullptr);
+        // Issue #846: a host device is present and refused the allocator
+        // (device removed, or a list type it will not create). The title gets
+        // the host failure code with a null out pointer, so the device-removed
+        // reason reaches it instead of a success that hides the refusal. The
+        // failure is recorded with its code on the device's removal-diagnostic
+        // ring (the handle-based device's tracker when this proxy fronts one,
+        // which is the one the TDR diagnostics export reads), in the shim result
+        // ring, and on the run evidence device-lost flag when it names a loss.
+        const HRESULT refusal = FAILED(hr) ? hr : E_FAIL;
+        const uint32_t refusal_code = static_cast<uint32_t>(refusal);
+        g_command_allocator_host_refused.fetch_add(1, std::memory_order_relaxed);
+        g_command_allocator_last_refusal.store(static_cast<int32_t>(refusal),
+                                               std::memory_order_relaxed);
+        TdrTracker* tracker = &obj->tdr;
+        if (obj->owner_device_handle != 0) {
+            if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) {
+                tracker = owner;
+            }
+        }
+        tracker->RecordAllocatorRefusal(static_cast<uint32_t>(type), static_cast<int32_t>(refusal));
+        if (blackwall::runtime::BootCodeNamesDeviceLost(refusal_code)) {
+            tracker->MarkRemoved(static_cast<int32_t>(refusal));
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line),
+                          "device lost: CreateCommandAllocator returned 0x%08X",
+                          static_cast<unsigned>(refusal_code));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+        blackwall::AvTraceRecord("CreateCommandAllocator", "host refused",
+                                 static_cast<uint64_t>(refusal_code));
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator REFUSED (hr=0x%08x, type=%u)\n",
+                     static_cast<unsigned>(refusal_code), static_cast<unsigned>(type_raw));
         std::fflush(stderr);
-        return 0;
+        return static_cast<intptr_t>(refusal);
     }
+    g_command_allocator_created.fetch_add(1, std::memory_order_relaxed);
     auto* proxy = new XboxD3D12CommandAllocatorProxy();
     proxy->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
     proxy->pc_alloc = pc_alloc;
@@ -16112,8 +20492,9 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     // held for the whole call, so a record made on another thread cannot free it
     // underneath the lift.
     const auto learned = LearnedFallbackTable();
+    const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache = device->LiftCacheRef();
     const blackwall::Status translate_st = blackwall::TranslateXboxShaderToPc(
-        console, translated, &device->LiftCacheRef(), contract_digest, learned.get(),
+        console, translated, lift_cache.get(), contract_digest, learned.get(),
         stage_metadata, extra_outputs);
     return translate_st;
 }
@@ -16142,6 +20523,23 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
     return digest;
 }
 #endif
+
+// Issue #852: the manifest pipeline key of a graphics state - the identity the
+// pipeline book records the state under and the warm manifest lists as its
+// pipeline key. The handle creation path and the COM device proxy fold the same
+// fields in the same order (both translated modules, the colour format, the
+// sample count and the root signature digest the book records), so a state
+// built from the same description answers the same key on either surface. This
+// is not the draw-time state digest, which names the state's caches.
+uint64_t GraphicsManifestPipelineKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                                     uint32_t rtv_format, uint32_t sample_count,
+                                     uint64_t root_signature_blob_digest) {
+    uint64_t key = CacheFold(vs_translated_hash, ps_translated_hash);
+    key = CacheFold(key, rtv_format);
+    key = CacheFold(key, sample_count);
+    key = CacheFold(key, root_signature_blob_digest);
+    return key;
+}
 
 // i314: the VS-PS linkage repair, run before the state is handed to the host.
 // The console pairing's remaining E_INVALIDARG class after the root-coverage
@@ -16374,7 +20772,7 @@ bool RepairGraphicsStateLinkage(
     return true;
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
+intptr_t CreateGraphicsPipelineStateBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -16399,6 +20797,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         desc.pRootSignature
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
+            : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
             : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
@@ -16437,6 +20842,23 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             ? blackwall::HashShaderBytes(
                   static_cast<const uint8_t*>(desc.PS.pShaderBytecode), desc.PS.BytecodeLength)
             : 0;
+    // Issue #628: the live capture pins the digest of the bytecode the title
+    // supplied, before the translation below points the description elsewhere.
+    livecap::PipelineSnapshot capture_snapshot;
+    const bool capture_pipeline = livecap::LiveCaptureArmed();
+    if (capture_pipeline) {
+        capture_snapshot.shaders.vertex_digest =
+            desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0
+                ? livecap::ShaderDigest(desc.VS.pShaderBytecode, desc.VS.BytecodeLength)
+                : 0;
+        capture_snapshot.shaders.pixel_digest =
+            desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0
+                ? livecap::ShaderDigest(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+                : 0;
+        capture_snapshot.topology =
+            desc.PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ? 4u : 0u;
+        capture_snapshot.blend_enable = desc.BlendState.RenderTarget[0].BlendEnable != FALSE;
+    }
     struct StageTranslation {
         D3D12_SHADER_BYTECODE* slot;
         blackwall::ShaderTranslationResult* translated;
@@ -16451,6 +20873,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // re-lifts the console program, not the module the first lift emitted.
     const void* console_vs_bytes = desc.VS.pShaderBytecode;
     const size_t console_vs_size = desc.VS.BytecodeLength;
+    // Issue #642: the vertex shader's console digest, the same identity the
+    // pipeline book records as vs_digest, is the state's shader family.
+    const uint64_t family_shader_identity =
+        console_vs_bytes != nullptr && console_vs_size != 0
+            ? blackwall::HashShaderBytes(static_cast<const uint8_t*>(console_vs_bytes),
+                                         console_vs_size)
+            : 0;
     for (const StageTranslation& stage : stages) {
         if (stage.slot->pShaderBytecode == nullptr || stage.slot->BytecodeLength == 0) continue;
         const blackwall::Status translated = TranslateComShaderStage(
@@ -16503,6 +20932,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // carries and the per-state blob on disk - so it is computed once.
     const uint64_t state_digest =
         ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    // Issue #852: the manifest pipeline key the hot set line carries beside the
+    // draw-time digest. The colour format and sample count take the same
+    // defaults the handle creation path gives them, so both surfaces name the
+    // same state by the same manifest key.
+    const uint32_t manifest_rtv_format = static_cast<uint32_t>(desc.RTVFormats[0]) != 0
+                                             ? static_cast<uint32_t>(desc.RTVFormats[0])
+                                             : 28u;
+    const uint32_t manifest_sample_count =
+        desc.SampleDesc.Count != 0 ? static_cast<uint32_t>(desc.SampleDesc.Count) : 1u;
+    const uint64_t manifest_key = GraphicsManifestPipelineKey(
+        vs_tr.translated_hash, ps_tr.translated_hash, manifest_rtv_format,
+        manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
@@ -16579,17 +21020,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         // The library answered the state: nothing was compiled.
     } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
         compiled_by_pool = true;
-        hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
-                                             &pc_pso);
+        // Issue #642: the pool key is the manifest pipeline key both creation
+        // paths and the book share, and the state joins its shader family so a
+        // first submission can pre-request the recorded siblings.
+        if (ShimPipelineFamilyPrefetchArmed() && family_shader_identity != 0) {
+            ShimPipelinePool().RecordFamily(
+                blackwall::gpu::PipelineFamilyKey{manifest_key, family_shader_identity});
+        }
+        hr = CompileGraphicsPipelineWithPool(
+            obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
+            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
         }
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
-    // as before. With it on, the ceiling is checked first: CompileShader refuses
-    // before the driver is reached, and the refusal is reported to the title as
-    // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
-    // that stopped answering.
+    // as before. With it on, the ceiling is checked first: the shared decision
+    // helper refuses before the driver is reached, and the refusal is reported to
+    // the title as E_OUTOFMEMORY with the ceiling's line on stderr, rather than
+    // as a device that stopped answering.
     std::uint64_t shader_bytes = 0;
     if (answered_by_library || compiled_by_pool) {
         // Nothing to compile and nothing to hold against the ceiling: the
@@ -16597,27 +21046,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         // state, or produced the failure the tail below returns.
     } else if (ShaderHeapCeilingArmed()) {
         shader_bytes = GraphicsShaderBytecodeBytes(desc);
-        const blackwall::Status compiled = blackwall::gpu::CompileShader(
-            ShimShaderHeap(), shader_bytes,
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
                 hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
                 if (FAILED(hr) || !pc_pso) {
-                    // The driver built nothing, so the ceiling takes the
-                    // reservation back inside CompileShader and this answers with
-                    // the driver's own failure, not with a refusal.
+                    // The driver built nothing: the ceiling gives the reservation
+                    // back and this answers with the driver's own failure, not
+                    // with a refusal.
                     return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                     "CreateGraphicsPipelineState failed");
                 }
                 return blackwall::Status::Ok();
-            });
-        if (!compiled.ok()) {
-            std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-            retry_under_twin();
-            if (FAILED(hr) || !pc_pso) {
-                return static_cast<intptr_t>(
-                    compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
-            }
-        }
+            },
+            [&]() {
+                retry_under_twin();
+                return SUCCEEDED(hr) && pc_pso != nullptr;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
     } else {
         hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
     }
@@ -16627,16 +21074,21 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     }
     if (!twin_built) persist_blob();
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] " << DiagTag()
-                  << " XboxID3D12Device::CreateGraphicsPipelineState("
-                  << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
-                  << ", rtvs=" << desc.NumRenderTargets << ", rtv0=" << desc.RTVFormats[0]
-                  << ", dsv=" << desc.DSVFormat << ", depth=" << desc.DepthStencilState.DepthEnable
-                  << ", cull=" << desc.RasterizerState.CullMode
-                  << ", topo=" << desc.PrimitiveTopologyType
-                  << ", blend0=" << desc.BlendState.RenderTarget[0].BlendEnable
-                  << ") -> 0x"
-                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+        // Issue #830: one fixed-buffer snprintf + fputs line through the
+        // non-throwing helper, the same text the trace always printed, with no
+        // std::cerr hex/dec state on the shared error stream.
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] %s XboxID3D12Device::CreateGraphicsPipelineState("
+            "vs=%zu, ps=%zu, rtvs=%u, rtv0=%d, dsv=%d, depth=%d, cull=%d, topo=%d, "
+            "blend0=%d) -> 0x%x\n",
+            DiagTag(), desc.VS.BytecodeLength, desc.PS.BytecodeLength, desc.NumRenderTargets,
+            static_cast<int>(desc.RTVFormats[0]), static_cast<int>(desc.DSVFormat),
+            static_cast<int>(desc.DepthStencilState.DepthEnable),
+            static_cast<int>(desc.RasterizerState.CullMode),
+            static_cast<int>(desc.PrimitiveTopologyType),
+            static_cast<int>(desc.BlendState.RenderTarget[0].BlendEnable),
+            static_cast<uint32_t>(hr));
     }
     // i311: the host refusing the guest's own signature with E_INVALIDARG is
     // the console pairing's under-bind; the retry under the twin is shared with
@@ -16648,9 +21100,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
     proxy->kind = "PipelineState";
+    if (capture_pipeline) {
+        livecap::LiveFrameCapture::Process().RegisterPipeline(
+            reinterpret_cast<std::uint64_t>(proxy), capture_snapshot);
+    }
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
@@ -16681,6 +21138,21 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the guest-call callback body above runs inside the catch-all
+// host-exception boundary: a host exception is counted, logged as one named
+// line and answered with E_FAIL instead of unwinding across the guest call.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary(
+        "CreateGraphicsPipelineState", D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE,
+        [&]() -> intptr_t {
+        const intptr_t result = CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+        // Issue #625: the HUD counts every creation and refusal at the boundary.
+        NoteHudPsoOutcome(result == 0);
+        return result;
+    });
 }
 
 // F8: CreateDerivedPipelineState. The console builds a state from one already
@@ -16944,7 +21416,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyAllocateUploadMemory(
 #endif
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
+intptr_t CreateComputePipelineStateBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -16960,6 +21432,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
+    // Issue #575: whether the state's root signature carries a descriptor
+    // table, read before the pointer is remapped to the host object.
+    const bool root_sig_uses_table =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_uses_table
+            : false;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -16978,14 +21464,33 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
                                             : state_rs_proxy->pc_obj)
                                   : desc.pRootSignature;
     }
+    // Issue #628: the live capture pins the digest of the compute bytecode the
+    // title supplied, before the translation below points the description elsewhere.
+    livecap::PipelineSnapshot capture_snapshot;
+    const bool capture_pipeline = livecap::LiveCaptureArmed();
+    if (capture_pipeline) {
+        capture_snapshot.shaders.compute_digest =
+            desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0
+                ? livecap::ShaderDigest(desc.CS.pShaderBytecode, desc.CS.BytecodeLength)
+                : 0;
+        capture_snapshot.topology = 0;
+    }
     // F22: the console's compute program is translated for the host - lifted out
     // of its XDAT table when the container carries one - before the state is
     // built, and the description is pointed at the module the translation emitted.
+    // Issue #746: the console bytes are kept before the description moves to the
+    // translated module, so the pipeline book records the blob the state came
+    // from.
+    const std::vector<uint8_t> cs_in =
+        desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0
+            ? std::vector<uint8_t>(static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
+                                   static_cast<const uint8_t*>(desc.CS.pShaderBytecode) +
+                                       desc.CS.BytecodeLength)
+            : std::vector<uint8_t>();
     blackwall::ShaderTranslationResult cs_tr{};
-    if (desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0) {
-        const blackwall::Status translated = TranslateComShaderStage(
-            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr,
-            root_sig_contract);
+    if (!cs_in.empty()) {
+        const blackwall::Status translated =
+            TranslateComShaderStage(obj, cs_in.data(), cs_in.size(), cs_tr, root_sig_contract);
         if (!translated.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] CreateComputePipelineState: the CS stage was "
                          "refused: " << translated.message << "\n";
@@ -16995,6 +21500,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
         desc.CS.BytecodeLength = cs_tr.pc_bytecode.size();
     }
     ID3D12PipelineState* pc_pso = nullptr;
+    // N7: the translated compute shader bytes this state holds against the
+    // ceiling. 0 while the switch is off and 0 when the library answered it.
+    std::uint64_t shader_bytes = 0;
     // F22: the library the device carries answers first, exactly as it does for a
     // graphics state.
     LibraryReference library;
@@ -17027,11 +21535,60 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
         desc.CachedPSO.pCachedBlob = cached_blob.data();
         desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
     }
-    HRESULT hr =
-        pc_pso != nullptr
-            ? S_OK
-            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest, cs_tr.translated_hash);
-    if (pc_pso != nullptr && !answered_by_library && cached_blob.empty() &&
+    // Issue #575: the compute shape recorded beside a contained fault.
+    const uint32_t compute_shape =
+        ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
+    HRESULT hr = E_FAIL;
+    // i311: true when the armed ceiling branch built the state under the twin.
+    // Such a state stays out of the library and the disk blob, which both name
+    // the state without the signature the twin added.
+    bool twin_built = false;
+    if (pc_pso != nullptr) {
+        // The library answered the state: nothing was compiled, so there are no
+        // bytes to hold against the ceiling.
+        hr = S_OK;
+    } else if (ShaderHeapCeilingArmed()) {
+        // N7: the compute build goes through the same ceiling decision as the
+        // graphics build, charging the compute shader bytecode only.
+        shader_bytes = static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
+            [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                if (FAILED(hr) || !pc_pso) {
+                    return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                    "CreateComputePipelineState failed");
+                }
+                return blackwall::Status::Ok();
+            },
+            [&]() {
+                // i311: the same retry-under-the-twin the graphics state gets,
+                // in the graphics path's order: after the compile, before the
+                // store and the blob.
+                if (hr != E_INVALIDARG || pc_pso != nullptr || state_rs_proxy == nullptr) {
+                    return false;
+                }
+                EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+                if (state_rs_proxy->pc_obj_extended == nullptr) return false;
+                desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+                desc.CachedPSO.pCachedBlob = nullptr;
+                desc.CachedPSO.CachedBlobSizeInBytes = 0;
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
+                return twin_built;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
+    } else {
+        hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                          cs_tr.translated_hash, compute_shape,
+                                          &obj->pso_refused);
+    }
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_devices.find(obj->owner_device_handle);
@@ -17039,16 +21596,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
             PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
         }
     }
-    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && library.library != nullptr &&
         library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
-                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x%x\n",
+            static_cast<uint32_t>(hr));
     }
     // i311: the same retry-under-the-twin the graphics state gets, for the
-    // compute pairing the console refuses the same way.
+    // compute pairing the console refuses the same way. The armed ceiling
+    // branch already ran the retry above (a state it left missing returned),
+    // so with the switch on this block only sees a state that exists.
     if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
         EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
         if (state_rs_proxy->pc_obj_extended != nullptr) {
@@ -17056,23 +21617,55 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
             desc.CachedPSO.pCachedBlob = nullptr;
             desc.CachedPSO.CachedBlobSizeInBytes = 0;
             hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
-                                              cs_tr.translated_hash);
+                                              cs_tr.translated_hash, compute_shape,
+                                              &obj->pso_refused);
         }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
+    // Issue #852: the compute manifest pipeline key folds the same translated
+    // module and root signature digest the handle compute path records.
+    const uint64_t manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
+    // Issue #746: the built state is recorded in the run's pipeline book under
+    // that manifest pipeline key, with the console compute shader blob it was
+    // built from. A state the device builds again is not appended a second
+    // time.
+    RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
+                                root_sig_contract);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
     proxy->kind = "PipelineState";
+    if (capture_pipeline) {
+        livecap::LiveFrameCapture::Process().RegisterPipeline(
+            reinterpret_cast<std::uint64_t>(proxy), capture_snapshot);
+    }
     // F29: a compute state is marked when a dispatch binds it, but the tracker
     // never names one for eviction, so this is telemetry rather than a candidate.
     proxy->pso_cache_digest = state_digest;
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
+    // N7: the bytes this compute state holds against the ceiling. 0 while the
+    // switch is off, 0 when the library answered it, and 0 while the switch is
+    // on and no compute shader was translated.
+    proxy->shader_heap_bytes = shader_bytes;
     *out = proxy;
     return 0;
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the compute creation callback body runs inside the same
+// catch-all host-exception boundary as the graphics one.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary(
+        "CreateComputePipelineState", D3D12XBOX_GUEST_CALL_CREATE_COMPUTE_PIPELINE_STATE,
+        [&]() -> intptr_t {
+        const intptr_t result = CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+        NoteHudPsoOutcome(result == 0);
+        return result;
+    });
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
@@ -17213,18 +21806,52 @@ void AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t spac
     }
 }
 
-// The host signature the console pairing needs: `blob`'s own parameters and
-// static samplers, then one appended table carrying the runtime coverage the
-// console implies. The twin's appended table sits at the guest's own parameter
-// count, which is what `out_table_slot` answers. A blob the host cannot read,
-// a signature with no DWORD budget left for one more table, or a serialize the
-// host refuses, leaves `*out_rs` null: the caller keeps the guest's own
-// signature and the state is built under it exactly as before.
-HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_t bytes,
-                                   ID3D12RootSignature** out_rs, UINT* out_table_slot) {
-    *out_rs = nullptr;
+#if defined(_WIN32)
+// Issue #833: one runtime-coverage static sampler: the decoded console sampler
+// description when one is available, the linear-wrap stand-in otherwise.
+D3D12_STATIC_SAMPLER_DESC CoverageStaticSampler(const blackwall::gpu::HostSamplerDesc* decoded,
+                                                uint32_t reg, uint32_t space) {
+    D3D12_STATIC_SAMPLER_DESC s{};
+    if (decoded != nullptr) {
+        s.Filter = static_cast<D3D12_FILTER>(decoded->filter);
+        s.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_u);
+        s.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_v);
+        s.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_w);
+        s.MipLODBias = decoded->mip_lod_bias;
+        s.MaxAnisotropy = decoded->max_anisotropy;
+        s.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded->comparison_func);
+        s.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(
+            blackwall::gpu::StaticBorderColorOfHostSampler(*decoded));
+        s.MinLOD = decoded->min_lod;
+        s.MaxLOD = decoded->max_lod;
+    } else {
+        s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.MaxAnisotropy = 1;
+        s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        s.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        s.MaxLOD = D3D12_FLOAT32_MAX;
+    }
+    s.ShaderRegister = reg;
+    s.RegisterSpace = space;
+    s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    return s;
+}
+#endif
+
+// The device-free half of the runtime-coverage twin: builds and serializes the
+// extended root signature for `blob` into `out_blob`, and answers the appended
+// table's slot in `out_table_slot`. A blob the host cannot read, a signature
+// with no DWORD budget left for one more table, or a serialize the host refuses
+// answers a failure and leaves `out_blob` empty.
+HRESULT SerializeExtendedRootSignature(const void* blob, size_t bytes,
+                                       std::vector<uint8_t>* out_blob, UINT* out_table_slot) {
+    if (out_blob == nullptr || out_table_slot == nullptr) return E_INVALIDARG;
+    out_blob->clear();
     *out_table_slot = 0;
-    if (device == nullptr || blob == nullptr || bytes == 0) return E_INVALIDARG;
+    if (blob == nullptr || bytes == 0) return E_INVALIDARG;
     ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
     const HRESULT des_hr = D3D12CreateVersionedRootSignatureDeserializer(
         blob, bytes, __uuidof(ID3D12VersionedRootSignatureDeserializer),
@@ -17396,13 +22023,20 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
     }
     // Sampler coverage takes the static-sampler form, because a sampler range
     // cannot share a descriptor table with the register classes above and the
-    // console model has no sampler heap of its own to bind one from. The
-    // settings are the stand-in the console sampler path itself stages - linear
-    // wrap - since the sampler block the console runtime configures is not
-    // carried in the blob the title serialized. The host caps how many static
-    // samplers one signature may carry at 2032 in total, and the guest's own
-    // count against the same cap, so the coverage's budget is what the cap
-    // leaves them; it stops there, low registers first.
+    // console model has no sampler heap of its own to bind one from. Issue #833:
+    // armed and with a console sampler description already decoded (by the
+    // sampler-create slot or the console sampler write), the coverage samplers
+    // take that description with the static border enum nearest its border
+    // colour; otherwise they keep the linear-wrap stand-in, since the sampler
+    // block the console runtime configures is not in the serialized blob. The
+    // host caps static samplers per signature at 2032, so the coverage's budget
+    // is what the cap leaves the guest's own; it stops there, low registers
+    // first.
+    bool coverage_sampler_decoded = false;
+    blackwall::gpu::HostSamplerDesc coverage_sampler{};
+    if (ConsoleSamplerDecodeArmed()) {
+        coverage_sampler_decoded = RememberedConsoleSamplerDescription(coverage_sampler);
+    }
     uint32_t sampler_budget = src_sampler_count < 2032u ? 2032u - src_sampler_count : 0u;
     for (const uint32_t space : spaces) {
         if (sampler_budget == 0u) break;
@@ -17413,21 +22047,8 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
             for (uint32_t reg = gap.BaseShaderRegister;
                  reg < gap.BaseShaderRegister + gap.NumDescriptors && sampler_budget != 0u;
                  ++reg) {
-                D3D12_STATIC_SAMPLER_DESC stand_in{};
-                stand_in.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                stand_in.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.MipLODBias = 0.0f;
-                stand_in.MaxAnisotropy = 1;
-                stand_in.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                stand_in.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-                stand_in.MinLOD = 0.0f;
-                stand_in.MaxLOD = D3D12_FLOAT32_MAX;
-                stand_in.ShaderRegister = reg;
-                stand_in.RegisterSpace = space;
-                stand_in.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                samplers.push_back(stand_in);
+                samplers.push_back(CoverageStaticSampler(
+                    coverage_sampler_decoded ? &coverage_sampler : nullptr, reg, space));
                 --sampler_budget;
             }
         }
@@ -17478,14 +22099,36 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
     if (FAILED(ser_hr) || serialized == nullptr) {
         return FAILED(ser_hr) ? ser_hr : E_FAIL;
     }
+    out_blob->assign(static_cast<const uint8_t*>(serialized->GetBufferPointer()),
+                     static_cast<const uint8_t*>(serialized->GetBufferPointer()) +
+                         serialized->GetBufferSize());
+    serialized->Release();
+    *out_table_slot = src_params;
+    return S_OK;
+}
+
+// The host signature the console pairing needs: `blob`'s own parameters and
+// static samplers, then one appended table carrying the runtime coverage the
+// console implies. The twin's appended table sits at the guest's own parameter
+// count, which is what `out_table_slot` answers. A blob the host cannot read,
+// a signature with no DWORD budget left for one more table, or a serialize the
+// host refuses, leaves `*out_rs` null: the caller keeps the guest's own
+// signature and the state is built under it exactly as before.
+HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_t bytes,
+                                   ID3D12RootSignature** out_rs, UINT* out_table_slot) {
+    *out_rs = nullptr;
+    *out_table_slot = 0;
+    if (device == nullptr) return E_INVALIDARG;
+    std::vector<uint8_t> serialized;
+    UINT slot = 0;
+    const HRESULT ser_hr = SerializeExtendedRootSignature(blob, bytes, &serialized, &slot);
+    if (FAILED(ser_hr)) return ser_hr;
     ID3D12RootSignature* twin = nullptr;
     const HRESULT hr = device->CreateRootSignature(
-        0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-        IID_PPV_ARGS(&twin));
-    serialized->Release();
+        0, serialized.data(), serialized.size(), IID_PPV_ARGS(&twin));
     if (SUCCEEDED(hr) && twin != nullptr) {
         *out_rs = twin;
-        *out_table_slot = src_params;
+        *out_table_slot = slot;
     }
     return hr;
 }
@@ -17606,11 +22249,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // is the contract digest a lift under this signature is keyed by.
     proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
         reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
+    // Issue #852: the pipeline book's root signature digest is the CacheDigest
+    // of the serialized blob, so the manifest pipeline key computed on the COM
+    // path matches the one the handle path records from the same bytes.
+    proxy->root_sig_manifest_digest =
+        CacheDigest(reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     // i311: the serialized bytes are kept so the runtime-coverage twin can be
     // built the first time a state under this signature is refused. A signature
     // every state under it binds whole keeps the plain one everywhere.
     proxy->root_sig_blob.assign(reinterpret_cast<const uint8_t*>(pBlob),
                                 reinterpret_cast<const uint8_t*>(pBlob) + blobLen);
+    proxy->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
+        reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     *out = proxy;
     return 0;
 #else
@@ -18027,9 +22677,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         }
         // Issue #583: the slot is recorded only after a view was written into
         // it; the F71 refusal above returns before this and leaves the side
-        // table untouched for the slot the write did not replace.
+        // table untouched for the slot the write did not replace. Issue #647:
+        // the resource the view names is recorded with it, so its destroy
+        // marks this slot stale.
         NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
-                              blackwall::gpu::DescriptorSlotKind::ShaderResource);
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                              static_cast<uint64_t>(pResource));
     }
 #endif
     return 0;
@@ -18068,7 +22721,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
             const uint32_t uav_dimension =
                 uav_buffer ? static_cast<uint32_t>(D3D12XBOX_CONSOLE_VIEW_BUFFER) : 0xFFFFFFFFu;
             NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
-                                  UavSlotKindOfFormat(uav_format, uav_stride, uav_dimension));
+                                  UavSlotKindOfFormat(uav_format, uav_stride, uav_dimension),
+                                  static_cast<uint64_t>(pResource));
         }
         // The same null-view rule the SRV path runs, through the one shared
         // classifier: a live, fully typed UAV description over a null
@@ -18551,6 +23205,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     // heap, and a placement then falls back to a committed resource of its own.
     const HRESULT heap_hr = CreateHostHeapForDesc(obj, proxy);
     g_heap_count.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+    // Issue #578: a created heap joins the residency priority table behind
+    // the class B switch, with an Other-class priority on the host heap.
+    RegisterResidencyPolicyHeap(proxy, obj->pc_device, proxy->pc_heap, proxy->desc.SizeInBytes);
+#endif
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
@@ -18852,7 +23511,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     bool record_placement = false;
     bool aliased = false;
     uint64_t aliased_bytes = 0;
-    if (heap->pc_heap && placement_bytes != 0) {
+    // Issue #767: one placed-resource path over the opened heap. The adapter
+    // must report existing heaps, the heap must have been opened over XMem, the
+    // description must be a buffer or a ROW_MAJOR texture (P5), and the placed
+    // resource over the opened heap carries ALLOW_CROSS_ADAPTER (P6). Any
+    // refusal falls back to the existing copy path and is counted.
+    const bool opened_heap = heap->opened_from_xmem;
+    const bool opened_shape_ok =
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bool opened_refused = false;
+    if (opened_heap && !opened_shape_ok) {
+        opened_refused = true;
+    } else if (heap->pc_heap && placement_bytes != 0) {
         blackwall::gpu::HeapPlacementPlan plan;
         {
             std::lock_guard<std::mutex> lock(heap->placements_mutex);
@@ -18861,9 +23532,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
         }
         if (plan.outcome == blackwall::gpu::HeapPlacementOutcome::Placed ||
             plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased) {
+            D3D12_RESOURCE_DESC host_desc = desc;
+            if (opened_heap) {
+                host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    static_cast<uint32_t>(host_desc.Flags) |
+                    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+            }
             ID3D12Resource* placed = nullptr;
             const HRESULT placed_hr = obj->pc_device->CreatePlacedResource(
-                heap->pc_heap, heapOffset, &desc, state, clear_value, IID_PPV_ARGS(&placed));
+                heap->pc_heap, heapOffset, &host_desc, state, clear_value, IID_PPV_ARGS(&placed));
             if (SUCCEEDED(placed_hr) && placed) {
                 XboxD3D12ResourceProxy* proxy = BuildResourceProxy(
                     obj, placed, desc, title_format, heap->desc.Properties.Type, state, false,
@@ -18877,6 +23554,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 aliased = plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased;
                 aliased_bytes = plan.aliased_bytes;
                 g_placed_resource_count.fetch_add(1, std::memory_order_relaxed);
+                if (opened_heap) {
+                    g_opened_heap_placed_resources.fetch_add(1, std::memory_order_relaxed);
+                }
                 // Issue #310: placed resources count like committed ones, the
                 // routing gap covers both (see ReportDeviceResourceServed).
                 ReportDeviceResourceServed();
@@ -18894,7 +23574,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 *out = proxy;
                 return 0;
             }
+            if (opened_heap) {
+                opened_refused = true;
+            }
+        } else if (opened_heap) {
+            opened_refused = true;
         }
+    } else if (opened_heap) {
+        opened_refused = true;
+    }
+    if (opened_heap) {
+        if (opened_refused) {
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
 
     // The placement was not one the host could make. The title still gets its
@@ -19193,26 +23886,38 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
 std::atomic<uint32_t> g_frame_interval_us{0};
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
-    void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period) {
+    void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period, uintptr_t flags) {
     // The period is the allowed latency in intervals, not a rate divisor.
     const uint32_t interval_us = intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0;
     g_frame_interval_us.store(interval_us, std::memory_order_relaxed);
     // F21: the interval is the frame schedule, whether the display's vblank or the
-    // runner's timer ends up holding the frame.
-    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period));
+    // runner's timer ends up holding the frame. Issue #762: the period and flags
+    // round-trip into the pacer configuration.
+    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period),
+                             static_cast<uint32_t>(flags));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
-                  << ", interval_us=" << std::dec << intervalUs << ", period=" << period << ") -> S_OK\n";
+                  << ", interval_us=" << std::dec << intervalUs << ", period=" << period
+                  << ", flags=" << flags << ") -> S_OK\n";
     }
     return 0;
 }
 
 // Observed Xbox device slot 79 (+0x278): ScheduleFrameEventX(eventType, offset, pEvent, flags).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
-    void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent) {
+    void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent, uintptr_t flags) {
+    // Issue #762: the handle, kind, offset and flags are recorded on the pacer
+    // and the handle is signaled from there when the frame origin slot opens.
+    if (FrameEventPacingEnabled()) {
+        PresentPacingScheduleFrameEvent(static_cast<uint32_t>(eventType),
+                                        static_cast<uint64_t>(offset),
+                                        static_cast<uintptr_t>(pEvent),
+                                        static_cast<uint32_t>(flags));
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::ScheduleFrameEventX(type=" << eventType
-                  << ", offset=" << offset << ", event=0x" << std::hex << pEvent << std::dec << ") -> S_OK\n";
+                  << ", offset=" << offset << ", event=0x" << std::hex << pEvent
+                  << ", flags=0x" << flags << std::dec << ") -> S_OK\n";
     }
     return 0;
 }
@@ -19285,9 +23990,11 @@ HRESULT CreateHostPipelineLibrary(ID3D12Device* native_device, std::vector<uint8
         // D3D12_ERROR_ADAPTER_NOT_FOUND, and it covers a corrupt file the same way
         // rather than turning a stale cache into a failed boot.
         if (TraceEnabled()) {
-            std::cerr << "[Blackwall][d3d12_xs] CreatePipelineLibrary(blob=" << blob.size()
-                      << " bytes) -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec
-                      << ", rebuilding an empty library\n";
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] CreatePipelineLibrary(blob=%zu bytes) -> 0x%x, "
+                "rebuilding an empty library\n",
+                blob.size(), static_cast<uint32_t>(hr));
         }
         library = nullptr;
         // The refused bytes are released with the vector, because the library
@@ -19319,7 +24026,7 @@ XboxD3D12PipelineLibraryProxy* WrapHostPipelineLibrary(ID3D12PipelineLibrary* li
 }
 #endif
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+intptr_t CreatePipelineLibraryBody(
     void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -19342,9 +24049,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     ID3D12PipelineLibrary* library = nullptr;
     const HRESULT hr = CreateHostPipelineLibrary(obj->pc_device, blob, &library, nullptr);
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineLibrary(blob="
-                  << BlobLength << ") -> 0x" << std::hex << static_cast<uint32_t>(hr)
-                  << std::dec << "\n";
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr, "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineLibrary(blob=%llu) -> "
+                    "0x%x\n",
+            static_cast<unsigned long long>(BlobLength), static_cast<uint32_t>(hr));
     }
     if (FAILED(hr) || !library) return static_cast<intptr_t>(hr);
     *out = WrapHostPipelineLibrary(library, obj->pc_device, std::move(blob));
@@ -19356,6 +24064,17 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     (void)ppLibrary;
     return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
 #endif
+}
+
+// Issue #830: the pipeline-cache library creation callback body runs inside the
+// same catch-all host-exception boundary as the pipeline-state creation ones.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+    void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
+    return RunShimGuestCallBoundary(
+        "CreatePipelineLibrary", D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_LIBRARY,
+        [&]() -> intptr_t {
+        return CreatePipelineLibraryBody(self, pLibraryBlob, BlobLength, ppLibrary);
+    });
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
@@ -19402,6 +24121,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     // A reserved resource is backed by tiles from a heap the CPU cannot map.
     proxy->cpu_mappable = false;
     AttachTiledResource(proxy);
+    // Issue #578: a reserved resource is streaming by class; behind the class
+    // B switch it receives the LOW priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj->pc_device, pc_res, desc,
+                                     static_cast<uint32_t>(desc.Flags),
+                                     D3D12_HEAP_TYPE_DEFAULT, /*tiled=*/true);
     *out = proxy;
     return 0;
 #else
@@ -19415,15 +24139,141 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetStablePowerState(
     return 0;  // S_OK
 }
 
+// Issue #578: Validate and forward SetResidencyPriority. With the class B
+// switch off the call keeps the original S_OK no-op answer. With the switch on
+// every object must be a known resource or heap proxy and every priority word a
+// supported D3D12_RESIDENCY_PRIORITY value; the call is refused whole with
+// E_INVALIDARG and counted otherwise. The supported priorities are forwarded to
+// the host resource or heap in one host call, and each object records the
+// requested and, on host success, the applied priority.
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
-    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*pPriorities*/) {
-    return 0;  // S_OK
+    void* self, uintptr_t numObjects, uintptr_t ppObjects, uintptr_t pPriorities) {
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    void** objects = reinterpret_cast<void**>(ppObjects);
+    const uint32_t* priority_words = reinterpret_cast<const uint32_t*>(pPriorities);
+    auto& state = SharedResidencyPolicyState();
+    if (!obj || !obj->pc_device || numObjects == 0 || !objects || !priority_words) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.NoteInvalidRequest();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    struct RequestItem {
+        void* proxy = nullptr;
+        uint64_t id = 0;
+        uint32_t raw = 0;
+        blackwall::gpu::ResidencyPriority priority = blackwall::gpu::ResidencyPriority::kNormal;
+        ID3D12Pageable* pageable = nullptr;
+    };
+    std::vector<RequestItem> items;
+    items.reserve(static_cast<size_t>(numObjects));
+    for (uintptr_t i = 0; i < numObjects; ++i) {
+        void* candidate = objects[i];
+        if (!candidate) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        const ComVtableFn* candidate_vtbl =
+            *reinterpret_cast<const ComVtableFn* const*>(candidate);
+        ID3D12Pageable* pageable = nullptr;
+        if (candidate_vtbl == kXboxResourceProxyVtbl.data()) {
+            auto* resource = static_cast<XboxD3D12ResourceProxy*>(candidate);
+            pageable = resource->pc_res;
+        } else if (candidate_vtbl == kXboxHeapProxyVtbl.data()) {
+            auto* heap = static_cast<XboxD3D12HeapProxy*>(candidate);
+            pageable = heap->pc_heap;
+        } else {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        if (!pageable) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        blackwall::gpu::ResidencyPriority mapped = blackwall::gpu::ResidencyPriority::kNormal;
+        if (!blackwall::gpu::ResidencyPriorityFromRaw(priority_words[i], &mapped)) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        RequestItem item;
+        item.proxy = candidate;
+        item.id = ResidencyPolicyIdFor(candidate);
+        item.raw = priority_words[i];
+        item.priority = mapped;
+        item.pageable = pageable;
+        items.push_back(item);
+    }
+    std::vector<ID3D12Pageable*> host_objects;
+    std::vector<D3D12_RESIDENCY_PRIORITY> host_priorities;
+    host_objects.reserve(items.size());
+    host_priorities.reserve(items.size());
+    for (const RequestItem& item : items) {
+        host_objects.push_back(item.pageable);
+        host_priorities.push_back(static_cast<D3D12_RESIDENCY_PRIORITY>(item.raw));
+    }
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const HRESULT hr = ForwardResidencyPriority(
+        obj->pc_device, static_cast<UINT>(host_objects.size()), host_objects.data(),
+        host_priorities.data());
+    const bool host_ok = SUCCEEDED(hr);
+    for (const RequestItem& item : items) {
+        if (!state.policy.HasResource(item.id)) {
+            state.policy.RegisterResource(item.id, blackwall::gpu::ResidencyResourceClass::kOther,
+                                          0);
+        }
+        auto binding = state.pageables.find(item.id);
+        if (binding == state.pageables.end()) {
+            state.pageables[item.id] = ResidencyPolicyPageable{obj->pc_device, item.pageable};
+        } else {
+            binding->second.pageable = item.pageable;
+            if (!binding->second.device) binding->second.device = obj->pc_device;
+        }
+        if (!state.policy.RequestPriority(item.id, item.raw).ok()) continue;
+        state.policy.CompleteRequest(item.id, host_ok, item.priority);
+    }
+    if (FAILED(hr)) return static_cast<intptr_t>(hr);
+    return 0;
+#else
+    (void)self; (void)numObjects; (void)ppObjects; (void)pPriorities;
+    return 0;
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
-    void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
+    void* self, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
-    if (eventType == 0) WaitForFrameOrigin();
+#if defined(_WIN32)
+    // Issue #922: the origin belongs to the same frame bracket as the present,
+    // so the live GPU timestamp pair is armed before the slot opens.
+    if (auto* device_obj = static_cast<XboxD3D12DeviceProxy*>(self)) {
+        if (device_obj->pc_device != nullptr) {
+            ArmLiveFrameGpuTicks(device_obj->pc_device, nullptr);
+        }
+    }
+#else
+    (void)self;
+#endif
+    if (FrameEventPacingEnabled()) {
+        const uint32_t timeout_ms = timeoutMs > 0xFFFFFFFFu
+                                        ? 0xFFFFFFFFu
+                                        : static_cast<uint32_t>(timeoutMs);
+        if (!PresentPacingWaitFrameOriginTimeout(timeout_ms)) {
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::WaitFrameEventX(type="
+                          << eventType << ", timeout=0x" << std::hex << timeoutMs
+                          << ", flags=0x" << flags << std::dec
+                          << ") -> timeout\n";
+            }
+            return static_cast<intptr_t>(kFrameEventWaitTimeout);
+        }
+    } else if (eventType == 0) {
+        WaitForFrameOrigin();
+    }
     uint64_t tok = g_frame_pipeline_token.fetch_add(1, std::memory_order_relaxed);
     if (pToken) {
         *reinterpret_cast<uint64_t*>(pToken) = tok;
@@ -19541,12 +24391,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceTiling(
 // The pipeline-cache record the console's slot 57 is handed. Measured on the
 // retail boot (issue #298): the root signature object first, two code blocks
 // with sizes, then {code, code size, metadata, metadata size} slots, and a
-// word pair at +0x118 whose low half is the record's own byte size. The
-// fixed-function state the desktop description carries (blend, rasterizer,
-// depth-stencil, render-target formats, input layout) lives in the record's
-// metadata entries, whose grammar this shim does not decode yet, so the host
-// state is built from the stages and the signature the record names and the
-// state fields stay at their defaults.
+// word pair at +0x118 whose low half is the record's own byte size. The host
+// description's stage programs come from the blocks and its input layout from
+// the input-signature blob (issue #301). The record's own fixed-function state
+// (blend, rasterizer, depth-stencil, render-target formats, sample description,
+// topology) is decoded from its fixed-function lead block (issue #831); a
+// field that the block does not carry or whose word the host's enum table
+// refuses keeps the documented default below.
 constexpr size_t kCacheDescRootSignature = 0x00;
 constexpr size_t kCacheDescCodeA = 0x08;      // {pointer, size}
 constexpr size_t kCacheDescCodeB = 0x18;      // {pointer, size}
@@ -19592,13 +24443,11 @@ void CacheRefusedBlockTrace(uint32_t record_index, uintptr_t record_handle, uint
     if (bytes == nullptr || s_hex_logged.fetch_add(1, std::memory_order_relaxed) >= 16u) return;
     const size_t dump_bytes = size < 64u ? size : 64u;
     char hex[3 * 16 + 1] = {};
-    char line[256] = {};
-    std::snprintf(line, sizeof(line),
-                  "[Blackwall][d3d12_xs] cache rec#%u @0x%llx block %u (%zu bytes), first %zu "
-                  "bytes:\n",
-                  record_index, static_cast<unsigned long long>(record_handle), block_index, size,
-                  dump_bytes);
-    std::fputs(line, stderr);
+    blackwall::gdk::LogDeviceCallTraceNoThrow(
+        stderr,
+        "[Blackwall][d3d12_xs] cache rec#%u @0x%llx block %u (%zu bytes), first %zu bytes:\n",
+        record_index, static_cast<unsigned long long>(record_handle), block_index, size,
+        dump_bytes);
     for (size_t row = 0; row < dump_bytes; row += 16u) {
         size_t used = 0;
         hex[0] = 0;
@@ -19606,8 +24455,7 @@ void CacheRefusedBlockTrace(uint32_t record_index, uintptr_t record_handle, uint
             used += static_cast<size_t>(std::snprintf(hex + used, sizeof(hex) - used, "%02X ",
                                                       static_cast<const uint8_t*>(bytes)[i]));
         }
-        std::snprintf(line, sizeof(line), "  +0x%02zx %s\n", row, hex);
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(stderr, "  +0x%02zx %s\n", row, hex);
     }
     std::fflush(stderr);
 }
@@ -19822,11 +24670,9 @@ void CacheRecordRefused(uint32_t record_index, uintptr_t record_handle, size_t r
     if (s_refusal_lines.fetch_add(1, std::memory_order_relaxed) < 32u) {
         char identity[64] = {};
         CacheRecordIdentity(record_index, record_handle, record_size, identity, sizeof(identity));
-        char line[256] = {};
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] pipeline-cache record %s refused: %s (hr=0x%08x)\n",
-                      identity, reason, hresult);
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr, "[Blackwall][d3d12_xs] pipeline-cache record %s refused: %s (hr=0x%08x)\n",
+            identity, reason, hresult);
         std::fflush(stderr);
     }
     char detail[56] = {};
@@ -20020,6 +24866,10 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
 std::atomic<uint32_t> g_pso_cache_seen{0};
 std::atomic<uint32_t> g_pso_cache_created{0};
 std::atomic<uint32_t> g_pso_cache_failed{0};
+// Issue #832: graphics states the cache record built from a vertex stage alone
+// (no pixel shader, the depth-only shape), counted apart from the refused
+// records they used to fall into and reported on the records stats line.
+std::atomic<uint32_t> g_pso_cache_depth_only{0};
 // i316: the record's own structure blocks (the fixed-function block and any
 // other lead blob that is not a stage program), skipped and counted so a boot
 // trace can say how many of the slot's blocks were never shader code.
@@ -20102,8 +24952,199 @@ blackwall::dxil::DxilPassthroughPolicy DxilPassthroughPolicyForRun() {
 // it.
 std::atomic<uint32_t> g_pso_cache_sig_underbound{0};
 std::atomic<uint32_t> g_pso_cache_sig_coverage{0};
+#if defined(_WIN32)
+// The last description the pipeline-cache path assembled, and the record
+// counters beside it, for the harness probe BlackwallGetLastCacheDescFixedFunction.
+D3D12XBOX_CACHE_DESC_FIXED_FUNCTION g_last_cache_desc_fx = {};
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
+// Issue #831: applies a decoded fixed-function state over the documented
+// defaults the description already carries.  A zero field is one the record did
+// not state (or whose word the host's enum table refused), so the default the
+// description already holds stays.  The ternary boolean encoding is 1 = on,
+// 2 = off; the decoder already turned every stated enable's dependent fields
+// into host-valid values, so no zero enum reaches the host from here.
+void ApplyCacheFixedFunctionState(const blackwall::CacheFixedFunctionState& fx,
+                                  D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    const auto boolean = [](uint32_t word) -> BOOL { return word == 1u ? TRUE : FALSE; };
+    if (fx.fill_mode != 0u) {
+        desc.RasterizerState.FillMode = static_cast<D3D12_FILL_MODE>(fx.fill_mode);
+    }
+    if (fx.cull_mode != 0u) {
+        desc.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(fx.cull_mode);
+    }
+    if (fx.front_counter_clockwise != 0u) {
+        desc.RasterizerState.FrontCounterClockwise = boolean(fx.front_counter_clockwise);
+    }
+    if (fx.depth_clip_enable != 0u) {
+        desc.RasterizerState.DepthClipEnable = boolean(fx.depth_clip_enable);
+    }
+    if (fx.multisample_enable != 0u) {
+        desc.RasterizerState.MultisampleEnable = boolean(fx.multisample_enable);
+    }
+    if (fx.antialiased_line_enable != 0u) {
+        desc.RasterizerState.AntialiasedLineEnable = boolean(fx.antialiased_line_enable);
+    }
+    if (fx.forced_sample_count != 0u) {
+        desc.RasterizerState.ForcedSampleCount = fx.forced_sample_count;
+    }
+    if (fx.conservative_raster != 0u) {
+        desc.RasterizerState.ConservativeRaster =
+            fx.conservative_raster == 1u ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+                                         : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    }
+    if (fx.depth_enable != 0u) {
+        desc.DepthStencilState.DepthEnable = boolean(fx.depth_enable);
+    }
+    if (fx.depth_write_mask != 0u) {
+        desc.DepthStencilState.DepthWriteMask =
+            static_cast<D3D12_DEPTH_WRITE_MASK>(fx.depth_write_mask);
+    }
+    if (fx.depth_func != 0u) {
+        desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(fx.depth_func);
+    }
+    if (fx.stencil_enable != 0u) {
+        desc.DepthStencilState.StencilEnable = boolean(fx.stencil_enable);
+    }
+    if (fx.stencil_read_mask != 0u) {
+        desc.DepthStencilState.StencilReadMask = static_cast<UINT8>(fx.stencil_read_mask);
+    }
+    if (fx.stencil_write_mask != 0u) {
+        desc.DepthStencilState.StencilWriteMask = static_cast<UINT8>(fx.stencil_write_mask);
+    }
+    if (fx.front_stencil_fail_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_fail_op);
+    }
+    if (fx.front_stencil_depth_fail_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilDepthFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_depth_fail_op);
+    }
+    if (fx.front_stencil_pass_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilPassOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_pass_op);
+    }
+    if (fx.front_stencil_func != 0u) {
+        desc.DepthStencilState.FrontFace.StencilFunc =
+            static_cast<D3D12_COMPARISON_FUNC>(fx.front_stencil_func);
+    }
+    if (fx.back_stencil_fail_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_fail_op);
+    }
+    if (fx.back_stencil_depth_fail_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilDepthFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_depth_fail_op);
+    }
+    if (fx.back_stencil_pass_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilPassOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_pass_op);
+    }
+    if (fx.back_stencil_func != 0u) {
+        desc.DepthStencilState.BackFace.StencilFunc =
+            static_cast<D3D12_COMPARISON_FUNC>(fx.back_stencil_func);
+    }
+    if (fx.independent_blend_enable != 0u) {
+        desc.BlendState.IndependentBlendEnable = boolean(fx.independent_blend_enable);
+    }
+    for (UINT i = 0; i < 8u; ++i) {
+        const blackwall::CacheFixedFunctionBlendTarget& src = fx.blend_targets[i];
+        D3D12_RENDER_TARGET_BLEND_DESC& dst = desc.BlendState.RenderTarget[i];
+        if (src.blend_enable != 0u) dst.BlendEnable = boolean(src.blend_enable);
+        if (src.src_blend != 0u) dst.SrcBlend = static_cast<D3D12_BLEND>(src.src_blend);
+        if (src.dest_blend != 0u) dst.DestBlend = static_cast<D3D12_BLEND>(src.dest_blend);
+        if (src.blend_op != 0u) dst.BlendOp = static_cast<D3D12_BLEND_OP>(src.blend_op);
+        if (src.src_blend_alpha != 0u) {
+            dst.SrcBlendAlpha = static_cast<D3D12_BLEND>(src.src_blend_alpha);
+        }
+        if (src.dest_blend_alpha != 0u) {
+            dst.DestBlendAlpha = static_cast<D3D12_BLEND>(src.dest_blend_alpha);
+        }
+        if (src.blend_op_alpha != 0u) {
+            dst.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(src.blend_op_alpha);
+        }
+        if (src.write_mask != 0u) {
+            dst.RenderTargetWriteMask = static_cast<UINT8>(src.write_mask);
+        }
+    }
+    if (fx.num_render_targets != 0u) desc.NumRenderTargets = fx.num_render_targets;
+    for (UINT i = 0; i < 8u; ++i) {
+        if (fx.rtv_formats[i] != 0u) {
+            desc.RTVFormats[i] = static_cast<DXGI_FORMAT>(fx.rtv_formats[i]);
+        }
+    }
+    if (fx.dsv_format != 0u) desc.DSVFormat = static_cast<DXGI_FORMAT>(fx.dsv_format);
+    if (fx.sample_count != 0u) desc.SampleDesc.Count = fx.sample_count;
+    if (fx.sample_quality != 0u) desc.SampleDesc.Quality = fx.sample_quality;
+    if (fx.primitive_topology_type != 0u) {
+        desc.PrimitiveTopologyType =
+            static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(fx.primitive_topology_type);
+    }
+}
+
+// Issue #831: snapshots the fixed-function fields of the description the
+// pipeline-cache callback is about to hand the host, with the decode counters.
+void CaptureLastCacheDescFixedFunction(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                       const blackwall::CacheFixedFunctionState& fx) {
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION& snap = g_last_cache_desc_fx;
+    snap = {};
+    snap.FillMode = static_cast<uint32_t>(desc.RasterizerState.FillMode);
+    snap.CullMode = static_cast<uint32_t>(desc.RasterizerState.CullMode);
+    snap.FrontCounterClockwise = desc.RasterizerState.FrontCounterClockwise ? 1u : 0u;
+    snap.DepthClipEnable = desc.RasterizerState.DepthClipEnable ? 1u : 0u;
+    snap.MultisampleEnable = desc.RasterizerState.MultisampleEnable ? 1u : 0u;
+    snap.AntialiasedLineEnable = desc.RasterizerState.AntialiasedLineEnable ? 1u : 0u;
+    snap.ForcedSampleCount = desc.RasterizerState.ForcedSampleCount;
+    snap.ConservativeRaster = static_cast<uint32_t>(desc.RasterizerState.ConservativeRaster);
+    snap.DepthEnable = desc.DepthStencilState.DepthEnable ? 1u : 0u;
+    snap.DepthWriteMask = static_cast<uint32_t>(desc.DepthStencilState.DepthWriteMask);
+    snap.DepthFunc = static_cast<uint32_t>(desc.DepthStencilState.DepthFunc);
+    snap.StencilEnable = desc.DepthStencilState.StencilEnable ? 1u : 0u;
+    snap.StencilReadMask = desc.DepthStencilState.StencilReadMask;
+    snap.StencilWriteMask = desc.DepthStencilState.StencilWriteMask;
+    snap.FrontFaceStencilFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilFailOp);
+    snap.FrontFaceStencilDepthFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilDepthFailOp);
+    snap.FrontFaceStencilPassOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilPassOp);
+    snap.FrontFaceStencilFunc =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilFunc);
+    snap.BackFaceStencilFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilFailOp);
+    snap.BackFaceStencilDepthFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilDepthFailOp);
+    snap.BackFaceStencilPassOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilPassOp);
+    snap.BackFaceStencilFunc =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilFunc);
+    snap.IndependentBlendEnable = desc.BlendState.IndependentBlendEnable ? 1u : 0u;
+    for (UINT i = 0; i < 8u; ++i) {
+        const D3D12_RENDER_TARGET_BLEND_DESC& rt = desc.BlendState.RenderTarget[i];
+        snap.BlendEnable[i] = rt.BlendEnable ? 1u : 0u;
+        snap.SrcBlend[i] = static_cast<uint32_t>(rt.SrcBlend);
+        snap.DestBlend[i] = static_cast<uint32_t>(rt.DestBlend);
+        snap.BlendOp[i] = static_cast<uint32_t>(rt.BlendOp);
+        snap.SrcBlendAlpha[i] = static_cast<uint32_t>(rt.SrcBlendAlpha);
+        snap.DestBlendAlpha[i] = static_cast<uint32_t>(rt.DestBlendAlpha);
+        snap.BlendOpAlpha[i] = static_cast<uint32_t>(rt.BlendOpAlpha);
+        snap.RenderTargetWriteMask[i] = rt.RenderTargetWriteMask;
+        snap.RTVFormats[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+    }
+    snap.NumRenderTargets = desc.NumRenderTargets;
+    snap.DSVFormat = static_cast<uint32_t>(desc.DSVFormat);
+    snap.SampleCount = desc.SampleDesc.Count;
+    snap.SampleQuality = desc.SampleDesc.Quality;
+    snap.PrimitiveTopologyType = static_cast<uint32_t>(desc.PrimitiveTopologyType);
+    snap.DecodedFields = fx.decoded_fields;
+    snap.DefaultedFields = fx.defaulted_fields;
+    snap.DecodedRecords =
+        static_cast<uint32_t>(g_pso_cache_fx_decoded.load(std::memory_order_relaxed));
+    snap.DefaultedRecords =
+        static_cast<uint32_t>(g_pso_cache_fx_defaulted.load(std::memory_order_relaxed));
+}
+#endif  // _WIN32
+
+intptr_t CreatePipelineStateCacheDescBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -20117,21 +25158,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     // many cache records were answered without a line per record.
     const uint32_t seen = g_pso_cache_seen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled() && (seen % 256u) == 0u) {
-        char line[256];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-                      "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
-                      seen, g_pso_cache_created.load(std::memory_order_relaxed),
-                      g_pso_cache_failed.load(std::memory_order_relaxed),
-                      g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
-                      g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
-                      g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u depth_only=%u "
+            "refused=%u struct_blocks=%u dxil_refused=%u dxil_call_failed=%u "
+            "dxil_policy_refused=%u dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u "
+            "desc_decoded=%u desc_defaulted=%u\n",
+            seen, g_pso_cache_created.load(std::memory_order_relaxed),
+            g_pso_cache_depth_only.load(std::memory_order_relaxed),
+            g_pso_cache_failed.load(std::memory_order_relaxed),
+            g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
+            g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
+            g_pso_cache_sig_coverage.load(std::memory_order_relaxed),
+            g_pso_cache_fx_decoded.load(std::memory_order_relaxed),
+            g_pso_cache_fx_defaulted.load(std::memory_order_relaxed));
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
         uintptr_t v = 0;
@@ -20266,15 +25310,86 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     std::vector<std::string> cache_input_names;
     std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
     uint64_t cache_input_hash = 0;
+    // Issue #831: the record's own fixed-function block rides one of the two
+    // lead blocks (the other may hold the input-signature blob).  It is tried
+    // before the input-signature decode so a block carrying the fixed-function
+    // tag is never read as an attribute list.  A block that decodes states the
+    // blend, rasterizer, depth-stencil, render-target, sample and topology
+    // fields of the host state; a block that claims the layout but does not
+    // decode is logged with its named reason and dumped, and the record keeps
+    // the documented defaults.
+    blackwall::CacheFixedFunctionState cache_fx{};
+    int fixed_function_lead = -1;
+    int fixed_function_block_index = -1;
+    for (uint32_t lead = 0; lead < block_count && lead < 2u; ++lead) {
+        if (blocks[lead].metadata != nullptr || blocks[lead].size < 4u ||
+            blocks[lead].size > blackwall::gpu::kCacheFixedFunctionMaxBytes) {
+            continue;
+        }
+        uint32_t first_word = 0;
+        std::memcpy(&first_word, reinterpret_cast<const void*>(blocks[lead].code),
+                    sizeof(first_word));
+        if (first_word != blackwall::gpu::kCacheFixedFunctionTag) continue;
+        fixed_function_lead = static_cast<int>(lead);
+        blackwall::CacheFixedFunctionState decoded_fx{};
+        const blackwall::Status fx_st = blackwall::DecodePipelineCacheFixedFunction(
+            reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size,
+            decoded_fx);
+        if (fx_st.ok()) {
+            cache_fx = decoded_fx;
+            fixed_function_block_index = static_cast<int>(lead);
+            break;
+        }
+        static std::atomic<uint32_t> s_fx_refused_logged{0};
+        if (TraceEnabled() && s_fx_refused_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char identity[64] = {};
+            CacheRecordIdentity(seen, pDesc, record_size, identity, sizeof(identity));
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] pipeline-cache record %s fixed-function block "
+                "refused: %s\n",
+                identity,
+                fx_st.message.empty() ? "unknown reason" : fx_st.message.c_str());
+            std::fflush(stderr);
+        }
+        if (TraceEnabled()) {
+            CacheRefusedBlockDump(seen, pDesc, lead, blocks[lead].size,
+                                  reinterpret_cast<const void*>(blocks[lead].code),
+                                  "refused-fixedfn", nullptr, 0u);
+        }
+        break;
+    }
+    if (fixed_function_block_index >= 0 && cache_fx.decoded_fields != 0u) {
+        g_pso_cache_fx_decoded.fetch_add(1, std::memory_order_relaxed);
+        g_pso_cache_fx_fields_decoded.fetch_add(cache_fx.decoded_fields,
+                                                std::memory_order_relaxed);
+        g_pso_cache_fx_fields_defaulted.fetch_add(cache_fx.defaulted_fields,
+                                                  std::memory_order_relaxed);
+        static std::atomic<uint32_t> s_fx_decoded_logged{0};
+        if (TraceEnabled() && s_fx_decoded_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char identity[64] = {};
+            CacheRecordIdentity(seen, pDesc, record_size, identity, sizeof(identity));
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] pipeline-cache record %s fixed-function decoded: "
+                "fields=%u defaulted=%u\n",
+                identity, cache_fx.decoded_fields, cache_fx.defaulted_fields);
+            std::fflush(stderr);
+        }
+    } else {
+        g_pso_cache_fx_defaulted.fetch_add(1, std::memory_order_relaxed);
+    }
     // i316: which lead block the input-signature decode consumed, if any. That
     // block is the record's vertex-attribute list, not a stage program, so the
     // translation pass below skips it instead of handing a record structure to
     // the shader translator and logging the refusal the decoder then names.
     int isg_block_index = -1;
     for (uint32_t lead = 0; lead < block_count && lead < 2u && cache_inputs.empty(); ++lead) {
-        // The blob rides one of the two leading blocks; a record without a
-        // fixed-function block may carry it first, so both are tried and the
-        // first that decodes is the one.
+        // The blob rides one of the two leading blocks; a block order the
+        // record does not fix, so both are tried and the first that decodes is
+        // the one.  A fixed-function block already claimed is not an attribute
+        // list.
+        if (static_cast<int>(lead) == fixed_function_lead) continue;
         if (blocks[lead].code == 0 || blocks[lead].metadata != nullptr ||
             blocks[lead].size < 76u || blocks[lead].size > kCacheDescMaxCodeBytes ||
             !CacheDescRangeReadable(reinterpret_cast<const void*>(blocks[lead].code),
@@ -20348,10 +25463,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         desc.InputLayout.NumElements = static_cast<UINT>(cache_input_elements.size());
     }
     for (uint32_t i = 0; i < block_count; ++i) {
-        // The block the input-signature decode consumed is the record's vertex
-        // attribute list, not a stage program: skip it here so the decoder is
-        // never asked to read a record structure as shader code.
-        if (static_cast<int>(i) == isg_block_index) {
+        // The blocks the record's structure decoders consumed are not stage
+        // programs: the input-signature blob is the vertex-attribute list and
+        // the fixed-function block is the state above, so skip both here and
+        // never ask the translator to read a record structure as shader code.
+        if (static_cast<int>(i) == isg_block_index ||
+            static_cast<int>(i) == fixed_function_block_index) {
             continue;
         }
         uint64_t lift_contract = root_sig_contract ^ cache_input_hash;
@@ -20369,11 +25486,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             } else if (TraceEnabled()) {
                 static std::atomic<uint32_t> s_meta_logged{0};
                 if (s_meta_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    std::cerr << "[Blackwall][d3d12_xs] pipeline-cache block " << i << " ("
-                              << blocks[i].metadata_size
-                              << " bytes) metadata was refused: "
-                              << (decoded.message.empty() ? "unknown reason" : decoded.message.c_str())
-                              << "\n";
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) metadata was "
+                        "refused: %s\n",
+                        i, blocks[i].metadata_size,
+                        decoded.message.empty() ? "unknown reason" : decoded.message.c_str());
                 }
                 CacheRefusedBlockDump(seen, pDesc, i, blocks[i].metadata_size,
                                       blocks[i].metadata, "refused-meta", nullptr, 0u);
@@ -20385,26 +25503,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (!st.ok()) {
             // Capped: a boot hands the slot thousands of records, and a line
             // per refused block would flood the trace without saying more
-            // than the first ones do. i316: a lead block the decode does not
+            // than the first ones do. i316: a lead block the decoders do not
             // consume and the translator refuses is one of the record's own
-            // structure blobs (the fixed-function block the record carries;
-            // issue #301 tracks its mapping), not a lost stage - it is skipped
-            // and counted as that, not as a decoder refusal.
+            // structure blobs - one that carries neither the fixed-function
+            // layout of issue #831 nor the input-signature layout of issue
+            // #301 - not a lost stage; it is skipped and counted as that, not
+            // as a decoder refusal.
             const bool record_structure = blocks[i].metadata == nullptr && i < 2u;
             if (record_structure) {
                 g_pso_cache_struct_blocks.fetch_add(1, std::memory_order_relaxed);
             }
             static std::atomic<uint32_t> s_logged{0};
             if (TraceEnabled() && s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-                char line[256];
-                std::snprintf(line, sizeof(line),
-                              "[Blackwall][d3d12_xs] pipeline-cache rec#%u @0x%llx block %u (%zu "
-                              "bytes) %s: %s\n",
-                              seen, static_cast<unsigned long long>(pDesc), i, blocks[i].size,
-                              record_structure ? "record structure block, skipped"
-                                               : "was refused",
-                              st.message.empty() ? "unknown reason" : st.message.c_str());
-                std::fputs(line, stderr);
+                blackwall::gdk::LogDeviceCallTraceNoThrow(
+                    stderr,
+                    "[Blackwall][d3d12_xs] pipeline-cache rec#%u @0x%llx block %u (%zu "
+                    "bytes) %s: %s\n",
+                    seen, static_cast<unsigned long long>(pDesc), i, blocks[i].size,
+                    record_structure ? "record structure block, skipped" : "was refused",
+                    st.message.empty() ? "unknown reason" : st.message.c_str());
             }
             if (TraceEnabled()) {
                 CacheRefusedBlockTrace(seen, pDesc, i, blocks[i].size,
@@ -20471,12 +25588,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_call_logged{0};
                 if (TraceEnabled() && s_dxil_call_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
-                                  "failed (0x%08x), module passed through\n",
-                                  i, vr.call_hr);
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                        "failed (0x%08x), module passed through\n",
+                        i, vr.call_hr);
                 }
             } else if (outcome == blackwall::dxil::DxilModuleOutcome::kCallFailedRefused) {
                 g_pso_cache_dxil_policy_refused.fetch_add(1, std::memory_order_relaxed);
@@ -20486,12 +25602,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_policy_logged{0};
                 if (TraceEnabled() && s_dxil_policy_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
-                                  "failed (0x%08x), module refused by pass-through policy\n",
-                                  i, vr.call_hr);
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                        "failed (0x%08x), module refused by pass-through policy\n",
+                        i, vr.call_hr);
                 }
                 continue;
             } else if (outcome == blackwall::dxil::DxilModuleOutcome::kJudgedRefusal) {
@@ -20502,12 +25617,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_logged{0};
                 if (TraceEnabled() && s_dxil_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u module failed DXIL "
-                                  "validation: %s\n",
-                                  i, vr.error.c_str());
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u module failed DXIL "
+                        "validation: %s\n",
+                        i, vr.error.c_str());
                 }
                 continue;
             }
@@ -20574,6 +25688,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     proxy->pc_obj = merged_rs;
                     proxy->kind = stage_signature_names[0];
                     proxy->root_sig_blob_digest = merged_digest;
+                    proxy->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
+                        merged_blob.data(), merged_blob.size());
                     // i311: the union carries the stages' own signatures, so it
                     // can still leave a console module's declared ranges out. The
                     // bytes are kept so the runtime-coverage twin is built the
@@ -20662,6 +25778,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                         repaired->kind = "RootSignature";
                         repaired->root_sig_blob_digest = blackwall::HashShaderBytes(
                             repaired_blob.data(), repaired_blob.size());
+                        repaired->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
+                            repaired_blob.data(), repaired_blob.size());
                         repaired->root_sig_blob.assign(repaired_blob.begin(),
                                                        repaired_blob.end());
                         coverage_sig_cache.emplace(source_digest, repaired);
@@ -20674,11 +25792,17 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             }
         }
     }
-    if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
+    // Issue #832: only a null vertex stage is unusable. A record with no pixel
+    // stage is the standard depth-only shape: the vertex stage is translated
+    // alone, the pixel stage stays empty and the host builds the state.
+    const bool has_vertex_stage =
+        desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0;
+    const bool has_pixel_stage =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0;
+    if (!has_vertex_stage) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
-        // second stage never decodes (the fixed-function block's own; issue
-        // #301 tracks its mapping) is measurable without another boot.
+        // second stage never decodes is measurable without another boot.
         CacheRefusedRecordDump(seen, pDesc, record_size);
         // i342: beside it, the signature the state would have been built
         // under, so a signature-coverage refusal carries both of its sides.
@@ -20686,37 +25810,56 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
-            std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
-                          desc.VS.pShaderBytecode != nullptr ? 1 : 0,
-                          desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+            std::snprintf(reason, sizeof(reason), "no usable vertex stage (vs=%d ps=%d)",
+                          has_vertex_stage ? 1 : 0, has_pixel_stage ? 1 : 0);
             CacheRecordRefused(seen, pDesc, record_size, reason,
                                static_cast<uint32_t>(E_INVALIDARG));
         }
         return static_cast<intptr_t>(E_INVALIDARG);
     }
-    // The record's own fixed-function state - the format words, the blend and
-    // raster words and the signature blob its blocks carry - is not decoded yet
-    // (issue #301 tracks the mapping). Until it is, the description carries the
-    // same safe defaults the handle-based creation path applies when a console
-    // description names none: one render target in the common eight-bit unorm
-    // form, a solid no-cull rasterizer with depth clipping, colour writes
-    // enabled on the first target, and depth and stencil off. Zeroed enums the
-    // host refuses outright - a rasterizer mode of zero is no mode - so the
-    // defaults are what let the state build at all.
+    // Issue #831: the documented defaults, kept for any field the record's
+    // fixed-function block does not carry or whose word the host's enum table
+    // refuses, are the same safe defaults the handle-based creation path
+    // applies when a console description names none: one render target in the
+    // common eight-bit unorm form, a solid no-cull rasterizer with depth
+    // clipping, colour writes enabled on the first target, and depth and
+    // stencil off.  Zeroed enums the host refuses outright - a rasterizer mode
+    // of zero is no mode - so the defaults are what let the state build when a
+    // record states no fixed-function field.  The decoded fields are applied
+    // over these defaults; a zero field in `cache_fx` leaves its default here.
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     desc.RasterizerState.DepthClipEnable = TRUE;
     desc.DepthStencilState.DepthEnable = FALSE;
     desc.DepthStencilState.StencilEnable = FALSE;
-    if (desc.NumRenderTargets == 0u) {
+    if (!has_pixel_stage) {
+        // Issue #832: the pixel stage stays empty and no render target is
+        // named, the shape the host takes for a depth-only state.
+        desc.PS = {};
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    } else if (desc.NumRenderTargets == 0u) {
         desc.NumRenderTargets = 1u;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
+    ApplyCacheFixedFunctionState(cache_fx, desc);
+    if (!has_pixel_stage) {
+        // Issue #832 over the issue #831 decode: a depth-only state names no
+        // render target, whatever render-target words the record's
+        // fixed-function block carries, so the host never sees render targets
+        // beside an empty pixel stage.
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    }
+    CaptureLastCacheDescFixedFunction(desc, cache_fx);
     const intptr_t hr =
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        if (!has_pixel_stage) {
+            g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
+        }
         if (TraceEnabled()) {
             char detail[56] = {};
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
@@ -20743,6 +25886,17 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     (void)self; (void)pDesc; (void)riid; (void)ppPso;
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the pipeline-cache description callback body runs inside the
+// same catch-all host-exception boundary as the pipeline-state creation ones.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary(
+        "CreatePipelineStateCacheDesc", D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_STATE_CACHE_DESC,
+        [&]() -> intptr_t {
+        return CreatePipelineStateCacheDescBody(self, pDesc, riid, ppPso);
+    });
 }
 
 #if defined(_WIN32)
@@ -21234,19 +26388,38 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyUnregisterPagePool(void* /*self*/, uintptr_
 #endif
 }
 
+// Issue #833: the host sampler description a decoded console sampler block
+// becomes, the same conversion the console sampler write has always made.
+#if defined(_WIN32)
+D3D12_SAMPLER_DESC HostSamplerDescToD3d12(const blackwall::gpu::HostSamplerDesc& decoded) {
+    D3D12_SAMPLER_DESC d{};
+    d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
+    d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_u);
+    d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_v);
+    d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_w);
+    d.MipLODBias = decoded.mip_lod_bias;
+    d.MaxAnisotropy = decoded.max_anisotropy;
+    d.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded.comparison_func);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        d.BorderColor[i] = decoded.border_color[i];
+    }
+    d.MinLOD = decoded.min_lod;
+    d.MaxLOD = decoded.max_lod;
+    return d;
+}
+#endif
+
 // Slot 61 (+0x1E8): the console's sampler creation. Title start-up calls the
 // device at vtable +0x1E8 with (device, desc, record, flag) right after it
-// sets up its views, where `record` is the descriptor slot the sampler
-// belongs to and the return value is ignored. An earlier build mapped the
-// desktop CreateStateObject onto this slot, and that shape read the title's
-// description object as a state-object desc and wrote through the record
-// address as an output pointer, faulting the title at start-up. The console
-// sampler description is a 27-dword block whose layout is not decoded yet,
-// so this slot answers with a stand-in linear-wrap sampler in the record and
-// traces the first description words for the decode that replaces it. A
-// record no registered heap owns is refused the way the address-view slot
-// refuses one, and a caller of some other shape is refused, not
-// dereferenced.
+// sets up its views, where `record` is the descriptor slot the sampler belongs
+// to and the return value is ignored. The console sampler description is a
+// 27-dword block: issue #833 decodes it, behind the readable-length check on
+// all 108 bytes and the field guard in PlanConsoleSamplerSlot, while
+// BLACKWALL_CONSOLE_SAMPLER_DECODE is armed; a short, unreadable or out-of-
+// domain block stages the linear-wrap stand-in and moves the fallback counter.
+// With the switch off the slot stages the stand-in exactly as it did. The
+// fourth argument is not interpreted. A record no registered heap owns is
+// refused, and a caller of some other shape is refused, not dereferenced.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     void* self, uintptr_t pDesc, uintptr_t record, uintptr_t /*flag*/) {
 #if defined(_WIN32)
@@ -21255,7 +26428,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     const uint64_t n = g_sampler_x_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSamplerX(#" << n;
-        if (pDesc >= 0x10000ull) {
+        if (pDesc >= 0x10000ull &&
+            IsReadableHostSpan(reinterpret_cast<const void*>(pDesc), 4u * sizeof(uint32_t))) {
             const uint32_t* w = reinterpret_cast<const uint32_t*>(pDesc);
             std::cerr << ", desc[0..3]=0x" << std::hex << w[0] << "/" << w[1] << "/" << w[2]
                       << "/" << w[3] << std::dec;
@@ -21274,17 +26448,29 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
     uint32_t mirrored_slot = 0;
     if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
-    // The stand-in until the console sampler block is decoded: linear wrap,
-    // the least surprising filter a title's fallback texture path expects.
     D3D12_SAMPLER_DESC desc{};
-    desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.MaxAnisotropy = 1;
-    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    desc.MinLOD = 0.0f;
-    desc.MaxLOD = D3D12_FLOAT32_MAX;
+    if (ConsoleSamplerDecodeArmed()) {
+        // Issue #833: the block is read only when all 108 bytes are committed
+        // readable memory, so a title's short or stale pointer cannot fault the
+        // shim; a block that fails the guard stages the linear-wrap stand-in
+        // and moves the fallback counter.
+        const bool readable = IsReadableHostSpan(
+            reinterpret_cast<const void*>(pDesc), blackwall::gpu::kConsoleSamplerBlockBytes);
+        const blackwall::gpu::ConsoleSamplerSlotPlan plan = blackwall::gpu::PlanConsoleSamplerSlot(
+            readable ? reinterpret_cast<const uint32_t*>(pDesc) : nullptr,
+            readable ? blackwall::gpu::kConsoleSamplerBlockBytes : 0u, false);
+        if (plan.decoded) {
+            blackwall::gpu::AddConsoleSamplerSlotDecoded();
+            RememberConsoleSamplerDescription(plan.desc);
+        } else {
+            blackwall::gpu::AddConsoleSamplerSlotFallback();
+        }
+        desc = HostSamplerDescToD3d12(plan.desc);
+    } else {
+        // The linear-wrap stand-in the slot has always staged: linear min/mag/mip,
+        // wrap on the three axes, anisotropy 1, comparison never.
+        desc = HostSamplerDescToD3d12(blackwall::gpu::ConsoleLinearWrapSampler());
+    }
     obj->pc_device->CreateSampler(&desc, h);
     // Issue #583: a sampler written through the Xbox sampler entry is recorded
     // like the console sampler write, so the side table does not read stale.
@@ -21539,32 +26725,141 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
 // Slot 70 (+0x230): create a view over memory the resource does not name -
 // the console's address views. Call shape (six call sites funnel through one
 // helper): (device, resource desc, 64-byte view desc, dst record) with the
-// console address at view desc +0x28. The shim answers with a null view in
-// the record the title names, which is the answer the console itself gives
-// for a view of nothing; a real view over the pool's bytes is a later stage.
+// console address at view desc +0x28. The record names the view's format,
+// dimension, stride and byte size; the console address is resolved against
+// the ranges the runner can back: the resource ranges registered with
+// D3D12XboxRegisterResourceRange, the GPU address pools the address-resource
+// slot created, and the page-pool registry (a page pool names no host
+// resource, so it cannot become a host view). A backed address yields a real
+// host SRV at the translated slot; an address no range backs, or a record the
+// planner refuses, writes the null view. Each outcome is counted for the
+// [STATS] line: created, unbacked and bad handle (a destination record that
+// names no slot of a live heap, or a heap whose pool has no room).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     void* self, uintptr_t /*pResDesc*/, uintptr_t pViewDesc, uintptr_t dstRecord) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (!obj || !obj->pc_device) return static_cast<intptr_t>(E_INVALIDARG);
-    const uint64_t address =
+    const uint8_t* view_record =
         (pViewDesc != 0 && pViewDesc >= 0x10000ull)
-            ? *reinterpret_cast<const uint64_t*>(pViewDesc + 0x28)
-            : 0;
+            ? reinterpret_cast<const uint8_t*>(pViewDesc)
+            : nullptr;
+    uint64_t address = 0;
+    if (view_record != nullptr) {
+        std::memcpy(&address, view_record + 0x28, sizeof(address));
+    }
     static std::atomic<uint64_t> g_address_srv_count{0};
     const uint64_t n = g_address_srv_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (TraceEnabled() && n <= 16) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
-                  << ", addr=0x" << std::hex << address << std::dec << ", dst=0x" << std::hex
-                  << dstRecord << std::dec << ") -> null view\n";
+    const auto trace_outcome = [&](const char* outcome) {
+        if (TraceEnabled() && n <= 16) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
+                      << ", addr=0x" << std::hex << address << std::dec << ", dst=0x"
+                      << std::hex << dstRecord << std::dec << ") -> " << outcome << "\n";
+        }
+    };
+    if (dstRecord == 0) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
     }
-    if (dstRecord == 0) return 0;
     D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dstRecord)};
     // A destination outside every registered heap is not a host descriptor
     // slot at all, so nothing is written and the desktop driver is never asked
     // to write a descriptor over memory it does not own.
-    if (!IsKnownDescriptorHandle(h)) return 0;
-    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    if (!IsKnownDescriptorHandle(h)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+    XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+    uint32_t mirrored_slot = 0;
+    if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+
+    // Gather the console address ranges this device can resolve against. The
+    // host resources are referenced for the duration of the view creation, so
+    // a concurrent release cannot free one underneath the host call.
+    std::vector<blackwall::gpu::ConsoleAddressRange> ranges;
+    std::vector<ID3D12Resource*> range_resources;
+    if (obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            for (const auto& range : it->second->resource_ranges) {
+                if (!range.resource || range.gpu_address == 0 || range.size == 0) continue;
+                auto* res = static_cast<ID3D12Resource*>(range.resource);
+                res->AddRef();
+                ranges.push_back(blackwall::gpu::ConsoleAddressRange{range.gpu_address, range.size,
+                                                                    true});
+                range_resources.push_back(res);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+        for (const AddressResourcePool& pool : g_address_pools) {
+            if (pool.base == 0 || pool.size == 0) continue;
+            ID3D12Resource* res =
+                (pool.owner != nullptr && pool.owner->pc_res != nullptr) ? pool.owner->pc_res
+                                                                         : nullptr;
+            if (res != nullptr) res->AddRef();
+            ranges.push_back(
+                blackwall::gpu::ConsoleAddressRange{pool.base, pool.size, res != nullptr});
+            range_resources.push_back(res);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+        for (const PagePoolEntry& pool : g_page_pools) {
+            if (!pool.alive || pool.base == 0 || pool.pages == 0) continue;
+            ranges.push_back(blackwall::gpu::ConsoleAddressRange{
+                pool.base, static_cast<uint64_t>(pool.pages) * 65536ull, false});
+            range_resources.push_back(nullptr);
+        }
+    }
+
+    blackwall::gpu::HostAddressSrvPlan plan{};
+    bool plan_ok = false;
+    if (view_record != nullptr) {
+        plan_ok = blackwall::gpu::PlanConsoleAddressSrv(
+                      view_record, blackwall::gpu::kConsoleAddressViewBytes, ranges.data(),
+                      ranges.size(), plan)
+                      .ok();
+    }
+    bool created = false;
+    ID3D12Resource* view_resource = nullptr;
+    if (plan_ok && plan.outcome == blackwall::gpu::ConsoleAddressSrvOutcome::kCreated &&
+        plan.range_index < range_resources.size()) {
+        view_resource = range_resources[plan.range_index];
+    }
+    const uint64_t resource_token = reinterpret_cast<uint64_t>(view_resource);
+    if (view_resource != nullptr) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = static_cast<DXGI_FORMAT>(plan.format);
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = plan.first_element;
+        desc.Buffer.NumElements = plan.num_elements;
+        desc.Buffer.StructureByteStride = plan.structure_stride;
+        obj->pc_device->CreateShaderResourceView(view_resource, &desc, h);
+        created = true;
+    }
+    for (ID3D12Resource* res : range_resources) {
+        if (res != nullptr) res->Release();
+    }
+
+    if (created) {
+        g_address_srv_created.fetch_add(1, std::memory_order_relaxed);
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                              resource_token);
+        trace_outcome("created");
+        return 0;
+    }
+
     // The (null, null) pair is refused with a device removal; a live 2D
     // description over a null resource is the null view the runtime accepts.
     D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
@@ -21575,6 +26870,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
         obj->pc_device->CreateShaderResourceView(null_res, &null_desc, h);
     }
+    NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                          blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                          blackwall::gpu::kNoKeptDescriptorResource);
+    g_address_srv_unbacked.fetch_add(1, std::memory_order_relaxed);
+    trace_outcome(plan_ok || view_record == nullptr ? "unbacked (null view)"
+                                                    : "unbacked (bad descriptor, null view)");
     return 0;
 #else
     (void)self; (void)pViewDesc; (void)dstRecord;
@@ -21641,84 +26942,96 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResourceX(
 
 std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     auto vtbl = MakeProxyVtable(std::make_index_sequence<133>{});
-    vtbl[6] = &ProxySetName;                                                           // +0x30
-    vtbl[7] = &ProxyGetNodeCount;                                                      // +0x38
-    vtbl[8] = &ProxyCreateCommandQueue;                                                // +0x40
-    vtbl[9] = &ProxyCreateCommandAllocator;                                            // +0x48
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 3, ProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 4, ProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 5, ProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 6, ProxySetName);  // +0x30
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 7, ProxyGetNodeCount);  // +0x38
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 8, ProxyCreateCommandQueue);  // +0x40
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 9, ProxyCreateCommandAllocator);  // +0x48
     vtbl[10] = &ProxyCreateGraphicsPipelineState;                                      // +0x50
     vtbl[11] = &ProxyCreateComputePipelineState;                                       // +0x58
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandList);                 // +0x60
-    vtbl[13] = &ProxyCheckFeatureSupport;                                              // +0x68
-    vtbl[14] = &ProxyCreateDescriptorHeap;                                             // +0x70
-    vtbl[15] = &ProxyGetDescriptorHandleIncrementSize;                                 // +0x78
-    vtbl[16] = reinterpret_cast<ComVtableFn>(&ProxyCreateRootSignature);               // +0x80
-    vtbl[17] = &ProxyCreateConstantBufferView;                                         // +0x88
-    vtbl[18] = &ProxyCreateShaderResourceView;                                         // +0x90
-    vtbl[19] = reinterpret_cast<ComVtableFn>(&ProxyCreateUnorderedAccessView);         // +0x98
-    vtbl[20] = &ProxyCreateRenderTargetView;                                           // +0xa0
-    vtbl[21] = &ProxyCreateDepthStencilView;                                           // +0xa8
-    vtbl[22] = &ProxyCreateSampler;                                                    // +0xb0
-    vtbl[23] = reinterpret_cast<ComVtableFn>(&ProxyCopyDescriptors);                   // +0xb8
-    vtbl[24] = reinterpret_cast<ComVtableFn>(&ProxyCopyDescriptorsSimple);             // +0xc0
-    vtbl[25] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo);         // +0xc8
-    vtbl[26] = &ProxyGetCustomHeapProperties;                                          // +0xd0
-    vtbl[27] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource);           // +0xd8
-    vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
-    vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
-    vtbl[30] = reinterpret_cast<ComVtableFn>(&ProxyCreateReservedResource);            // +0xf0
-    vtbl[34] = &ProxyMakeResident;                                                     // +0x110
-    vtbl[35] = &ProxyEvict;                                                            // +0x118
-    vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
-    vtbl[37] = &ProxyGetDeviceRemovedReason;                                           // +0x128
-    vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
-    vtbl[39] = &ProxyCreateQueryHeap;                                                  // +0x138
-    vtbl[40] = &ProxySetStablePowerState;                                              // +0x140
-    vtbl[41] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandSignature);            // +0x148
-    vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 12, ProxyCreateCommandList);  // +0x60
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 13, ProxyCheckFeatureSupport);  // +0x68
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 14, ProxyCreateDescriptorHeap);  // +0x70
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 15, ProxyGetDescriptorHandleIncrementSize);  // +0x78
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 16, ProxyCreateRootSignature);  // +0x80
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 17, ProxyCreateConstantBufferView);  // +0x88
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 18, ProxyCreateShaderResourceView);  // +0x90
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 19, ProxyCreateUnorderedAccessView);  // +0x98
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 20, ProxyCreateRenderTargetView);  // +0xa0
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 21, ProxyCreateDepthStencilView);  // +0xa8
+    vtbl[22] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 22, ProxyCreateSampler);  // +0xb0
+    vtbl[23] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 23, ProxyCopyDescriptors);  // +0xb8
+    vtbl[24] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 24, ProxyCopyDescriptorsSimple);  // +0xc0
+    vtbl[25] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 25, ProxyGetResourceAllocationInfo);  // +0xc8
+    vtbl[26] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 26, ProxyGetCustomHeapProperties);  // +0xd0
+    vtbl[27] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 27, ProxyCreateCommittedResource);  // +0xd8
+    vtbl[28] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 28, ProxyCreateHeap);  // +0xe0
+    vtbl[29] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 29, ProxyCreatePlacedResource);  // +0xe8
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 30, ProxyCreateReservedResource);  // +0xf0
+    // Issue #635: the host-order shared-handle trio, between CreateReservedResource
+    // and MakeResident, at slots 31 to 33.
+    vtbl[31] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 31, ProxyCreateSharedHandle);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 32, ProxyOpenSharedHandle);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 33, ProxyOpenSharedHandleByName);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 34, ProxyMakeResident);  // +0x110
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 35, ProxyEvict);  // +0x118
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 36, ProxyCreateFence);  // +0x120
+    vtbl[37] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 37, ProxyGetDeviceRemovedReason);  // +0x128
+    vtbl[38] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 38, ProxyGetCopyableFootprints);  // +0x130
+    vtbl[39] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 39, ProxyCreateQueryHeap);  // +0x138
+    vtbl[40] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 40, ProxySetStablePowerState);  // +0x140
+    vtbl[41] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 41, ProxyCreateCommandSignature);  // +0x148
+    vtbl[43] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 43, ProxyGetAdapterLuid);  // +0x158
     vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
-    vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
-    vtbl[42] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceTiling);                 // +0x150
-    vtbl[47] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineState);               // +0x178
+    vtbl[45] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 45, ProxySetResidencyPriority);  // +0x168
+    vtbl[42] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 42, ProxyGetResourceTiling);  // +0x150
+    vtbl[47] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 47, ProxyCreatePipelineState);  // +0x178
     // 1c8: the graphics pipeline of the title's pipeline cache, which the
     // cache's creation job calls for every cached pipeline of a root
     // signature. The stream-based creation the PC slot 47 stands for is not
     // this slot's shape: the record names the stages' console code and the
     // signature object, not a desktop subobject stream.
     vtbl[57] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateCacheDesc);  // +0x1c8
-    vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
+    vtbl[48] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 48, ProxyCreateCommandQueueX);  // +0x180
     // 0x360: the console's own position for the allocation-info-2 query. Slot
     // 67 stays wired beside it for the callers that reach the handler through
     // the derived interface map, which names the host's interface order.
-    vtbl[108] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);       // +0x360
-    vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
-    vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
-    vtbl[73] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandListX);                // +0x248
-    vtbl[78] = &ProxySetFrameIntervalX;                                                // +0x270
-    vtbl[79] = &ProxyScheduleFrameEventX;                                              // +0x278
-    vtbl[80] = reinterpret_cast<ComVtableFn>(&ProxyWaitFrameEventX);                   // +0x280
+    vtbl[108] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 108, ProxyGetResourceAllocationInfo2);  // +0x360
+    vtbl[68] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 68, ProxySlot68XboxInfo);  // +0x220
+    vtbl[69] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 69, ProxySlot69XboxSetting);  // +0x228
+    vtbl[73] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 73, ProxyCreateCommandListX);  // +0x248
+    vtbl[78] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 78, ProxySetFrameIntervalX);  // +0x270
+    vtbl[79] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 79, ProxyScheduleFrameEventX);  // +0x278
+    vtbl[80] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 80, ProxyWaitFrameEventX);  // +0x280
     // F8: the console's own device methods, past the shared prefix. Each answers
     // `E_NOTIMPL` while the extended-slot switch is off, which is what the stub
     // they replace answered.
-    vtbl[81] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedPipelineState);
-    vtbl[82] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateX);
-    vtbl[83] = reinterpret_cast<ComVtableFn>(&ProxyAllocateUploadMemory);
+    vtbl[81] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 81, ProxyCreateDerivedPipelineState);
+    vtbl[82] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 82, ProxyCreatePipelineStateX);
+    vtbl[83] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 83, ProxyAllocateUploadMemory);
     // F28: the versioned D3D12 slots a commercial title reaches. Those whose
     // host-order position is already taken by a console extension (68 and 69)
     // move to the free positions after 69, which is why the group is 70..72.
     // 61 is the console's own sampler creation (the title's call site passes a
     // description and a record, not a state-object shape), so it does not
     // belong to this group.
-    vtbl[53] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource1);
-    vtbl[61] = reinterpret_cast<ComVtableFn>(&ProxyCreateSamplerX);
-    vtbl[62] = reinterpret_cast<ComVtableFn>(&ProxyGetRaytracingAccelerationStructurePrebuildInfo);
-    vtbl[67] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);
-    vtbl[70] = reinterpret_cast<ComVtableFn>(&ProxyCreateSrvAtAddressX);
-    vtbl[71] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource1);
-    vtbl[72] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource2);
-    vtbl[84] = reinterpret_cast<ComVtableFn>(&ProxySuspendX);
-    vtbl[85] = reinterpret_cast<ComVtableFn>(&ProxyResumeX);
+    vtbl[53] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 53, ProxyCreateCommittedResource1);
+    vtbl[61] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 61, ProxyCreateSamplerX);
+    vtbl[62] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 62, ProxyGetRaytracingAccelerationStructurePrebuildInfo);
+    // Slot 67 is the derived map's position for the handler slot 108 (+0x360)
+    // already carries, so it shares slot 108's guarded wrapper: the two
+    // entries keep the one handler address they had before issue #936 and
+    // share its contained-exception counter.
+    vtbl[67] = vtbl[108];
+    vtbl[70] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 70, ProxyCreateSrvAtAddressX);
+    vtbl[71] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 71, ProxyCreatePlacedResource1);
+    vtbl[72] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 72, ProxyCreatePlacedResource2);
+    vtbl[84] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 84, ProxySuspendX);
+    vtbl[85] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 85, ProxyResumeX);
     // F71: the derived state built from the retained description store.
-    vtbl[86] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedGraphicsPipelineStateX);
+    vtbl[86] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 86, ProxyCreateDerivedGraphicsPipelineStateX);
     // The console slots past the table's previous end: 74/75 are the page-pool
     // registry the tiled-resource path registers with; 127 is the committed
     // resource creation the title's texture loop calls; 131/132 are the cache
@@ -21726,16 +27039,63 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     // creation the title's memory-layout initialization calls for its GPU
     // pool. Slots 128-130 and 134+ stay counted probes, so a call there is
     // logged instead of reading past the table.
-    vtbl[74] = reinterpret_cast<ComVtableFn>(&ProxyRegisterPagePool);  // +0x250
-    vtbl[75] = reinterpret_cast<ComVtableFn>(&ProxyUnregisterPagePool);  // +0x258
-    vtbl[127] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResourceX);  // +0x3F8
-    vtbl[131] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<131>);  // +0x418
-    vtbl[132] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<132>);  // +0x420
-    vtbl[133] = reinterpret_cast<ComVtableFn>(&ProxyCreateResourceAtAddressX);  // +0x428
+    vtbl[74] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 74, ProxyRegisterPagePool);  // +0x250
+    vtbl[75] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 75, ProxyUnregisterPagePool);  // +0x258
+    vtbl[127] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 127, ProxyCreateCommittedResourceX);  // +0x3F8
+    vtbl[131] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 131, ProxyFlushCacheRangeX<131>);  // +0x418
+    vtbl[132] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 132, ProxyFlushCacheRangeX<132>);  // +0x420
+    vtbl[133] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 133, ProxyCreateResourceAtAddressX);  // +0x428
     return vtbl;
 }
 
 const std::array<ComVtableFn, 136> kXboxDeviceProxyVtbl = BuildXboxDeviceProxyVtable();
+
+// Issue #936: the built table and slot count of one proxy vtable family, so a
+// diagnostic or test can reach the handler the shim installs at a slot.
+struct ProxyFamilyTable {
+    const void* const* slots = nullptr;
+    size_t count = 0;
+};
+
+template <typename Fn, size_t N>
+ProxyFamilyTable ProxyTableOf(const std::array<Fn, N>& table) noexcept {
+    return ProxyFamilyTable{reinterpret_cast<const void* const*>(table.data()), N};
+}
+
+ProxyFamilyTable SelectProxyFamilyTable(uint32_t family) noexcept {
+    switch (family) {
+        case D3D12XBOX_PROXY_VTABLE_DEVICE:
+            return ProxyTableOf(kXboxDeviceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE:
+            return ProxyTableOf(kXboxCommandQueueProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST:
+            return ProxyTableOf(kXboxCmdListProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST:
+            return ProxyTableOf(kXboxDmaCmdListProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE:
+            return ProxyTableOf(kXboxDXGIDeviceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY:
+            return ProxyTableOf(kXboxPipelineLibraryVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT:
+            return ProxyTableOf(kXboxDXGIOutputProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER:
+            return ProxyTableOf(kXboxDXGIAdapterProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP:
+            return ProxyTableOf(kXboxD3D12DescriptorHeapProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_FENCE:
+            return ProxyTableOf(kXboxFenceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR:
+            return ProxyTableOf(kXboxCommandAllocatorProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT:
+            return ProxyTableOf(kXboxSimpleObjProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_HEAP:
+            return ProxyTableOf(kXboxHeapProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_RESOURCE:
+            return ProxyTableOf(kXboxResourceProxyVtbl);
+        default:
+            return ProxyFamilyTable{};
+    }
+}
 
 }  // namespace
 
@@ -21886,9 +27246,19 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
                          (chosen.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (WARP/software)"
                                                                      : " (hardware)");
             std::fflush(stderr);
+            // Issue #582: state the selected adapter's dedicated VRAM before
+            // the first present so the live evidence record's memory budget
+            // band reflects it (no-op while the evidence writer is off).
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+                static_cast<uint64_t>(chosen.DedicatedVideoMemory));
+            // Issue #625: the local VRAM budget the diagnostic HUD reports.
+            g_hud_vram_budget_bytes.store(static_cast<uint64_t>(chosen.DedicatedVideoMemory),
+                                          std::memory_order_relaxed);
         } else {
             std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(0u);
+            g_hud_vram_budget_bytes.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -21942,12 +27312,23 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // Stage F78: the per-queue timestamp profiler holds one query heap per
         // host device; this is where the device joins it.
         blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(pc_dev, pc_dev);
+        blackwall::XMemSetProcessDevice(pc_dev);
         proxy->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
         proxy->tdr.dred_page_fault = dred.page_fault;
         proxy->tdr.dred.settings = dred.settings != 0;
         proxy->tdr.dred.settings1 = dred.settings1 != 0;
         proxy->tdr.dred.breadcrumb_context = dred.breadcrumb_context != 0;
         ProbeDredSupport(pc_dev, proxy->tdr);
+        // Issue #576: with BLACKWALL_PIPELINE_WARMUP=1 and a recorded book
+        // named, device creation starts the in-run preload into this device's
+        // lift cache and returns while the pool workers lift the recorded
+        // states; with the switch off nothing here runs.
+        ResolveShimPipelineWarmup();
+        if (ShimPipelineWarmupArmed()) {
+            const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+                proxy->LiftCacheRef();
+            proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+        }
         *ppvDevice = proxy;
         return S_OK;
     }
@@ -21962,6 +27343,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     // device's own wave-lane answer).
     if (SUCCEEDED(hr) && ppvDevice != nullptr && *ppvDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppvDevice);
+        blackwall::XMemSetProcessDevice(*ppvDevice);
     }
 
     if (adapter) adapter->Release();
@@ -21998,6 +27380,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // resolved once at device creation.
     if (created >= 0 && ppDevice != nullptr && *ppDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppDevice);
+        blackwall::XMemSetProcessDevice(*ppDevice);
     }
     return created;
 #else
@@ -22113,6 +27496,264 @@ extern "C" BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount() {
 
 extern "C" BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount() {
     g_guarded_graphics_compiles.exchange(0, std::memory_order_relaxed);
+}
+
+// Issue #830: how many host exceptions the guest-call boundary has contained in
+// this process, a reset for a test that starts from a known count, and a probe
+// that runs a caller-supplied step through the same boundary the pipeline-state
+// creation and pipeline-cache description callbacks use. The probe is a test
+// harness entry point (NOT retail Xbox ABI): it injects a throwing step device
+// free, and the callback is handed the step's context and answers intptr_t.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallContainedHostExceptionCount() {
+    return g_contained_host_exceptions.load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetContainedHostExceptionCount() {
+    g_contained_host_exceptions.store(0, std::memory_order_relaxed);
+    for (size_t site = 0; site < static_cast<size_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT);
+         ++site) {
+        g_contained_callback_sites[site].store(0, std::memory_order_relaxed);
+    }
+    for (size_t family = 0; family < kProxySlotFamilyCount; ++family) {
+        for (size_t slot = 0; slot < kProxySlotLimit; ++slot) {
+            g_proxy_slot_contained[family][slot].store(0, std::memory_order_relaxed);
+        }
+    }
+}
+
+extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
+    const char* call_name, intptr_t (*body)(void* context), void* context) {
+    if (body == nullptr) return static_cast<intptr_t>(XGR_E_INVALIDARG);
+    return blackwall::gdk::RunGuestCallBoundary(
+        call_name, g_contained_host_exceptions,
+        [&]() -> intptr_t { return body(context); });
+}
+
+// Issue #936: the per-call-site contained-exception counts, one slot counter
+// per proxy vtable slot and one counter for each of the four converted
+// callbacks. Diagnostic and test surface only (NOT retail Xbox ABI).
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetGuestCallExceptionStats(
+    D3D12XBOX_GUEST_CALL_EXCEPTION_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    *out_stats = D3D12XBOX_GUEST_CALL_EXCEPTION_STATS{};
+    out_stats->Total = g_contained_host_exceptions.load(std::memory_order_relaxed);
+    for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+        out_stats->CallbackSites[site] = ContainedCallbackSiteCount(site);
+    }
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        out_stats->ProxyFamilies[family] = ProxySlotFamilyContainedCount(family);
+    }
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallProxySlotExceptionCount(uint32_t family,
+                                                                          uint32_t slot) {
+    if (family >= kProxySlotFamilyCount || slot >= kProxySlotLimit) return 0;
+    return g_proxy_slot_contained[family][slot].load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallArmProxySlotThrow(uint32_t family, uint32_t slot,
+                                                                 uint32_t mode) {
+    if (family >= kProxySlotFamilyCount ||
+        family >= D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT || slot >= kProxySlotLimit) {
+        return -1;
+    }
+    if (mode != kProxySlotThrowModeStd && mode != kProxySlotThrowModeUnknown) return -2;
+    if (ArmedProxySlotThrowMode(family, slot) != 0) return 0;
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        if (entry.family.load(std::memory_order_relaxed) != kProxySlotThrowArmFree) continue;
+        entry.slot.store(slot, std::memory_order_relaxed);
+        entry.mode.store(mode, std::memory_order_relaxed);
+        entry.family.store(family, std::memory_order_relaxed);
+        g_proxy_slot_throw_arms.armed_count.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return -3;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallDisarmProxySlotThrow(void) {
+    g_proxy_slot_throw_arms.armed_count.store(0, std::memory_order_relaxed);
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        entry.family.store(kProxySlotThrowArmFree, std::memory_order_relaxed);
+        entry.slot.store(0, std::memory_order_relaxed);
+        entry.mode.store(0, std::memory_order_relaxed);
+    }
+}
+
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxySlotHandler(uint32_t family,
+                                                                   uint32_t slot,
+                                                                   void** out_handler) {
+    if (out_handler == nullptr) return -1;
+    *out_handler = nullptr;
+    const ProxyFamilyTable table = SelectProxyFamilyTable(family);
+    if (table.slots == nullptr || slot >= table.count) return -1;
+    *out_handler = const_cast<void*>(table.slots[slot]);
+    return 0;
+}
+
+// Issue #832: the pipeline-cache description path counters, process-wide, and
+// a reset for a test that starts from a known state. A diagnostic for the
+// shim tests (NOT retail Xbox ABI): DepthOnly counts the vertex-only records
+// that built a depth-only state and Refused counts the records refused.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    out_stats->Seen = g_pso_cache_seen.load(std::memory_order_relaxed);
+    out_stats->Created = g_pso_cache_created.load(std::memory_order_relaxed);
+    out_stats->Refused = g_pso_cache_failed.load(std::memory_order_relaxed);
+    out_stats->DepthOnly = g_pso_cache_depth_only.load(std::memory_order_relaxed);
+    out_stats->StructBlocks = g_pso_cache_struct_blocks.load(std::memory_order_relaxed);
+    out_stats->DxilRefused = g_pso_cache_dxil_refused.load(std::memory_order_relaxed);
+    out_stats->DxilCallFailed = g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed);
+    out_stats->DxilPolicyRefused =
+        g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed);
+    out_stats->DxilUnvalidated = g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed);
+    out_stats->SigUnderbound = g_pso_cache_sig_underbound.load(std::memory_order_relaxed);
+    out_stats->SigCoverage = g_pso_cache_sig_coverage.load(std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
+    g_pso_cache_seen.store(0, std::memory_order_relaxed);
+    g_pso_cache_created.store(0, std::memory_order_relaxed);
+    g_pso_cache_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_depth_only.store(0, std::memory_order_relaxed);
+    g_pso_cache_struct_blocks.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_call_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_policy_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_unvalidated.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_underbound.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_coverage.store(0, std::memory_order_relaxed);
+}
+
+// Issue #576: the lift cache hit and miss counts of a COM device proxy (the
+// real-title device or a guest device), so a harness can assert that a module
+// the device-creation preload lifted is answered from the proxy's own cache
+// instead of being lifted a second time. Returns -1 for a pointer that is not
+// a device proxy this shim made and 0 otherwise; the counts read zero when no
+// lift has created the cache yet.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
+    void* xbox_device, uint64_t* out_hits, uint64_t* out_misses) {
+    if (out_hits) *out_hits = 0;
+    if (out_misses) *out_misses = 0;
+#if defined(_WIN32)
+    if (!xbox_device || reinterpret_cast<uintptr_t>(xbox_device) < 0x10000) return -1;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(xbox_device, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return -1;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(xbox_device) -
+                        reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (offset > mbi.RegionSize ||
+        mbi.RegionSize - offset < sizeof(XboxD3D12DeviceProxy)) {
+        return -1;
+    }
+    auto* proxy = static_cast<XboxD3D12DeviceProxy*>(xbox_device);
+    if (proxy->lpVtbl != kXboxDeviceProxyVtbl.data()) return -1;
+    (void)proxy->LiftCacheStats(out_hits, out_misses);
+    return 0;
+#else
+    (void)xbox_device;
+    return -1;
+#endif
+}
+
+// Issue #831: the fixed-function fields of the host description the
+// pipeline-cache description callback last built, plus its decoded and
+// defaulted record counters. A synthetic harness probe (NOT retail Xbox ABI):
+// a test asserts that a record's own fixed-function state reached the
+// description or that a refused block left the documented defaults.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetLastCacheDescFixedFunction(
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION* out_state) {
+    if (out_state == nullptr) return -1;
+#if defined(_WIN32)
+    *out_state = g_last_cache_desc_fx;
+    return 0;
+#else
+    std::memset(out_state, 0, sizeof(*out_state));
+    return -1;
+#endif
+}
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as BuildExtendedRootSignature
+// does and reads the samplers back out of the serialized form, so a test can
+// assert the appended static samplers device free. Writes up to `capacity`
+// samplers starting at the first one and answers the twin's total static
+// sampler count, or -1 on a host without D3D12 or a blob the twin refuses.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob, size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers, uint32_t capacity) {
+    if (out_samplers == nullptr || capacity == 0u) return -1;
+#if defined(_WIN32)
+    std::vector<uint8_t> twin;
+    UINT table_slot = 0;
+    if (FAILED(SerializeExtendedRootSignature(guest_blob, guest_bytes, &twin, &table_slot))) {
+        return -1;
+    }
+    ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(
+            twin.data(), twin.size(), __uuidof(ID3D12VersionedRootSignatureDeserializer),
+            reinterpret_cast<void**>(&deserializer))) ||
+        deserializer == nullptr) {
+        return -1;
+    }
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc =
+        deserializer->GetUnconvertedRootSignatureDesc();
+    if (desc == nullptr || desc->Version != D3D_ROOT_SIGNATURE_VERSION_1_1) {
+        deserializer->Release();
+        return -1;
+    }
+    const UINT count = desc->Desc_1_1.NumStaticSamplers;
+    for (UINT i = 0; i < count && i < capacity; ++i) {
+        const D3D12_STATIC_SAMPLER_DESC& s = desc->Desc_1_1.pStaticSamplers[i];
+        out_samplers[i].Filter = static_cast<uint32_t>(s.Filter);
+        out_samplers[i].AddressU = static_cast<uint32_t>(s.AddressU);
+        out_samplers[i].AddressV = static_cast<uint32_t>(s.AddressV);
+        out_samplers[i].AddressW = static_cast<uint32_t>(s.AddressW);
+        out_samplers[i].MipLodBias = s.MipLODBias;
+        out_samplers[i].MaxAnisotropy = s.MaxAnisotropy;
+        out_samplers[i].ComparisonFunc = static_cast<uint32_t>(s.ComparisonFunc);
+        out_samplers[i].BorderColor = static_cast<uint32_t>(s.BorderColor);
+        out_samplers[i].MinLod = s.MinLOD;
+        out_samplers[i].MaxLod = s.MaxLOD;
+        out_samplers[i].ShaderRegister = s.ShaderRegister;
+        out_samplers[i].RegisterSpace = s.RegisterSpace;
+        out_samplers[i].ShaderVisibility = static_cast<uint32_t>(s.ShaderVisibility);
+    }
+    deserializer->Release();
+    return static_cast<int32_t>(count);
+#else
+    (void)guest_blob;
+    (void)guest_bytes;
+    return -1;
+#endif
+}
+
+// Issue #751: the counters of the ray tracing unbuilt-structure policy, read
+// from the process-wide build generation record the three ray entry points and
+// the acceleration structure builds share.
+extern "C" BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
+    D3D12XBOX_RT_UNBUILT_COUNTERS* out_counters) {
+    if (!out_counters) {
+        return -1;
+    }
+    const blackwall::RtUnbuiltCounters counters = blackwall::RtUnbuiltPolicyCounters();
+    out_counters->Drops = counters.drops;
+    out_counters->Clears = counters.clears;
+    out_counters->BuildsSeen = counters.builds_seen;
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void D3D12XboxResetRtUnbuiltPolicyState() {
+    blackwall::ResetRtUnbuiltPolicyState();
 }
 
 // The host's `ID3D12Device5` behind the title's device, so that a helper of
@@ -22233,10 +27874,67 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
             return static_cast<int32_t>(st.code);
         }
         ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
+        // Issue #767: the live existing-heaps probe reads the process device.
+        blackwall::XMemSetProcessDevice(state->backend->NativeDevice());
+    }
+    // Issue #582: publish the selected adapter's dedicated VRAM before the first
+    // present so the live run evidence record's memory budget band follows the
+    // adapter the device was created on. The Vulkan backend reports no
+    // dedicated VRAM here, so it leaves the band at the unknown lowest band; a
+    // no-op while the evidence writer is off.
+    blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+        state->backend ? state->backend->AdapterInfo().dedicated_video_memory : 0u);
+    // Issue #625: the local VRAM budget the diagnostic HUD reports, from DXGI's
+    // local segment budget where the host answers one and the adapter's
+    // dedicated memory otherwise.
+    {
+        uint64_t hud_budget = 0;
+#if defined(_WIN32)
+        if (state->backend && state->backend->NativeDevice()) {
+            hud_budget = QueryShadowBudgetBytes(
+                static_cast<ID3D12Device*>(state->backend->NativeDevice()));
+        }
+#endif
+        if (hud_budget == 0 && state->backend) {
+            hud_budget = state->backend->AdapterInfo().dedicated_video_memory;
+        }
+        g_hud_vram_budget_bytes.store(hud_budget, std::memory_order_relaxed);
     }
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();
+    // Issue #754: with the shared-memory spill guard switch on, arm the
+    // process-wide guard with the device's local card budget (the DXGI local
+    // segment budget, falling back to the adapter's dedicated video memory when
+    // DXGI answers none). With the switch off the guard stays disabled.
+    {
+        blackwall::gpu::SharedMemorySpillGuardConfig guard_config;
+        guard_config.enabled = blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+            std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar));
+        if (guard_config.enabled) {
+            uint64_t budget = 0;
+#if defined(_WIN32)
+            if (state->backend && state->backend->NativeDevice()) {
+                budget = QueryShadowBudgetBytes(
+                    static_cast<ID3D12Device*>(state->backend->NativeDevice()));
+            }
+#endif
+            if (budget == 0 && state->backend) {
+                budget = state->backend->AdapterInfo().dedicated_video_memory;
+            }
+            guard_config.card_budget_bytes = budget;
+        }
+        SharedSpillGuard().Configure(guard_config);
+    }
+
+    // Issue #576: the in-run preload of the recorded pipeline book, into this
+    // device's lift cache, when the switch arms it. Device creation returns
+    // while the pool workers run the lifts; the handle PSO paths consult the
+    // same cache, so the recorded states are reused without a second lift.
+    ResolveShimPipelineWarmup();
+    if (ShimPipelineWarmupArmed() && state->backend != nullptr) {
+        state->preload_run = StartShimPipelinePreload(state->backend->LiftCache());
+    }
 
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t handle = g_next_handle++;
@@ -22251,10 +27949,54 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     if (it == g_devices.end()) {
         return -2;
     }
+#if defined(_WIN32)
+    // Issue #581: with the last device going no fence will pass again, so the
+    // retirements the deferred release wiring still holds are destroyed now,
+    // in retirement order, before the device state they were made on goes.
+    if (g_devices.size() == 1) {
+        DrainDeferredRelease();
+    }
+#endif
+    // Issue #576: a preload worker may still hold the device's lift cache, so
+    // this device's preload run is waited on before the device state (and its
+    // cache) goes away. With no preload started this is the teardown it was.
+    WaitShimPipelinePreload(it->second->preload_run);
+    it->second->preload_run.reset();
     // F57: the run is leaving, so the hot set is flushed once more: the file
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
     FlushDrawnPsoHotset(*it->second);
+    // Issue #577: end of run flushes the asynchronous blob writer within its
+    // bound; whatever is still pending and the cap's drop count stay on the
+    // cache stats, and the cache's destructor stops the writer thread.
+    it->second->pso_blobs.FlushPending();
+#if defined(_WIN32)
+    // Issue #765: the device's shadow slab lane and streamed range pool release
+    // every slab they still hold once, before the host device goes.
+    if (it->second && it->second->backend) {
+        if (void* native = it->second->backend->NativeDevice()) {
+            ReleaseShadowSlabDevice(static_cast<ID3D12Device*>(native));
+            ReleaseStreamedRangeDevice(static_cast<ID3D12Device*>(native));
+        }
+    }
+#endif
+    if (it->second->backend) {
+        blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
+    }
+    // i751: the device's acceleration structures leave with it, so their build
+    // generations are forgotten and a later device reusing a handle value does
+    // not inherit them.
+    for (const auto& entry : it->second->accel_structs) {
+        blackwall::ForgetRtBuildGeneration(entry.first);
+    }
+#if defined(_WIN32)
+    // Issue #922: the live GPU timestamp pair holds a reference to the device
+    // and the queue it made or borrowed, so it lets them go before the device
+    // state is destroyed.
+    if (it->second->backend) {
+        ReleaseLiveFrameGpuTicks(it->second->backend->NativeDevice());
+    }
+#endif
     g_devices.erase(it);
     return 0;
 }
@@ -22415,7 +28157,7 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     if (width == 0 || height == 0) {
         return -1;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         return -2;
@@ -22465,9 +28207,15 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     // stamps its change events with this present counter. With it unset the
     // call is one armed check and nothing is written.
     blackwall::input::InputEvidenceNotePresentedFrame();
+    // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
+    blackwall::runtime::FrameStallNotePresented();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
+    // Issue #834: the Vulkan bring-up present feeds the maximum-frames cap too.
+    const FrameCapStop cap_stop = FrameCapNotePresented();
+    lock.unlock();
+    FrameCapApplyStop(cap_stop);
     return 0;
 #endif
 }
@@ -22482,7 +28230,8 @@ int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, ui
     it->second->frame_interval_flags = flags;
     // F21: the interval is the schedule PresentX holds each frame to, whichever
     // clock ends up holding it. Frame statistics and the pacing share it.
-    PresentPacingSetInterval(interval, 1u);
+    // Issue #762: the flags round-trip into the pacer configuration.
+    PresentPacingSetInterval(interval, 1u, flags);
     return 0;
 }
 
@@ -22490,12 +28239,20 @@ int32_t D3D12XboxScheduleFrameEventX(uint64_t device_handle,
                                      uint32_t frame_event,
                                      uint64_t offset_us,
                                      void* event_handle) {
-    (void)frame_event;
-    (void)offset_us;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
-        return -2;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it == g_devices.end()) {
+            return -2;
+        }
+    }
+    // Issue #762: the event is recorded on the pacer and signaled from there
+    // when the frame origin slot opens, offset microseconds later. With the
+    // switch off the handle is signaled at once, exactly as before.
+    if (FrameEventPacingEnabled()) {
+        PresentPacingScheduleFrameEvent(frame_event, offset_us,
+                                        reinterpret_cast<uintptr_t>(event_handle), 0u);
+        return 0;
     }
 #if defined(_WIN32)
     if (event_handle) {
@@ -22508,7 +28265,8 @@ int32_t D3D12XboxScheduleFrameEventX(uint64_t device_handle,
 }
 
 int32_t D3D12XboxWaitFrameEventX(uint64_t device_handle, uint64_t* out_frame_token) {
-    return D3D12XboxWaitFrameEventXEx(device_handle, D3D12XBOX_FRAME_EVENT_ORIGIN, 0, out_frame_token);
+    return D3D12XboxWaitFrameEventXEx(device_handle, D3D12XBOX_FRAME_EVENT_ORIGIN, 0xFFFFFFFFu,
+                                      out_frame_token);
 }
 
 int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
@@ -22516,9 +28274,28 @@ int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
                                    uint32_t timeout_ms,
                                    D3D12XBOX_FRAME_PIPELINE_TOKEN* out_frame_token) {
     (void)frame_event;
-    (void)timeout_ms;
     if (!out_frame_token) {
         return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it == g_devices.end()) {
+            return -2;
+        }
+    }
+#if defined(_WIN32)
+    // Issue #922: the origin belongs to the same frame bracket as the present,
+    // so the live GPU timestamp pair is armed before the slot opens.
+    ArmLiveFrameGpuTicksForHandleDevice(device_handle, nullptr);
+#endif
+    if (FrameEventPacingEnabled()) {
+        // Issue #762: the wait takes the frame origin slot on the pacer and
+        // honors the timeout. A timeout leaves *out_frame_token and the device's
+        // token counter unchanged, and returns HRESULT_FROM_WIN32(WAIT_TIMEOUT).
+        if (!PresentPacingWaitFrameOriginTimeout(timeout_ms)) {
+            return kFrameEventWaitTimeout;
+        }
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
@@ -22573,11 +28350,17 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         return -1;
     }
     bool pacing_timed_out = false;
+#if defined(_WIN32)
+    // Issue #922: the live GPU timestamp pair binds to the presenting queue, or
+    // to the device's own queue when the handle path names none, when the
+    // frame-log GPU-time switch is armed. A no-op with the switch off.
+    ArmLiveFrameGpuTicksForHandleDevice(device_handle, params->CommandQueue);
+#endif
     // F21: the slot is taken before the device table's lock, because holding that
     // lock across a vblank wait would stop every other call on every device. A
     // title that waited for the frame origin already took it.
     PresentPacingPresentBegin();
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         PresentPacingEndFrame(false);
@@ -22588,6 +28371,22 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         PresentPacingEndFrame(false);
         return -4;
     }
+#if defined(_WIN32)
+    // Issue #837: a present on a removed device latches the removal once and
+    // returns the host's reason instead of counting a frame the GPU never took.
+    if (dev.backend) {
+        if (auto* present_device = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            const HRESULT removed = present_device->GetDeviceRemovedReason();
+            if (removed != S_OK) {
+                MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
+                PresentPacingEndFrame(false);
+                return static_cast<int32_t>(removed);
+            }
+            // Issue #578: the handle-based present is a frame boundary too.
+            ServiceResidencyPolicyFrameBoundary(present_device);
+        }
+    }
+#endif
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
@@ -22633,6 +28432,11 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
     PresentPacingEndFrame(true, pacing_timed_out);
+    // Issue #834: the Nth presented frame requests the clean wind-down after
+    // the device lock and the pacing lock are both released.
+    const FrameCapStop cap_stop = FrameCapNotePresented();
+    lock.unlock();
+    FrameCapApplyStop(cap_stop);
     return 0;
 }
 
@@ -22667,6 +28471,72 @@ int32_t D3D12XboxResetPresentPacingStats(void) {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.pacer.Reset();
     return 0;
+}
+
+// Issue #834: the maximum-frames cap counters the present path keeps.
+int32_t D3D12XboxGetFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->MaxFrames = FrameCapLimit();
+    out_stats->FramesPresented =
+        g_frame_cap_presented.load(std::memory_order_relaxed);
+    out_stats->MaxFramesStops = g_frame_cap_stops.load(std::memory_order_relaxed);
+    return 0;
+}
+
+void BlackwallSetFrameCapGuestThread(uint32_t thread_id) {
+    g_frame_cap_guest_thread.store(thread_id, std::memory_order_release);
+}
+
+void BlackwallResetFrameCapForTest(void) {
+    g_frame_cap_limit.store(-1, std::memory_order_release);
+    g_frame_cap_presented.store(0, std::memory_order_relaxed);
+    g_frame_cap_stops.store(0, std::memory_order_relaxed);
+    g_frame_cap_stop_requested.store(false, std::memory_order_release);
+    g_frame_cap_guest_thread.store(0, std::memory_order_release);
+}
+
+// Issue #625: the in-process synchronisation point of the diagnostic HUD. A
+// test reads the HUD state for a given frame here after its present returns.
+int32_t BlackwallGetDiagnosticHudStats(D3D12XBOX_DIAGNOSTIC_HUD_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    out_stats->Armed = snapshot.armed ? 1u : 0u;
+    out_stats->EveryFrames = snapshot.every_frames;
+    out_stats->FramesSeen = snapshot.frames_seen;
+    out_stats->FramesLogged = snapshot.frames_logged;
+    out_stats->ImagesWritten = snapshot.images_written;
+    out_stats->LastFrameIndex = snapshot.last_frame_index;
+    out_stats->LastLineCount = static_cast<uint32_t>(snapshot.last_lines.size());
+    out_stats->LastCostUs = snapshot.last_cost_us;
+    out_stats->MaxCostUs = snapshot.max_cost_us;
+    out_stats->TotalCostUs = snapshot.total_cost_us;
+    out_stats->LastPsoCreated = snapshot.last_pso_created;
+    out_stats->LastPsoRefused = snapshot.last_pso_refused;
+    return 0;
+}
+
+int32_t BlackwallGetDiagnosticHudLines(char* buffer, uint32_t capacity) {
+    if (buffer == nullptr || capacity == 0) return -1;
+    buffer[0] = '\0';
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    uint32_t written = 0;
+    for (size_t i = 0; i < snapshot.last_lines.size(); ++i) {
+        if (i != 0 && written + 1 < capacity) buffer[written++] = '\n';
+        for (char c : snapshot.last_lines[i]) {
+            if (written + 1 >= capacity) break;
+            buffer[written++] = c;
+        }
+    }
+    buffer[written] = '\0';
+    return static_cast<int32_t>(written);
+}
+
+void BlackwallResetDiagnosticHudForTest(void) {
+    blackwall::gpu::DiagnosticHudFeed::Process().ResetForTest();
 }
 
 int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
@@ -22829,6 +28699,24 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         return -2;
     }
     auto& dev = *it->second;
+    // i751: with the policy armed, a top-level build that names a bottom level
+    // nothing has built is dropped: no structure is created, the host build is
+    // never issued and the output handle is cleared to the empty root.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        desc->Inputs.Type == D3D12XBOX_AS_TYPE_TOP_LEVEL && desc->BlasHandles) {
+        for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+            const uint64_t blas = desc->BlasHandles[i];
+            const bool unbuilt = blas == 0 || blackwall::RtBuildGeneration(blas) == 0;
+            if (unbuilt &&
+                blackwall::ConsultRtUnbuiltPolicy(blas, true, rt_policy,
+                                                  "D3D12XboxBuildRaytracingAccelerationStructure")
+                    .drop) {
+                *out_as_handle = 0;
+                return 0;
+            }
+        }
+    }
     auto entry = std::make_unique<AccelerationStructureEntry>();
     entry->type = desc->Inputs.Type;
     entry->flags = desc->Inputs.Flags;
@@ -23032,6 +28920,10 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
 
     const uint64_t handle = dev.next_as_handle++;
     dev.accel_structs[handle] = std::move(entry);
+    // i751: the build generation of the new structure is recorded whether or
+    // not the policy is armed: the record is the bookkeeping a later armed
+    // dispatch consults.
+    blackwall::RecordRtBuildGeneration(handle);
     *out_as_handle = handle;
     return 0;
 }
@@ -23042,7 +28934,11 @@ int32_t D3D12XboxDestroyRaytracingAccelerationStructure(uint64_t device_handle, 
     if (it == g_devices.end()) {
         return -2;
     }
-    return it->second->accel_structs.erase(as_handle) > 0 ? 0 : -2;
+    const bool erased = it->second->accel_structs.erase(as_handle) > 0;
+    if (erased) {
+        blackwall::ForgetRtBuildGeneration(as_handle);
+    }
+    return erased ? 0 : -2;
 }
 
 // ---------------------------------------------------------------------------
@@ -23149,7 +29045,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // buffer packed to exactly what it carries instead of the shadow's bounded
     // per-submission staging.
     std::vector<blackwall::gpu::ShadowStageCopy> staging_copies;
-    ID3D12Resource* staging_upload = nullptr;
+    StagedShadowPacked staging_upload;
     shadow->watch.TakeDirtyRanges(dirty);
     if (!dirty.empty() &&
         blackwall::gpu::PlanShadowUpload(shadow->size, dirty, kShadowCoalesceBytes,
@@ -23176,7 +29072,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
             staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
         }
     }
-    const bool staged = staging_upload != nullptr;
+    const bool staged = staging_upload.resource != nullptr;
 
     // F10: what comes back is what a shader may have written, and not the whole
     // resource. A buffer nothing was bound to where a shader may write holds no
@@ -23199,6 +29095,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
             // bytes the GPU was given, and nothing the GPU wrote is waiting.
             std::vector<blackwall::gpu::DirtyRange> swept;
             shadow->watch.TakeDirtyRanges(swept);
+            ReleaseStagedShadowPacked(staging_upload, 0);
             return 0;
         }
         if (plan.decision == blackwall::gpu::WritebackDecision::kFullResource &&
@@ -23288,6 +29185,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         writebacks = std::move(merged);
     }
     if (writebacks.empty()) {
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -1;
     }
 
@@ -23297,6 +29195,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (shadow->readback_recorded &&
         (FAILED(shadow->readback_alloc->Reset()) ||
          FAILED(list->Reset(shadow->readback_alloc, nullptr)))) {
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     D3D12_RESOURCE_BARRIER b = {};
@@ -23313,8 +29212,10 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     uint64_t staged_bytes = 0;
     if (staged) {
         for (const auto& copy : staging_copies) {
-            list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, staging_upload,
-                                   copy.staging_offset, copy.range.size);
+            list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
+                                   staging_upload.resource,
+                                   staging_upload.base_offset + copy.staging_offset,
+                                   copy.range.size);
             staged_bytes += copy.range.size;
         }
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -23345,7 +29246,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     ID3D12Fence* fence = shadow->readback_fence;
     ID3D12CommandQueue* queue = shadow->readback_queue;
     if (FAILED(list->Close())) {
-        if (staging_upload) staging_upload->Release();
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     shadow->readback_recorded = true;
@@ -23354,7 +29255,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     shadow->readback_value += 1;
     const UINT64 value = shadow->readback_value;
     if (FAILED(queue->Signal(fence, value))) {
-        if (staging_upload) staging_upload->Release();
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     // The staging bytes went out on this queue too, but its fence is not
@@ -23366,10 +29267,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
 
     // The copies above are the only readers of the packed staging buffer, and the
     // wait just covered them.
-    if (staging_upload) {
-        staging_upload->Release();
-        staging_upload = nullptr;
-    }
+    ReleaseStagedShadowPacked(staging_upload, 0);
 
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
@@ -23480,6 +29378,38 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->GpuUploadFlushes = g_gpu_upload_flushes.load(std::memory_order_relaxed);
     out_stats->GpuUploadFlushRanges = g_gpu_upload_flush_ranges.load(std::memory_order_relaxed);
     out_stats->GpuUploadFlushBytes = g_gpu_upload_flush_bytes.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabCarves = g_shadow_slab_carves.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabFallbacks = g_shadow_slab_fallbacks.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabBytes = g_shadow_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabs = g_shadow_slabs.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabCreates = g_shadow_slab_creates.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabReleases = g_shadow_slab_releases.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeCarves = g_streamed_range_carves.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeFallbacks =
+        g_streamed_range_fallbacks.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabBytes =
+        g_streamed_range_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabs = g_streamed_range_slabs.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabCreates =
+        g_streamed_range_slab_creates.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabReleases =
+        g_streamed_range_slab_releases.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #581: the deferred release wiring counters.
+int32_t D3D12XboxGetDeferredReleaseStats(D3D12XBOX_DEFERRED_RELEASE_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    const blackwall::gpu::DeferredReleaseStats stats = SharedDeferredRelease().GetStats();
+    out_stats->Queued = stats.retired;
+    out_stats->Released = stats.released;
+    out_stats->PendingPeak = static_cast<uint64_t>(stats.pending_peak);
+    out_stats->Pending = static_cast<uint64_t>(SharedDeferredRelease().PendingCount());
+#endif
     return 0;
 }
 
@@ -23496,6 +29426,12 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->RefusedHeaps = g_heap_refusals.load(std::memory_order_relaxed);
     out_stats->PlacedResources = g_placed_resource_count.load(std::memory_order_relaxed);
     out_stats->CommittedFallbacks = g_placed_fallback_count.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacedResources =
+        g_opened_heap_placed_resources.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementRefusals =
+        g_opened_heap_placement_refusals.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementFallbacks =
+        g_opened_heap_placement_fallbacks.load(std::memory_order_relaxed);
     out_stats->AliasedPlacements = g_aliased_placement_count.load(std::memory_order_relaxed);
     out_stats->AliasedBytes = g_aliased_bytes.load(std::memory_order_relaxed);
     const blackwall::XMemPageRegistrySnapshot registry =
@@ -23537,18 +29473,44 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->GpuVaBackfills = g_gpuva_backfill_mapped.load(std::memory_order_relaxed);
     out_stats->GpuVaFaultsUnresolved = g_gpuva_backfill_unresolved.load(std::memory_order_relaxed);
 #endif
+    out_stats->ShadowSlabCarves = g_shadow_slab_carves.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabFallbacks = g_shadow_slab_fallbacks.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabBytes = g_shadow_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeCarves = g_streamed_range_carves.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeFallbacks =
+        g_streamed_range_fallbacks.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabBytes =
+        g_streamed_range_slab_bytes.load(std::memory_order_relaxed);
     return 0;
 }
 
 int32_t D3D12XboxAdvanceFrameBoundary(void) {
 #if defined(_WIN32)
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // Issue #593: a headless frame boundary starts a new frame for the compile
+    // wait budget the same way a present does.
+    ShimPipelineFrameGate().BeginFrame();
+    // i751: the shared build generation record ages every structure by one
+    // frame, so the policy's hold window is measured in frames.
+    blackwall::AdvanceRtBuildFrame();
     // F76: a headless run's frame boundary is a present the swap chain never
     // saw, so the fault readback runs here too.
     DrainGpuVaFaultsForFrame();
     // Issue #580: a headless frame boundary consults the commit-headroom valve
     // the same way a present does.
     ServiceCommitValve();
+    // Issue #578: and it consults the residency priority policy too.
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto& entry : g_devices) {
+            if (!entry.second || !entry.second->backend) continue;
+            if (auto* present_device =
+                    static_cast<ID3D12Device*>(entry.second->backend->NativeDevice())) {
+                ServiceResidencyPolicyFrameBoundary(present_device);
+                break;
+            }
+        }
+    }
 #endif
     return 0;
 }
@@ -23834,6 +29796,50 @@ int32_t D3D12XboxGetBarrierStats(D3D12XBOX_BARRIER_STATS* out_stats) {
     return 0;
 }
 
+// Issue #578: the card-memory residency priority policy counters. Every field
+// stays zero while the class B switch is off.
+int32_t D3D12XboxGetResidencyPriorityStats(D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    const blackwall::gpu::ResidencyPriorityStats stats = ResidencyPolicyStatsSnapshot();
+    out_stats->Requests = stats.requests;
+    out_stats->Applied = stats.applied;
+    out_stats->Demotions = stats.demotions;
+    out_stats->Restorations = stats.restorations;
+    out_stats->Refused = stats.invalid_requests + stats.unknown_resources;
+    out_stats->HostFailures = stats.host_failures;
+    out_stats->PressureFrames = stats.pressure_frames;
+    out_stats->DemotedBytes = stats.demoted_bytes;
+    out_stats->AppliedRenderTarget =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kRenderTarget)];
+    out_stats->AppliedDepthStencil =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kDepthStencil)];
+    out_stats->AppliedFrameConstant =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kFrameConstant)];
+    out_stats->AppliedStreaming =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kStreaming)];
+    out_stats->AppliedOther =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kOther)];
+#endif
+    return 0;
+}
+
+int32_t D3D12XboxResetResidencyPriorityStats(void) {
+#if defined(_WIN32)
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.policy.ResetStats();
+#endif
+    return 0;
+}
+
 int32_t D3D12XboxGetIndirectClampStats(D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats) {
     if (!out_stats) return -1;
     out_stats->CpuClamped = g_indirect_clamped.load(std::memory_order_relaxed);
@@ -23986,6 +29992,8 @@ int32_t D3D12XboxCreateRootSignature(
     // bytes, so it is the same in every run that builds the same signature and
     // says nothing about the handle this session knows the signature by.
     entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
+    entry->lift_contract_digest = blackwall::HashShaderBytes(
+        static_cast<const uint8_t*>(sig_blob->GetBufferPointer()), sig_blob->GetBufferSize());
     // i311: the twin itself is not built here. A signature the console pairs
     // with modules that bind whole is refused nowhere, and a twin under it would
     // only widen what the debug layer watches. The bytes are kept, and the twin
@@ -24256,6 +30264,59 @@ int32_t D3D12XboxPlanBindlessRootSignature(
     return 0;
 }
 
+// Issue #772: a small upload buffer holding one table's indirection metadata
+// words, written once when the table is bound. The binding keeps the resource
+// alive for as long as it names it. The width is rounded up to 256 bytes so the
+// host accepts it whatever the word count.
+#if defined(_WIN32)
+static bool CreateTableMetadataUploadBuffer(ID3D12Device* native,
+                                            const std::vector<std::uint32_t>& words,
+                                            ID3D12Resource** out_buffer,
+                                            uint64_t* out_gpu_address) {
+    if (!native || words.empty() || !out_buffer || !out_gpu_address) return false;
+    *out_buffer = nullptr;
+    *out_gpu_address = 0;
+    const uint64_t byte_count =
+        (static_cast<uint64_t>(words.size()) * sizeof(std::uint32_t) + 255ull) & ~255ull;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = byte_count;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buffer = nullptr;
+    if (FAILED(native->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(&buffer))) ||
+        buffer == nullptr) {
+        if (buffer) buffer->Release();
+        return false;
+    }
+    const D3D12_RANGE read_range{0, 0};
+    void* mapped = nullptr;
+    if (FAILED(buffer->Map(0, &read_range, &mapped)) || !mapped) {
+        buffer->Release();
+        return false;
+    }
+    std::memcpy(mapped, words.data(),
+                static_cast<size_t>(words.size()) * sizeof(std::uint32_t));
+    const D3D12_RANGE written_range{0, static_cast<SIZE_T>(byte_count)};
+    buffer->Unmap(0, &written_range);
+    uint64_t gpu_address = buffer->GetGPUVirtualAddress();
+    if (gpu_address == 0) {
+        buffer->Release();
+        return false;
+    }
+    *out_buffer = buffer;
+    *out_gpu_address = gpu_address;
+    return true;
+}
+#endif
+
 int32_t D3D12XboxCreateBindlessRootSignature(
     uint64_t device_handle,
     const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
@@ -24292,6 +30353,11 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     }
     auto& dev = *it->second;
     auto entry = std::make_unique<RootSignatureEntry>();
+    // Issue #772: the host parameter the table-indirection metadata buffer is
+    // bound at. It is appended after the console's own parameters when the
+    // switch is armed and the signature names a table, so no console parameter
+    // index moves; -1 keeps every other signature unchanged.
+    int32_t metadata_param_idx = -1;
 
 #if defined(_WIN32)
     // A device the Vulkan backend answers has no host D3D12 device behind it, so
@@ -24354,6 +30420,23 @@ int32_t D3D12XboxCreateBindlessRootSignature(
         params[i] = cp;
     }
 
+    // Issue #772: the metadata root parameter is an SRV root descriptor at
+    // t253, space 0, costing two DWORDs of the host's 64-DWORD budget. A
+    // signature whose table would push the budget past the limit keeps its
+    // console parameters alone and gets no metadata parameter.
+    if (TableIndirectionMetadataArmed() && plan.NumTables > 0u &&
+        plan.Cost + 2u <= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        metadata_param_idx = static_cast<int32_t>(desc->NumParameters);
+        D3D12_ROOT_PARAMETER mp{};
+        mp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        mp.Descriptor.ShaderRegister =
+            blackwall::gpu::d3d12x::kTableIndirectionMetadataRegister;
+        mp.Descriptor.RegisterSpace =
+            blackwall::gpu::d3d12x::kTableIndirectionMetadataRegisterSpace;
+        mp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(mp);
+    }
+
     D3D12_ROOT_SIGNATURE_DESC rs_desc{};
     rs_desc.NumParameters = static_cast<UINT>(params.size());
     rs_desc.pParameters = params.empty() ? nullptr : params.data();
@@ -24381,6 +30464,8 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     // The digest of the signature the host was given, which names the pipeline
     // library entries built against it (stage C3).
     entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
+    entry->lift_contract_digest = blackwall::HashShaderBytes(
+        static_cast<const uint8_t*>(sig_blob->GetBufferPointer()), sig_blob->GetBufferSize());
     sig_blob->Release();
     if (FAILED(hr) || !entry->native) {
         return static_cast<int32_t>(hr);
@@ -24388,6 +30473,8 @@ int32_t D3D12XboxCreateBindlessRootSignature(
 #endif
 
     entry->bindless = true;
+    entry->uses_descriptor_table = plan.NumTables > 0u;
+    entry->table_indirection_param_idx = metadata_param_idx;
     entry->remap = remaps;
     entry->bindings.resize(remaps.size());
     entry->uav0_param_idx = plan.FirstUavRootDescriptor == 0xFFFFFFFFu
@@ -24520,6 +30607,15 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
     }
 
     RootParameterBinding& b = rs.bindings[root_param_index];
+    // Issue #772: a rebind replaces the metadata buffer the parameter carried,
+    // so the old words never outlive the table they named.
+#if defined(_WIN32)
+    if (b.metadata_buffer) {
+        b.metadata_buffer->Release();
+        b.metadata_buffer = nullptr;
+    }
+#endif
+    b.metadata_gpu_address = 0;
     b.bound = true;
     b.heap_handle = heap_handle;
     b.base_descriptor = base_descriptor;
@@ -24529,6 +30625,42 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
     b.table_gpu_handle =
         gpu_start + static_cast<uint64_t>(host_base_descriptor) * heap.increment;
     dev.root_binding_stats.TablesBound += 1;
+    // Issue #772: publish the table's indirection metadata. The plan names the
+    // root parameter the metadata buffer binds at, and the host parameter the
+    // signature reserved for it has to be that same slot. With the switch off
+    // no plan is asked, no buffer is made and no word is written.
+    if (TableIndirectionMetadataArmed()) {
+        const blackwall::gpu::d3d12x::TableIndirectionPlan metadata_plan =
+            blackwall::gpu::d3d12x::PlanTableIndirection(
+                num_descriptors, heap.increment,
+                static_cast<std::uint32_t>(rs.remap.size()));
+        bool metadata_ok =
+            metadata_plan.ok && rs.table_indirection_param_idx >= 0 &&
+            metadata_plan.root_parameter ==
+                static_cast<std::uint32_t>(rs.table_indirection_param_idx);
+#if defined(_WIN32)
+        if (metadata_ok) {
+            ID3D12Device* native_dev = NativeDeviceOf(dev);
+            if (!native_dev) {
+                metadata_ok = false;
+            } else {
+                const std::vector<std::uint32_t> words =
+                    blackwall::gpu::d3d12x::EncodeTableIndirectionMetadata(metadata_plan);
+                metadata_ok = !words.empty() &&
+                              CreateTableMetadataUploadBuffer(native_dev, words,
+                                                              &b.metadata_buffer,
+                                                              &b.metadata_gpu_address);
+            }
+        }
+#else
+        metadata_ok = false;
+#endif
+        if (metadata_ok) {
+            dev.root_binding_stats.TableMetadataBound += 1;
+        } else {
+            dev.root_binding_stats.TableMetadataRefused += 1;
+        }
+    }
     return 0;
 }
 
@@ -24729,6 +30861,21 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                 } else {
                     cmd->SetGraphicsRootDescriptorTable(slot, h);
                 }
+                // Issue #772: the table's indirection metadata words, held in
+                // the binding's upload buffer, at the root parameter the plan
+                // named. A signature built with the switch off has no metadata
+                // parameter and binds nothing here.
+                if (rs.table_indirection_param_idx >= 0 && b.metadata_gpu_address != 0) {
+                    const UINT metadata_slot =
+                        static_cast<UINT>(rs.table_indirection_param_idx);
+                    if (compute) {
+                        cmd->SetComputeRootShaderResourceView(metadata_slot,
+                                                              b.metadata_gpu_address);
+                    } else {
+                        cmd->SetGraphicsRootShaderResourceView(metadata_slot,
+                                                               b.metadata_gpu_address);
+                    }
+                }
                 break;
             }
             default:
@@ -24839,6 +30986,7 @@ int32_t D3D12XboxGetBindlessRootSignatureObject(uint64_t device_handle,
     rs.native->AddRef();
     proxy->pc_obj = rs.native;
     proxy->kind = "RootSignature";
+    proxy->root_sig_uses_table = rs.uses_descriptor_table;
     proxy->bindless_device_handle = device_handle;
     proxy->bindless_root_sig_handle = root_sig_handle;
     *out_root_signature = proxy;
@@ -24881,6 +31029,36 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // F22: the COM creation path answers from the pipeline library this handle
     // device carries, so the proxy remembers which device it was opened from.
     proxy->owner_device_handle = device_handle;
+    // Issue #576: the guest COM device proxy has its own lift cache, so the
+    // recorded book is preloaded into it as well when the switch arms it.
+    ResolveShimPipelineWarmup();
+    if (ShimPipelineWarmupArmed()) {
+        const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+            proxy->LiftCacheRef();
+        proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+    }
+    *out_guest_device = proxy;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
+int32_t D3D12XboxCreateNullHostGuestDevice(void** out_guest_device) {
+    if (!out_guest_device) {
+        return -1;
+    }
+    *out_guest_device = nullptr;
+#if defined(_WIN32)
+    // Issue #846: a title-facing device proxy that carries no host adapter, so a
+    // harness can drive the null-device command-allocator fallback. Only the
+    // proxy object and its vtable are set up; no host device exists behind it.
+    auto* proxy = new XboxD3D12DeviceProxy();
+    proxy->lpVtbl = kXboxDeviceProxyVtbl.data();
+    proxy->sdk_version = 0x20004u;
+    proxy->pc_device = nullptr;
+    proxy->pc_adapter = nullptr;
+    proxy->owner_device_handle = 0;
     *out_guest_device = proxy;
     return 0;
 #else
@@ -24929,6 +31107,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     out_stats->DelayedRecycles = counters.delayed_recycles;
     out_stats->KindUpdates = counters.kind_updates;
     out_stats->KindClears = counters.kind_clears;
+    out_stats->SyncedSlots = counters.synced_slots;
+    out_stats->RefusedDoubleSync = counters.refused_double_sync;
+    out_stats->StaleMarks = counters.stale_marks;
     return 0;
 #else
     return -3;
@@ -25160,6 +31341,17 @@ int32_t D3D12XboxInspectConsoleSampler(
     }
     out_info->MinLod = decoded.min_lod;
     out_info->MaxLod = decoded.max_lod;
+    return 0;
+}
+
+int32_t D3D12XboxGetConsoleSamplerSlotStats(D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    const blackwall::gpu::ConsoleSamplerSlotCounters counters =
+        blackwall::gpu::GetConsoleSamplerSlotCounters();
+    out_stats->Decoded = counters.decoded;
+    out_stats->Fallback = counters.fallback;
     return 0;
 }
 
@@ -25697,19 +31889,11 @@ int32_t D3D12XboxWriteConsoleSampler(
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(host_entry) * heap.increment;
 
-    D3D12_SAMPLER_DESC d{};
-    d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
-    d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_u);
-    d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_v);
-    d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_w);
-    d.MipLODBias = decoded.mip_lod_bias;
-    d.MaxAnisotropy = decoded.max_anisotropy;
-    d.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded.comparison_func);
-    for (uint32_t i = 0; i < 4u; ++i) {
-        d.BorderColor[i] = decoded.border_color[i];
-    }
-    d.MinLOD = decoded.min_lod;
-    d.MaxLOD = decoded.max_lod;
+    // Issue #833: this console sampler write decodes the same 27-dword block
+    // the sampler-create slot decodes, so its description is recorded for the
+    // runtime-coverage static samplers an extended root signature appends.
+    RememberConsoleSamplerDescription(decoded);
+    const D3D12_SAMPLER_DESC d = HostSamplerDescToD3d12(decoded);
     // A device the Vulkan backend answers has no host D3D12 device behind it, so
     // the D3D12 objects below cannot be made: the call says which case it is
     // instead of reaching through a null backend.
@@ -25736,12 +31920,11 @@ int32_t D3D12XboxWriteConsoleSampler(
 #endif
 }
 
-int32_t D3D12XboxCreateGraphicsPipelineState(
+static int32_t CreateGraphicsPipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
-    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0 ||
-        !desc->PS.Bytecode || desc->PS.BytecodeLength == 0) {
+    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0) {
         return -1;
     }
     *out_pso_handle = 0;
@@ -25756,41 +31939,75 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         return -2;
     }
 
+    // Issue #832: a graphics state with no pixel shader is the standard
+    // depth-only shape. The pixel-stage lift and the vertex-to-pixel linkage
+    // repair are skipped when the pixel module is absent; when it is present
+    // both run exactly as before.
+    const bool has_pixel_stage =
+        desc->PS.Bytecode != nullptr && desc->PS.BytecodeLength != 0;
     std::vector<uint8_t> vs_in(
         static_cast<const uint8_t*>(desc->VS.Bytecode),
         static_cast<const uint8_t*>(desc->VS.Bytecode) + desc->VS.BytecodeLength);
-    std::vector<uint8_t> ps_in(
-        static_cast<const uint8_t*>(desc->PS.Bytecode),
-        static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    std::vector<uint8_t> ps_in;
+    if (has_pixel_stage) {
+        ps_in.assign(static_cast<const uint8_t*>(desc->PS.Bytecode),
+                     static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    }
 
     blackwall::ShaderTranslationResult vs_tr{};
     blackwall::ShaderTranslationResult ps_tr{};
     // F49: the pixel shader this state is built from, by the console container's own
     // hash, and the learned-fallback table its lift is answered from.
-    const uint64_t pixel_shader_hash = blackwall::HashShaderBytes(ps_in.data(), ps_in.size());
+    const uint64_t pixel_shader_hash =
+        has_pixel_stage ? blackwall::HashShaderBytes(ps_in.data(), ps_in.size()) : 0;
     const auto learned = LearnedFallbackTable();
-    if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr); !st.ok()) {
-        return static_cast<int32_t>(st.code);
+    // Issue #576: with the warmup switch armed, the device's lift cache is
+    // consulted, so a module the device-creation preload already lifted is
+    // answered from the cache rather than lifted again; with the switch off
+    // this is the translation it was. The root signature blob digest is the
+    // lift contract both the preload and this path key by.
+    // Issue #642: the family pre-request also lifts recorded siblings into the
+    // same cache, so the handle path consults it while either switch is armed.
+    // The cache is held through a shared pointer because the family factory
+    // captures it by value: a sibling lift job queued or running when this
+    // device is destroyed keeps the cache alive instead of touching a freed one.
+    std::shared_ptr<blackwall::rdna2::LiftCache> family_lift_cache;
+    if ((ShimPipelineWarmupArmed() || ShimPipelineFamilyPrefetchArmed()) &&
+        dev.backend != nullptr) {
+        family_lift_cache = dev.backend->LiftCacheShared();
     }
-    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, nullptr, 0, learned.get());
+    blackwall::rdna2::LiftCache* lift_cache = family_lift_cache.get();
+    const uint64_t family_shader_identity =
+        blackwall::HashShaderBytes(vs_in.data(), vs_in.size());
+    const uint64_t lift_contract = lift_cache ? rs_it->second->lift_contract_digest : 0ull;
+    if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr, lift_cache, lift_contract);
         !st.ok()) {
         return static_cast<int32_t>(st.code);
+    }
+    if (has_pixel_stage) {
+        if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
+                                                         learned.get());
+            !st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     // i322: the same VS-PS linkage fix on the lift the COM creation path runs,
     // before the state is built here. The re-lifted module is owned by `vs_tr`
     // and outlives the compile branches below, including the pool's deferred
     // compile, which copies it.
-    if (vs_tr.pc_bytecode.empty() == false && ps_tr.pc_bytecode.empty() == false) {
+    if (has_pixel_stage && vs_tr.pc_bytecode.empty() == false &&
+        ps_tr.pc_bytecode.empty() == false) {
         D3D12_SHADER_BYTECODE vs_bytes{vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         D3D12_SHADER_BYTECODE ps_bytes{ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
         if (RepairGraphicsStateLinkage(
                 vs_bytes, ps_bytes,
-                [&vs_in, &learned](
+                [&vs_in, &learned, lift_cache, lift_contract](
                     const std::vector<blackwall::rdna2::ExtraOutputRow>& extra,
                     blackwall::ShaderTranslationResult* out_result) {
-                    return blackwall::TranslateXboxShaderToPc(vs_in, *out_result, nullptr, 0,
-                                                              learned.get(), nullptr, &extra)
+                    return blackwall::TranslateXboxShaderToPc(vs_in, *out_result, lift_cache,
+                                                              lift_contract, learned.get(),
+                                                              nullptr, &extra)
                         .ok();
                 },
                 &vs_tr, "handle CreateGraphicsPipelineState")) {
@@ -25834,7 +32051,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                       ? rs_it->second->native_extended
                                       : rs_it->second->native;
         pso_desc.VS = {vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
-        pso_desc.PS = {ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
+        pso_desc.PS = has_pixel_stage
+                          ? D3D12_SHADER_BYTECODE{ps_tr.pc_bytecode.data(),
+                                                  ps_tr.pc_bytecode.size()}
+                          : D3D12_SHADER_BYTECODE{};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
         pso_desc.BlendState.IndependentBlendEnable = FALSE;
         pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -25845,8 +32065,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.DepthStencilState.DepthEnable = FALSE;
         pso_desc.DepthStencilState.StencilEnable = FALSE;
         pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso_desc.NumRenderTargets = 1;
-        pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        if (has_pixel_stage) {
+            pso_desc.NumRenderTargets = 1;
+            pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        }
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
         // C3: the attached library is asked before the driver is asked to compile,
@@ -25855,10 +32077,9 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // sample count and the serialized root signature - so a state an earlier
         // run stored is found again, while the handles this session happens to use
         // play no part in it.
-        uint64_t library_digest = CacheFold(vs_tr.translated_hash, ps_tr.translated_hash);
-        library_digest = CacheFold(library_digest, rtv_fmt);
-        library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
-        library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
+        const uint64_t library_digest = GraphicsManifestPipelineKey(
+            vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
+            rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
         // A state it already holds is not stored again, because a store of a state
@@ -25939,8 +32160,13 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             // this path, because a compile that may be refused has to be the
             // caller's own.
             LoadPipelineJournalFor(dev.pipeline_cache_directory);
-            hr = CompileGraphicsPipelineWithPool(native_dev, pso_desc, library_digest,
-                                                 &entry->native);
+            if (ShimPipelineFamilyPrefetchArmed() && family_shader_identity != 0) {
+                ShimPipelinePool().RecordFamily(
+                    blackwall::gpu::PipelineFamilyKey{library_digest, family_shader_identity});
+            }
+            hr = CompileGraphicsPipelineWithPool(
+                native_dev, pso_desc, library_digest, &entry->native,
+                ShimFamilyCompileFactory(family_lift_cache));
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
                 retry_under_twin();
@@ -25952,17 +32178,16 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
                 static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
-            const blackwall::Status compiled =
-                blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
-            if (!compiled.ok()) {
-                std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-                retry_under_twin();
-                if (FAILED(hr) || !entry->native) {
-                    entry->native = nullptr;
-                    return compiled.code == blackwall::StatusCode::ShaderError
-                               ? static_cast<int32_t>(E_OUTOFMEMORY)
-                               : static_cast<int32_t>(hr);
-                }
+            const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                shader_bytes, build,
+                [&]() {
+                    retry_under_twin();
+                    return entry->native != nullptr;
+                },
+                &hr);
+            if (FAILED(ceiling_hr) || !entry->native) {
+                entry->native = nullptr;
+                return static_cast<int32_t>(ceiling_hr);
             }
         } else {
             const blackwall::Status built = build(0);
@@ -25991,7 +32216,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // them without this title.
         RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
                                      vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
-                                     rs_it->second->blob_digest);
+                                     rs_it->second->lift_contract_digest);
         // F29: a state this run compiled has its blob written for the next run, and
         // is tracked as resident so a later sweep can tell a state the frame draws
         // with from one it never touches. A state the twin built stays out of it:
@@ -26033,7 +32258,17 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     return 0;
 }
 
-int32_t D3D12XboxCreateComputePipelineState(
+int32_t D3D12XboxCreateGraphicsPipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateGraphicsPipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
+}
+
+static int32_t CreateComputePipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_COMPUTE_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
@@ -26056,7 +32291,16 @@ int32_t D3D12XboxCreateComputePipelineState(
         static_cast<const uint8_t*>(desc->CS.Bytecode),
         static_cast<const uint8_t*>(desc->CS.Bytecode) + desc->CS.BytecodeLength);
     blackwall::ShaderTranslationResult cs_tr{};
-    if (auto st = blackwall::TranslateXboxShaderToPc(cs_in, cs_tr); !st.ok()) {
+    // Issue #576: with the warmup switch armed, the device's lift cache is
+    // consulted, so a module the device-creation preload already lifted is
+    // answered from the cache rather than lifted again.
+    blackwall::rdna2::LiftCache* lift_cache =
+        (ShimPipelineWarmupArmed() && dev.backend != nullptr) ? &dev.backend->LiftCache()
+                                                              : nullptr;
+    if (auto st = blackwall::TranslateXboxShaderToPc(
+            cs_in, cs_tr, lift_cache,
+            lift_cache ? rs_it->second->lift_contract_digest : 0ull);
+        !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
 
@@ -26065,7 +32309,17 @@ int32_t D3D12XboxCreateComputePipelineState(
     entry->is_compute = true;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->pso_key = pso_key;
+    // Issue #746: the digest the pipeline book names this compute state by is
+    // computed before the cache lookup, so a handle served from the PSO cache
+    // carries the same digest as the one that built the state and a dispatch
+    // through either records the drawn hot set.
+    const uint64_t library_digest =
+        CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull), rs_it->second->blob_digest);
+    entry->state_digest = library_digest;
     entry->uses_spill_arena = cs_tr.uses_spill_arena;
+    // Issue #575: the compute shape recorded beside a contained driver fault.
+    const uint32_t compute_shape =
+        ComputeShapeFrom(cs_tr.uses_spill_arena, rs_it->second->uses_descriptor_table);
     // Issue #96: the arena of a spill-using device is made when the state that
     // reads it is made, so the buffer a dispatch writes is never created in the
     // middle of a submission.
@@ -26102,9 +32356,6 @@ int32_t D3D12XboxCreateComputePipelineState(
         // C3: the attached library is asked first, and what it does not hold is
         // compiled and stored. The name follows the translated module and the
         // serialized root signature only, so it is the same in a later run.
-        const uint64_t library_digest =
-            CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull),
-                      rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         if (dev.active_library && dev.active_library->native) {
             ID3D12PipelineState* from_library = nullptr;
@@ -26129,8 +32380,7 @@ int32_t D3D12XboxCreateComputePipelineState(
             pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
         }
         if (!entry->native) {
-            HRESULT hr = GuardedCreateComputePipeline(
-                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+            HRESULT hr = E_FAIL;
             // i311: the refusal the console pairing's under-bind gets is answered
             // with one retry under the runtime-coverage twin. A state the twin
             // built is flagged and kept out of the library and the disk blob
@@ -26140,17 +32390,55 @@ int32_t D3D12XboxCreateComputePipelineState(
             // dispatch binds the plain signature the twin's state does not
             // match.
             bool twin_built = false;
-            if (hr == E_INVALIDARG && entry->native == nullptr &&
-                SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
+            const auto retry_under_twin = [&]() {
+                if (hr != E_INVALIDARG || entry->native != nullptr) return;
+                if (FAILED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) return;
                 pso_desc.pRootSignature = rs_it->second->native_extended;
                 pso_desc.CachedPSO.pCachedBlob = nullptr;
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
                 hr = GuardedCreateComputePipeline(
-                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                    compute_shape, &dev.pso_refused);
                 twin_built = SUCCEEDED(hr) && entry->native != nullptr;
-            }
-            if (FAILED(hr) || !entry->native) {
-                return static_cast<int32_t>(hr);
+            };
+            if (ShaderHeapCeilingArmed()) {
+                // N7: the handle compute build goes through the same ceiling
+                // decision as the handle graphics build, in the same order and
+                // charging the compute shader bytecode only. The state this
+                // builds is cached for the device's life, so the bytes are held
+                // rather than handed back, as the graphics handle path holds
+                // them.
+                const std::uint64_t shader_bytes =
+                    static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+                const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                    hr = GuardedCreateComputePipeline(
+                        native_dev, pso_desc, &entry->native, library_digest,
+                        cs_tr.translated_hash, compute_shape, &dev.pso_refused);
+                    if (FAILED(hr) || !entry->native) {
+                        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                        "CreateComputePipelineState failed");
+                    }
+                    return blackwall::Status::Ok();
+                };
+                const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                    shader_bytes, build,
+                    [&]() {
+                        retry_under_twin();
+                        return entry->native != nullptr;
+                    },
+                    &hr);
+                if (FAILED(ceiling_hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return static_cast<int32_t>(ceiling_hr);
+                }
+            } else {
+                hr = GuardedCreateComputePipeline(
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                    compute_shape, &dev.pso_refused);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    return static_cast<int32_t>(hr);
+                }
             }
             if (!twin_built && dev.active_library && dev.active_library->native) {
                 if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
@@ -26162,6 +32450,11 @@ int32_t D3D12XboxCreateComputePipelineState(
                 PersistPsoBlob(dev, native_dev, library_digest, entry->native);
             }
         }
+        // Issue #746: the built state is recorded in the run's pipeline book,
+        // with the console compute shader blob it was built from. The digest
+        // the book names it by is the state_digest set above for both paths.
+        RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
+                                    rs_it->second->lift_contract_digest);
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
@@ -26178,6 +32471,16 @@ int32_t D3D12XboxCreateComputePipelineState(
     dev.psos[handle] = std::move(entry);
     *out_pso_handle = handle;
     return 0;
+}
+
+int32_t D3D12XboxCreateComputePipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_COMPUTE_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateComputePipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
 }
 
 int32_t D3D12XboxDestroyPipelineState(uint64_t device_handle, uint64_t pso_handle) {
@@ -26237,8 +32540,22 @@ int32_t D3D12XboxDispatchCompute(
                    pso_it->second->root_sig_handle, group_x);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
+    }
+
+    // Issue #746: a dispatch bind is the compute state's use, so the state's
+    // digest joins the drawn hot set once the dispatch has passed validation.
+    // The digest the book names the state by is its manifest pipeline key too
+    // (issue #852), so the line carries the same value in both columns. The
+    // device lock is already held, so the hot set takes its lock-free record
+    // directly and the residency tracker keeps its own lock.
+    if (pso_it->second->state_digest != 0) {
+        if (!ShimDrawnHotsetDirectory().empty()) {
+            ShimDrawnHotset().RecordComputeDispatch(pso_it->second->state_digest,
+                                                    pso_it->second->state_digest);
+        }
+        dev.pso_residency.MarkDrawn(pso_it->second->state_digest);
     }
 
     // Issue #96: the arena is made before this dispatch records anything, so a
@@ -26376,7 +32693,7 @@ int32_t D3D12XboxDispatchCompute(
     // Stage CORE-E3: the submission is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -26443,7 +32760,7 @@ int32_t D3D12XboxRenderWithPipelineState(
                    pso_it->second->root_sig_handle, vertex_count);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -26588,7 +32905,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     // Stage CORE-E3: the frame is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -26838,6 +33155,20 @@ int32_t D3D12XboxDispatchRays(
     if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
         return -2;
     }
+    // i751: the unbuilt-structure policy. With the switch armed, a dispatch
+    // that names a structure with no build generation (or one still held) is
+    // dropped: the host dispatch is never issued, the outputs are cleared and
+    // the call answers the empty valid root.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(desc->TlasHandle, false, rt_policy,
+                                          "D3D12XboxDispatchRays")
+            .drop) {
+        if (out_result) {
+            std::memset(out_result, 0, sizeof(*out_result));
+        }
+        return 0;
+    }
     auto as_it = dev.accel_structs.find(desc->TlasHandle);
     if (as_it == dev.accel_structs.end()) {
         return -2;
@@ -26980,6 +33311,17 @@ int32_t D3D12XboxTraceRayInline(
     if (dev_it == g_devices.end()) {
         return -2;
     }
+    // i751: with the policy armed, an inline trace naming a structure with no
+    // build generation is dropped: the hit stays cleared (a miss on the empty
+    // valid root) and no host work runs.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(tlas_handle, false, rt_policy,
+                                          "D3D12XboxTraceRayInline")
+            .drop) {
+        std::memset(out_hit, 0, sizeof(*out_hit));
+        return 0;
+    }
     auto as_it = dev_it->second->accel_structs.find(tlas_handle);
     if (as_it == dev_it->second->accel_structs.end()) {
         return -2;
@@ -27038,9 +33380,41 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoBlobLoads = dev.pso_blob_loads;
     out_stats->PsoBlobMisses = dev.pso_blob_misses;
     out_stats->PsoBlobPersistFailures = dev.pso_blob_persist_failures;
+    // Issue #577: the writer queue's pending and dropped counts and the
+    // read-ahead prefetch's hits, misses, prefetched bytes and refusals.
+    const blackwall::gpu::PsoBlobCacheStats blob_stats = dev.pso_blobs.Stats();
+    out_stats->PsoBlobPending = blob_stats.pending;
+    out_stats->PsoBlobPendingBytes = blob_stats.pending_bytes;
+    out_stats->PsoBlobDropped = blob_stats.dropped;
+    out_stats->PsoPrefetchHits = blob_stats.prefetch_hits;
+    out_stats->PsoPrefetchMisses = blob_stats.prefetch_misses;
+    out_stats->PsoPrefetchedBytes = blob_stats.prefetched_bytes;
+    out_stats->PsoPrefetchRefused = blob_stats.prefetch_refused;
     out_stats->PsoColdEvictions = dev.pso_cold_evictions;
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);
+    // Issue #576: the in-run preload counters and the device lift cache's own
+    // hit and miss counts, so a boot reports what was preloaded, deferred and
+    // refused and whether a later state reused the preloaded module.
+    const blackwall::gpu::PipelinePreloadStats preload = ShimPreloadStatsFor(dev.preload_run);
+    out_stats->PsoPreloadEntries = preload.entries;
+    out_stats->PsoPreloadUnique = preload.unique;
+    out_stats->PsoPreloadAdmitted = preload.admitted;
+    out_stats->PsoPreloadSubmitted = preload.submitted;
+    out_stats->PsoPreloaded = preload.preloaded;
+    out_stats->PsoPreloadDeferred = preload.deferred;
+    out_stats->PsoPreloadRefused = preload.refused;
+    out_stats->PsoPreloadCancelled = preload.cancelled;
+    out_stats->PsoPreloadAdmittedBytes = preload.admitted_bytes;
+    out_stats->PsoPreloadStopReason = static_cast<uint64_t>(preload.stop);
+    if (dev.backend != nullptr) {
+        const blackwall::rdna2::LiftCache* lift_cache = dev.backend->LiftCacheIfCreated();
+        if (lift_cache != nullptr) {
+            const blackwall::rdna2::LiftCacheStats lift = lift_cache->Stats();
+            out_stats->LiftCacheHits = lift.hits;
+            out_stats->LiftCacheMisses = lift.misses;
+        }
+    }
     return 0;
 }
 
@@ -27472,10 +33846,192 @@ int32_t D3D12XboxLoadPipelineCache(
 }  // extern "C"
 
 // ---------------------------------------------------------------------------
-// Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
+// Issue #635: the written slot map of the device and command-list proxy
+// vtables, validated against the live tables the shim built.
 // ---------------------------------------------------------------------------
+namespace {
+
+struct VtableMapSelection {
+    const void* const* table = nullptr;
+    size_t table_count = 0;
+    const void* const* probe_template = nullptr;
+    size_t probe_count = 0;
+    const blackwall::gpu::d3d12x::VtableSlotInfo* map = nullptr;
+    size_t map_count = 0;
+};
+
+// The slot addresses of a table of function pointers. The map validation only
+// compares and hands back those addresses; it never calls through this view.
+template <typename Fn, size_t N>
+const void* const* TableSlotAddresses(const std::array<Fn, N>& table) {
+    return reinterpret_cast<const void* const*>(
+        reinterpret_cast<const void*>(table.data()));
+}
+
+// The tables BuildXboxDeviceProxyVtable and BuildCmdListVtable start from, with
+// every slot on its counted probe handler. A slot the built table points at
+// this entry for is a probe; any other entry is a wired method. Issue #844 adds
+// the templates of the DMA command-list table, the IDXGI device proxy and the
+// pipeline-library proxy.
+const auto kDeviceProbeSlotTemplate = MakeProxyVtable(std::make_index_sequence<133>{});
+const auto kCmdListProbeSlotTemplate = MakeCmdListVtable(std::make_index_sequence<147>{});
+const auto kDmaCmdListProbeSlotTemplate = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
+const auto kDxgiDeviceProbeSlotTemplate = MakeDxgiDevProxyVtable(std::make_index_sequence<21>{});
+std::array<PipelineLibraryFn, 13> BuildPipelineLibraryProbeTemplate() {
+    std::array<PipelineLibraryFn, 13> vtbl{};
+    for (auto& slot : vtbl) slot = &PipelineLibraryPrivateData;
+    return vtbl;
+}
+const auto kPipelineLibraryProbeSlotTemplate = BuildPipelineLibraryProbeTemplate();
+
+bool SelectVtableMap(uint32_t interface_kind, VtableMapSelection* out) {
+    if (!out) return false;
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DEVICE) {
+        out->table = TableSlotAddresses(kXboxDeviceProxyVtbl);
+        out->table_count = kXboxDeviceProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kDeviceProbeSlotTemplate);
+        out->probe_count = kDeviceProbeSlotTemplate.size();
+        out->map = d3d12x::kDeviceVtableSlotMap.data();
+        out->map_count = d3d12x::kDeviceVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) {
+        out->table = TableSlotAddresses(kXboxCmdListProxyVtbl);
+        out->table_count = kXboxCmdListProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kCmdListProbeSlotTemplate);
+        out->probe_count = kCmdListProbeSlotTemplate.size();
+        out->map = d3d12x::kCmdListVtableSlotMap.data();
+        out->map_count = d3d12x::kCmdListVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST) {
+        out->table = TableSlotAddresses(kXboxDmaCmdListProxyVtbl);
+        out->table_count = kXboxDmaCmdListProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kDmaCmdListProbeSlotTemplate);
+        out->probe_count = kDmaCmdListProbeSlotTemplate.size();
+        out->map = d3d12x::kDmaCmdListVtableSlotMap.data();
+        out->map_count = d3d12x::kDmaCmdListVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE) {
+        out->table = TableSlotAddresses(kXboxDXGIDeviceProxyVtbl);
+        out->table_count = kXboxDXGIDeviceProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kDxgiDeviceProbeSlotTemplate);
+        out->probe_count = kDxgiDeviceProbeSlotTemplate.size();
+        out->map = d3d12x::kDxgiDeviceVtableSlotMap.data();
+        out->map_count = d3d12x::kDxgiDeviceVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY) {
+        out->table = TableSlotAddresses(kXboxPipelineLibraryVtbl);
+        out->table_count = kXboxPipelineLibraryVtbl.size();
+        out->probe_template = TableSlotAddresses(kPipelineLibraryProbeSlotTemplate);
+        out->probe_count = kPipelineLibraryProbeSlotTemplate.size();
+        out->map = d3d12x::kPipelineLibraryVtableSlotMap.data();
+        out->map_count = d3d12x::kPipelineLibraryVtableSlotMap.size();
+        return true;
+    }
+    return false;
+}
+
+bool VtableMapMatchesSelection(const VtableMapSelection& selection) {
+    if (!selection.table || !selection.probe_template || !selection.map) return false;
+    if (selection.table_count != selection.map_count ||
+        selection.table_count != selection.probe_count) {
+        return false;
+    }
+    for (size_t i = 0; i < selection.table_count; ++i) {
+        const auto& entry = selection.map[i];
+        if (entry.slot != i || entry.name == nullptr || entry.name[0] == '\0') return false;
+        // Slots 0 to 2 are the shared IUnknown prefix, which every table carries
+        // from the start, so they are never probes. Every slot past the prefix
+        // is a probe when it still points at the template's traced stub.
+        const bool table_is_probe = i >= 3 && selection.table[i] == selection.probe_template[i];
+        if (table_is_probe != entry.probe) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 extern "C" {
 
+int32_t D3D12XboxGetVtableSlotMap(uint32_t interface_kind,
+                                  D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries, uint32_t capacity,
+                                  uint32_t* out_count) {
+    VtableMapSelection selection;
+    if (!SelectVtableMap(interface_kind, &selection)) return -2;
+    if (out_count) *out_count = static_cast<uint32_t>(selection.map_count);
+    if (!VtableMapMatchesSelection(selection)) return -1;
+    if (out_entries) {
+        const uint32_t count =
+            static_cast<uint32_t>(std::min<size_t>(capacity, selection.map_count));
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& entry = selection.map[i];
+            out_entries[i].Slot = entry.slot;
+            out_entries[i].State = entry.probe ? D3D12XBOX_VTABLE_SLOT_STATE_PROBE
+                                               : D3D12XBOX_VTABLE_SLOT_STATE_WIRED;
+            std::snprintf(out_entries[i].Name, sizeof(out_entries[i].Name), "%s",
+                          entry.name != nullptr ? entry.name : "");
+        }
+    }
+    return 0;
+}
+
+int32_t D3D12XboxGetVtableSlotHandler(uint32_t interface_kind, uint32_t slot,
+                                      void** out_handler) {
+    if (!out_handler) return -1;
+    *out_handler = nullptr;
+    VtableMapSelection selection;
+    if (!SelectVtableMap(interface_kind, &selection)) return -1;
+    if (!VtableMapMatchesSelection(selection)) return -1;
+    if (slot >= selection.table_count) return -1;
+    *out_handler = const_cast<void*>(selection.table[slot]);
+    return 0;
+}
+
+int32_t D3D12XboxGetSharedHandleStats(D3D12XBOX_SHARED_HANDLE_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_SHARED_HANDLE_STATS{};
+    out_stats->Created = g_shared_handle_created.load(std::memory_order_relaxed);
+    out_stats->Opened = g_shared_handle_opened.load(std::memory_order_relaxed);
+    out_stats->NamedOpened = g_shared_handle_named_opened.load(std::memory_order_relaxed);
+    out_stats->Refusals = g_shared_handle_refusals.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetSharedHandleStats(void) {
+    g_shared_handle_created.store(0, std::memory_order_relaxed);
+    g_shared_handle_opened.store(0, std::memory_order_relaxed);
+    g_shared_handle_named_opened.store(0, std::memory_order_relaxed);
+    g_shared_handle_refusals.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #846: the command-allocator creation counters, cumulative since process
+// start and shared by every device proxy this shim makes.
+int32_t D3D12XboxGetCommandAllocatorStats(D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_COMMAND_ALLOCATOR_STATS{};
+    out_stats->Created = g_command_allocator_created.load(std::memory_order_relaxed);
+    out_stats->NullDeviceFallbacks =
+        g_command_allocator_null_device.load(std::memory_order_relaxed);
+    out_stats->HostRefusals = g_command_allocator_host_refused.load(std::memory_order_relaxed);
+    out_stats->LastRefusalCode = g_command_allocator_last_refusal.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetCommandAllocatorStats(void) {
+    g_command_allocator_created.store(0, std::memory_order_relaxed);
+    g_command_allocator_null_device.store(0, std::memory_order_relaxed);
+    g_command_allocator_host_refused.store(0, std::memory_order_relaxed);
+    g_command_allocator_last_refusal.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
+// ---------------------------------------------------------------------------
 int32_t D3D12XboxGetVtableSlotTelemetry(D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY* out_entries,
                                         uint32_t capacity, uint32_t* out_count) {
     uint32_t total = 0;
@@ -27529,6 +34085,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
     out->DredPageFaultFreedAllocations =
         static_cast<uint32_t>(tdr.dred.recently_freed_allocations.size());
     out->LearnedPixelShadersRecorded = tdr.learned_recorded;
+    out->DredCaptured = tdr.dred_captured;
+    out->DredSkippedAlreadyCaptured = tdr.dred_skipped_already_captured;
+    out->DredFailed = tdr.dred_failed;
     out->BreadcrumbsRecorded = tdr.recorded;
     out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
     out->Submissions = tdr.submissions;
@@ -27541,6 +34100,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
         out->LastCommandListId = record.command_list_id;
         out->LastPipelineStateHandle = record.pipeline_state_handle;
         out->LastRootSignatureHandle = record.root_signature_handle;
+        // Issue #846: the reserved word of the newest entry, which holds the
+        // host failure code when that entry is a refused allocator creation.
+        out->LastCommandReserved = record.reserved;
     }
 }
 
@@ -27564,10 +34126,11 @@ int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
         out_diagnostics->DeviceRemovedReason = reason;
         out_diagnostics->DeviceRemoved = reason == 0 ? 0u : 1u;
         if (reason != 0) {
-            // The host's own state is the authority, so the tracker is brought in
-            // line with it before DRED's output is read.
-            tdr.MarkRemoved(reason);
-            CaptureDredOutput(native_device, tdr);
+            // The host's own state is the authority, so the removal latch is
+            // brought in line with it. A removal already latched by a present,
+            // fence or submit call captured once; this read returns that stored
+            // copy and asks DRED nothing again.
+            MarkRemovedWithDevice(native_device, &tdr, reason);
         }
     }
 #else
@@ -27685,6 +34248,9 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
         static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) {
         return 0;
     }
+    // Issue #763: the bindings go in front of the calls already waiting on the
+    // list, so the host list keeps the order the title recorded.
+    DrainDeferredShimCalls(obj);
     return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
 }
 #endif

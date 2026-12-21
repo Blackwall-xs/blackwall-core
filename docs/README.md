@@ -17,9 +17,10 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem identity mapping: 64 KiB PFNs, 2 MiB clusters, per-adapter D3D12 heap plan, and page-op metrics |
 | [TIER3_PROGRESS.md](TIER3_PROGRESS.md) | Contributors & AI agents | Living Tier 3 checklist, opcode/module parity counts, and next-step handoff |
 | [HANDOFF.md](HANDOFF.md) | Maintainers & AI agents | Current branch/CI status, exact MSVC + Ninja build commands, recent commit history, and active work queue |
+| [BASELINE_HISTORY.md](BASELINE_HISTORY.md) | Maintainers & AI agents | Frozen per-branch CTest baseline notes moved out of the shared header lines; the live figure is the generated baseline block in `TIER3_PROGRESS.md`, `HANDOFF.md` and `AAA_READINESS.md` |
 | [D3D12X_TRANSLATION.md](D3D12X_TRANSLATION.md) | D3D12.X layer developers | The console-to-PC call mapping: device, queues, present, descriptors and resources |
 | [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) | GPU developers, CI owners | F12: the whole-frame D3D12.X to Vulkan command bridge, the COM-boundary frame recorder, the offline replayer and `blackwall_frame_capture` |
-| [FRAME_LOG.md](FRAME_LOG.md) | Core & runtime developers, maintainers | Issues #529, #568 and #589: the versioned per-frame text log, its switches and schema (v2 session summary and period statistics), the optional session metadata comment line, and the offline comparison tool with timing windows, period thresholds and exit codes |
+| [FRAME_LOG.md](FRAME_LOG.md) | Core & runtime developers, maintainers | Issues #529, #568, #589 and #645: the versioned per-frame text log, its switches and schema (v2 session summary and period statistics), the optional session metadata comment line and bottleneck verdict record with its nine ordered rules, and the offline comparison tool with timing windows, period thresholds, verdict output and exit codes |
 | [AV_SYNC.md](AV_SYNC.md) | Audio & runtime developers, maintainers | Issue #586: the deterministic audio and video sync harness, its injectable clocks and budget limits, the failures that name the offending clock and sample, and the `blackwall.av-sync.evidence/1` document the playability verifier accepts as audio evidence |
 | [DESCRIPTOR_MIRROR.md](DESCRIPTOR_MIRROR.md) | D3D12.X layer & GPU developers | F9: console descriptor heap mirroring and pooling above the host limit, the async pipeline pool and its bounded wait-once, the pipeline book and the offline warm-up |
 | [BENCHMARKS.md](BENCHMARKS.md) | Core & GPU developers, maintainers | The M1/M2 measurement harness and the M3 Stage 4 targets: what is measured and where the numbers come from, the arms, the `blackwall.bench.title/1` per-title report format, the measured-per-title gate and its CI job, and what the harness does not prove |
@@ -28,8 +29,19 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [../include/blackwall/version.hpp](../include/blackwall/version.hpp) | Core developers | Project version and licence identity, generated from the `project(... VERSION ...)` line in `CMakeLists.txt` |
 
 Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs,
-`G3` scripts, `G4` status, `G5` asset policy); CI runs the same script on every
+`G3` scripts, `G4` status, `G5` asset policy, `G6` test labels); CI runs the same script on every
 push and pull request. [CONTRIBUTING.md](../CONTRIBUTING.md) section 10 states
 the G5 rules and how to add an allowlisted asset.
+
+## Per-issue doc notes
+
+The per-issue entries of [HANDOFF.md](HANDOFF.md),
+[AAA_READINESS.md](AAA_READINESS.md), [TIER3_PROGRESS.md](TIER3_PROGRESS.md) and
+[FRAME_LOG.md](FRAME_LOG.md) live in `docs/notes/issue-<n>.md`, one file per
+issue, and are rendered between `BLACKWALL_NOTES` markers by
+`tools/generate_doc_notes.py`, called from `python tools/generate_status.py`.
+Add or edit your issue's note file and run the generator; do not edit the marked
+regions by hand. The note file format and the section keys are in
+[CONTRIBUTING.md](../CONTRIBUTING.md#per-issue-doc-notes-docsnotes).
 
 The plan, the glossary, the architecture decision records and the reverse-engineering studies live in [`plan/`](plan/README.md), which the archived planning repository was folded into. The core language decision is [ADR 0001](plan/adr/0001-cplusplus-core-language.md): C++20/CMake, GPL-3.0-or-later.

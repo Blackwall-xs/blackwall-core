@@ -42,16 +42,23 @@ No title binary, asset, offset or capture is used by either.
   engine refuses to return a relocated address and reports the reservation as
   failed instead. Windows and Linux are the supported hosts.
 - **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
-  accepts a different PFN per address. A PFN may be bound at most once: a
-  frame that is already bound at another address is refused, so one address
-  can never free a frame another address still uses. Unmap preserves the
-  reservation so the range can be mapped again.
+  accepts a different PFN per address. The binding table keys on frame and
+  view with an alias count: one frame may be bound at several addresses, each
+  bind adding a view and one alias, and a write through one exact-path view is
+  visible through every other. Unbinding one view leaves the frame bound at
+  the addresses that remain, and a frame the allocator owns returns to the
+  store only when its last view is dropped. Unmap preserves the reservation so
+  the range can be mapped again.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
-  ADR 0004 adds per range class: `ranges_by_rung[rung][class]`,
-  `bytes_copied_by_class[class]`, `refused_ranges` for every refusal and
-  `refused_distinct_ranges` for the ones that got a log line.
+  Frame aliases are carried too: `aliased_frames` (frames bound at two or more
+  addresses right now), `max_frame_aliases` (the most views one frame reached
+  since reset) and `alias_bindings_total` (binds that added a second or later
+  view of a frame already bound). ADR 0004 adds per range class:
+  `ranges_by_rung[rung][class]`, `bytes_copied_by_class[class]`,
+  `refused_ranges` for every refusal and `refused_distinct_ranges` for the ones
+  that got a log line.
 - **Per-adapter-class D3D12 heap plan.** The adapter is classified integrated,
   discrete, software or unknown, and the plan selects a real heap type:
 
@@ -107,8 +114,11 @@ switch off no range is reserved and every path is unchanged. On an in-process
 `BLACKWALL_IN_PROCESS` before the boot parser and the title profile run; a
 child-process run reserves nothing in the parent, and when a profile key turns
 in-process off the boot resolver releases the entry reservation before the child
-process is created. The low-4-GiB row delegates to the process cushion of
-`#526`, so the device-time ensure finds the entry reservation already held and
+process is created. A safe-mode run leaves the reservation off: the entry step
+resolves `--safe-mode`/`--no-safe-mode` and `BLACKWALL_SAFE_MODE` before
+reserving, and a profile-only `safe_mode` releases the entry reservation when the
+boot resolves safe mode on. The low-4-GiB row delegates to the process cushion
+of `#526`, so the device-time ensure finds the entry reservation already held and
 no second cushion is taken.
 
 Verified in `test_console_reservation_order` (`cpu` label): over an injectable
@@ -345,10 +355,10 @@ whole reservation that contains the address, whatever its `size` argument says;
 the address is looked up by containment, so any address inside the reservation
 selects it, not only its base.
 
-**Invariant.** A physical frame is in one of three states: bound to an
-address, free in the store, or retained after a platform unbind failed, which
-means allocated, owned by nobody and never reissued. Two properties hold
-everywhere:
+**Invariant.** A physical frame is in one of three states: bound at one or more
+addresses (the frame table holds its alias count, the number of live views),
+free in the store, or retained after a platform unbind failed, which means
+allocated, owned by nobody and never reissued. Two properties hold everywhere:
 
 1. a frame is never bound to an address and free in the store at the same time;
 2. a frame is never free in the store while a platform view of it is still
@@ -356,9 +366,11 @@ everywhere:
 
 The third state is reachable, deliberately, on the rollback path of a failed
 multi-page bind and in a teardown: the frame is already allocated and no address
-can be told to drop its view, so handing the frame back would let a second
-address alias it. A bounded leak is taken over giving one 64 KiB frame to two
-addresses.
+can be told to drop its view, so handing the frame back would let a later bind
+take the same 64 KiB frame while a platform view of it is still mapped. A
+bounded leak is taken over that. A frame with several live views is not in that
+state: its alias count keeps it allocated until the last view drops, and a
+failed unbind retains the frame for every remaining view as well.
 
 The invariant holds on the failing paths too. When a multi-page `Map`,
 `MapScatter` or `Commit` fails part way, the pages it already bound are rolled
@@ -384,21 +396,42 @@ bounded leak, taken over a frame that two addresses would alias.
 
 The decision is a pure function, `blackwall::detail::FramesToFree`. It takes a
 list of per-frame outcomes - whether the allocator owns the frame, whether it was
-bound, and whether its unbind succeeded - and returns the frames to free. It
-calls no platform function, so every combination is covered by a unit test even
-though the platform failures themselves cannot be forced from a test. Every path
-that drops a binding builds that list and uses the same function: the rollback of
-a failed `Commit`, `Unmap`, `Decommit`, `Release` and the destructor. The function
-also decides that a PFN appears in the batch at most once, and decides it
-conservatively: an occurrence that says "keep allocated" keeps the PFN out of the
-batch for every occurrence of it. That is required, not cosmetic, because the
-store rejects a whole batch that repeats a frame and the never-bound frames would
-be lost with it.
+bound, whether its unbind succeeded, and whether the frame must stay allocated
+because another live view still binds it or because its frame table entry is
+retained - and returns the frames to free. It calls no platform function, so
+every combination is covered by a unit test even though the platform failures
+themselves cannot be forced from a test. Every path that drops a binding builds
+that list and uses the same function: the rollback of a failed `Commit`, `Unmap`,
+`Decommit`, `Release` and the destructor. Each batch marks the frames that still
+have a live view or a retained entry after the whole batch ran, never per view,
+so one `Unmap` that drops two views of one owned frame frees the frame once and
+one `Unmap` that drops one of two views keeps it. The function also decides that
+a PFN appears in the batch at most once, and decides it conservatively: an
+occurrence that says "keep allocated" keeps the PFN out of the batch for every
+occurrence of it. That is required, not cosmetic, because the store rejects a
+whole batch that repeats a frame and the never-bound frames would be lost with
+it.
 
 A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `AllocatePages`, there is no fallback to fragmented frames for `Commit` with
 `Page2MB`: if the free frames exist but no whole cluster is free, the commit
 fails with `OutOfMemory`.
+
+## Guest allocation failure reporting (issue #843)
+
+A failed guest `XMemVirtualAlloc` on the `xgameruntime` shim is counted once
+and reported on stderr only. The shim increments one failure counter and keeps
+the last host error code the failed `VirtualAlloc` reported, exposed through
+`BlackwallXMemVirtualAllocStats` (`XMEM_VIRTUAL_ALLOC_STATS`: `Failures` and
+`LastHostError` in `include/blackwall/gdk/xgameruntime_abi.h`). Both failure
+branches, the general path and the aligned retry path, take this route: they
+print their `XMemVirtualAlloc FAIL` line to stderr and add no artifact to the
+process working directory. The shim writes no relative debug log for a failed
+guest allocation; a run reads the count and the last error from the statistics
+path instead. Verified device-free in `tests/test_xgameruntime_abi.cpp`: two
+forced host failures (an unaligned commit address and a reservation past any
+host range) each move the counter by exactly one, leave the last host error
+set, print their stderr line, and leave the test working directory empty.
 
 ## Limits
 
@@ -406,17 +439,17 @@ fails with `OutOfMemory`.
   selection, not AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
-- The allocator binds a PFN at most once, so a title cannot map one frame at
-  two game addresses through `Map`/`Commit` in this stage. The page store
-  itself will map one frame at several addresses (`MapPageAtIdentity`), and the
-  dirty-page watch already reports a write through any of those views as a
-  write to the frame, but reference-counted aliases through the allocator - the
-  frame returning to the store only when the last alias is unbound - are not
-  there yet.
+- One frame can be bound at several addresses through the alias count, but
+  `Commit` still allocates fresh frames: a second view of a committed frame is
+  added by `Map` or `MapScatter` naming its PFN, and there is no separate
+  commit-alias form. On the exact path the views share the frame's section
+  pages, so a write through one view is visible through every other.
 - The copy fallback copies through the store on map and unmap, so it has
   snapshot semantics per view rather than the shared memory of the exact
-  Windows path. One PFN cannot be mapped twice, so there is no second view to
-  keep in sync.
+  Windows path. Each view is a private identity page seeded from the store at
+  bind and copied back at unbind: a write through one view of an aliased frame
+  is not visible through another view of the same frame, and when two views
+  unbind the copy that goes back to the store last wins there.
 - **The allocator destructor copies bound fallback pages back to the store.**
   On a host without exact-host-VA the page contents live in a private page at
   the identity address. Before the `XMemVirtualAllocator` destructor drops a
@@ -441,24 +474,136 @@ fails with `OutOfMemory`.
   (`PageFailureCount`) rather than throwing, so an unwatchable view degrades to
   the unwatched behaviour.
 - `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
-  and the unified manager when they are constructed. The runner and its tests
-  pass their options explicitly, so the switches apply to the host-side engine
-  and not yet to a guest `XMem` call routed through the shims.
-- The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
-  Routing guest XMem calls through this engine is a later stage and would
-  change current title behaviour.
+  and the unified manager when they are constructed, and by the guest XMem
+  allocator when it builds `XMemSectionOptions` once (issue #847). The switches
+  are stamped on each routed guest allocation's range descriptor only when set,
+  the armed state is logged once, and armed allocations are counted in the
+  router stats: the watched range is registered with the dirty watch and
+  reported as `watched_ranges` and `watched_range_bytes`, and the file-backed
+  flag as `armed_file_backed`. What is not done yet: the guest allocation's
+  mapped section views are not protected page by page by the watch, and the
+  shim's own guest physical-page section is still pagefile-backed, so the
+  file-backed flag on a guest allocation is carried and counted rather than
+  changing that section's backing.
+- The existing `xgameruntime` / `xmem.dll` shim page table remains in place and
+  still answers every guest XMem call. Issue #638 wires a guest allocation's
+  range descriptor into the per-range policy behind `BLACKWALL_XMEM_OPEN_HEAP`
+  (off by default), issue #847 routes every guest allocation through the policy
+  on rungs 1 and 2 whenever the mapping engine is on (`BLACKWALL_XMEM_MAPPING`,
+  published by `--xmem-mapping`), and issue #767 installs the live
+  existing-heaps probe on that path: the d3d12_xs shim registers the process
+  D3D12 device, the first rung 3 decision probes `D3D12_FEATURE_EXISTING_HEAPS`
+  and `ID3D12Device3` once per device, and the support answer is cached per
+  device. A range must be a committed, 64 KiB aligned host range; a null
+  device, unsupported feature, missing interface or refused open leaves the
+  range on the current shim path and is counted. The guest allocation's
+  synthetic frame address is not a host address, so the live probe refuses it
+  and the shim path serves the allocation, as before.
 - Per-frame copied bytes are rolled by the caller. There is no frame boundary
   hook in the current guest loop.
-- The per-range policy decides and counts; it does not yet serve a title's
-  ranges. No guest allocation is routed through `XMemRangePolicy`, so a rung 3
-  decision still means "this range may be served by an opened heap" rather than
-  a heap the runner opened and placed a resource on. Wiring placed resources
-  over the opened heap is the next step, and it needs a resource description to
-  feed P5 and P6.
+- The per-range policy decides and counts, and the guest router is the one path
+  that feeds it a guest allocation. The live probe's support answer is cached per
+  device, so a device that does not report existing heaps answers `Unsupported`
+  on every later range without another platform call.
+- Part B adds one placed-resource path over an opened XMem heap in the d3d12_xs
+  shim behind the same `BLACKWALL_XMEM_OPEN_HEAP` switch. It opens the heap only
+  when the cached probe reports existing heaps, creates the placed resource with
+  `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER` for P6 and only for a buffer or a
+  `ROW_MAJOR` texture for P5, and falls back to the existing copy path (ordinary
+  host heap or committed resource) on any refusal. The placement stats expose
+  `OpenedHeapPlacedResources`, `OpenedHeapPlacementRefusals` and
+  `OpenedHeapPlacementFallbacks`; the positive path needs an adapter that reports
+  existing heaps (verified on WARP and on the RX 6750 XT hardware adapter on this
+  host), while a host that does not report the feature exercises the counted
+  fallback.
 - R2 takes rung 2 where `CanOpenExistingHeap` fails, per the amended P7 above;
   that copy breaks C2, so a title that reads a range the GPU wrote in the same
   frame reads the previous frame's bytes until something fences it. R3 stays
   level C on rung 2 until M1's `r3-rowmajor-sample` arm runs.
+
+## Guest allocation routing (issue #638 and #847)
+
+The policy decided and counted but served no guest call. `XMemGuestAllocationRouter`
+(`include/blackwall/kernel/xmem_mapping.h`, `src/kernel/xmem_mapping.cpp`), owned
+by `XMemRuntime` as `GuestAllocations()`, is the guest-facing wiring. It makes
+no platform call: the existing-heaps probe is injected as an
+`XMemGuestHeapOpenFn`, and `XMemProbeOutcome` is the probe's vocabulary.
+
+- **The switches.** `XMemSwitchIsOn` is the shared parser (on when the value is
+  non-empty and not exactly `0`); `XMemOpenHeapSwitchIsOn` keeps that rule under
+  its old name for `BLACKWALL_XMEM_OPEN_HEAP` (off by default). The runner
+  publishes `BLACKWALL_XMEM_MAPPING` from `--xmem-mapping` (`1` on, `0` off)
+  and the `xgameruntime` shim enables the router when that switch or
+  `BLACKWALL_XMEM_OPEN_HEAP` is on. With the router disabled `Route` returns an
+  unobserved `Unchanged` route and calls neither the policy, the metrics nor the
+  probe, so a run with the engine off behaves exactly as before. With the
+  engine on and `BLACKWALL_XMEM_OPEN_HEAP` off, rungs 1 and 2 are still decided
+  and counted and a rung 3 decision is recorded and falls through with no
+  opener installed (`probe=missing`), because the heap rung stays behind the
+  open-heap switch.
+- **The route.** With the switch on the guest allocation's descriptor is
+  completed as one whole allocation when the caller left both allocation fields
+  zero, then fed to `XMemRangePolicy::Apply`. The policy counters record the
+  rung and, for rung 2, its copied bytes in the range class.
+- **Rung 3.** The range is offered to the injected probe. `Ok` fills
+  `XMemGuestHeapPlacement` (base, size and the probe's opaque heap handle) and
+  the route action is `OpenedHeap`; `Refused`, `Unsupported`, `Skipped`, `Failed`
+  or a missing probe leave the range on the current shim path (`FellThrough`)
+  and count the outcome in the router stats. `XMemAllocatePhysicalPages` installs
+  `MakeXMemLiveHeapOpener()` when the switch is on and no opener is set; the live
+  opener reads the registered process device, opens a heap over a committed host
+  range when the cached support answer is `Ok`, and otherwise returns the cached
+  non-Ok outcome. `XMemLiveProbeStatsSnapshot()` exposes fresh device probes,
+  cache hits, open attempts and open outcomes.
+- **Other rungs.** Rung 1, 2 and 4 are recorded (`CustomUmaHeap`, `StagingCopy`,
+  `Refused`) and fall through to the current shim path unchanged. A range that
+  cannot open a heap stays on rung 2 and is counted in both the policy metrics
+  and the router stats. Every observed call records the rung, the placement and
+  the action: the placement is the probe's opened heap (`base`, `size` and `heap`)
+  on an accepted rung 3, and the range's own base and size wherever the page
+  table serves it, including a refused probe and a refused rung 4 range. The
+  shim's `guest-route` trace line carries the placement (`placement=base+size`,
+  `heap=yes|no`), the rung and the action beside the armed watch and backing.
+- **The section options (issue #847).** `MakeXMemGuestAllocationDescriptor`
+  takes an `XMemSectionOptions` and stamps `dirty_page_watch` and
+  `file_backed_sections` on the descriptor only when the options set them. The
+  shim builds those options once from `XMemSectionOptionsFromEnvironment()`,
+  shares them with the unified manager, logs the armed state once
+  (`guest-allocation options watch=... backing=...`) when either is set, and the
+  router counts an armed allocation in `armed_dirty_page_watch` and
+  `armed_file_backed`. An allocation with the watch option registers its range
+  with `XMemDirtyPageWatch` and reports it on the existing `Stats` as
+  `watched_ranges` and `watched_range_bytes`; the router answers
+  `WatchedRangeCount()` and `IsRangeWatched(base, size)`.
+- **The guest call.** `XMemAllocatePhysicalPages` in
+  `src/shims/xgameruntime_shim.cpp` calls the router when the switch is on, with
+  a descriptor built from the allocation's page range and section commitment;
+  with the switch off the block is not entered.
+
+`tests/test_xmem_mapping.cpp` covers the switch parser and spelling, the
+switch-off no-op, an openable synthetic allocation taking rung 3 with the probe
+reporting `Ok` and the placement recorded, the integrated rung 1 path leaving
+the probe uncalled, rung 2 for the ceiling (4 GiB inclusive, one 64 KiB page over
+it rung 2), alignment, empty, uncommitted, GPU-write-target and R4 ranges with
+the copy bytes counted, every non-accepting probe outcome and the missing-probe
+fall-through, the R6 refusal and log, the live opener with no process device,
+the live support probe cached per device on a WARP device, opening over a real
+committed 2 MiB range when the feature is reported, and a refused range leaving
+the route on `FellThrough`, plus `XMemRuntime` owning the router. Issue #847
+adds `guest-route-placement-every-rung` (rungs 1, 2, 3, a refused probe and a
+refused rung 4 range each record rung, placement and action, and the refused
+range falls through with a count), `guest-route-descriptor-options` (the
+`XMemSwitchIsOn` spelling and the descriptor flags on, off and both) and
+`guest-route-armed-watch` (an armed allocation registers its range with the
+dirty watch and reports it in the router stats, while an unarmed descriptor
+arms and counts nothing). The Linux
+`test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
+too because the router reads the probe outcome names. `tests/test_xmem_existing_heaps.cpp`
+covers the placed-resource path over the opened heap and the counted fallback
+on a host that does not report the feature. Not verified: a placed resource over
+an opened heap on a hardware adapter that reports existing heaps, or a
+frame-time or residency effect of the wiring. Those need a hardware adapter and
+are left to the hardware measurement gate.
 
 ## F71: dynamic section promotion (a fourth rung over a backing the runner named)
 

@@ -25,26 +25,19 @@
 // `slab_id` obtained from `Allocate` remains valid for `Free` even after
 // retirement. Look up the slab by `slab_id`, never by table index.
 //
-// `PlacedShadowSlabAllocator` vs `ShadowSlabPool` (include/blackwall/gpu/coherence.h):
-// both carve small shadow buffers out of large slabs, but they are different
-// layers and are intentionally kept separate (Issue #700, Finding 1):
+// History: `ShadowSlabPool` lived beside this allocator in coherence.h as a
+// second slab pool (ADR 0005, docs/plan/adr/0005-two-shadow-slab-allocators.md).
+// Issue #765 gave this allocator its first runtime call site (the D3D12.X shim
+// carves small shadow staging buffers from it behind
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR), so the duplicate ShadowSlabPool was removed
+// and this is the single slab pool.
 //
-//   * ShadowSlabPool is the thread-safe, device-facing pool used by the D3D12
-//     coherence layer. It guards its state with a mutex, addresses slabs by a
-//     stable uint32_t slot that is never reused after Trim, answers with an
-//     outcome enum (Placed/Standalone/Refused), keeps an explicit live-placement
-//     table, and exposes Release/Trim/Reset/GetStats. It is the runtime D3D12
-//     shadow slab pool (see coherence.h:1753-1855 and coherence.cpp:2893-3090).
-//
-//   * PlacedShadowSlabAllocator is the thread-hostile, device-free allocator for
-//     small shadow allocations (Issue #682). One allocator serves one lane and
-//     the caller serializes on the lane's own lock. It answers with Status, uses
-//     an int64_t slab_id, compacts the slab table in RetireUnusedSlabs (hence
-//     the stable-id lookup above), and exposes Allocate/Free/RetireUnusedSlabs/Stats.
-//
-// Neither duplicates the other: removing PlacedShadowSlabAllocator would drop
-// the Issue #682 lane allocator this issue fixes; removing ShadowSlabPool would
-// break the D3D12 coherence layer that relies on its mutex, Trim and live table.
+// The allocator is device-free: slabs are abstract bookkeeping and the caller
+// materialises one host resource per stable slab id. One allocator serves one
+// allocation lane and the caller serializes on the lane's own lock. It answers
+// with Status, uses stable int64_t slab ids that survive table compaction in
+// RetireUnusedSlabs (hence the stable-id lookup below), and exposes
+// Allocate/Free/RetireUnusedSlabs/Stats.
 
 #include <cstddef>
 #include <cstdint>
@@ -94,6 +87,10 @@ struct SlabAllocation {
     std::size_t offset = 0;          // meaningful only for SlabAllocation
     std::size_t size_bytes = 0;      // the aligned size handed out
     std::size_t alignment = 0;       // the alignment the caller asked for
+    // Opaque per-allocation handle for StandaloneCommit, matched by `Free`;
+    // zero for SlabAllocation. A standalone allocation has no slab or offset,
+    // so this token gives each one an identity a double free cannot borrow.
+    std::size_t standalone_token = 0;
 };
 
 // One slab the allocator keeps. `slab_id` is a stable handle assigned at
@@ -126,7 +123,9 @@ struct SlabAllocatorStats {
     std::size_t live_slab_bytes = 0;       // bytes handed out in slabs and not freed
     std::size_t standalone_count = 0;      // live standalone allocations
     std::size_t live_standalone_bytes = 0; // bytes committed standalone and not freed
-    std::size_t fallback_count = 0;        // allocations that fell back to StandaloneCommit
+    // Allocations served as StandaloneCommit: above the small-shadow threshold
+    // or refused a new slab by the retention cap.
+    std::size_t fallback_count = 0;
 };
 
 // `PlacedShadowSlabAllocator` manages abstract slabs of `slab_bytes`. A slab is
@@ -153,18 +152,24 @@ public:
     // `alignment`, and any overflow with `StatusCode::InvalidArgument`.
     //
     // `aligned_size > kSmallShadowThresholdBytes` is served as
-    // `AllocationKind::StandaloneCommit` without touching a slab. An
-    // `aligned_size` larger than a slab cannot be slab-served and falls back to
-    // StandaloneCommit when the retention cap refuses a new slab.
+    // `AllocationKind::StandaloneCommit` without touching a slab. The
+    // constructor normalizes `slab_bytes` to at least
+    // `kSmallShadowThresholdBytes`, so every allocation at or below the
+    // threshold can be slab-served.
     //
     // Otherwise first-fit over the existing slabs' free blocks, aligning the
     // offset and splitting the head-prefix and tail free blocks around the
     // aligned allocation. When no existing slab has space, a new slab is
     // created while the retention cap allows it; otherwise the allocation
-    // falls back to `AllocationKind::StandaloneCommit`.
+    // falls back to `AllocationKind::StandaloneCommit`. Every standalone
+    // allocation carries a unique `standalone_token` that `Free` validates.
+    // Returns `StatusCode::OutOfMemory` if the standalone byte accounting
+    // would overflow.
     //
-    // May allocate memory (slab table / live table), so it can throw
-    // `std::bad_alloc`; it is deliberately not `noexcept`.
+    // May allocate memory (slab table, free lists and live tables), so it can
+    // throw `std::bad_alloc`; it is deliberately not `noexcept`. Capacity is
+    // reserved before any state changes, so a throw leaves the allocator as it
+    // was.
     Status Allocate(std::size_t size_bytes, std::size_t alignment,
                     SlabAllocation* out);
 
@@ -177,16 +182,25 @@ public:
     // `(slab_id, offset, size_bytes)` against the live-allocation table before
     // mutating free lists or `live_slab_bytes_`, rejecting forged ranges and
     // double-frees with `StatusCode::InvalidArgument`. Standalone allocations
-    // decrement `live_standalone_bytes`. May allocate memory (live-table
-    // removal can compact); deliberately not `noexcept`.
+    // validate the exact live `(standalone_token, size_bytes, alignment)` (and
+    // `slab_id == kNullSlabId`, `offset == 0`) against the live standalone
+    // table and reject a double free or forged size the same way. May allocate
+    // memory (the freed block joins a slab free list that can grow); the slot
+    // is reserved before any mutation. Deliberately not `noexcept`.
     Status Free(const SlabAllocation& alloc);
 
     // Retire every completely empty slab, returning the number retired.
-    // Compacts the slab table without renumbering any live slab's `slab_id`.
-    // May allocate memory (table move); deliberately not `noexcept`.
+    // Compacts the slab table without renumbering any live slab's `slab_id`;
+    // a kept slab is moved only when its table position changes. Deliberately
+    // not `noexcept`.
     std::size_t RetireUnusedSlabs();
 
     SlabAllocatorStats Stats() const noexcept;
+
+    // True when `slab_id` names a slab the allocator still keeps (false for a
+    // retired slab, `kNullSlabId`, or an id never issued). Lets a caller
+    // release the host resource behind each retired slab once.
+    bool HasSlab(std::int64_t slab_id) const;
 
     std::size_t slab_bytes() const noexcept { return slab_bytes_; }
     std::size_t alignment() const noexcept { return alignment_; }
@@ -195,6 +209,12 @@ private:
     // Create one slab and append it to the slab table. Returns its new stable
     // id. May allocate memory (vector push); deliberately not `noexcept`.
     std::int64_t NewSlab();
+
+    // Record one standalone allocation and answer its unique token. The live
+    // record is pushed before any accounting changes, so a throw changes no
+    // state. Returns `OutOfMemory` when the byte accounting would overflow.
+    Status AllocateStandalone(std::size_t aligned_size, std::size_t alignment,
+                              SlabAllocation* out);
 
     // First-fit search over existing slabs. Returns the slab index and the free
     // block into which `aligned_size` fits at `alignment`, or nullopt when none
@@ -220,16 +240,27 @@ private:
         return (v + a - 1) & ~(a - 1);
     }
 
+    // One live standalone allocation, kept so Free validates the exact token,
+    // size and alignment before mutating standalone accounting.
+    struct StandaloneRecord {
+        std::size_t token = 0;
+        std::size_t size_bytes = 0;
+        std::size_t alignment = 0;
+    };
+
     std::size_t slab_bytes_;
     std::size_t alignment_;
     std::vector<Slab> slabs_;
     // Live slab sub-allocations, keyed implicitly by (slab_id, offset, size).
     std::vector<LiveAllocation> live_allocations_;
+    // Live standalone allocations, matched by (token, size_bytes, alignment).
+    std::vector<StandaloneRecord> live_standalones_;
     std::size_t live_slab_bytes_ = 0;
     std::size_t live_standalone_bytes_ = 0;
     std::size_t standalone_count_ = 0;
     std::size_t fallback_count_ = 0;
     std::int64_t next_slab_id_ = 0;
+    std::size_t next_standalone_token_ = 1;
 };
 
 }  // namespace blackwall::gpu

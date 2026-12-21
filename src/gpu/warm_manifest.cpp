@@ -1,6 +1,10 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// std::getenv is the switch reader the rest of the tree uses; MSVC marks it
+// deprecated without this, which this file's warning policy turns into an error.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/warm_manifest.h"
 
 #include <algorithm>
@@ -166,19 +170,27 @@ uint64_t PipelineDigest(const PipelineBookEntry& entry,
     hash = FoldU64(hash, entry.rtv_format);
     hash = FoldU64(hash, entry.sample_count);
     const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
-    for (const std::string* blob : blobs) {
-        if (blob->empty()) {
+    const auto fold_blob = [&hash, &artifacts](const std::string& blob) {
+        if (blob.empty()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
-        const auto it = artifacts.find(*blob);
+        const auto it = artifacts.find(blob);
         if (it == artifacts.end()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
         hash = FoldU64(hash, 1);
         hash = FoldU64(hash, it->second.size);
         hash = FoldU64(hash, it->second.digest);
+    };
+    for (const std::string* blob : blobs) fold_blob(*blob);
+    // Issue #746: the compute shader slot is folded only when the record
+    // carries one, so a graphics record keeps the digest it always had and a
+    // manifest written before compute states were recorded still verifies.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        hash = FoldU64(hash, entry.cs_digest);
+        fold_blob(entry.cs_blob);
     }
     return hash;
 }
@@ -207,11 +219,19 @@ std::string PipelineLine(const PipelineRecord& record) {
     const PipelineBookEntry& entry = record.entry;
     const std::string vs_blob = entry.vs_blob.empty() ? "-" : entry.vs_blob;
     const std::string ps_blob = entry.ps_blob.empty() ? "-" : entry.ps_blob;
-    return "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
-           Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
-           Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
-           std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
-           vs_blob + " " + ps_blob;
+    std::string line =
+        "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
+        Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
+        Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
+        std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
+        vs_blob + " " + ps_blob;
+    // Issue #746: a record with a compute shader slot carries two more fields;
+    // a graphics record keeps the twelve-field line it always had.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        const std::string cs_blob = entry.cs_blob.empty() ? "-" : entry.cs_blob;
+        line += " " + Hex16(entry.cs_digest) + " " + cs_blob;
+    }
+    return line;
 }
 
 bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* out) {
@@ -226,7 +246,7 @@ bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* o
 }
 
 bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
-    if (fields.size() != 12 || fields[0] != "p") return false;
+    if ((fields.size() != 12 && fields.size() != 14) || fields[0] != "p") return false;
     if (!ParseHex16(fields[1], &out->key)) return false;
     if (!ParseHex16(fields[2], &out->digest)) return false;
     if (!KindValid(fields[3])) return false;
@@ -253,6 +273,14 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
     } else {
         entry.ps_blob = fields[11];
     }
+    if (fields.size() == 14) {
+        if (!ParseHex16(fields[12], &entry.cs_digest)) return false;
+        if (fields[13] == "-") {
+            entry.cs_blob.clear();
+        } else {
+            entry.cs_blob = fields[13];
+        }
+    }
     return true;
 }
 
@@ -273,7 +301,7 @@ bool IsBlackwallWarmArtifactName(std::string_view name) {
 bool IsBlackwallWarmFileName(std::string_view name) {
     if (IsBlackwallWarmArtifactName(name)) return true;
     return name == kPipelineBookFileName || name == kPipelineJournalFileName ||
-           name == kWarmManifestFileName;
+           name == kPipelineFaultedListFileName || name == kWarmManifestFileName;
 }
 
 WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
@@ -326,7 +354,7 @@ WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
             continue;
         }
         bool covered = true;
-        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        const std::string* blobs[3] = {&entry.vs_blob, &entry.ps_blob, &entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -467,7 +495,8 @@ WarmManifestVerify VerifyWarmManifest(const std::string& directory) {
     }
     for (const PipelineRecord& record : pipelines) {
         bool ok = true;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -509,15 +538,37 @@ std::string DescribeWarmStartManifestLine(const WarmManifestVerify& summary) {
 const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
     static const std::vector<WarmEnvSwitchClass> kClasses = {
         {"BLACKWALL_ASYNC_SUBMIT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_AUDIO_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_RATE_STRETCH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #619: the live sync evidence feed observes the present and audio
+        // paths and writes one document; it changes no cached bytes or identity.
+        {"BLACKWALL_AV_SYNC_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #945: the switch changes the mask walk term order and caps and is
+        // folded into the lift key, so it can change the translated module bytes.
+        {"BLACKWALL_BDD_NEWEST_AT_ROOT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #628: the live frame capture observes the boundary calls only;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_CAPTURE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CAPTURE_PATH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #747: the child run-state page carries run counters only and
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_CHILD_RUN_STATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #575: the compute compiler containment changes how a faulted
+        // compute state is answered at run time; it changes no cached bytes and
+        // no cache identity.
+        {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #833: the console sampler description is decoded into a host
+        // sampler at a device call and changes no cached shader bytes and no
+        // cache identity.
+        {"BLACKWALL_CONSOLE_SAMPLER_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
@@ -525,8 +576,14 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_D3D12X_TRANSLATE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #763: the shim recording path reads this once per process; the
+        // recording is runtime only, so it invalidates no cached translation.
+        {"BLACKWALL_DEFERRED_CMD_LISTS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #531 folds the probed view-heap limit into the lift cache key, so
         // changing this switch invalidates cached translations.
+        // Issue #581: the shim reads this switch at retirement and at the poll site; a
+        // retired resource proxy is destroyed from memory, so no cached translation changes.
+        {"BLACKWALL_DEFERRED_RELEASE_QUEUE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DESCRIPTOR_MIRROR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DEVPROXY_WATCH", WarmEnvCacheClass::kRuntimeOnly},
@@ -539,14 +596,25 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_EXIT_CLASS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_TIER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FCAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_EVENT_PACING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_LOG_GPU_US", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_PATH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #649: the session metadata transport feeds the frame log only
+        // and changes no cached bytes and no cache identity.
+        {"BLACKWALL_FRAME_LOG_SESSION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #617: the frame-stall watchdog only observes the present path
+        // and exits; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_FRAME_STALL_GRACE_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_STALL_REPORT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GBV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_BACKEND", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_GPU_BARRIER_SCOPE", WarmEnvCacheClass::kRuntimeOnly},
@@ -564,15 +632,29 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #625: the diagnostic HUD observes the present path only; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_HUD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HUD_IMAGE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #845: the device-slot answers change no cached bytes or cache
+        // identity.
+        {"BLACKWALL_INPUT_DEVICE_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INPUT_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #850: the poll cadence starts a background input sampler and
+        // changes no cached bytes or cache identity.
+        {"BLACKWALL_INPUT_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IN_PROCESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS_MB", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LDS_WAVE_FENCES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LEARNED_FALLBACK", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #930: the in-memory byte cap of the lift cache drops resident
+        // copies only and reads them back from the unchanged disk entry; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_LIFT_CACHE_MAX_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOCALE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOOP_COUNTER_CAP", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LOOP_PHI_WIRING", WarmEnvCacheClass::kCacheAffecting},
@@ -582,15 +664,30 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_MAX_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MINIDUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MINIDUMP_KEEP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_MIP_RESIDENCY_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_NET_HOST_SOCKETS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PACKAGE_DRIVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
+        // manifest; arming it changes no cached bytes and no cache identity.
+        // Issue #642: the shader-family pre-request only queues work on the
+        // pool; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #593: the per-frame compile wait budget and the free-memory gate
+        // for large compiles decide when a frame defers or refuses a compile;
+        // they change no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FRAME_BUDGET_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_LARGE_COMPILE_KB", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_MEMORY_RESERVE_MB", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #576: the in-run preload reads the recorded book at device creation;
+        // it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
@@ -601,7 +698,12 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_VSYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_PACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #577: the asynchronous blob writer and the read-ahead prefetch
+        // change when and how blobs are read and written, never the cached
+        // bytes or the cache identity.
+        {"BLACKWALL_PSO_BLOB_ASYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_BLOB_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_BLOB_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_COMPILER_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
@@ -610,26 +712,61 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PSO_RESIDENT_MAX", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RASTER_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RDNA2_CLASS", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #644: the RDNA 2 driver hazard gates are folded into the lift
+        // key, so changing the gate set invalidates cached translations.
+        {"BLACKWALL_RDNA2_HAZARD_GATES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_REAL_TITLE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESERVED_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #578: the residency priority policy assigns and demotes host
+        // resource priorities; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_RESIDENCY_PRIORITY_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #751: the unbuilt-structure policy drops unbuilt ray work and
+        // changes no shader or pipeline bytes, so it is runtime only.
+        {"BLACKWALL_RT_UNBUILT_POLICY", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #588: the safe-mode switch itself is resolved once at boot; the
+        // cache identity is carried by the mechanism switches it publishes as
+        // 0 (for example BLACKWALL_D3D12X_TRANSLATE), each classified above.
+        {"BLACKWALL_SAFE_MODE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #759: the one-time retry flag resolves the same safe-mode set
+        // one boot; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_SAFE_MODE_RETRY", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #742: the save evidence producer only counts save calls and
+        // writes its document at run end; it changes no cached bytes and no
+        // cache identity.
+        {"BLACKWALL_SAVE_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #849: the second interrupt test point of the save journal,
+        // read at use; it changes no warm-cache identity or cached bytes.
+        {"BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #639: the mode-register rule and the mid-block trap lowering are
+        // folded into the lift key, so flipping the switch invalidates cached
+        // translations.
+        {"BLACKWALL_SHADER_MODE_TRAPS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #754: the shared-memory spill guard is a memory-policy valve
+        // over pool allocations; it changes no cached bytes and no identity.
+        {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SKIP_BINK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SMART_ADAPTER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPILL_ARENA", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPILL_ARENA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPLIT_SUBMISSIONS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_STRUCTURAL_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #772: the metadata buffer is written and bound at a table bind
+        // and changes no cached shader bytes and no cache identity.
+        {"BLACKWALL_TABLE_INDIRECTION_METADATA", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_DETILE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_STREAM_PRESSURE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", WarmEnvCacheClass::kRuntimeOnly},
@@ -641,7 +778,11 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRIM_SPARE_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #759: the marker directory is a boot-lifecycle path only; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_UNCLEAN_END_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #564 sets the lift's unsupported-opcode option, which is folded
         // into the lift key, so changing this switch invalidates cached
         // translations of a program that uses an unlowered form.
@@ -654,7 +795,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_XAUDIO2_SILENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XGR_DISCOVER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMA_NO_AVX2", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMA_SYNC_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_FILEBACKED", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_MAPPING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_OPEN_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_SECTION_DIR", WarmEnvCacheClass::kRuntimeOnly},
@@ -670,6 +813,28 @@ bool IsCacheAffectingEnvSwitch(std::string_view name) {
         }
     }
     return false;
+}
+
+// Issue #753: the warm cache identity digest. Only the switches classified
+// cache-affecting above enter it, so a logging, pacing, memory-policy or path
+// switch leaves the identity (and the faulted-pipeline list keyed by it)
+// unchanged. Unset and an empty value read the same.
+uint64_t WarmCacheIdentity() {
+    uint64_t hash = kFnvOffset;
+    hash = FoldString(hash, "blackwall.warm.identity/1");
+    for (const WarmEnvSwitchClass& entry : WarmEnvSwitchClassifications()) {
+        if (entry.cache_class != WarmEnvCacheClass::kCacheAffecting) continue;
+        hash = FoldString(hash, entry.name);
+        const char* value = std::getenv(entry.name);
+        hash = FoldString(hash, value == nullptr ? "" : value);
+    }
+    return hash;
+}
+
+std::string WarmCacheFaultedListPath(const std::string& directory) {
+    if (directory.empty()) return {};
+    return (std::filesystem::path(directory) /
+            std::string(kPipelineFaultedListFileName)).string();
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +950,8 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
     for (const PipelineRecord& record : pipelines) {
         bool missing = false;
         bool corrupt = false;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -810,13 +976,17 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
         if (PipelineDigest(record.entry, artifacts) != record.digest) {
             corrupt = true;
         }
+        WarmCacheStateStatus status = WarmCacheStateStatus::kHit;
         if (missing) {
             ++report.miss_count;
+            status = WarmCacheStateStatus::kMiss;
         } else if (corrupt) {
             ++report.corrupt_count;
+            status = WarmCacheStateStatus::kCorrupt;
         } else {
             ++report.hit_count;
         }
+        report.states.push_back(WarmCacheStateCoverage{record.key, status});
     }
 
     report.missing_or_corrupt.assign(missing_or_corrupt.begin(),
@@ -960,7 +1130,32 @@ private:
 
 }  // namespace
 
-std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report) {
+namespace {
+
+// The members shared by the standalone hot set document and the additive
+// `hotset_coverage` member of the coverage document.
+void WriteHotsetCoverageFields(CoverageJsonWriter& writer, const HotsetCoverageReport& report) {
+    writer.Field("schema", report.schema);
+    writer.Field("drawn_states", report.drawn_states);
+    writer.Field("covered_drawn_states", report.covered_drawn_states);
+    writer.Field("uncovered_drawn_states", report.uncovered_drawn_states);
+    writer.Field("absent_drawn_states", report.absent_drawn_states);
+    writer.Field("corrupt_drawn_states", report.corrupt_drawn_states);
+    writer.Field("missing_drawn_states", report.missing_drawn_states);
+    writer.Field("key_mismatch_drawn_states", report.key_mismatch_drawn_states);
+    writer.Field("coverage_pct", report.coverage_pct);
+    writer.Name("uncovered_hashes");
+    writer.OpenArray();
+    for (uint64_t hash : report.uncovered_hashes) {
+        writer.String(Hex16(hash));
+    }
+    writer.CloseArray();
+}
+
+}  // namespace
+
+std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report,
+                                        const HotsetCoverageReport* hotset_coverage) {
     CoverageJsonWriter writer;
     writer.OpenObject();
     writer.Field("schema", report.schema);
@@ -976,8 +1171,218 @@ std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report) {
         writer.String(name);
     }
     writer.CloseArray();
+    if (hotset_coverage != nullptr) {
+        writer.Name("hotset_coverage");
+        writer.OpenObject();
+        WriteHotsetCoverageFields(writer, *hotset_coverage);
+        writer.CloseObject();
+    }
     writer.CloseObject();
     return writer.Take();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #654 - drawn hot set coverage
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The best of several manifest records for one key: a hit outranks a corrupt
+// record, which outranks a record missing a blob.
+int StateStatusRank(WarmCacheStateStatus status) {
+    switch (status) {
+        case WarmCacheStateStatus::kHit: return 0;
+        case WarmCacheStateStatus::kCorrupt: return 1;
+        case WarmCacheStateStatus::kMiss: return 2;
+    }
+    return 2;
+}
+
+}  // namespace
+
+HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
+                                           const std::vector<HotsetEntry>& hotset) {
+    HotsetCoverageReport out;
+    std::map<uint64_t, WarmCacheStateStatus> best;
+    for (const WarmCacheStateCoverage& state : report.states) {
+        const auto it = best.find(state.key);
+        if (it == best.end()) {
+            best.emplace(state.key, state.status);
+        } else if (StateStatusRank(state.status) < StateStatusRank(it->second)) {
+            it->second = state.status;
+        }
+    }
+    // A set sorts and deduplicates the hot set: a repeated drawn hash is one
+    // state, and a zero hash is not a state. The manifest pipeline key recorded
+    // beside a hash is folded into the same state; a repeated line with a key
+    // fills in one the earlier line did not carry.
+    std::map<uint64_t, uint64_t> drawn;
+    for (const HotsetEntry& entry : hotset) {
+        if (entry.hash == 0) continue;
+        const auto inserted = drawn.emplace(entry.hash, entry.manifest_key);
+        if (!inserted.second && inserted.first->second == 0 && entry.manifest_key != 0) {
+            inserted.first->second = entry.manifest_key;
+        }
+    }
+    out.drawn_states = static_cast<uint64_t>(drawn.size());
+    for (const auto& [hash, manifest_key] : drawn) {
+        const bool has_manifest_key = manifest_key != 0 && manifest_key != hash;
+        if (has_manifest_key) ++out.key_mismatch_drawn_states;
+        // Match on either identity the line carries: the draw-time digest and
+        // the manifest pipeline key both name a record of `report`. When both
+        // match records, the best status wins, the same rule duplicate records
+        // of one key follow.
+        bool matched = false;
+        WarmCacheStateStatus status = WarmCacheStateStatus::kMiss;
+        const auto consider = [&best, &matched, &status](uint64_t key) {
+            const auto it = best.find(key);
+            if (it == best.end()) return;
+            if (!matched || StateStatusRank(it->second) < StateStatusRank(status)) {
+                status = it->second;
+            }
+            matched = true;
+        };
+        consider(hash);
+        if (has_manifest_key) consider(manifest_key);
+        bool uncovered = false;
+        if (!matched) {
+            ++out.absent_drawn_states;
+            uncovered = true;
+        } else if (status == WarmCacheStateStatus::kHit) {
+            ++out.covered_drawn_states;
+        } else {
+            if (status == WarmCacheStateStatus::kCorrupt) {
+                ++out.corrupt_drawn_states;
+            } else {
+                ++out.missing_drawn_states;
+            }
+            uncovered = true;
+        }
+        if (uncovered && out.uncovered_hashes.size() < kMaxHotsetUncoveredHashes) {
+            out.uncovered_hashes.push_back(hash);
+        }
+    }
+    out.uncovered_drawn_states = out.drawn_states - out.covered_drawn_states;
+    if (out.drawn_states > 0) {
+        out.coverage_pct = (static_cast<double>(out.covered_drawn_states) * 100.0) /
+                           static_cast<double>(out.drawn_states);
+    }
+    return out;
+}
+
+std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
+    CoverageJsonWriter writer;
+    writer.OpenObject();
+    WriteHotsetCoverageFields(writer, report);
+    writer.CloseObject();
+    return writer.Take();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #577 - bounded read-ahead plan for the recorded per-state blobs
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Splits the manifest text into lines, dropping a trailing carriage return.
+std::vector<std::string> SplitManifestLines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t newline = text.find('\n', start);
+        std::string line = newline == std::string::npos ? text.substr(start)
+                                                        : text.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    return lines;
+}
+
+// True when the manifest's header, trailer and body digest hold. On false the
+// caller trusts no line of it.
+bool ManifestIntegrityHolds(const std::vector<std::string>& lines) {
+    if (lines.size() < 2 || lines.front() != kWarmManifestHeader) return false;
+    const std::string& trailer = lines.back();
+    constexpr std::string_view kTrailerPrefix = "# end ";
+    uint64_t recorded_body = 0;
+    if (trailer.size() != kTrailerPrefix.size() + 16 ||
+        trailer.compare(0, kTrailerPrefix.size(), kTrailerPrefix) != 0 ||
+        !ParseHex16(trailer.substr(kTrailerPrefix.size()), &recorded_body)) {
+        return false;
+    }
+    std::string body;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        body += lines[i];
+        body.push_back('\n');
+    }
+    return WarmManifestBodyDigest(body) == recorded_body;
+}
+
+}  // namespace
+
+WarmPsoBlobPrefetchPlan PlanWarmPsoBlobPrefetch(const std::string& directory,
+                                               uint64_t max_bytes,
+                                               uint64_t max_entries) {
+    WarmPsoBlobPrefetchPlan plan;
+    const std::filesystem::path path =
+        std::filesystem::path(directory) / std::string(kWarmManifestFileName);
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, bytes)) return plan;
+    plan.manifest_present = true;
+    const std::string text(bytes.begin(), bytes.end());
+    const std::vector<std::string> lines = SplitManifestLines(text);
+    if (!ManifestIntegrityHolds(lines)) {
+        plan.manifest_damaged = true;
+        return plan;
+    }
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::vector<std::string> fields = SplitSpaces(lines[i]);
+        if (fields.empty() || fields[0] != "b") continue;
+        ArtifactRecord record;
+        if (!ParseArtifactLine(fields, &record)) continue;
+        if (record.kind != "psoblob") continue;
+        // The name must be a name Blackwall itself writes for the identity the
+        // line records, so a hand-edited line cannot point the read-ahead at
+        // another file in the directory.
+        if (ArtifactKind(record.name) != "psoblob" ||
+            ArtifactIdentity(record.name) != record.identity) {
+            continue;
+        }
+        ++plan.listed;
+        if (max_entries != 0 && plan.selected >= max_entries) {
+            ++plan.left_out;
+            continue;
+        }
+        if (record.size > max_bytes ||
+            record.size > max_bytes - plan.selected_bytes) {
+            ++plan.left_out;
+            continue;
+        }
+        WarmPsoBlobRecord out;
+        out.name = record.name;
+        out.key = record.identity;
+        out.size = record.size;
+        out.digest = record.digest;
+        plan.entries.push_back(std::move(out));
+        ++plan.selected;
+        plan.selected_bytes += record.size;
+    }
+    return plan;
+}
+
+const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet() {
+    // Issue #841: mirrors tests/fixtures/warm-cache/blobs.txt. The keys are
+    // synthetic identities and the bytes are generic fixture text; no binary
+    // and no title data.
+    static const std::vector<SyntheticShaderBlob> kBlobs = {
+        {0x000000000000a001ull, "shader-000000000000a001.bin", "blackwall-fixture-blob-a"},
+        {0x000000000000a002ull, "shader-000000000000a002.bin", "blackwall-fixture-blob-b"},
+        {0x000000000000a003ull, "shader-000000000000a003.bin", "blackwall-fixture-blob-c"},
+        {0x000000000000a004ull, "shader-000000000000a004.bin", "blackwall-fixture-blob-d"},
+    };
+    return kBlobs;
 }
 
 }  // namespace blackwall::gpu

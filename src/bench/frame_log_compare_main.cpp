@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // `blackwall_frame_log_compare` - the offline comparison of two versioned frame
-// logs (docs/FRAME_LOG.md, issues #529, #568 and #589).
+// logs (docs/FRAME_LOG.md, issues #529, #568, #589, #645, #757 and #855).
 //
 // It reads a baseline log and a candidate log, prints the frame-time median,
 // p95 and p99 of each, the frame-period statistics (mean, p95, p99, 1 percent
-// low, max and hitch count), the timed-out frame count, the pacing-miss count
-// and the synthetic timing windows where the candidate's frame time differs
-// from the baseline by more than the threshold, and exits non-zero when a
-// requested threshold is exceeded. Logs whose optional session metadata comment
+// low, max and hitch count), the optional GPU duration (#757: mean, p95 and max
+// of `gpu_us`, its own delta, never folded into the frame period), the
+// bottleneck verdict (#645: the recorded one
+// when the log carries it, else recomputed from the records), the timed-out
+// frame count, the pacing-miss count and the synthetic timing windows where
+// the candidate's frame time differs from the baseline by more than the
+// threshold, and exits non-zero when a requested threshold is exceeded. Logs whose optional session metadata comment
 // line (#589) names a different build, adapter, resolution or switch set exit 3
 // unless `--allow-mismatch` is passed. Deterministic and offline: no title, no
 // device, no clock and no host API, so two runs over the same files agree.
@@ -39,6 +42,9 @@ void PrintUsage() {
         "  --max-period-low1-delta-us N  fail when the candidate frame-period 1 percent low exceeds the baseline by more\n"
         "  --max-hitch-delta N       fail when the candidate hitch count exceeds the baseline by more than N\n"
         "                            (a negative delta budget is accepted; it fails on any regression)\n"
+        "  --max-gpu-p95-delta-us N  fail when the candidate GPU p95 exceeds the baseline by more\n"
+        "                            (both logs need gpu_us records; otherwise the row is not compared)\n"
+        "  --gpu-hitch-threshold-us N  gpu_us above which a frame counts as a GPU hitch\n"
         "  --json PATH               also write the report as JSON (\"-\" for stdout)\n"
         "  --quiet                   print only the threshold verdict\n"
         "  --allow-mismatch          proceed even when baseline and candidate session\n"
@@ -109,6 +115,12 @@ bool ParseOptions(int argc, char** argv, Options* options) {
                    number >= 0) {
             options->comparison.check_hitch_delta = true;
             options->comparison.max_hitch_delta = number;
+        } else if (arg == "--max-gpu-p95-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_gpu_p95 = true;
+            options->comparison.max_gpu_p95_delta_us = number;
+        } else if (arg == "--gpu-hitch-threshold-us" && next(&value) && ParseInt(value, &number) &&
+                   number >= 0) {
+            options->comparison.gpu_hitch_threshold_us = static_cast<uint64_t>(number);
         } else if (arg == "--allow-mismatch") {
             options->allow_mismatch = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -140,14 +152,20 @@ int main(int argc, char** argv) {
     }
     blackwall::FrameLogSessionMetadata baseline_metadata;
     blackwall::FrameLogSessionMetadata candidate_metadata;
+    blackwall::FrameLogSessionSummary baseline_summary;
+    blackwall::FrameLogSessionSummary candidate_summary;
+    blackwall::BottleneckVerdict baseline_verdict;
+    blackwall::BottleneckVerdict candidate_verdict;
     std::vector<blackwall::FrameLogSample> baseline;
     std::vector<blackwall::FrameLogSample> candidate;
     std::string error;
-    if (!blackwall::ReadFrameLogFile(options.baseline_path, &baseline, &baseline_metadata, &error)) {
+    if (!blackwall::ReadFrameLogFile(options.baseline_path, &baseline, &baseline_summary,
+                                     &baseline_metadata, &baseline_verdict, &error)) {
         std::fprintf(stderr, "blackwall_frame_log_compare: baseline: %s\n", error.c_str());
         return 2;
     }
-    if (!blackwall::ReadFrameLogFile(options.candidate_path, &candidate, &candidate_metadata, &error)) {
+    if (!blackwall::ReadFrameLogFile(options.candidate_path, &candidate, &candidate_summary,
+                                     &candidate_metadata, &candidate_verdict, &error)) {
         std::fprintf(stderr, "blackwall_frame_log_compare: candidate: %s\n", error.c_str());
         return 2;
     }
@@ -168,8 +186,12 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    const blackwall::FrameLogComparison comparison =
+    blackwall::FrameLogComparison comparison =
         blackwall::CompareFrameLogs(baseline, candidate, options.comparison);
+    // A log that carries its own verdict record reports that verdict; an older
+    // log without the line keeps the verdict recomputed from its records.
+    if (baseline_verdict.present) comparison.baseline_verdict = baseline_verdict;
+    if (candidate_verdict.present) comparison.candidate_verdict = candidate_verdict;
     const bool json_to_stdout = options.json_path == "-";
     // `--json -` is a JSON-only stdout stream: the text report, or the quiet
     // verdict lines, is not mixed into it. The exit status still states the

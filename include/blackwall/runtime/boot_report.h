@@ -43,10 +43,24 @@ enum class BootExitClass : uint8_t {
     GuestNonZero,   // the guest returned or exited with a non-zero code
     Timeout,        // a child boot outlived its bounded wait and was stopped
     BootError,      // the boot did not reach the guest (package, loader or init error)
+    Stall,          // the frame-stall watchdog ended the run (issue #617)
 };
 
 const char* BootExitClassName(BootExitClass exit_class) noexcept;
 bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept;
+
+// Issue #617: the exit class of a child-process exit code. `timed_out` names
+// the bounded wait, a DXGI removal code HostFault, an exception code
+// GuestFault, 0 Clean and any other non-zero code GuestNonZero. The frame-stall
+// exit code (86) names Stall only when `frame_stall_armed` is true (the
+// BLACKWALL_FRAME_STALL_MS switch that arms the watchdog is set): without the
+// switch a guest's own exit 86 keeps the pre-#617 GuestNonZero class. The
+// watchdog's own in-process exit path states Stall directly.
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code,
+                                          bool frame_stall_armed = false) noexcept;
+
+// True for the frame-stall watchdog exit code (issue #617).
+bool BootCodeNamesFrameStall(uint32_t code) noexcept;
 
 // The fault class of an exception code: "access-violation" for 0xC0000005,
 // "illegal-instruction", "breakpoint", "stack-overflow", "fast-fail", "other"
@@ -89,6 +103,17 @@ struct BootWarmCacheStats {
     double coverage_pct = 0.0;
 };
 
+// Issue #768: the silent XAudio2 output fallback fact. `occurred` is true when
+// the run created a silent null output engine (no host audio device, or the
+// switch forced silence), and `count` is how many silent engines were created.
+// The formatter reads the process-wide flag and counter the xaudio2_9 shim
+// exports and emits the member only when a fallback occurred, so a run with no
+// fallback keeps the pre-#768 document. A reader tolerates the member absent.
+struct BootAudioSilentFallback {
+    bool occurred = false;
+    uint64_t count = 0;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -113,11 +138,26 @@ struct BootSwitches {
     bool force_relocate = false;
     bool xmem_mapping = false;
     bool readiness_gate = false;
+    bool frame_log_session = false;
     bool shader_heap_ceiling = false;
     bool thread_placement = false;
     std::string cores;
     std::string reserved_cores;
     std::string guest_cpu_topology;
+};
+
+// Issue #759: the unclean-end marker the boot found when it started, from the
+// documented marker directory (BLACKWALL_UNCLEAN_END_DIR). `marker_found` is
+// true when a marker file from a previous run existed; `boot_id` and
+// `started_unix_ms` are that marker's own values (empty and zero when none was
+// found or it was refused); `safe_mode_retry_armed` is true when the marker
+// armed this boot's one-time safe-mode retry. A token, a count and booleans
+// only: never a title, a path or an address.
+struct BootUncleanEnd {
+    bool marker_found = false;
+    std::string boot_id;
+    uint64_t started_unix_ms = 0;
+    bool safe_mode_retry_armed = false;
 };
 
 // One boot, as the report carries it.
@@ -126,6 +166,10 @@ struct BootReport {
     std::string runner_version;  // blackwall::kVersionString
     BootExitClass exit_class = BootExitClass::BootError;
     BootFrameCounts frames;
+    // Issue #834: how many times the published maximum-frames cap stopped the
+    // run cleanly in the shim present path. Emitted as `max_frames_stops` only
+    // when non-zero, so an uncapped run keeps the same document.
+    uint64_t max_frames_stops = 0;
     std::string fault_class = "none";  // BootFaultClassName
     // The first fault line, empty when no fault was recorded (written as null).
     std::string fault;
@@ -133,6 +177,10 @@ struct BootReport {
     std::string fault_code;
     bool device_lost = false;
     std::string device_lost_reason = "none";  // BootDeviceLostReasonName
+    // Issue #768: emitted as `audio_silent_fallback` only when a fallback
+    // occurred; absent from the document when no silent engine was created.
+    BootAudioSilentFallback audio_silent_fallback;
+    BootUncleanEnd unclean_end;               // issue #759
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;
@@ -157,6 +205,12 @@ BootReport MakeBootReport(const EmulatorConfig& config,
 // exception code. The address is compared and never stored, so no guest
 // address reaches the document.
 void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address);
+
+// Issue #837: applies a device removal the shim's removal latch published:
+// sets device_lost true, maps the HRESULT to the report's device_lost_reason,
+// and moves a clean report to HostFault so the evidence states a non-clean exit
+// class. A zero HRESULT (no removal) leaves every field unchanged.
+void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult);
 
 // Applies an exception code a child-process guest left behind as its exit
 // code: the exit class becomes GuestFault and the fault fields are filled from
@@ -183,6 +237,13 @@ Status WriteBootReportJson(const std::string& path, const BootReport& report);
 // wrong type; tolerates members it does not know, so a newer writer still
 // opens on an older reader. On refusal answers false and names the reason.
 bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* error);
+
+// Issue #848: the exception code the `fault_code` text of a boot report names,
+// in the `0x%08X` spelling FormatBootReportJson writes (a `0x` prefix and up to
+// eight hex digits, surrounding spaces allowed). Answers false and leaves
+// `out` untouched when the text is empty, is another spelling or names a code
+// wider than 32 bits, so a reader never mistakes a crafted line for a code.
+bool ParseBootReportFaultCode(const std::string& text, uint32_t* out) noexcept;
 
 // Arms the report the last-chance crash filter writes when the process faults
 // while a boot is in flight. `pending` is the report as it stands; a fault

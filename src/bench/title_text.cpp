@@ -104,12 +104,14 @@ std::string Section(const char* title, const std::string& body) {
 }
 
 std::string RenderAdapters(const std::vector<AdapterMeasurement>& adapters) {
-    Table table({false, false, false, false, true, true});
-    table.AddRow({"adapter", "class", "heap_plan", "staging", "dedicated_mib", "shared_mib"});
+    Table table({false, false, false, false, true, true, false});
+    table.AddRow({"adapter", "class", "heap_plan", "staging", "dedicated_mib", "shared_mib",
+                  "source"});
     for (const AdapterMeasurement& adapter : adapters) {
         table.AddRow({adapter.description, XMemAdapterClassName(adapter.adapter_class),
                       adapter.heap_plan, adapter.needs_staging_copy ? "yes" : "no",
-                      Mebibytes(adapter.dedicated_video_memory), Mebibytes(adapter.shared_system_memory)});
+                      Mebibytes(adapter.dedicated_video_memory),
+                      Mebibytes(adapter.shared_system_memory), adapter.source});
     }
     return table.Render();
 }
@@ -125,6 +127,19 @@ std::string RenderFrameTime(const std::vector<AdapterMeasurement>& adapters) {
                       detail::FormatFixed(report.p95_ms), detail::FormatFixed(report.p99_ms),
                       detail::FormatFixed(report.fps, 1)});
     }
+    return table.Render();
+}
+
+// Issue #757: the optional frame-log GPU execution time, shown only when the
+// log's records carried gpu_us.
+std::string RenderGpuTime(const Stage4GpuTime& gpu) {
+    if (!gpu.measured) {
+        return {};
+    }
+    Table table({false, true, true, true, true});
+    table.AddRow({"source", "frames", "mean_ms", "p95_ms", "max_ms"});
+    table.AddRow({"frame_log", std::to_string(gpu.frames), detail::FormatFixed(gpu.mean_ms),
+                  detail::FormatFixed(gpu.p95_ms), detail::FormatFixed(gpu.max_ms)});
     return table.Render();
 }
 
@@ -192,18 +207,54 @@ std::string RenderFramerate(const std::vector<AdapterMeasurement>& adapters) {
 }
 
 std::string RenderMemory(const std::vector<AdapterMeasurement>& adapters) {
-    Table table({false, true, true, true, true, true, true, false});
+    Table table({false, true, true, true, true, true, true, true, true, false, false, false});
     table.AddRow({"adapter", "rss_mib", "peak_rss_mib", "commit_mib", "peak_commit_mib",
-                  "commit_minus_rss_mib", "page_faults", "measured"});
+                  "tracked_gpu_mib", "peak_gpu_mib", "commit_minus_rss_mib", "page_faults",
+                  "band", "budget_status", "measured"});
     for (const AdapterMeasurement& adapter : adapters) {
         const ProcessMemoryReport& memory = adapter.memory;
         const uint64_t backing = memory.peak_commit_bytes > memory.peak_rss_bytes
                                      ? memory.peak_commit_bytes - memory.peak_rss_bytes
                                      : 0;
+        const gpu::MemoryBudgetPolicy policy =
+            gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = memory.rss_bytes;
+        usage.peak_rss_bytes = memory.peak_rss_bytes;
+        usage.commit_bytes = memory.commit_bytes;
+        usage.peak_commit_bytes = memory.peak_commit_bytes;
+        usage.tracked_gpu_bytes = memory.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = memory.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
         table.AddRow({adapter.description, Mebibytes(memory.rss_bytes),
                       Mebibytes(memory.peak_rss_bytes), Mebibytes(memory.commit_bytes),
-                      Mebibytes(memory.peak_commit_bytes), Mebibytes(backing),
-                      std::to_string(memory.page_faults), memory.measured ? "yes" : "no"});
+                      Mebibytes(memory.peak_commit_bytes), Mebibytes(memory.tracked_gpu_bytes),
+                      Mebibytes(memory.peak_tracked_gpu_bytes), Mebibytes(backing),
+                      std::to_string(memory.page_faults), gpu::VramBandName(policy.band),
+                      memory.measured ? gpu::MemoryBudgetStatusName(measured.overall) : "unknown",
+                      memory.measured ? "yes" : "no"});
+    }
+    return table.Render();
+}
+
+// Issue #841: the adapter-row cache counters, including the additive shader
+// and PSO warm-cache sub-objects.
+std::string RenderCache(const std::vector<AdapterMeasurement>& adapters) {
+    Table table({false, false, true, true, true, true, true, true, true, true, true});
+    table.AddRow({"adapter", "cache_mode", "hits", "misses", "entries",
+                  "shader_hits", "shader_misses", "shader_entries",
+                  "pso_hits", "pso_misses", "pso_entries"});
+    for (const AdapterMeasurement& adapter : adapters) {
+        table.AddRow({adapter.description, adapter.cache_mode,
+                      std::to_string(adapter.cache.hits),
+                      std::to_string(adapter.cache.misses),
+                      std::to_string(adapter.cache.entries),
+                      std::to_string(adapter.cache.shader_cache.hits),
+                      std::to_string(adapter.cache.shader_cache.misses),
+                      std::to_string(adapter.cache.shader_cache.entries),
+                      std::to_string(adapter.cache.pso_cache.hits),
+                      std::to_string(adapter.cache.pso_cache.misses),
+                      std::to_string(adapter.cache.pso_cache.entries)});
     }
     return table.Render();
 }
@@ -365,6 +416,9 @@ std::string RenderStage4(const Stage4Verdict& verdict) {
     if (!verdict.budget_tier.empty()) {
         body += "budget_tier: " + verdict.budget_tier + "\n";
     }
+    if (!verdict.memory_band.empty()) {
+        body += "memory_band: " + verdict.memory_band + "\n";
+    }
     if (!verdict.source.empty()) {
         body += "source: " + verdict.source + "\n";
     }
@@ -381,6 +435,14 @@ std::string RenderStage4(const Stage4Verdict& verdict) {
                       status});
     }
     body += table.Render();
+    if (verdict.has_memory_budget) {
+        body += "memory_budget: band=" +
+                std::string(gpu::VramBandName(verdict.memory_budget.band)) +
+                " status=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.overall) +
+                " rss=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.rss) +
+                " commit=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.commit) +
+                " gpu=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.gpu) + "\n";
+    }
     for (const Stage4MetricResult& row : verdict.metrics) {
         if (!row.note.empty()) {
             body += "- " + row.name + ": " + row.note + "\n";
@@ -426,11 +488,13 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     report += "\n";
     report += Section("adapters", RenderAdapters(measurement.adapters));
     report += Section("frame time (ms)", RenderFrameTime(measurement.adapters));
+    report += Section("frame-log gpu time (ms)", RenderGpuTime(measurement.gpu_time));
     report += Section("rendered vs presented fps", RenderFramerate(measurement.adapters));
     report += Section("process memory", RenderMemory(measurement.adapters));
     report += Section("page ops (us)", RenderPageOps(measurement.adapters));
     report += Section("page ops by kind (us)", RenderPageOpsByKind(measurement.adapters));
     report += Section("bytes copied per frame", RenderCopies(measurement.adapters));
+    report += Section("warm cache counters", RenderCache(measurement.adapters));
     report += Section("resolution ladder (internal -> output)", RenderLadder(measurement.adapters));
     report += Section("resolution ladder D3D12 work", RenderLadderGpu(measurement.adapters));
     report += Section("ADR 0004 arms", RenderArms(measurement.arm_results));

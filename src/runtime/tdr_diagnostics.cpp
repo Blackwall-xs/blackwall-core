@@ -35,7 +35,7 @@ constexpr RemovalReasonName kRemovalReasons[] = {
 const char* const kCommandKindNames[] = {
     "set-pipeline-state", "set-graphics-root-signature", "set-compute-root-signature",
     "draw-instanced",     "draw-indexed-instanced",       "dispatch",
-    "execute-indirect",   "submit",
+    "execute-indirect",   "submit",                       "create-command-allocator-refused",
 };
 
 std::string Hex32(uint32_t value) {
@@ -72,8 +72,6 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     std::ostringstream out;
     out << "Blackwall TDR diagnostics\n";
     out << "  device removed: " << (diagnostics.DeviceRemoved ? "yes" : "no") << "\n";
-    out << "  removal reason: " << DeviceRemovalReasonName(diagnostics.DeviceRemovedReason)
-        << " (" << Hex32(static_cast<uint32_t>(diagnostics.DeviceRemovedReason)) << ")\n";
     out << "  DRED supported: " << (diagnostics.DredSupported ? "yes" : "no");
     if (diagnostics.DredSupported) {
         out << " (auto-breadcrumbs "
@@ -96,10 +94,18 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
         << " (last at sequence " << diagnostics.LastSubmitSequence << ")\n";
     out << "  breadcrumbs recorded: " << diagnostics.BreadcrumbsRecorded << ", held in the ring: "
         << diagnostics.BreadcrumbRingCount << "\n";
-    out << "  last command: " << CommandKindName(diagnostics.LastCommandKind) << " at sequence "
-        << diagnostics.LastCommandSequence << ", list " << diagnostics.LastCommandListId
-        << ", pso " << Hex64(diagnostics.LastPipelineStateHandle) << ", root signature "
-        << Hex64(diagnostics.LastRootSignatureHandle) << "\n";
+    if (diagnostics.LastCommandKind == D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED) {
+        // Issue #846: a refused allocator creation recorded in the ring carries
+        // the host failure code in its reserved word.
+        out << "  last command: " << CommandKindName(diagnostics.LastCommandKind)
+            << " at sequence " << diagnostics.LastCommandSequence << ", code "
+            << Hex32(diagnostics.LastCommandReserved) << "\n";
+    } else {
+        out << "  last command: " << CommandKindName(diagnostics.LastCommandKind) << " at sequence "
+            << diagnostics.LastCommandSequence << ", list " << diagnostics.LastCommandListId
+            << ", pso " << Hex64(diagnostics.LastPipelineStateHandle) << ", root signature "
+            << Hex64(diagnostics.LastRootSignatureHandle) << "\n";
+    }
     const uint32_t count =
         breadcrumbs == nullptr
             ? 0u
@@ -109,6 +115,14 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     out << "  ring (" << count << " of " << diagnostics.BreadcrumbRingCount << ", oldest first):\n";
     for (uint32_t i = 0; i < count; ++i) {
         const D3D12XBOX_COMMAND_BREADCRUMB& crumb = breadcrumbs[i];
+        if (crumb.Kind == D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED) {
+            // Issue #846: the command-allocator refusal's list type is the
+            // argument word and the host failure code is the reserved word.
+            out << "    [" << i << "] sequence " << crumb.Sequence << " "
+                << CommandKindName(crumb.Kind) << " list type " << crumb.ArgumentCount
+                << " code " << Hex32(crumb.Reserved) << "\n";
+            continue;
+        }
         out << "    [" << i << "] sequence " << crumb.Sequence << " "
             << CommandKindName(crumb.Kind) << " list " << crumb.CommandListId << " pso "
             << Hex64(crumb.PipelineStateHandle) << " rootsig "
@@ -121,6 +135,10 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     if (forensics != nullptr && !forensics->Empty()) {
         out << "\n" << gpu::FormatDredForensics(*forensics) << "\n";
     }
+    // Issue #837: the removal reason is the block's last line, so a reader that
+    // keeps the tail of the formatted snapshot keeps the reason with it.
+    out << "  removal reason: " << DeviceRemovalReasonName(diagnostics.DeviceRemovedReason)
+        << " (" << Hex32(static_cast<uint32_t>(diagnostics.DeviceRemovedReason)) << ")\n";
     std::string text = out.str();
     // One trailing newline is stripped so the caller decides where the block ends.
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();

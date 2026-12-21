@@ -1,13 +1,23 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/present_pacing.h"
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/run_evidence.h"
 
 namespace blackwall::gpu {
@@ -33,8 +43,240 @@ uint64_t AveragePresentLatencyUs(const PacingTelemetry& telemetry) {
     return telemetry.present_latency_us_total / frames;
 }
 
+// Issue #757: the frame log's optional `gpu_us` field is class B: exact `1`
+// arms the bounded per-frame GPU timestamp pair, anything else leaves the
+// present path reading no tick and writing no gpu_us. Read once per process,
+// like the frame log switches it belongs to, and shared with the shim's live
+// tick source (issue #922) so one answer arms both.
+bool FrameGpuUsCaptureArmed() {
+    static const bool armed = [] {
+        const char* value = std::getenv(kFrameLogGpuUsSwitchName);
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return armed;
+}
+
+// Issue #851: one pacer-owned timer thread that signals the scheduled frame
+// event at origin plus offset. The pending queue holds one slot: arming a new
+// origin replaces the deadline and handle of the one before it, so a stream of
+// frame origins never grows a queue and never creates a timer per call. The
+// thread sleeps on the pacer's own clock (the injected clock in a device-free
+// test) and wakes on any re-arm or stop, so a scheduled event reaches a thread
+// waiting on it while the title thread is elsewhere.
+struct PresentPacer::FrameEventTimerState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    bool started = false;
+    bool stop = false;
+    bool armed = false;
+    int64_t due_us = 0;
+    uintptr_t handle = 0;
+    uint64_t arm_serial = 0;
+    ClockFn clock;
+    FrameEventSignalFn signal;
+
+    void Run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            cv.wait(lock, [this] { return stop || armed; });
+            if (stop) return;
+            const uint64_t serial = arm_serial;
+            const int64_t due = due_us;
+            const uintptr_t event_handle = handle;
+            const ClockFn clock_fn = clock;
+            const FrameEventSignalFn signal_fn = signal;
+            for (;;) {
+                if (stop) return;
+                if (arm_serial != serial) break;  // replaced by a newer origin
+                const int64_t remaining = due - (clock_fn ? clock_fn() : 0);
+                if (remaining <= 0) {
+                    // The one slot is delivered and cleared before the hook
+                    // runs, so a hook that schedules again is never lost.
+                    armed = false;
+                    lock.unlock();
+                    if (signal_fn) signal_fn(event_handle);
+                    lock.lock();
+                    break;
+                }
+                cv.wait_for(lock, std::chrono::microseconds(remaining),
+                            [this, serial] { return stop || arm_serial != serial; });
+            }
+        }
+    }
+};
+
+// Issue #851: a small pacer-owned waiter for the blocking hardware vblank hook.
+// One thread serves one request at a time and the caller joins it with a
+// deadline. A hook that does not answer inside the bound is left running on its
+// thread (detached when the pacer dies, because a late display call must not
+// hold the destroy); the caller counts the timeout and holds the frame on the
+// timer path instead.
+class PresentPacer::VblankWaiter
+    : public std::enable_shared_from_this<PresentPacer::VblankWaiter> {
+public:
+    bool Wait(const VblankFn& wait, int64_t timeout_us, bool* timed_out) {
+        if (timed_out) *timed_out = false;
+        if (timeout_us < 0) timeout_us = 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!started_) {
+            started_ = true;
+            std::shared_ptr<VblankWaiter> self = shared_from_this();
+            thread_ = std::thread([self] { self->Run(); });
+            // A slow thread start is host scheduling, not a silent display: the
+            // deadline begins once the waiter is ready to take the request.
+            cv_.wait(lock, [this] { return ready_; });
+        }
+        pending_job_ = wait;
+        has_job_ = true;
+        ++generation_;
+        const uint64_t my_generation = generation_;
+        cv_.notify_all();
+        const bool answered = cv_.wait_for(
+            lock, std::chrono::microseconds(timeout_us),
+            [this, my_generation] {
+                return have_done_ && done_generation_ == my_generation;
+            });
+        if (!answered) {
+            if (timed_out) *timed_out = true;
+            return false;
+        }
+        have_done_ = false;
+        return job_answer_;
+    }
+
+    void Shutdown() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+            cv_.notify_all();
+            if (job_running_) {
+                // The hook is still blocked inside the host call: the thread is
+                // left to finish on its own and owns a reference to this state.
+                if (thread_.joinable()) thread_.detach();
+            } else if (thread_.joinable()) {
+                to_join = std::move(thread_);
+            }
+        }
+        if (to_join.joinable()) to_join.join();
+    }
+
+private:
+    void Run() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ready_ = true;
+        }
+        cv_.notify_all();
+        for (;;) {
+            VblankFn job;
+            uint64_t generation = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return stop_ || has_job_; });
+                if (stop_) return;
+                job = std::move(pending_job_);
+                pending_job_ = nullptr;
+                has_job_ = false;
+                job_running_ = true;
+                generation = generation_;
+            }
+            const bool answer = job ? job() : false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                job_running_ = false;
+                job_answer_ = answer;
+                done_generation_ = generation;
+                have_done_ = true;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    bool started_ = false;
+    bool ready_ = false;
+    bool stop_ = false;
+    bool has_job_ = false;
+    bool job_running_ = false;
+    bool have_done_ = false;
+    bool job_answer_ = false;
+    uint64_t generation_ = 0;
+    uint64_t done_generation_ = 0;
+    VblankFn pending_job_;
+};
+
 PresentPacer::PresentPacer() {
     clock_ = &SteadyClockUs;
+}
+
+PresentPacer::PresentPacer(PresentPacer&& other) noexcept { SwapState(other); }
+
+PresentPacer& PresentPacer::operator=(PresentPacer&& other) noexcept {
+    if (this != &other) {
+        // The moved-from temporary takes this pacer's old runtime and stops it
+        // in its destructor, so an assigned-over timer is never left unowned.
+        PresentPacer moved(std::move(other));
+        SwapState(moved);
+    }
+    return *this;
+}
+
+PresentPacer::~PresentPacer() { StopRuntime(); }
+
+void PresentPacer::SwapState(PresentPacer& other) noexcept {
+    using std::swap;
+    swap(config_, other.config_);
+    swap(clock_, other.clock_);
+    swap(timer_wait_, other.timer_wait_);
+    swap(spin_wait_, other.spin_wait_);
+    swap(vblank_wait_, other.vblank_wait_);
+    swap(gpu_ticks_, other.gpu_ticks_);
+    swap(gpu_pair_, other.gpu_pair_);
+    swap(frame_event_signal_, other.frame_event_signal_);
+    swap(frame_event_, other.frame_event_);
+    swap(live_av_sync_recorder_, other.live_av_sync_recorder_);
+    swap(vblank_available_, other.vblank_available_);
+    swap(started_, other.started_);
+    swap(origin_us_, other.origin_us_);
+    swap(slot_us_, other.slot_us_);
+    swap(next_target_us_, other.next_target_us_);
+    swap(last_start_us_, other.last_start_us_);
+    swap(last_interval_us_, other.last_interval_us_);
+    swap(target_interval_us_, other.target_interval_us_);
+    swap(previous_timed_out_, other.previous_timed_out_);
+    swap(window_, other.window_);
+    swap(window_count_, other.window_count_);
+    swap(window_next_, other.window_next_);
+    swap(telemetry_, other.telemetry_);
+    swap(previous_end_us_, other.previous_end_us_);
+    swap(has_previous_end_, other.has_previous_end_);
+    swap(closed_frames_, other.closed_frames_);
+    swap(frame_event_timer_, other.frame_event_timer_);
+    swap(vblank_waiter_, other.vblank_waiter_);
+}
+
+void PresentPacer::StopRuntime() {
+    if (frame_event_timer_) {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(frame_event_timer_->mutex);
+            frame_event_timer_->stop = true;
+            frame_event_timer_->cv.notify_all();
+            if (frame_event_timer_->thread.joinable()) {
+                to_join = std::move(frame_event_timer_->thread);
+            }
+        }
+        if (to_join.joinable()) to_join.join();
+        frame_event_timer_.reset();
+    }
+    if (vblank_waiter_) {
+        vblank_waiter_->Shutdown();
+        vblank_waiter_.reset();
+    }
 }
 
 int64_t PresentPacer::EffectiveAskedIntervalUs() const {
@@ -66,6 +308,7 @@ void PresentPacer::Configure(const PacingConfig& config) {
     window_next_ = 0;
     previous_end_us_ = 0;
     has_previous_end_ = false;
+    gpu_pair_ = passes::FrameGpuTimestampPair{};
 }
 
 void PresentPacer::SetClock(ClockFn clock) {
@@ -80,6 +323,42 @@ void PresentPacer::SetVblankWait(VblankFn wait) {
     vblank_wait_ = std::move(wait);
     vblank_available_ = vblank_wait_ != nullptr;
     telemetry_.hardware_vblank = config_.hardware_vblank && vblank_available_;
+}
+
+void PresentPacer::SetGpuTicks(GpuTickFn ticks) { gpu_ticks_ = std::move(ticks); }
+
+void PresentPacer::SetFrameEventSignal(FrameEventSignalFn signal) {
+    frame_event_signal_ = std::move(signal);
+}
+
+void PresentPacer::SetLiveAvSyncRecorder(audio::AvSyncLiveRecorder* recorder) {
+    live_av_sync_recorder_ = recorder;
+}
+
+void PresentPacer::ScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
+                                      uintptr_t event_handle, uint32_t flags) {
+    frame_event_.event_kind = event_kind;
+    frame_event_.offset_us = offset_us;
+    frame_event_.event_handle = event_handle;
+    frame_event_.flags = flags;
+    frame_event_.armed = true;
+}
+
+void PresentPacer::SampleGpuBegin() {
+    if (!FrameGpuUsCaptureArmed() || !gpu_ticks_) return;
+    passes::FrameGpuTicks tick{};
+    if (gpu_ticks_(&tick)) gpu_pair_.Begin(tick);
+}
+
+std::optional<uint64_t> PresentPacer::SampleGpuEnd() {
+    if (!FrameGpuUsCaptureArmed() || !gpu_ticks_) return std::nullopt;
+    passes::FrameGpuTicks tick{};
+    if (!gpu_ticks_(&tick)) {
+        // The tick source had no reading: retire any open pair as untimed.
+        gpu_pair_.End(passes::FrameGpuTicks{});
+        return std::nullopt;
+    }
+    return gpu_pair_.End(tick);
 }
 
 int64_t PresentPacer::NowUs() const {
@@ -111,6 +390,52 @@ void PresentPacer::SleepTo(int64_t deadline_us) {
         return;
     }
     while (NowUs() < deadline_us) std::this_thread::yield();
+}
+
+void PresentPacer::ArmScheduledFrameEvent(int64_t origin_us) {
+    if (!frame_event_.armed) return;
+    // The offset is part of the frame schedule; a value past one second is
+    // clamped the way a frame interval past one second is refused.
+    const int64_t offset = frame_event_.offset_us > 1000000ull
+                               ? 1000000
+                               : static_cast<int64_t>(frame_event_.offset_us);
+    if (!frame_event_timer_) {
+        frame_event_timer_ = std::make_shared<FrameEventTimerState>();
+    }
+    FrameEventTimerState& timer = *frame_event_timer_;
+    std::lock_guard<std::mutex> lock(timer.mutex);
+    timer.clock = clock_;
+    timer.signal = frame_event_signal_;
+    timer.due_us = origin_us + offset;
+    timer.handle = frame_event_.event_handle;
+    timer.armed = true;
+    ++timer.arm_serial;
+    if (!timer.started) {
+        timer.started = true;
+        std::shared_ptr<FrameEventTimerState> self = frame_event_timer_;
+        timer.thread = std::thread([self] { self->Run(); });
+    }
+    timer.cv.notify_all();
+}
+
+int64_t PresentPacer::VblankTimeoutUs(int64_t interval_us) const {
+    // A healthy display answers inside one refresh period, so the derived bound
+    // leaves a second interval of headroom; a display that stops answering
+    // still has a finite bound. An explicit vblank_timeout_us is the bound.
+    const int64_t derived = interval_us > 0 ? interval_us * 2 : 1;
+    int64_t bound = config_.vblank_timeout_us > 0
+                        ? static_cast<int64_t>(config_.vblank_timeout_us)
+                        : derived;
+    if (bound <= 0) bound = 1;
+    if (bound > 1000000) bound = 1000000;
+    return bound;
+}
+
+bool PresentPacer::RunVblankWait(int64_t timeout_us, bool* timed_out) {
+    if (timed_out) *timed_out = false;
+    if (!vblank_wait_) return false;
+    if (!vblank_waiter_) vblank_waiter_ = std::make_shared<VblankWaiter>();
+    return vblank_waiter_->Wait(vblank_wait_, timeout_us, timed_out);
 }
 
 void PresentPacer::PushSample(uint32_t sample_us) {
@@ -192,6 +517,22 @@ int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
 }
 
 PacingPath PresentPacer::BeginFrame() {
+    PacingPath path = PacingPath::Unpaced;
+    (void)BeginFrameWithTimeout(0xFFFFFFFFu, &path);
+    return path;
+}
+
+FrameWaitResult PresentPacer::BeginFrameWithTimeout(uint32_t timeout_ms, PacingPath* out_path) {
+    auto opened = [out_path](PacingPath path) {
+        if (out_path) *out_path = path;
+        return FrameWaitResult::SlotOpened;
+    };
+    // Issue #617: while the frame-stall watchdog is armed, the present slot
+    // wait is named in the shared wait table. With the switch off this is one
+    // cached false check and a destructor that does nothing.
+    runtime::FrameStallWaitScope frame_stall_wait(runtime::StallWaitKind::PresentWait, 0,
+                                                  "present slot");
+    (void)frame_stall_wait;
     // Issue #618: with BLACKWALL_EVIDENCE_OUT armed the run evidence session
     // exists from the first slot a run takes, so a run that presents no frame
     // still records the frames it reached, and the slot's start is the run
@@ -212,7 +553,22 @@ PacingPath PresentPacer::BeginFrame() {
         previous_timed_out_ = false;
         telemetry_.pacing_budget_us = 0;
         telemetry_.last_path = PacingPath::Unpaced;
-        return PacingPath::Unpaced;
+        SampleGpuBegin();
+        if (frame_event_.armed) {
+            ArmScheduledFrameEvent(before);
+            last_start_us_ = NowUs();
+        }
+        return opened(PacingPath::Unpaced);
+    }
+    // Issue #762: a wait whose timeout is shorter than the next slot expires
+    // before the schedule moves. Nothing is recorded, no frame event fires and
+    // the next call still reaches the same slot.
+    if (timeout_ms != 0xFFFFFFFFu && started_ && next_target_us_ > before) {
+        const int64_t deadline = before + static_cast<int64_t>(timeout_ms) * 1000;
+        if (deadline < next_target_us_) {
+            SleepTo(deadline);
+            return FrameWaitResult::TimedOut;
+        }
     }
     telemetry_.pacing_budget_us = static_cast<uint32_t>(asked);
     int64_t interval = asked;
@@ -272,7 +628,13 @@ PacingPath PresentPacer::BeginFrame() {
 
     if (config_.hardware_vblank && vblank_available_ && vblank_wait_) {
         ++telemetry_.vblank_waits;
-        if (vblank_wait_()) {
+        // Issue #851: the vblank hook is a blocking call, so it runs on the
+        // pacer's waiter and is joined against a deadline. A display that does
+        // not answer inside the bound is counted as a timeout and the frame is
+        // held on the timer path instead, exactly like a refusal.
+        bool vblank_timed_out = false;
+        const bool vblank_answered = RunVblankWait(VblankTimeoutUs(interval), &vblank_timed_out);
+        if (vblank_answered) {
             // The display's own cadence is the schedule once it is what holds
             // the frame: the grid re-anchors to the vblank the present landed
             // on, so the latency EndFrame measures is the work after the wait
@@ -282,13 +644,16 @@ PacingPath PresentPacer::BeginFrame() {
             origin_us_ = now;
             slot_us_ = now;
             next_target_us_ = now + interval;
-            last_start_us_ = now;
+            ArmScheduledFrameEvent(now);
+            last_start_us_ = NowUs();
             last_interval_us_ = interval;
             telemetry_.last_path = PacingPath::HardwareVblank;
-            return PacingPath::HardwareVblank;
+            SampleGpuBegin();
+            return opened(PacingPath::HardwareVblank);
         }
-        // The output is gone or refused the wait: the frame is paced by the timer
-        // instead, and the refusal is what the telemetry reports.
+        // The output is gone, refused the wait or missed the deadline: the
+        // frame is paced by the timer instead, and the telemetry reports it.
+        if (vblank_timed_out) ++telemetry_.vblank_timeouts;
         ++telemetry_.vblank_failures;
         vblank_available_ = false;
         telemetry_.hardware_vblank = false;
@@ -298,9 +663,11 @@ PacingPath PresentPacer::BeginFrame() {
         SleepTo(slot_us_);
         ++telemetry_.software_waits;
     }
+    ArmScheduledFrameEvent(slot_us_);
     last_start_us_ = NowUs();
     telemetry_.last_path = PacingPath::SoftwareTimer;
-    return PacingPath::SoftwareTimer;
+    SampleGpuBegin();
+    return opened(PacingPath::SoftwareTimer);
 }
 
 void PresentPacer::EndFrame(bool presented, bool timed_out) {
@@ -310,6 +677,15 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
     }
     const int64_t now = NowUs();
     const uint64_t latency = now > slot_us_ ? static_cast<uint64_t>(now - slot_us_) : 0;
+    // Issue #619: feed the live audio and video sync recorder this closed
+    // frame with its timestamp on the same clock. With the switch off this is
+    // one cached null pointer check and reads no extra clock.
+    audio::AvSyncLiveRecorder* av_sync_recorder =
+        live_av_sync_recorder_ != nullptr ? live_av_sync_recorder_
+                                          : audio::AvSyncLiveRecorder::FromEnvironment();
+    if (av_sync_recorder != nullptr) {
+        av_sync_recorder->RecordFrame(now, closed_frames_, presented);
+    }
     if (FrameLogWriter* log = FrameLogWriter::FromEnvironment()) {
         // `latency` is the frame after its slot opened; the wait between the
         // previous present's end and this slot is the rest of the period. The
@@ -334,6 +710,11 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
                                         : FramePresentMode::Unpaced;
         sample.dropped = !presented;
         sample.timeout = timed_out;
+        // Issue #757: the optional per-frame GPU execution time, resolved from
+        // the bounded timestamp pair the frame opened in BeginFrame. Absent
+        // when the switch is off, the tick source is not installed or the pair
+        // refused; the frame period above is never redefined by it.
+        sample.gpu_us = SampleGpuEnd();
         log->Record(sample);
     }
     previous_end_us_ = now;

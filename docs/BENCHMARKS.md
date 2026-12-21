@@ -102,6 +102,20 @@ platform without `GetProcessMemoryInfo` the reader falls back to
 `/proc/self/status` and reports `measured: false` when even that is absent, so a
 zero is never read as a reading.
 
+`tracked_gpu_bytes` is the GPU allocation bytes the runner's shared XMem page
+registry holds for GPU-visible ranges at the sample
+(`SharedXMemPageRegistry().Snapshot().gpu_bytes`), and `peak_tracked_gpu_bytes`
+is the maximum the sampler saw. It is the runner's own tracked accounting, not a
+DXGI query, so a resource allocated behind the registry is not in it.
+
+Every `memory` object also carries the generic VRAM-band budget of section 1.5:
+`band`, the three ceilings (`rss_limit_bytes`, `commit_limit_bytes`,
+`gpu_limit_bytes`), and, when `measured` is true, `rss_status`, `commit_status`,
+`gpu_status` and the worst-case `budget_status`. A report that was not measured
+omits the statuses rather than claiming a pass; a measured report whose
+`memory` object lacks one of the metric readings omits that metric's status
+and computes `budget_status` from the metrics it does carry.
+
 ### 1.3 Internal render resolutions
 
 A run steps through a ladder of internal render resolutions and presents every
@@ -151,6 +165,93 @@ counts and the report's `cache_mode` says which run it was. A cold and a warm
 run of one workload are separate results, because a warmed translation changes
 both the frame time and the commit; a comparison against a third party should
 use the warm run, which is the steady state.
+
+Issue #841 adds two additive sub-objects to the same `cache` block:
+`shader_cache` and `pso_cache`, each with `hits`, `misses` and `entries`. They
+are the harness's own in-memory caches over the in-tree synthetic shader blob
+set (`SyntheticShaderBlobSet` in `include/blackwall/gpu/warm_manifest.h`, the
+same four generic blob identities and short contents as
+`tests/fixtures/warm-cache/blobs.txt`; no binary file and no title data) and its
+four synthetic PSO states. Every recorded frame looks up all four shader blobs
+and all four PSO states, so with `--frames 60 --warmup 4` a warm run reports
+`hits` 240, `misses` 0, `entries` 4 in each sub-object, and a cold run clears
+both caches after the warm-up and reports `hits` 236, `misses` 4, `entries` 4
+in each. The two sub-objects follow the existing `--cache-mode`; there is no new
+switch. An older report without the sub-objects still passes the gate.
+
+### 1.5 Generic VRAM-band memory budgets and long-run growth
+
+Added 2026-12-19 (issue #582). The policy lives in
+`include/blackwall/gpu/coherence.h` (`VramBand`, `MemoryBudgetPolicy`,
+`MemoryBudgetStatus`, `ClassifyMemoryBudget`, `EvaluateMemoryBudget`), and it is
+generic: it classifies the adapter's dedicated VRAM into five bands and applies
+one fixed ceiling per band. A device that reports zero dedicated VRAM (unknown,
+integrated or software) falls to the lowest band, so an absent figure never
+selects the largest budget.
+
+| Band | Dedicated VRAM | RSS ceiling | Commit ceiling | Tracked GPU ceiling |
+| :--- | :--- | ---: | ---: | ---: |
+| `under-4gib` | below 4 GiB, including 0 or unknown | 2 GiB | 3 GiB | 1 GiB |
+| `4to6gib` | 4 GiB to below 6 GiB | 3 GiB | 4 GiB | 2 GiB |
+| `6to10gib` | 6 GiB to below 10 GiB | 4 GiB | 6 GiB | 4 GiB |
+| `10to16gib` | 10 GiB to below 16 GiB | 6 GiB | 8 GiB | 8 GiB |
+| `16gib-plus` | 16 GiB and above | 8 GiB | 12 GiB | 12 GiB |
+
+Each metric has three outcomes. `pass` is usage at or below 80 percent of the
+ceiling (`warn_permille` 800). `warn` is usage above 80 percent and at or below
+the ceiling. `fail` is usage above the ceiling. A zero ceiling is an unset
+budget: zero usage passes and any usage fails. A `warn_permille` above 1000 is
+clamped to 1000. A measurement is evaluated at the larger of its current and
+peak reading, so a peak that has already come down still counts for the run, and
+the overall status is the worst of the three metrics.
+
+The same table backs four surfaces:
+
+- the adapter and rung `memory` objects in `blackwall.bench.title/1`
+  (`band`, `rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`, and when
+  measured the four statuses);
+- the `stage4.memory_budget` object in that report, which carries the
+  current-or-peak readings (`rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`),
+  the three ceilings, the three per-metric statuses and the overall `status`;
+- the readable report's `process memory` table (`tracked_gpu_mib`,
+  `peak_gpu_mib`, `band`, `budget_status`) and the
+  `memory_budget: band=... status=... rss=... commit=... gpu=...` line under
+  the Stage 4 targets;
+- the `memory` object of a `blackwall.playability.evidence/1` record
+  ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10), which adds the current and
+  peak RSS, commit and tracked GPU bytes, the band, the three ceilings and the
+  statuses beside the existing `peak_commit_bytes` and `budget_bytes`; the
+  `memory_headroom` criterion reads `budget_status`, fails on `fail`, and reads
+  `growth.samples` and `growth.growth_detected` (requiring `growth` on runs
+  longer than 300 s, at least 3 samples for a growth verdict).
+
+**Long-run growth.** The check is `DetectMonotonicGrowth` and
+`MemoryGrowthTracker` in `include/blackwall/runtime/memory_telemetry.h`. It
+tracks three series (RSS, commit, tracked GPU) in constant memory: first, last
+and peak bytes, whether the series has only risen, and whether it rose at all.
+A series shows monotonic growth when it has at least 3 samples
+(`kMemoryGrowthMinSamples`), never fell between consecutive samples, rose at
+least once, and its last reading exceeds its first by more than the tolerance
+(`kMemoryGrowthToleranceBytes`, 16 MiB by default). A fall clears the monotonic
+flag for that metric for the rest of the tracker's run, so freeing allocations
+clears the growth verdict. A session record with at least two memory samples
+carries the result as its `memory.growth` object:
+
+```json
+"growth": {
+  "samples": 120,
+  "growth_detected": true,
+  "rss_drift_bytes": 0,
+  "commit_drift_bytes": 0,
+  "gpu_drift_bytes": 0
+}
+```
+
+`growth_detected` is true when any of the three series is flagged. Drift is the
+last minus first byte count, and the flags are per series inside the tracker
+report. `SampleMemoryTelemetry` and `SampleTrackedGpuAllocationBytes` supply the
+samples; the frame-level process memory report records the readings and the
+budget status but does not run the long-run tracker.
 
 ## 2. The synthetic workload
 
@@ -283,8 +384,9 @@ Each `adapters[]` entry:
 | `copies` | object | `frames`, `bytes_total`, `bytes_per_frame_mean`, `bytes_per_frame_p95`, `bytes_per_frame_peak`, `mebibytes_per_frame` |
 | `output_resolution` | object | `width`, `height`: the one output resolution every rung presents onto |
 | `cache_mode` | string | `cold` or `warm` |
-| `cache` | object | `hits`, `misses`, `entries` |
-| `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults` |
+| `source` | string | Where the row's numbers came from: `workload` for a harness run, `frame_log` for a report built from a frame log (issue #650) |
+| `cache` | object | `hits`, `misses`, `entries`, and the additive `shader_cache` and `pso_cache` sub-objects, each with `hits`, `misses`, `entries` (issue #841) |
+| `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `band`, `rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`, and when `measured` is true `rss_status`, `commit_status`, `gpu_status`, `budget_status` (section 1.5) |
 | `rendered_*` | numbers | `rendered_frames`, `rendered_fps`, `rendered_frame_ms_mean`, `rendered_frame_ms_p99`, `rendered_one_percent_low_fps`, `rendered_dropped_presents`, `rendered_coalesced_presents`, `rendered_paced_presents` |
 | `presented_*` | numbers | The same eight fields, measured from the presents instead of the rendered frames |
 | `rungs` | array of object | One entry per internal render resolution, in ladder order |
@@ -301,8 +403,8 @@ Each `rungs[]` entry:
 | `page_ops` | object | The same `page_ops` shape as the adapter row |
 | `copies` | object | The same `copies` shape as the adapter row |
 | `rendered_*`, `presented_*` | numbers | The same throughput fields as the adapter row |
-| `memory` | object | The same `memory` shape as the adapter row, for this rung |
-| `cache` | object | `hits`, `misses`, `entries` for this rung |
+| `memory` | object | The same `memory` shape as the adapter row, for this rung, including its band and budget status |
+| `cache` | object | `hits`, `misses`, `entries` for this rung, with the same additive `shader_cache` and `pso_cache` sub-objects |
 | `gpu` | object | The D3D12 work the rung executed, below |
 
 Each `gpu` object:
@@ -348,7 +450,10 @@ Each `arm_results[]` entry:
 Each `arm_results[].rungs[]` entry carries `rung`, `range_class`, `shape`,
 `texture_row_major`, `range_bytes`, `duration_seconds`, `draw_count`, the same
 `frame_time`, `page_ops`, `copies`, `rendered_*`, `presented_*`, `memory` and
-`cache` fields as an adapter row, and a `gpu` object as described above.
+`cache` fields as an adapter row, and a `gpu` object as described above. An
+arm runs on the run's single device, so its rungs' `memory` band and ceilings
+use the first adapter row's `dedicated_video_memory`; a report with several
+adapters therefore states the first adapter's band for every arm.
 
 The `comparison` object:
 
@@ -380,7 +485,7 @@ host: <host>
 arms: <arm> <arm> ...
 
 adapters
-adapter  class  heap_plan  staging  dedicated_mib  shared_mib
+adapter  class  heap_plan  staging  dedicated_mib  shared_mib  source
 --------
 frame time (ms)
 adapter  frames  mean_ms  min_ms  max_ms  p50_ms  p95_ms  p99_ms  fps
@@ -389,7 +494,7 @@ rendered vs presented fps
 adapter  rendered_fps  rendered_mean_ms  rendered_p99_ms  rendered_1pct_low  presented_fps  presented_mean_ms  presented_p99_ms  presented_1pct_low  dropped  paced
 --------
 process memory
-adapter  rss_mib  peak_rss_mib  commit_mib  peak_commit_mib  commit_minus_rss_mib  page_faults  measured
+adapter  rss_mib  peak_rss_mib  commit_mib  peak_commit_mib  tracked_gpu_mib  peak_gpu_mib  commit_minus_rss_mib  page_faults  band  budget_status  measured
 --------
 page ops (us)
 adapter  page_ops  total_ms  average_us  max_us
@@ -448,6 +553,7 @@ build/blackwall_bench --internal-resolutions 1280x720,1920x1080,2560x1440
 build/blackwall_bench --output-resolution 1920x1080 --cache-mode cold
 build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
 build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
+build/blackwall_bench --title my-title --budget-tier 60fps --memory-band 10to16gib
 ```
 
 | Flag | Default | Meaning |
@@ -468,6 +574,8 @@ build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
 | `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
 | `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
 | `--budget-tier ID` | none | Judge the run against the generic `30fps` or `60fps` performance budget tier instead of the title-id profile; an unknown or malformed id is refused with a named error |
+| `--memory-band BAND` | none | The VRAM band (`under-4gib`, `4to6gib`, `6to10gib`, `10to16gib`, `16gib-plus`) a budget tier's three memory and copy ceilings come from when no adapter publishes dedicated VRAM; an unknown id is refused with a named error. With no band the three rows stay measured and carry no ceiling (section 6.3.2) |
+| `--from-frame-log PATH` | none | Judge a run's frame log instead of running the synthetic workload (section 6.8): no adapter is opened, the log's frame periods give the frame times and both rates, and the copy, memory and ladder rows are reported unmeasured |
 
 The exit status is `0` when the run and the gates it counted passed, `1` when the
 run failed and `2` when the Stage 4 gate failed (section 6.4).
@@ -547,7 +655,13 @@ Three rules keep the verdict from reading better than it is:
   no sample at all is the unmeasured case;
 - a title with no thresholds is not a pass for the targets gate. It is reported
   as measured, and `--require-targets` on it fails, because a run cannot meet
-  targets that were never written.
+  targets that were never written;
+- the memory band status is a gate input (issue #755): when the report's
+  generic VRAM-band budget (section 1.5) has an overall status of `fail`, the
+  run is outside its memory budget whatever the metric rows say, and
+  `targets_met` is false. The band is reported and not enforced on a shared
+  runner, the same as any other threshold, so `--require-targets` is what turns
+  a failed band into a failed run.
 
 ### 6.3 Profiles
 
@@ -608,10 +722,9 @@ the report in the same `metrics[]` rows as the synthetic profile: `target` in
 the metric's own unit, `at_least` for the direction and `target_met` for the
 comparison. The 60fps tier shares its frame-time and rate ceilings with the
 synthetic profile's 60 fps floor; it differs in the ladder (one rung, no scaled
-rung required) and in the three rows a tier does not threshold
-(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`). Those three
-are costs of the harness's own path rather than part of a package's frame
-budget, so a tier leaves them measured and unthresholded.
+rung required) and in the three memory and copy rows
+(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`), which carry
+a ceiling only when a memory band was selected (section 6.3.2).
 
 The verdict names the tier in `budget_tier` and in its summary
 (`(profile: <title_id>, budget tier: 30fps)`), so a playability criterion can
@@ -619,6 +732,58 @@ reference the tier id and the thresholds the report already carries instead of
 copying the numbers. `Stage4BudgetTierTargets(title_id, tier)` is the
 programmatic entry point for a package that judges its own measurement without
 the CLI.
+
+### 6.3.2 Memory band ceilings for a tier (issue #755)
+
+The three cost rows a tier leaves open take their ceilings from the memory
+policy of a VRAM band (section 1.5), so the memory budget that the report
+already computes can fail a run instead of only printing beside it.
+
+**Selecting the band.** The band is the adapter's own band, classified from the
+dedicated VRAM the report's adapters publish: the narrowest band among the
+adapters that publish dedicated VRAM, because a gate the smallest card passes
+and a larger one misses has not been passed. When the host publishes no
+dedicated VRAM at all (zero, an integrated or software adapter), the
+`--memory-band BAND` option supplies the band instead; with neither the tier
+selects no band and no ceiling is invented. The five band ids are the stable
+names `under-4gib`, `4to6gib`, `6to10gib`, `10to16gib` and `16gib-plus`, the
+same names `gpu::VramBandName` gives; an unknown id is refused with
+`StatusCode::InvalidArgument` naming the refused text and the five names, and
+`blackwall_bench` exits `1`. `--memory-band` applies to a budget tier only and
+is ignored without one, because the synthetic profile keeps its own ceilings.
+
+| Metric | Unit | Direction | 6to10gib ceiling (one band) | Where it comes from |
+| :--- | :--- | :--- | :--- | :--- |
+| `bytes_copied_per_frame` | `bytes` | at most | 4 GiB | the band's tracked GPU ceiling |
+| `peak_rss_bytes` | `bytes` | at most | 4 GiB | the band's RSS ceiling |
+| `peak_commit_bytes` | `bytes` | at most | 6 GiB | the band's commit ceiling |
+
+The ceilings per band are the three limits `MemoryBudgetPolicyForBand` sets
+(`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`): the copy row takes
+the tracked GPU ceiling, the two process-memory rows their own ceilings. They
+reach the report in the same `metrics[]` rows as every other threshold
+(`has_target`, `target`, `at_least`, `target_met`), and the verdict carries the
+band id in `memory_band` and in its summary
+(`(profile: <title_id>, budget tier: 60fps, memory band: 6to10gib)`).
+`Stage4TierBudgetFor(tier, band)` and `Stage4BudgetTierTargets(title_id, tier,
+band)` are the programmatic forms; the one-argument and two-argument forms
+select no band, so the three rows stay measured and unthresholded.
+
+**The no-band case.** A tier with no band still measures
+`bytes_copied_per_frame`, `peak_rss_bytes` and `peak_commit_bytes` and carries
+no ceiling for them: the rows report `has_target` false and the verdict reports
+`memory_band` empty. That is the old tier behaviour, unchanged, and it is what
+a host that publishes no VRAM gets when no `--memory-band` is given.
+
+**The band status as a gate input.** The generic VRAM-band budget of section
+1.5 is evaluated against the same band: an adapter that publishes dedicated
+VRAM keeps its own band, and an adapter that publishes none is judged at the
+selected band (or at the lowest band when no band was selected, as before).
+When the overall band status is `fail` the targets gate cannot be met:
+`targets_met` is false even if all ten metric rows are inside their ceilings,
+which is how a tracked GPU allocation over the band ceiling fails a run that
+its memory rows do not catch. The summary and the failure text name the band
+and the failing readings (`memory band 6to10gib status is fail (gpu)`).
 
 ### 6.4 The verdict in the report
 
@@ -633,12 +798,14 @@ The `stage4` object:
 | :--- | :--- | :--- |
 | `profile` | string | The profile's title id |
 | `budget_tier` | string | The generic budget tier the thresholds came from, `30fps` or `60fps`, or empty when the profile was selected by title id alone |
+| `memory_band` | string | Issue #755: the VRAM memory band a tier's three memory and copy ceilings came from, `under-4gib` to `16gib-plus`, or empty when no band was selected |
 | `source` | string | Where the thresholds come from, in one sentence |
 | `measured_per_title` | bool | The first gate |
-| `targets_met` | bool | The second gate as computed |
+| `targets_met` | bool | The second gate as computed; false when a measured metric is outside its target, when no threshold is set, or when the memory band status is fail |
 | `targets_enforced` | bool | Whether the second gate counted on this run |
 | `summary` | string | What the two gates concluded, in one sentence |
 | `metrics` | array of object | One entry per metric, in the order of section 6.1 |
+| `memory_budget` | object | The generic VRAM-band budget of section 1.5: `band`, evaluated current-or-peak `rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, the three ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), `rss_status`, `commit_status`, `gpu_status` and overall `status`. Present when any adapter's memory was measured |
 
 Each `metrics[]` entry carries `metric`, `unit`, `measured`, `value` (only when
 measured, because a zero would read as a reading of zero), `has_target`,
@@ -670,19 +837,57 @@ the numbers it failed on.
 
 ### 6.5 CI
 
-`.github/workflows/ci.yml` runs the harness once per build on a Windows runner
-and keeps its report as the job's artifact:
+`.github/workflows/ci.yml` runs the harness three times per build on a Windows
+runner and keeps each report as the job's artifact (issue #656):
 
 ```
 cmake --build build --target blackwall_bench
 ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json
+./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json
 ```
+
+The default warm run writes `stage4-bench.json`, the cold translation cache run
+writes `stage4-bench-cold.json` and the generic 30 fps tier run writes
+`stage4-bench-30fps.json`. Each report is uploaded as its own artifact
+(`stage4-bench-report`, `stage4-bench-cold-report`,
+`stage4-bench-30fps-report`) even when a gate step fails, so the report that
+explains a failure is never lost. The cold run exercises the first-run path
+every new user sees: the translation cache and the synthetic shader and PSO
+caches are cleared before the recorded frames, so the first recorded frame
+misses and the rest hit. Issue #841 adds a warm-cache coverage step to the same
+job: it materialises the synthetic warm cache book from
+`tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs
+`blackwall prepare-shaders stage4-warm-cache --verify --coverage-json
+warm-cache-coverage.json`, gates the coverage JSON with
+`python tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json`
+(recorded states all hit, and the `hotset_coverage` member reaches the
+baseline's 75% floor: 3 of 4 drawn states covered), and uploads the document as
+the `stage4-warm-cache-coverage` artifact. The 30 fps run
+selects the tier with `--budget-tier 30fps`; its thresholds are reported and not
+enforced on the shared runner, matching the split described below, and the gate
+asserts only that the verdict names the tier and reports all ten Stage 4
+metrics. Passing `--require-targets` on that run stays a quiet-host exercise.
+
+Issue #887 wraps each of the three bench runs and its gate in
+`tools/stage4_bench_retry.py`: one attempt runs the bench plus
+`tools/stage4_perf_gate.py` on its report, a failing attempt is followed by a
+fresh bench run, up to 3 attempts total, and the first attempt whose gate exits
+0 is accepted. Thresholds, tolerances and the baseline are unchanged, so a
+deterministic regression still fails all three attempts. Each attempt writes
+the same report file, so the uploaded artifact is the accepted attempt or the
+last attempt when all fail, and every attempt's report path, verdict and
+failing gate lines are in the job log.
 
 The job gates the measured-per-title gate and reports the thresholds without
 enforcing them, which is the division section 6.2 describes, and then runs the
 runner-class regression gate (`tools/stage4_perf_gate.py` against
-`tools/stage4_baseline.json`) which enforces the runner-class baseline of
-section 6.6 on the shared `windows-latest` runner. The first run of the job is
+`tools/stage4_baseline.json`) on each of the three reports, which enforces the
+runner-class baseline of section 6.6 on the shared `windows-latest` runner. The
+gate also validates the translation cache counts each report carries (a warm
+run reports more hits than misses and the warm hits floor, a cold run reports at
+least the cold misses floor) and, for the 30 fps report, asserts that the
+verdict names the tier and reports every metric. The first run of the job is
 the case that split exists for: on a two-vCPU `windows-latest` runner with the
 Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
 and the thresholds did not - 28.2 rendered fps against the 60 fps floor, 35.4 ms
@@ -706,15 +911,104 @@ writes the report, the gate reads it, validates the required fields
 `frame_time.p99_ms` on every adapter), and compares the mean and p99 frame
 times against the baseline targets using the documented tolerances.
 
-The baseline keeps one ceiling per metric and a tolerance percentage, in the
-units docs/BENCHMARKS.md section 6.1 uses, keyed to the runner class named in
-`host_class`. The baseline file (`tools/stage4_baseline.json`) carries the
-measured host beside the ceilings so a ceiling is never read without the host
-it was measured on:
+The baseline carries a list of host classes (`host_classes`, issue #842), each
+row keyed by an adapter description pattern plus its cpu and ram class, with
+its own metric ceilings, tolerances and cache floors. A baseline without that
+list is the legacy single-object shape and is still accepted: it uses the
+top-level `metrics` object and its optional `cache` block keyed by the top-level
+`host_class`. The shipped baseline file (`tools/stage4_baseline.json`) carries
+one `host_classes` row for the shared CI runner class beside the measured host
+details in its `source` field, so a ceiling is never read without the host it
+was measured on:
 
-- host fields: `host.cpu_count`, `host.ram_class`, `host.adapter`
+- class row fields: `name` (the row's identifier, printed by the gate),
+  `adapter_pattern` (case-insensitive whole-string shell glob over each
+  `adapters[].description`), `cpu_count`, `ram_class`, `metrics` and optional
+  `cache`
+- the shipped class row: `name` `windows-latest / Microsoft Basic Render
+  Driver`, `adapter_pattern` `Microsoft Basic Render Driver*`, `cpu_count` `2`,
+  `ram_class` `8 GiB`
 - `frame_time_mean_ms`: target `27.0` ms (ceiling), tolerance `50%`
 - `frame_time_p99_ms`: target `45.0` ms (ceiling), tolerance `75%`
+- per-class `cache` block: `warm_hits_floor` `1` (warm hits floor) and
+  `cold_misses_floor` `1` (cold misses floor)
+
+**Host class selection (issue #842).** The gate reads the report's adapter
+rows and selects the baseline host class whose `adapter_pattern` glob matches
+every `adapters[].description` in the report (case-insensitive whole-string
+match). Each class row carries its own metric targets, tolerances and cache
+floors, and only the selected row's ceilings and floors are compared. When
+several patterns match, a row whose `cpu_count` and `ram_class` agree with the
+report's `host` description breaks the tie (the report's `host` line of the
+form `windows / <n> logical cpus / <m> MiB ram` is parsed when present); any
+remaining tie goes to the first matching row in baseline order. When no class
+matches, the gate compares the report against no ceiling at all: it exits with
+the distinct non-zero status `3` and a `NO-HOST-CLASS` message listing the
+known class names. The selected class is printed on the `selected host class:`
+line of the delta output, and `--json-summary PATH` writes the
+`blackwall.stage4-gate-summary/1` document carrying `host_class`, the pattern,
+the cpu/ram class, the verdict and the lines. A legacy single-object baseline
+performs no selection and prints its legacy label instead. The three CI reports
+of section 6.5 name the `Microsoft Basic Render Driver` adapter, which matches
+the shipped runner class row.
+
+**Translation cache counts (issue #656).** When an adapter carries a `cache`
+block the gate reads `hits`, `misses` and `entries`. A warm run (`cache_mode`
+`warm`) must report more hits than misses and at least `warm_hits_floor` hits;
+a cold run (`cache_mode` `cold`) must report at least `cold_misses_floor`
+misses; a declared `cache_mode` whose counts break that mode's rule fails, and a
+report with no declared `cache_mode` is judged as warm when it has no misses
+and as cold otherwise. Issue #841 applies the same rules, under the same
+`warm_hits_floor` and `cold_misses_floor`, to the additive `shader_cache` and
+`pso_cache` sub-objects when they are present: a warm report must have more
+hits than misses and reach the warm hits floor in each sub-object, and a cold
+report must reach the cold misses floor in each, so a cold report whose
+`shader_cache` reports zero misses fails. A missing `cache` block, or an older
+`cache` block without the two sub-objects, is tolerated so older reports keep
+passing. In the `host_classes` shape the cache floors live in the selected
+class row's `cache` object (an older top-level `cache` keyed by the class
+`name` still resolves); in the legacy shape the top-level `cache` block is
+keyed by `host_class`; a baseline without one uses floor 1 for each.
+
+**Warm-cache coverage floor (issue #841).** With `--coverage-json PATH` the
+gate reads a `blackwall.warm-cache-coverage/1` document instead of a bench
+report. It requires `recorded_states` above zero, `hit_count` above zero and
+`hit_count + miss_count + corrupt_count == recorded_states`, requires the
+`hotset_coverage` member (`blackwall.warm-cache-hotset-coverage/1`, with
+`covered_drawn_states + uncovered_drawn_states == drawn_states` and a matching
+percentage), and requires its `coverage_pct` to reach the baseline's additive
+`warm_cache.hotset_floor_pct` (75 in the shipped baseline). A baseline without
+the `warm_cache` block uses the same 75% default. The counts are
+deterministic for the harness frame loop: on the recorded `--frames 60 --warmup
+4` run the warm path reports hits 60, misses 0, entries 1 and the cold path
+hits 59, misses 1, entries 1, and that spread is recorded in the baseline
+`source` beside the frame-time spread. The floors are 1 so they reject a warm
+report with zero cache hits and a cold report with no translation without
+pinning the recorded frame count.
+
+**Budget tier assertion.** With `--expect-budget-tier 30fps` the gate also
+reads the report's `stage4` verdict and asserts that `budget_tier` names the
+tier, that `measured_per_title` is true and that every Stage 4 metric (the ten
+names in section 6.1) has a `measured` reading with a value. It does not turn
+the tier thresholds into a gate; that stays `--require-targets` on a quiet
+host. The 30 fps CI invocation runs the gate with this assertion.
+
+**Memory band input (issue #755).** The gate always reads the report's stage4
+memory band fields when they are present (a report without a `stage4` block or
+without a `memory_budget` block is tolerated so older reports keep passing).
+The baseline `memory_bands` table is the fixture the checks read: the five band
+ids, each with the three ceiling keys of the band's memory policy
+(`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the same numbers
+section 1.5 documents. The gate checks three things: the
+`stage4.memory_budget` block's `band` is one of the five and its three limits
+equal that band's table entry; when `stage4.memory_band` names a band, the
+three rows `bytes_copied_per_frame` (`gpu_limit_bytes`), `peak_rss_bytes`
+(`rss_limit_bytes`) and `peak_commit_bytes` (`commit_limit_bytes`) are measured
+and carry targets equal to that band's ceilings, while a report whose
+`memory_band` is empty (a tier with no band) is left with the three rows
+measured and unthresholded; and a `memory_budget.status` of `fail` requires
+`stage4.targets_met` to be false. A mismatch fails the gate with a line naming
+the band, the row or the limit that disagreed.
 
 A cost regresses when it rises above `target * (1 + tolerance / 100)`. The
 check runs on every adapter the report covers: a gate a fast adapter passes
@@ -732,18 +1026,57 @@ the measured spread can hide inside the tolerance on this shared runner. The
 gate enforces the ceiling on the runner-class host; a real regression only
 fails once it rises above `target * (1 + tolerance / 100)`.
 
+**Hardware host-class baseline (issue #743).** The manual `live-gpu-windows`
+lane (runner labels `[self-hosted, windows, x64, gpu]`) is the first job that
+runs the Stage 4 benchmark on a hardware adapter. It
+builds `blackwall`, `blackwall_bench` and `default_boot_probe` with
+`cmake --build build --target blackwall blackwall_bench default_boot_probe`,
+records the doctor JSON (`live-gpu-adapter.json`), runs the gpu label set, then
+runs `blackwall_bench.exe --present-swapchain --budget-tier 30fps
+--require-targets --json stage4-hw-30fps.json` on the hardware adapter. The
+frame log writer lives in the runner's present path, so the lane arms it on a
+probe boot on the hardware adapter (`blackwall.exe boot
+./build/packages/default_boot_probe --gpu --frames 120` with
+`BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`),
+the same switches the `build-and-test` probe uses under WARP. The report, the
+frame log, the doctor JSON, the benchmark and gate logs, the gate summary and
+the gpu CTest XML and log are uploaded as the `live-gpu-windows-evidence`
+artifact with `if: always()`. The lane then runs the gate against the shipped
+`tools/stage4_baseline.json` with `--expect-budget-tier 30fps --report-only`.
+The shipped WARP `host_classes` row is never lowered or widened for the
+hardware lane: a hardware host class is a new additive row (or a separate
+baseline file passed with `--baseline`) whose ceilings, tolerances, cache
+floors and `source` spread come from a recorded hardware run. Until such a run
+is recorded the gate runs `--report-only`: it prints the verdict lines and the
+`stage4-perf-gate: REPORT-ONLY` banner, says the thresholds are reported and
+not enforced, exits 0 on a failing verdict or a `NO-HOST-CLASS` report, and
+still exits 1 on a malformed report or baseline. Recording the class is one
+PR: add the row with its measured spread in `source`, confirm a fresh hardware
+report selects and passes it, and drop `--report-only` from the lane step in
+the same PR.
+
 **Updating the baseline.** The baseline is checked in with the tree. To raise
 a ceiling because the host the profile was written for genuinely changed, edit
-`tools/stage4_baseline.json` (target and tolerance together, keeping
-`host.cpu_count`, `host.ram_class` and `host.adapter` matching the host the
-new number was measured on), re-run
+the matching `host_classes` row of `tools/stage4_baseline.json` (target and
+tolerance together, keeping `adapter_pattern`, `cpu_count` and `ram_class`
+matching the host the new number was measured on; give a genuinely new host
+class its own row rather than widening an existing pattern until it swallows a
+foreign adapter), re-run
 `python tools/stage4_perf_gate.py --report stage4-bench.json --baseline
-tools/stage4_baseline.json` against a fresh report to confirm it passes, and
-commit both files in the same PR as the change that justifies the new number.
-Never lower a target to make an existing report pass: that hides a
-regression behind a moved goalpost. Record the measured spread (min-max of
-each metric across repeated runs) and the host in the baseline's `source`
-field so the next reviewer can see the evidence the ceiling stands on.
+tools/stage4_baseline.json` against a fresh report to confirm that report
+selects the row and passes, and commit both files in the same PR as the change
+that justifies the new number. Never lower a target to make an existing report
+pass: that hides a regression behind a moved goalpost. Never add or widen a
+pattern to make a foreign report pass: add its own class row with ceilings
+measured on that class. Record the measured spread (min-max of each metric
+across repeated runs) and the host in the baseline's `source` field so the next
+reviewer can see the evidence the ceiling stands on. The per-class `cache`
+floors follow the same rule: edit them with the class row and record the
+measured cache counts in `source`, and never lower a floor to let a zero-hit
+warm report or a zero-miss cold report pass. The additive `memory_bands` table
+follows the memory policy of section 1.5: change it in the same PR as the
+policy change it mirrors and name both in the commit, never move a band
+ceiling to make a report pass.
 
 ### 6.7 The playability acceptance bar
 
@@ -753,7 +1086,53 @@ budget tiers, `30fps` or `60fps`, defined in section 6.3.1 (issue #567, merged a
 PR #596). The criteria reference the tier ids and their nominal rates and do not
 restate the tier thresholds. The run evidence verifier `blackwall_playability_verify`
 and the `blackwall.playability.evidence/1` record it reads are documented in
-[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
+[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10. The record's `memory` object can
+carry the generic VRAM-band budget fields of section 1.5, the current and peak
+RSS, commit and tracked GPU bytes, and the long-run growth object; the
+`memory_headroom` criterion keeps reading `peak_commit_bytes` against the run's
+explicit `budget_bytes`.
+
+### 6.8 Judging a run frame log
+
+A real run's only frame telemetry is its frame log (docs/FRAME_LOG.md), so
+`blackwall_bench --from-frame-log PATH` skips the synthetic workload and
+adapter enumeration and builds the same report from the log's records
+(issue #650). `Stage4ReportFromFrameLog(samples, title_id, targets,
+enforce_targets)` in `targets.h` is the programmatic entry point:
+
+- The frame periods (`cpu_us + gpu_wait_us`) give `frame_time_mean_ms`,
+  `frame_time_p95_ms` and `frame_time_p99_ms` through `SummarizeFramePeriods`,
+  the same rule the log's own session summary uses, so the two agree. The
+  frame-time row also carries the smallest period (`min_ms`), the
+  nearest-rank median (`p50_ms`) and the population deviation about the mean
+  (`stddev_ms`), the same rules a harness row uses, so no frame-time field is
+  left at zero for a log that has records.
+- A record carries durations and no wall-clock timestamp, so the log's time
+  span is the sum of those periods: `rendered_fps` is the record count over
+  that span and `presented_fps` the records without the `dropped` flag over
+  it. A gap in the frame ids and a dropped flag both still count their record.
+- The log carries no copy traffic, no process memory and no resolution ladder,
+  so `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`,
+  `ladder_rungs` and `ladder_scaled_rungs` are reported unmeasured with a
+  reason naming the frame log, and the measured-per-title gate fails on them.
+- The adapter row is marked `source = frame_log` (JSON, beside `cache_mode`)
+  and a harness run is marked `workload`, so a stored report says where its
+  numbers came from. A frame log opens no adapter and stages nothing, so the
+  adapter row's transport fields stay at their zero values and are not
+  measurements: the `output_resolution` pair, `rendered_coalesced_presents`,
+  `rendered_paced_presents`, `presented_coalesced_presents`,
+  `presented_paced_presents`, the `cache`, `copies`, `page_ops` and `memory`
+  objects and the empty `rungs` array.
+
+The verdict is the same `stage4` block: `--title ID` files the report under a
+title id (else the generic `frame-log` id), `--budget-tier 30fps|60fps`
+judges against that tier (section 6.3.1) and `--require-targets` enforces its
+thresholds (section 6.2). Because the unmeasured rows always fail the
+measured-per-title gate, a frame-log run without `--no-stage4` exits `2`, a
+missing or malformed log or a usage error exits `1`, and `--no-stage4` writes
+the report without a verdict and exits `0`. The JSON and readable forms are
+the ones of sections 2 and 4. `test_frame_log_report` covers the derived
+numbers, the unmeasured reasons, both tiers and the CLI.
 
 ## 7. What this does not prove
 
@@ -779,7 +1158,11 @@ and the `blackwall.playability.evidence/1` record it reads are documented in
   smoke run is not the measurement.
 - **The translation cache is the harness's own.** It holds ADR 0004 rung
   decisions, not shader or PSO blobs; a cold and a warm run differ in how many
-  rung decisions are reused, which is what the counts report.
+  rung decisions are reused, which is what the counts report. The additive
+  `shader_cache` and `pso_cache` sub-objects are also the harness's own: they
+  count lookups over the synthetic four-blob shader set and its four PSO
+  states, not a title's translated shader or driver PSO blobs. The CI coverage
+  step checks the synthetic warm cache book fixture, not a retail cache.
 - **A rung's range is clamped.** A resolution ladder rung above 32 MiB of
   target bytes is clamped to `kMaxBenchPages`, so the largest rungs of a ladder
   can share a range size at the ceiling. The ladder stops describing a larger
@@ -806,9 +1189,12 @@ and the `blackwall.playability.evidence/1` record it reads are documented in
   says. A run worth quoting uses hundreds of frames.
 
 - **The baseline is host-keyed, not title-truth.** `tools/stage4_baseline.json`
-  carries `host.cpu_count`, `host.ram_class` and `host.adapter` beside the
-  ceilings, and the gate rejects a report or baseline whose `schema` or
-  `title_id` is wrong, missing or null. It also rejects `null`, string and
+  carries a `host_classes` list keyed by adapter description pattern plus cpu
+  and ram class beside the ceilings (a legacy single-object baseline is still
+  accepted), and the gate rejects a report or baseline whose `schema` or
+  `title_id` is wrong, missing or null. A report whose adapter rows match no
+  baseline host class is refused with exit status 3 instead of being judged
+  against a foreign class ceiling. It also rejects `null`, string and
   boolean readings, `-Infinity` readings, and huge finite readings, so a
   malformed report fails the job instead of being compared against a ceiling it
   was never measured on.

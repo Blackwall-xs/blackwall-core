@@ -1,0 +1,10 @@
+# Doc notes for issue 173
+
+[[entry]]
+title = F43 - D3D12.X Out-of-Line Command-List ABI (Issue #173, n/f43-d3d12x-out-of-line-abi
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-c
+order = 7
+text <<BLACKWALL_TEXT
+- [x] **F43 - D3D12.X Out-of-Line Command-List ABI ([Issue #173](https://github.com/Blackwall-xs/blackwall-core/issues/173), `n/f43-d3d12x-out-of-line-abi`):** a console command list writes a recorded command into its own packet buffer while that buffer has room, and calls the interface method's vtable slot when it does not; a runner that implements only the COM methods therefore has to make sure no room is ever reported, or a command is written into bytes the proxy does not own and the method that should have run never does. The proxy headers say so structurally: `XboxD3D12DeviceProxy` carries the out-of-line byte at `+0x10`, and `XboxD3D12GraphicsCommandListProxy` now names its packet buffer's cursor (`put`, `+0x18`) and its end pointer (`limit`, `+0x30`) instead of holding one anonymous zeroed block, with the cursor levelled at the end pointer and neither naming a buffer. The layout and the predicate that reads it are the contract in `include/blackwall/gpu/d3d12x_out_of_line.h` (`InlinePacketAllowed`, decided in `src/gpu/d3d12x_translate.cpp`), `static_assert`ed at both proxy definitions, so a field inserted ahead of them fails the build rather than the title's frame. Verified in `test_d3d12_xs_abi`: the mirror structs' offsets, the predicate on every way the path can close and the one way it opens, and live on WARP a title-path device and command list read at those offsets, a cleared render target recorded through the vtable slot and read back byte for byte (64,128,191,255), and the packet buffer unchanged after the record. *Honest gaps:* the offsets describe the proxies this tree builds, not a measured console layout, so a title that expected another offset is not covered; no retail title has driven the path; and a clear is the only command type the live half records. *(stage F43, Phase C)*
+BLACKWALL_TEXT

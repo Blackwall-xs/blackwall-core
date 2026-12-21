@@ -379,6 +379,22 @@ bool TwoOverPiBit(int index);
 // infinity and a NaN all take the same path.
 uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1);
 
+// The rule of the conformance runner's `lds_atomics` case (issue #572), one
+// lane's four dwords in its own UAV slot: the lane first writes its own number
+// into its shared-memory slot, then adds one (the returning add reads the lane
+// number it wrote), then compare-exchanges the incremented value for 9 (the
+// returning compare-exchange reads `lane + 1`), reads the slot back (9), writes
+// the lane number over it again and reads that back (the lane number). The
+// program initializes the slot itself, because shared memory is not
+// zero-initialized between dispatches.
+std::array<uint32_t, 4> LdsAtomicsLaneDwords(uint32_t lane);
+
+// The rule of the conformance runner's `global_atomic` case (issue #572): each
+// of `lanes` lanes adds `lane + 1` to one device counter, so after the barrier
+// the counter reads the sum of the first `lanes` positive integers, which
+// every lane records in its own four-dword slot. The sum wraps in 32 bits.
+uint32_t GlobalAtomicCounter(uint32_t lanes);
+
 // The rule of `v_lerp_u8`: `(s0.u8 * s1.u8 + (s2.u8 << 8) + 0x80) >> 8`.
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c);
 
@@ -585,13 +601,18 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 //       - RDNA3 `ds_bvh_stack_rtn_b32`: base is ADDR[31:18] (a dword index in
 //         LDS), the index is modelled as ADDR[15:0] in bytes (bits 1:0 zero),
 //         so the dword slot is (ADDR & 0xFFFF) >> 2, and bits 17:16 are
-//         modelled as carried through untouched rather than as index bits
-//         (a narrower reading than the later public driver sources state; the
-//         deferred stack-size wrap makes it unreachable in the modelled
-//         subset);
+//         carried through untouched.  The short-stack size comes from
+//         OFFSET1[5:4]: 0 is 8 dwords, 1 is 16, 2 is 32 and 3 is 64;
 //       - RDNA4 push forms: base is ADDR[28:15] (a dword index in LDS), the
-//         rolling slot is ADDR[14:10] (five bits, one dword per slot), and the
-//         remaining status fields are preserved;
+//         rolling slot is ADDR[14:10] (five bits, one dword per slot), the
+//         status fields are ADDR[9:0] and ADDR[31:29] (below), and the short
+//         stack size comes from OFFSET0[4:0] entries.  A stack size of zero is
+//         the degenerate unconfigured case and selects the full 32-slot ring;
+//   * the short-stack wrap: the decoded slot is taken modulo the capacity, a
+//     push stores at the slot and advances it modulo the capacity, and a pop
+//     retreats the slot modulo the capacity (from 0 to capacity - 1) before it
+//     reads and clears the slot.  A stack therefore overwrites its oldest
+//     entries once it is full instead of running past the ring;
 //   * pushing the DATA1 dwords that are valid, in order, at consecutive stack
 //     slots;
 //   * the DATA_VALID rule: `INVALID_NODE` (0xFFFFFFFF) is never pushed, and
@@ -605,17 +626,29 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 //   * the second pop of the two-pop form: the next slot is popped only when
 //     its value is itself valid, and the upper dword answers INVALID_NODE
 //     when the pop does not happen (the ISA leaves that dword unspecified);
-//   * writing the updated stack index back into ADDR, preserving every other
-//     bit of the address.
+//   * writing the updated stack index back into ADDR, preserving the base
+//     bits and the RDNA3 size bits;
+//   * the RDNA4 status fields, rewritten with the updated address:
+//       - `valid_entries` (ADDR[4:0]) counts the entries the ring holds: each
+//         push adds one up to the capacity (the five-bit field saturates at
+//         31), and each pop takes one off while the count is above zero;
+//       - `entries_to_tlas` (ADDR[9:5]) is the shader-carried countdown of
+//         entries above the TLAS boundary: each pop takes one off while it is
+//         above zero, pushes leave it unchanged, and it is clamped so it never
+//         exceeds `valid_entries`;
+//       - `has_tlas_in_stack` (ADDR[29]) is written from `entries_to_tlas`
+//         being non-zero;
+//       - `has_overflowed` (ADDR[30]) is sticky: it is set when a push lands
+//         with `valid_entries` already at the capacity (the push overwrites
+//         an older entry) and keeps its set bit afterwards;
+//       - `blas_to_tlas_pop` (ADDR[31]) describes the last pop: when a pop
+//         runs it is 1 if that pop took `entries_to_tlas` from 1 to 0 and 0
+//         otherwise, and it keeps its incoming bit when no pop runs.  On the
+//         two-pop form the second pop, when it happens, is the last pop.
+//     The model carries no node-type tags, so the TLAS fields follow this
+//     countdown rule rather than classifying the pushed node pointers.
 //
 // Deferred (stated here so the model is not read as the whole instruction):
-//   * the wrap of the short stack at the configured stack size (the RDNA3
-//     form carries its size in OFFSET1[5:4], the RDNA4 forms in OFFSET0[4:0]);
-//     the model carries the index linearly and bounds every slot access by
-//     the declared LDS block instead;
-//   * the RDNA4 status fields other than the rolling slot (`valid_entries`,
-//     `entries_to_tlas`, `has_tlas_in_stack`, `has_overflowed`,
-//     `blas_to_tlas_pop`) are carried through unchanged, not recomputed;
 //   * the triangle-pair and primitive-range flags in OFFSET1;
 //   * the sorted order of the node pointers the hardware returns.
 enum class DsBvhStackForm : uint8_t {
@@ -634,13 +667,16 @@ struct DsBvhStackResult {
 };
 
 // One execution of a BVH stack form over a lane's `ADDR`, `DATA0` and
-// `DATA1` dwords.  `lds` is the group-shared block as dwords: a slot at or
-// past `lds_dwords` answers zero on a read and is dropped on a write, so an
-// out-of-range access never lands in dword 0.  That is the same rule the
-// lowering applies (`src/gpu/rdna2_lifter.cpp`).  `data1_count` is 4 for the
-// push-4 forms and 8 for the push-8 forms.
+// `DATA1` dwords.  `offset0` and `offset1` are the instruction's OFFSET0 and
+// OFFSET1 bytes, which carry the short-stack size (`offset0[4:0]` on the RDNA4
+// forms, `offset1[5:4]` on the RDNA3 form).  `lds` is the group-shared block
+// as dwords: a slot at or past `lds_dwords` answers zero on a read and is
+// dropped on a write, so an out-of-range access never lands in dword 0.  That
+// is the same rule the lowering applies (`src/gpu/rdna2_lifter.cpp`).
+// `data1_count` is 4 for the push-4 forms and 8 for the push-8 forms.
 DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t data0,
                                 const uint32_t* data1, uint8_t data1_count,
+                                uint8_t offset0, uint8_t offset1,
                                 uint32_t* lds, uint32_t lds_dwords);
 
 // --- Issue #630: the un-packed multi-element image forms --------------------

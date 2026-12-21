@@ -100,6 +100,65 @@ const char* DredDeviceStateName(uint32_t device_state);
 bool DredEnabledFromEnvironment(const char* value);
 bool DredEnabled();
 
+// Issue #766: the capture state the crash evidence record carries, beside the
+// AV trace ring. The D3D12.X shim applies the DRED settings at device creation
+// in its own module, so the state is published into one page every module of
+// the process maps (named by the process id, the shape av_trace.cpp and
+// boot_trace.cpp use) and the runner's crash writer reads it back from there.
+struct DredCaptureState {
+    // A device creation asked the runtime for the capture: the settings object
+    // was present and auto-breadcrumbs and page fault reporting were forced on.
+    bool capture_requested = false;
+    bool settings = false;
+    bool settings1 = false;
+    bool auto_breadcrumbs = false;
+    bool page_fault = false;
+    bool breadcrumb_context = false;
+};
+
+// Publishes the state a device creation applied. Called at device creation,
+// never on a fault path.
+void PublishDredCaptureState(const DredCaptureState& state);
+
+// The state as the crash evidence writer reads it: allocation-free, with a
+// try-lock on the shared page so a fault inside the publish never blocks the
+// writer. `armed` is DredEnabled(); a held lock leaves `readable` false and
+// the published fields false.
+struct DredCaptureStateFixed {
+    bool readable = true;
+    bool armed = false;
+    bool capture_requested = false;
+    bool settings = false;
+    bool settings1 = false;
+    bool auto_breadcrumbs = false;
+    bool page_fault = false;
+    bool breadcrumb_context = false;
+};
+
+void ReadDredCaptureStateFixed(DredCaptureStateFixed* out);
+
+// Issue #837: the first device-removal reason the shim's removal latch saw in
+// this process. The latch publishes it from every removal report (present,
+// fence, submit, draw and the on-demand diagnostics read), keeping only the
+// first non-zero HRESULT. The runner reads it at boot end through a fixed
+// snapshot of the shared page every module of the process maps, so a lost
+// device reaches the boot report without the opt-in debug-print trap.
+void PublishDeviceRemoval(int32_t hresult);
+
+struct DeviceRemovalStateFixed {
+    // False when the page lock was held at the read; the fields below are then
+    // the defaults and not trustworthy.
+    bool readable = true;
+    bool removed = false;
+    int32_t hresult = 0;
+};
+
+void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out);
+
+// Clears the first removal record for a new boot. Called by the runner at boot
+// start and by tests.
+void ResetDeviceRemovalState();
+
 // The capture as the block of text a log or a crash report carries. The block
 // starts with a `DRED forensics` line, states what the settings objects allowed,
 // the device state and the page fault, then every breadcrumb node with its

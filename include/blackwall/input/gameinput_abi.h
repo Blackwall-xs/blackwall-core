@@ -115,6 +115,35 @@ struct GAMEINPUT_RUMBLE_PARAMS {
 #define GAMEINPUT_CONTROLLER_BUTTON_COUNT 14u
 #define GAMEINPUT_CONTROLLER_SWITCH_COUNT 1u
 
+// GameInputSystemButtons values, in the public enum order. The virtual gamepad
+// carries neither the Guide nor the Share button, so a system button callback
+// registers on the callback table and never fires.
+enum GAMEINPUT_SYSTEM_BUTTONS : uint32_t {
+    GAMEINPUT_SYSTEM_BUTTON_NONE = 0x00000000,
+    GAMEINPUT_SYSTEM_BUTTON_GUIDE = 0x00000001,
+    GAMEINPUT_SYSTEM_BUTTON_SHARE = 0x00000002,
+};
+
+// The callback function shapes the public GameInput.h declares. A reading
+// callback receives a borrowed IGameInputReading* valid for the call; a device
+// callback receives the device and the status transition; a system button
+// callback receives the Guide and Share button masks.
+#if defined(_WIN32)
+#  define BLACKWALL_GAMEINPUT_CALLBACK __stdcall
+#else
+#  define BLACKWALL_GAMEINPUT_CALLBACK
+#endif
+
+typedef uint64_t GAMEINPUT_CALLBACK_TOKEN;
+typedef void (BLACKWALL_GAMEINPUT_CALLBACK* GAMEINPUT_READING_CALLBACK)(
+    GAMEINPUT_CALLBACK_TOKEN callback_token, void* context, void* reading, uint8_t has_overrun);
+typedef void (BLACKWALL_GAMEINPUT_CALLBACK* GAMEINPUT_DEVICE_CALLBACK)(
+    GAMEINPUT_CALLBACK_TOKEN callback_token, void* context, void* device, uint64_t timestamp,
+    uint32_t current_status, uint32_t previous_status);
+typedef void (BLACKWALL_GAMEINPUT_CALLBACK* GAMEINPUT_SYSTEM_BUTTON_CALLBACK)(
+    GAMEINPUT_CALLBACK_TOKEN callback_token, void* context, void* device, uint64_t timestamp,
+    uint32_t current_buttons, uint32_t previous_buttons);
+
 // GameInputSwitchPosition values, in the public enum order. The one switch a
 // gamepad reading carries is the d-pad hat.
 enum GAMEINPUT_SWITCH_POSITION : int32_t {

@@ -33,6 +33,21 @@ bool WritesExec(const IrInst& inst) {
     return false;
 }
 
+// Whether a register is a general scalar register that can hold a copy of a
+// mask. VCC (106/107) holds a compare's outcome, M0 (124) a memory offset, 125
+// is the null operand and EXEC (126/127) is the mask itself: none of them is a
+// copy of EXEC. Issue #573: an instruction that reads EXEC and writes VCC (every
+// v_cmp) used to record its VCC result as a saved copy of the mask, so a later
+// read of VCC, like the source of an s_and_saveexec_b32, was answered with the
+// whole-wave mask instead of the compare's own term and the divergence
+// predicate was proved away.
+bool IsMaskCopyDestination(const Reg& reg) {
+    if (reg.kind != Reg::Kind::S) return false;
+    if (reg.index >= kRegM0) return false;
+    if (reg.index == kOperandVcc || reg.index == kOperandVcc + 1u) return false;
+    return true;
+}
+
 bool ReadsExec(const IrInst& inst) {
     for (const auto& [reg, value] : inst.reads) {
         (void)value;
@@ -177,28 +192,30 @@ int32_t VectorOf(const Operand& op) {
 // needs, and the last pass is the one whose findings are reported.
 constexpr uint32_t kMaskPasses = 4;
 
-}  // namespace
+// Issue #945: the fixed top of the newest-at-root numbering.  Every term the
+// newest-at-root walk creates takes the next number down from here, so a term
+// created later always has a lower number than one created before it and sits
+// above it in the ordered table.
+constexpr uint32_t kNewestTermBase = 0x80000000u;
 
-const MaskBranchProof* MaskStructurisation::BranchOf(size_t block) const {
-    for (const auto& proof : branches) {
-        if (proof.block == block) return &proof;
-    }
-    return nullptr;
+Status OverflowStatus() {
+    return Status::Error(StatusCode::OutOfMemory,
+                         "the mask decision diagram build exceeded its cap");
 }
 
-MaskState MaskStructurisation::StateOf(size_t block) const {
-    if (block >= mask_state.size()) return MaskState::kSymbolic;
-    return mask_state[block];
-}
-
-Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flow,
-                        MaskStructurisation& out) {
-    out = MaskStructurisation{};
+// The mask walk itself.  `out_overflow` is set when the table stopped at one of
+// its caps; the caller then abandons this `out` and either fails or re-runs the
+// walk in the historical order.
+Status RunMaskStructurisation(const IrProgram& program, const ControlFlow& control_flow,
+                              const MaskStructurisationOptions& options,
+                              MaskStructurisation& out, bool& out_overflow) {
+    out_overflow = false;
     const size_t block_count = program.blocks.size();
     out.mask_state.assign(block_count, MaskState::kSymbolic);
     if (block_count == 0) return Status::Ok();
 
     BddTable table;
+    table.SetLimits(options.limits);
     // The mask each block leaves its successors with, as a canonical function.
     std::vector<int32_t> outgoing(block_count, BddTable::kTrue);
     // The functions a saved mask's SSA values hold: `s_*_saveexec_*` keeps the
@@ -208,6 +225,11 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
     // into the mask twice is one term.
     std::map<Value, int32_t> terms;
     uint32_t next_term = 0;
+
+    auto stop = [&]() {
+        out_overflow = true;
+        return OverflowStatus();
+    };
 
     // The latches of each loop header, so a header knows which of its
     // predecessors are back edges.
@@ -220,9 +242,15 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
     }
 
     auto fresh_term = [&]() -> int32_t {
-        const int32_t node = table.Variable(next_term);
-        ++next_term;
-        return node;
+        // Issue #945: the historical order numbers terms from zero upwards, so
+        // the oldest term sits at the root.  The newest-at-root order counts
+        // down from `kNewestTermBase`, so every term created later gets a lower
+        // number and sits above the terms built before it.
+        const uint32_t index = next_term++;
+        const uint32_t variable = options.term_order == MaskTermOrder::kNewestAtRoot
+                                      ? kNewestTermBase - index
+                                      : index;
+        return table.Variable(variable);
     };
     auto term_of = [&](Value value) -> int32_t {
         if (value == kNoValue) return fresh_term();
@@ -249,8 +277,13 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
         // The inline constants 193 to 208 are -1 to -16, so 193 is the all-ones
         // word a whole-wave section enables the mask with.
         if (op.kind == Operand::Kind::Const && op.code == 193u) return BddTable::kTrue;
-        if (op.kind == Operand::Kind::Scalar) {
-            const Value value = ReadValueOf(inst, Reg::S(op.code));
+        // VCC holds a compare's outcome whether a form spells it as the scalar
+        // register or as the special operand (code 251, which the IR maps to
+        // the same VCC registers), so both name one term of that outcome.
+        const bool vcc_const = op.kind == Operand::Kind::Const && op.code == 251u;
+        if (op.kind == Operand::Kind::Scalar || vcc_const) {
+            const uint8_t code = vcc_const ? kOperandVcc : op.code;
+            const Value value = ReadValueOf(inst, Reg::S(code));
             if (value != kNoValue) {
                 const auto it = saved.find(value);
                 if (it != saved.end()) return it->second;
@@ -314,10 +347,12 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // nothing is known about: every proof stated past it holds for
                 // every wave.
                 mask = (agree && known) ? candidate : fresh_term();
+                if (table.Overflowed()) return stop();
             }
             out.mask_state[b] = state_of(mask);
 
             for (size_t i = 0; i < block.insts.size(); ++i) {
+                if (table.Overflowed()) return stop();
                 const IrInst& inst = block.insts[i];
                 const std::string_view name = NameOf(inst);
 
@@ -334,6 +369,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 if (name.rfind("v_cmpx_", 0) == 0 && WritesExec(inst)) {
                     const Value predicate = inst.writes.empty() ? kNoValue : inst.writes.front().second;
                     mask = table.Apply(BddOp::kAnd, mask, term_of(predicate));
+                    if (table.Overflowed()) return stop();
                     continue;
                 }
 
@@ -342,6 +378,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // the mask past it is a term nothing is known about.
                 if ((name == "s_wqm_b32" || name == "s_wqm_b64") && WritesExec(inst)) {
                     mask = fresh_term();
+                    if (table.Overflowed()) return stop();
                     continue;
                 }
 
@@ -350,6 +387,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                     const std::vector<Operand>* src = SourcesOf(inst);
                     if (src != nullptr && !src->empty()) {
                         const int32_t next = mask_of_operand(inst, (*src)[0]);
+                        if (table.Overflowed()) return stop();
                         if (record && next == mask) ++out.writes_elided;
                         mask = next;
                         continue;
@@ -373,7 +411,9 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                             break;
                         }
                     }
+                    if (table.Overflowed()) return stop();
                     const int32_t next = combine(form, mask, source);
+                    if (table.Overflowed()) return stop();
                     // The form set the mask it found: the write is one the
                     // console did not need.  Both shapes are here, a mask
                     // combined with a decision it already carries and the
@@ -387,7 +427,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                     // function is the one the form found.
                     if (SavesExec(name)) {
                         for (const auto& [reg, value] : inst.writes) {
-                            if (IsExec(reg)) continue;
+                            if (!IsMaskCopyDestination(reg)) continue;
                             saved[value] = mask;
                         }
                     }
@@ -399,7 +439,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // is what a restore puts back.
                 if (SavesExec(name)) {
                     for (const auto& [reg, value] : inst.writes) {
-                        if (IsExec(reg)) continue;
+                        if (!IsMaskCopyDestination(reg)) continue;
                         saved[value] = mask;
                     }
                     continue;
@@ -408,7 +448,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // the mask it read: `s_mov_b64 sdst, exec` is the same statement.
                 if (ReadsExec(inst)) {
                     for (const auto& [reg, value] : inst.writes) {
-                        if (IsExec(reg)) continue;
+                        if (!IsMaskCopyDestination(reg)) continue;
                         saved[value] = mask;
                     }
                 }
@@ -425,6 +465,44 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
     for (size_t b = 0; b < block_count; ++b) {
         out.bdd_nodes = std::max(out.bdd_nodes, table.SharedSize(outgoing[b]));
     }
+    return Status::Ok();
+}
+
+}  // namespace
+
+const MaskBranchProof* MaskStructurisation::BranchOf(size_t block) const {
+    for (const auto& proof : branches) {
+        if (proof.block == block) return &proof;
+    }
+    return nullptr;
+}
+
+MaskState MaskStructurisation::StateOf(size_t block) const {
+    if (block >= mask_state.size()) return MaskState::kSymbolic;
+    return mask_state[block];
+}
+
+Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flow,
+                        MaskStructurisation& out,
+                        const MaskStructurisationOptions& options) {
+    out = MaskStructurisation{};
+    bool overflowed = false;
+    Status st = RunMaskStructurisation(program, control_flow, options, out, overflowed);
+    if (!overflowed) return st;
+    if (!options.fallback_on_overflow) return st;
+    // Issue #945: the bounded newest-at-root build reached a cap, so re-run the
+    // walk in the historical order with no caps.  It is the walk the tree ran
+    // before, so the answer is the one it always gave, and the fallback is
+    // counted for the report.
+    MaskStructurisation fallback_out;
+    MaskStructurisationOptions fallback_options;
+    fallback_options.term_order = MaskTermOrder::kOldestAtRoot;
+    bool fallback_overflowed = false;
+    st = RunMaskStructurisation(program, control_flow, fallback_options, fallback_out,
+                                fallback_overflowed);
+    if (!st.ok()) return st;
+    fallback_out.fallbacks = 1u;
+    out = std::move(fallback_out);
     return Status::Ok();
 }
 

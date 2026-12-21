@@ -124,6 +124,15 @@ int main() {
     CHECK(names.rfind("std::runtime_error", 0) == 0);
     CHECK(names.find("std::exception") != std::string::npos);
 
+    // Issue #774: the fixed-buffer decode the crash report's fault path uses
+    // answers the same names.
+    char fixed_names[1024] = {};
+    CHECK(blackwall::runtime::DecodeMsvcThrowTypesFromRecordFixed(
+        g_caught.ExceptionCode, g_caught.ExceptionInformation, g_caught.NumberParameters,
+        reinterpret_cast<uint64_t>(g_caught.ExceptionAddress), fixed_names,
+        sizeof(fixed_names)));
+    CHECK(names == fixed_names);
+
     // A non-C++ code refuses before any read.
     CHECK(!DecodeMsvcThrowTypesFromRecord(0xC0000005u, nullptr, 0, 0, &names));
 
