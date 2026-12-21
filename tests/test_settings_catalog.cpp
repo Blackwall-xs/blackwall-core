@@ -328,6 +328,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_D3D_DEBUG_ECHO", "bool"},
     {"BLACKWALL_D3D_LOST_TRAP", "bool"},
     {"BLACKWALL_D3D12_DEBUG", "bool"},
+    {"BLACKWALL_D3D12X_COPY_COMPAT", "bool"},
     {"BLACKWALL_D3D12X_EXTENDED_SLOTS", "bool"},
     {"BLACKWALL_D3D12X_FORMAT_PARITY", "bool"},
     {"BLACKWALL_D3D12X_TRANSLATE", "bool"},

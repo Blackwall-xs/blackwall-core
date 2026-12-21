@@ -2418,6 +2418,18 @@ bool D3D12XFormatParityEnabled() {
     return enabled;
 }
 
+// Issue #944: the copy shape compatibility plan in front of the two copy entry
+// points. Class B and on by default: an exact 0 restores the unchecked
+// forwarding the two calls had, and any other value or unset keeps the check on.
+// Read once per process.
+bool CopyShapeCheckEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_COPY_COMPAT");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 // N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
 // B change, so it is off unless the run asks for it. The runner publishes the
 // switch in the process environment (`--shader-heap-ceiling`), because this DLL
@@ -13366,6 +13378,150 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     return 0;
 }
 std::atomic<uint64_t> g_copy_texture_count{0};
+// Issue #944: the copy shape compatibility outcomes. Accepted counts copies the
+// plan let through (Clipped is the region copies it narrowed), Refused counts
+// copies that never reached the host call, and LastRefusalReason is the named
+// reason of the latest refusal.
+std::atomic<uint64_t> g_copy_compat_accepted{0};
+std::atomic<uint64_t> g_copy_compat_refused{0};
+std::atomic<uint64_t> g_copy_compat_clipped{0};
+std::atomic<uint32_t> g_copy_compat_last_reason{0};
+std::atomic<uint64_t> g_copy_refusal_log_mask{0};
+
+#if defined(_WIN32)
+d3d12x::CopyShape CopyShapeFromResource(ID3D12Resource* resource, uint32_t subresource) {
+    d3d12x::CopyShape shape;
+    if (!resource) return shape;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    shape.dimension = static_cast<uint32_t>(desc.Dimension);
+    shape.format = static_cast<uint32_t>(desc.Format);
+    shape.width = static_cast<uint32_t>(desc.Width);
+    shape.height = desc.Height;
+    shape.depth_or_array_size = desc.DepthOrArraySize;
+    shape.mip_levels = desc.MipLevels;
+    shape.sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+    shape.subresource = subresource;
+    return shape;
+}
+
+// A placed footprint is a buffer's bytes described as texture data: its
+// Footprint carries the format and extents, and the plan gives it the other
+// side's dimension.
+d3d12x::CopyShape CopyShapeFromLocation(const D3D12_TEXTURE_COPY_LOCATION& location) {
+    if (location.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        const D3D12_SUBRESOURCE_FOOTPRINT& fp = location.PlacedFootprint.Footprint;
+        d3d12x::CopyShape shape;
+        shape.footprint = true;
+        shape.dimension = static_cast<uint32_t>(fp.Depth > 1 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                                             : D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        shape.format = static_cast<uint32_t>(fp.Format);
+        shape.width = fp.Width;
+        shape.height = fp.Height;
+        shape.depth_or_array_size = fp.Depth > 0 ? fp.Depth : 1u;
+        shape.mip_levels = 1;
+        shape.sample_count = 1;
+        shape.subresource = 0;
+        return shape;
+    }
+    return CopyShapeFromResource(location.pResource, location.SubresourceIndex);
+}
+
+d3d12x::CopyBox CopyBoxFromD3d12(const D3D12_BOX& box) {
+    d3d12x::CopyBox out;
+    out.left = box.left;
+    out.top = box.top;
+    out.front = box.front;
+    out.right = box.right;
+    out.bottom = box.bottom;
+    out.back = box.back;
+    return out;
+}
+
+D3D12_BOX D3d12BoxFromCopyBox(const d3d12x::CopyBox& box) {
+    D3D12_BOX out{};
+    out.left = box.left;
+    out.top = box.top;
+    out.front = box.front;
+    out.right = box.right;
+    out.bottom = box.bottom;
+    out.back = box.back;
+    return out;
+}
+#endif
+
+// A refused copy is counted and named once: the first refusal of each reason
+// prints one capped diagnostic line, and later refusals of the same reason move
+// the counter without repeating the line. It never reaches the host call.
+void NoteCopyRefusal(const d3d12x::CopyCompatibilityPlan& plan, const char* entry) {
+    g_copy_compat_refused.fetch_add(1, std::memory_order_relaxed);
+    g_copy_compat_last_reason.store(static_cast<uint32_t>(plan.reason), std::memory_order_relaxed);
+    const uint32_t code = static_cast<uint32_t>(plan.reason);
+    if (code > 0 && code <= 63) {
+        const uint64_t bit = 1ull << (code - 1);
+        if ((g_copy_refusal_log_mask.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) return;
+    }
+    const std::string_view name = d3d12x::CopyRefusalReasonName(plan.reason);
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] copy refused: entry=%s reason=%.*s\n", entry,
+                 static_cast<int>(name.size()), name.data());
+    std::fflush(stderr);
+}
+
+void NoteCopyAccepted(const d3d12x::CopyCompatibilityPlan& plan) {
+    g_copy_compat_accepted.fetch_add(1, std::memory_order_relaxed);
+    if (plan.clipped) g_copy_compat_clipped.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Runs the plan over one whole-resource copy. False means the copy is refused
+// and must not reach the host call.
+bool CheckCopyResourceShape(ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!CopyShapeCheckEnabled()) return true;
+    d3d12x::CopyCompatibilityRequest request;
+    request.region = false;
+    request.dst = CopyShapeFromResource(dst, 0);
+    request.src = CopyShapeFromResource(src, 0);
+    const d3d12x::CopyCompatibilityPlan plan = d3d12x::PlanCopyCompatibility(request);
+    if (plan.kind == d3d12x::CopyPlanKind::Refuse) {
+        NoteCopyRefusal(plan, "CopyResource");
+        return false;
+    }
+    NoteCopyAccepted(plan);
+    return true;
+}
+
+// Runs the plan over one texture-region copy. False means the copy is refused
+// and must not reach the host call; otherwise a clipped copy replaces the
+// destination origin and source box with the intersection the plan chose.
+bool CheckCopyRegionShape(const D3D12_TEXTURE_COPY_LOCATION& dst,
+                          const D3D12_TEXTURE_COPY_LOCATION& src, uintptr_t dstX, uintptr_t dstY,
+                          uintptr_t dstZ, const D3D12_BOX* pSrcBox, UINT* copy_x, UINT* copy_y,
+                          UINT* copy_z, D3D12_BOX* clipped_box, const D3D12_BOX** copy_box) {
+    if (!CopyShapeCheckEnabled()) return true;
+    d3d12x::CopyCompatibilityRequest request;
+    request.region = true;
+    request.dst = CopyShapeFromLocation(dst);
+    request.src = CopyShapeFromLocation(src);
+    if (pSrcBox) {
+        request.has_source_box = true;
+        request.source_box = CopyBoxFromD3d12(*pSrcBox);
+    }
+    request.dst_x = static_cast<uint32_t>(dstX);
+    request.dst_y = static_cast<uint32_t>(dstY);
+    request.dst_z = static_cast<uint32_t>(dstZ);
+    const d3d12x::CopyCompatibilityPlan plan = d3d12x::PlanCopyCompatibility(request);
+    if (plan.kind == d3d12x::CopyPlanKind::Refuse) {
+        NoteCopyRefusal(plan, "CopyTextureRegion");
+        return false;
+    }
+    NoteCopyAccepted(plan);
+    if (plan.clipped) {
+        *copy_x = plan.dst_x;
+        *copy_y = plan.dst_y;
+        *copy_z = plan.dst_z;
+        *clipped_box = D3d12BoxFromCopyBox(plan.source_box);
+        *copy_box = clipped_box;
+    }
+    return true;
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     void* self, uintptr_t pDst, uintptr_t dstX, uintptr_t dstY, uintptr_t dstZ, uintptr_t pSrc, uintptr_t pSrcBox) {
@@ -13395,6 +13551,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     if (dst.pResource) dst.pResource = reinterpret_cast<XboxD3D12ResourceProxy*>(dst.pResource)->pc_res;
     if (src.pResource) src.pResource = reinterpret_cast<XboxD3D12ResourceProxy*>(src.pResource)->pc_res;
     if (dst.pResource && src.pResource) {
+        UINT copy_x = static_cast<UINT>(dstX);
+        UINT copy_y = static_cast<UINT>(dstY);
+        UINT copy_z = static_cast<UINT>(dstZ);
+        const D3D12_BOX* copy_box = reinterpret_cast<const D3D12_BOX*>(pSrcBox);
+        D3D12_BOX clipped_box{};
+        if (!CheckCopyRegionShape(dst, src, dstX, dstY, dstZ, copy_box, &copy_x, &copy_y,
+                                  &copy_z, &clipped_box, &copy_box)) {
+            return 0;
+        }
         if (src.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
             (src.PlacedFootprint.Offset & 511ULL) != 0 && obj->pc_device) {
             const auto& fp = src.PlacedFootprint;
@@ -13442,17 +13607,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
                 aligned_src.pResource = obj->scratch_buf;
                 aligned_src.PlacedFootprint.Offset = 0;
                 obj->pc_list->CopyTextureRegion(
-                    &dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), static_cast<UINT>(dstZ),
-                    &aligned_src, reinterpret_cast<const D3D12_BOX*>(pSrcBox));
+                    &dst, copy_x, copy_y, copy_z, &aligned_src, copy_box);
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                 b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
                 obj->pc_list->ResourceBarrier(1, &b);
                 return 0;
             }
         }
-        obj->pc_list->CopyTextureRegion(
-            &dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), static_cast<UINT>(dstZ),
-            &src, reinterpret_cast<const D3D12_BOX*>(pSrcBox));
+        obj->pc_list->CopyTextureRegion(&dst, copy_x, copy_y, copy_z, &src, copy_box);
     }
 #endif
     return 0;
@@ -14242,6 +14404,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, 
         auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDst);
         auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
         if (dst->pc_res && src->pc_res) {
+            if (!CheckCopyResourceShape(dst->pc_res, src->pc_res)) return 0;
             obj->pc_list->CopyResource(dst->pc_res, src->pc_res);
             // The copy is recorded after the command, so a write that comes
             // later cannot be mistaken for one the copy already saw.
@@ -34248,6 +34411,29 @@ int32_t D3D12XboxResetCommandAllocatorStats(void) {
     g_command_allocator_null_device.store(0, std::memory_order_relaxed);
     g_command_allocator_host_refused.store(0, std::memory_order_relaxed);
     g_command_allocator_last_refusal.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #944: the copy shape compatibility outcomes the two copy entry points
+// count, so a run can tell a copy the plan let through from one it refused.
+// The once-per-reason log mask is not cleared by the reset: a reason already
+// named keeps its one line for the life of the process.
+int32_t D3D12XboxGetCopyCompatStats(D3D12XBOX_COPY_COMPAT_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_COPY_COMPAT_STATS{};
+    out_stats->Accepted = g_copy_compat_accepted.load(std::memory_order_relaxed);
+    out_stats->Clipped = g_copy_compat_clipped.load(std::memory_order_relaxed);
+    out_stats->Refused = g_copy_compat_refused.load(std::memory_order_relaxed);
+    out_stats->LastRefusalReason =
+        g_copy_compat_last_reason.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetCopyCompatStats(void) {
+    g_copy_compat_accepted.store(0, std::memory_order_relaxed);
+    g_copy_compat_clipped.store(0, std::memory_order_relaxed);
+    g_copy_compat_refused.store(0, std::memory_order_relaxed);
+    g_copy_compat_last_reason.store(0, std::memory_order_relaxed);
     return 0;
 }
 
