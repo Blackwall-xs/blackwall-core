@@ -107,6 +107,25 @@ from events instead of a synthetic schedule:
 - The null XAudio2 output reports one typed `NullOutputStep` per 10 ms pass on
   the same steady clock: the requested samples from the voice format and the
   produced samples the title queued since the previous pass.
+- The guest XAudio2 output path (`src/shims/xaudio2_guest.cpp`) reports into the
+  same accumulator through one `GuestAvSyncFeed` per engine, armed when
+  `BLACKWALL_AV_SYNC_EVIDENCE` names a path and the engine's host is the real
+  output engine. The first started source voice reports its format once (the
+  feed keeps the first rate pair and the pass block is that rate's 10 ms
+  quantum, 480 samples at 48 kHz); every source buffer the host voice accepts
+  adds its frames at the guest submission boundary, counted by the guest frame
+  stride for a PCM voice and from the decoder for an XMA2 voice; and each host
+  processing pass reports the frames queued since the previous pass at one
+  steady clock read (`AvSyncSteadyNowUs`, never per sample). A guest engine that
+  fell back to the silent output engine registers no feed and no pass bridge,
+  because that engine feeds the accumulator itself, and whichever output path
+  reports a pass first owns the feed for the rest of the run, so the null output
+  engine and the guest output path never record the same pass twice. A
+  submission burst past the live queue ceiling is dropped and counted as an
+  overrun on the pass that reports it, the same accounting the null output
+  engine's queue has, and a guest evidence document is byte-identical to the
+  null output document for the same script. With the switch off the engine
+  allocates no feed, registers no bridge and reads no clock.
 - `NoteAudioFormat` takes the nominal rate pair from the active audio device
   format before the first event; a later change is ignored so the timeline
   keeps one rate pair.
@@ -115,7 +134,7 @@ The live state lives in one page every module of the process maps, keyed by
 the process id, so the runner, the present pacer and the XAudio2 shim feed the
 same accumulator. `AvSyncLiveRecorder::FromEnvironment` answers the process-wide
 recorder or `nullptr`, read once per process; with the switch off the pacer and
-the output engine do one cached pointer check per frame or pass and read no
+the output engines do one cached pointer check per frame or pass and read no
 extra clock. `AvSyncLiveRecorder::Finish` and
 `FinishAvSyncEvidenceFromEnvironment` write the final document at run end, and
 the pacer writes a periodic checkpoint every second of frame timestamps. The
@@ -192,6 +211,17 @@ process observed no events of its own.
   process (90 frames through the process-wide recorder and the runner finish
   hook) the switch writes a valid document whose `audio` member passes the
   playability verifier.
+- **Guest output path**: a scripted guest voice submission sequence on the real
+  `PresentPacer` timeline (no audio device) produces the same evidence document
+  as the null output path for the same script: 300 frames, at least 490 audio
+  callbacks, a within-budget run with bounded drift, and byte-identical
+  evidence; the voice format is noted once and a later voice format does not
+  move the timeline's rate pair; five guest passes that queue nothing record
+  one 2400-sample underrun at sample 4800 on the `audio` clock; a 1441-frame
+  guest burst against a 960-frame queue ceiling drops 481 samples at sample
+  3360 on the `audio` clock; a feed with no recorder records nothing; and a
+  recorder fed by `NullOutputStep` and then by a guest pass (and the reverse
+  order) counts one pass, refusing the other path.
 - **Run-directory arming and skip**: `PublishRunEvidenceAvSyncPath` publishes
   `DIR/av-sync.json` when the switch is unset or empty, leaves an explicit
   caller path untouched, leaves the switch alone for an empty directory, and an

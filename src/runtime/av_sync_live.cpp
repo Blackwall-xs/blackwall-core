@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -110,6 +111,9 @@ struct LiveAvSyncState {
     uint64_t produced_samples;
     uint64_t next_frame_index;
     uint64_t failure_count;
+    // Issue #933: the output path that owns the feed (AvSyncFeedOwner); 0 until
+    // one reports a pass.
+    uint32_t feed_owner;
     LiveFailureSlot failures[kMaxRecordedFailures];
 };
 
@@ -329,6 +333,20 @@ void FeedAudioPassLocked(LiveAvSyncState& state, int64_t timestamp_us, uint32_t 
     ++state.audio_callbacks;
 }
 
+// Issue #933: one pass of the named output path. The first path to report a
+// pass adopts the feed and the other path's passes are refused from then on, so
+// the null output engine and the guest output path never record the same pass
+// twice. Caller holds the lock.
+bool FeedOutputPassLocked(LiveAvSyncState& state, AvSyncFeedOwner owner, int64_t timestamp_us,
+                          uint32_t requested_samples, uint32_t produced_samples) {
+    EnsureInitialized(state);
+    const uint32_t claimed = static_cast<uint32_t>(owner);
+    if (state.feed_owner == 0) state.feed_owner = claimed;
+    if (state.feed_owner != claimed) return false;
+    FeedAudioPassLocked(state, timestamp_us, requested_samples, produced_samples);
+    return true;
+}
+
 void NoteAudioFormatLocked(LiveAvSyncState& state, uint32_t sample_rate,
                            uint32_t frames_per_audio_block) {
     EnsureInitialized(state);
@@ -490,6 +508,15 @@ void LiveAvSyncFeed::RecordAudioPass(int64_t timestamp_us, uint32_t requested_sa
     impl_->Unlock();
 }
 
+bool LiveAvSyncFeed::RecordOutputPass(AvSyncFeedOwner owner, int64_t timestamp_us,
+                                      uint32_t requested_samples, uint32_t produced_samples) {
+    impl_->Lock();
+    const bool recorded = FeedOutputPassLocked(*impl_->state, owner, timestamp_us, requested_samples,
+                                               produced_samples);
+    impl_->Unlock();
+    return recorded;
+}
+
 SyncRunResult LiveAvSyncFeed::Result() const {
     impl_->Lock();
     EnsureInitialized(*impl_->state);
@@ -552,6 +579,11 @@ void AvSyncLiveRecorder::RecordAudioPass(int64_t timestamp_us, uint32_t requeste
     feed_->RecordAudioPass(timestamp_us, requested_samples, produced_samples);
 }
 
+bool AvSyncLiveRecorder::RecordOutputPass(AvSyncFeedOwner owner, int64_t timestamp_us,
+                                          uint32_t requested_samples, uint32_t produced_samples) {
+    return feed_->RecordOutputPass(owner, timestamp_us, requested_samples, produced_samples);
+}
+
 void AvSyncLiveRecorder::CheckpointIfDue(int64_t timestamp_us) {
     if (output_path_.empty()) return;
     if (!have_checkpoint_) {
@@ -583,7 +615,49 @@ std::string AvSyncLiveRecorder::EvidenceJson() const { return feed_->EvidenceJso
 
 void NullOutputStep(AvSyncLiveRecorder& recorder, int64_t timestamp_us,
                     uint32_t requested_samples, uint32_t produced_samples) {
-    recorder.RecordAudioPass(timestamp_us, requested_samples, produced_samples);
+    recorder.RecordOutputPass(AvSyncFeedOwner::kNullOutput, timestamp_us, requested_samples,
+                              produced_samples);
+}
+
+int64_t AvSyncSteadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+GuestAvSyncFeed::GuestAvSyncFeed(AvSyncLiveRecorder* recorder) noexcept : recorder_(recorder) {}
+
+void GuestAvSyncFeed::NoteVoiceFormat(uint32_t sample_rate) noexcept {
+    if (sample_rate == 0) return;
+    uint32_t expected = 0;
+    if (!sample_rate_.compare_exchange_strong(expected, sample_rate, std::memory_order_relaxed)) {
+        return;  // the first voice format reported sets the timeline's rate pair
+    }
+    uint32_t block = sample_rate / 100u;  // the pass block: the voice's 10 ms quantum
+    if (block == 0) block = 1u;
+    frames_per_block_.store(block, std::memory_order_relaxed);
+    if (recorder_ != nullptr) recorder_->NoteAudioFormat(sample_rate, block);
+}
+
+void GuestAvSyncFeed::NoteFramesQueued(uint32_t frames) noexcept {
+    if (frames == 0) return;
+    queued_frames_.fetch_add(frames, std::memory_order_relaxed);
+}
+
+bool GuestAvSyncFeed::Step(int64_t timestamp_us) noexcept {
+    if (recorder_ == nullptr) return false;
+    const uint32_t block = frames_per_block_.load(std::memory_order_relaxed);
+    if (block == 0) return false;
+    const uint64_t queued = queued_frames_.exchange(0, std::memory_order_relaxed);
+    const uint32_t produced =
+        queued > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(queued);
+    if (!recorder_->RecordOutputPass(AvSyncFeedOwner::kGuestOutput, timestamp_us, block, produced)) {
+        // The null output engine owns the feed: keep the frames for the next
+        // pass rather than losing them to a refused report.
+        queued_frames_.fetch_add(queued, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 float LiveAudioBufferHealthPercent() {

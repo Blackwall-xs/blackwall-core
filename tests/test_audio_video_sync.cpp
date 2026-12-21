@@ -822,6 +822,219 @@ void TestLiveFeedEvidenceAndCheckpoints() {
     std::remove(path.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// Issue #933: the guest XAudio2 output path. The same timeline is driven
+// through the guest feed: the real PresentPacer for the frames and one guest
+// voice that queues its frames at the submission boundary and reports one pass
+// per host processing pass. No audio device is opened.
+// ---------------------------------------------------------------------------
+void DriveGuestRun(AvSyncLiveRecorder& recorder, const LiveRunScript& script,
+                   const std::function<uint32_t(uint64_t, uint32_t)>& callback) {
+    using blackwall::gpu::PacingConfig;
+    using blackwall::gpu::PacingMode;
+    using blackwall::gpu::PresentPacer;
+
+    int64_t now_us = 0;
+    PresentPacer pacer;
+    pacer.SetClock([&now_us] { return now_us; });
+    pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+        if (deadline_us > now_us) now_us = deadline_us;
+    });
+    pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+        if (deadline_us > now_us) now_us = deadline_us;
+    });
+    pacer.SetLiveAvSyncRecorder(&recorder);
+    PacingConfig pacing{};
+    pacing.interval_us = 16667;
+    pacing.refresh_hz = script.video_hz;
+    pacing.mode = PacingMode::Even;
+    pacing.stall_rebase_us = 2000;
+    pacer.Configure(pacing);
+
+    blackwall::audio::GuestAvSyncFeed feed(&recorder);
+    feed.NoteVoiceFormat(script.sample_rate);
+    uint64_t next_callback = 0;
+    for (uint64_t frame = 0; frame < script.video_frames; ++frame) {
+        pacer.BeginFrame();
+        const int64_t frame_time_us = now_us;
+        for (;;) {
+            const int64_t callback_time_us =
+                AudioCallbackTimeUs(next_callback, script.sample_rate, script.frames_per_audio_block,
+                                    script.audio_clock_skew_ppm);
+            if (callback_time_us > frame_time_us) break;
+            const uint32_t requested = script.frames_per_audio_block;
+            const uint32_t produced = callback ? callback(next_callback, requested) : requested;
+            feed.NoteFramesQueued(produced);  // the guest submission boundary
+            feed.Step(callback_time_us);      // one host processing pass
+            ++next_callback;
+        }
+        pacer.EndFrame(true);
+    }
+}
+
+void TestLiveFeedGuestOutputPath() {
+    AudioVideoSyncConfig config{};
+    config.sample_rate = 48000;
+    config.frames_per_audio_block = 480;
+    config.video_hz = 60;
+    config.video_frames = 300;
+    config.budgets.max_drift_samples = 16;
+    config.budgets.max_underruns = 0;
+    config.budgets.max_overruns = 0;
+    config.budgets.max_queue_samples = 4800;
+
+    // A scripted guest submission sequence on the real pacer timeline produces
+    // the same evidence document as the null output path for the same script.
+    LiveRunScript script{};
+    AvSyncLiveRecorder null_run(config, "");
+    DriveLiveRun(null_run, script, nullptr);
+    AvSyncLiveRecorder guest_run(config, "");
+    DriveGuestRun(guest_run, script, nullptr);
+    const SyncRunResult result = guest_run.Result();
+    SX_REQUIRE(result.within_budget);
+    SX_REQUIRE(result.failures.empty());
+    SX_REQUIRE(result.frames_presented == 300);
+    SX_REQUIRE(result.audio_callbacks >= 490);
+    SX_REQUIRE(result.samples_produced >= 239000);
+    SX_REQUIRE(result.samples_played >= 239000);
+    SX_REQUIRE(result.underrun_events == 0);
+    SX_REQUIRE(result.overrun_events == 0);
+    SX_REQUIRE(result.samples_dropped == 0);
+    SX_REQUIRE(result.samples_missing == 0);
+    SX_REQUIRE(result.max_abs_drift_samples <= 8);
+    SX_REQUIRE(guest_run.EvidenceJson() == null_run.EvidenceJson());
+
+    // The guest feed notes the voice format once: a later voice format does not
+    // move the timeline's rate pair, and a second run of the same script is
+    // byte-identical.
+    {
+        blackwall::audio::GuestAvSyncFeed feed(&guest_run);
+        SX_REQUIRE(feed.Armed());
+        SX_REQUIRE(!feed.Step(1000));  // no voice format noted yet: no pass
+        feed.NoteVoiceFormat(44100);
+        SX_REQUIRE(feed.frames_per_block() == 441);
+    }
+    SX_REQUIRE(guest_run.Config().sample_rate == 48000);
+    SX_REQUIRE(guest_run.Config().frames_per_audio_block == 480);
+    AvSyncLiveRecorder guest_again(config, "");
+    DriveGuestRun(guest_again, script, nullptr);
+    SX_REQUIRE(guest_again.EvidenceJson() == guest_run.EvidenceJson());
+
+    // Starvation: five guest passes that queue nothing empty the queue into one
+    // contiguous 2400-sample underrun at sample 4800, named on the audio clock,
+    // with the same shape the null output stall records.
+    {
+        AudioVideoSyncConfig stall_config = config;
+        stall_config.video_frames = 120;
+        stall_config.budgets.max_queue_samples = 48000;
+        LiveRunScript stall_script{};
+        stall_script.video_frames = 120;
+        const auto stalled = [](uint64_t callback_index, uint32_t requested) -> uint32_t {
+            if (callback_index >= 10 && callback_index <= 14) return 0u;
+            return requested;
+        };
+        AvSyncLiveRecorder guest_stall(stall_config, "");
+        DriveGuestRun(guest_stall, stall_script, stalled);
+        const SyncRunResult stalled_result = guest_stall.Result();
+        SX_REQUIRE(!stalled_result.within_budget);
+        SX_REQUIRE(!stalled_result.failures.empty());
+        const SyncFailure& first = stalled_result.failures.front();
+        SX_REQUIRE(first.kind == SyncFailureKind::kUnderrun);
+        SX_REQUIRE(first.clock == SyncClock::kAudio);
+        SX_REQUIRE(first.sample == 4800);
+        SX_REQUIRE(first.measured == 1);
+        SX_REQUIRE(stalled_result.underrun_events == 1);
+        SX_REQUIRE(stalled_result.samples_missing == 2400);
+        AvSyncLiveRecorder null_stall(stall_config, "");
+        DriveLiveRun(null_stall, stall_script, stalled);
+        SX_REQUIRE(guest_stall.EvidenceJson() == null_stall.EvidenceJson());
+        std::printf("[test_audio_video_sync] guest stall: %llu underrun(s), %llu samples missing, "
+                    "first at sample %llu\n",
+                    static_cast<unsigned long long>(stalled_result.underrun_events),
+                    static_cast<unsigned long long>(stalled_result.samples_missing),
+                    static_cast<unsigned long long>(first.sample));
+    }
+
+    // Submission boundary overrun: a guest buffer burst of 1441 frames against
+    // a 960-frame queue ceiling drops 481 samples at sample 3360, named on the
+    // audio clock, exactly as the null output overrun records.
+    {
+        AudioVideoSyncConfig burst_config = config;
+        burst_config.video_frames = 60;
+        burst_config.budgets.max_drift_samples = 48;
+        burst_config.budgets.max_queue_samples = 960;
+        LiveRunScript burst_script{};
+        burst_script.video_frames = 60;
+        const auto burst = [](uint64_t callback_index, uint32_t requested) -> uint32_t {
+            if (callback_index == 5) return 1441u;
+            return requested;
+        };
+        AvSyncLiveRecorder guest_burst(burst_config, "");
+        DriveGuestRun(guest_burst, burst_script, burst);
+        const SyncRunResult burst_result = guest_burst.Result();
+        SX_REQUIRE(!burst_result.within_budget);
+        SX_REQUIRE(!burst_result.failures.empty());
+        const SyncFailure& first = burst_result.failures.front();
+        SX_REQUIRE(first.kind == SyncFailureKind::kOverrun);
+        SX_REQUIRE(first.clock == SyncClock::kAudio);
+        SX_REQUIRE(first.sample == 3360);
+        SX_REQUIRE(first.measured == 1);
+        SX_REQUIRE(burst_result.overrun_events == 1);
+        SX_REQUIRE(burst_result.samples_dropped == 481);
+        SX_REQUIRE(burst_result.max_queue_depth_samples == 960);
+        std::printf("[test_audio_video_sync] guest overrun: %llu sample(s) dropped at sample %llu\n",
+                    static_cast<unsigned long long>(burst_result.samples_dropped),
+                    static_cast<unsigned long long>(first.sample));
+    }
+
+    // One run, one output path: after the null output engine records a pass the
+    // guest feed's pass is refused, and after a guest pass the null output
+    // engine records nothing, so the same pass is never counted twice.
+    {
+        AvSyncLiveRecorder shared(config, "");
+        blackwall::audio::GuestAvSyncFeed feed(&shared);
+        feed.NoteVoiceFormat(48000);
+        NullOutputStep(shared, 0, 480, 480);
+        feed.NoteFramesQueued(480);
+        SX_REQUIRE(!feed.Step(10000));
+        SX_REQUIRE(feed.queued_frames() == 480);  // kept, not lost to a refused pass
+        SX_REQUIRE(shared.Result().audio_callbacks == 1);
+        SX_REQUIRE(shared.Result().samples_produced == 480);
+
+        AvSyncLiveRecorder reverse(config, "");
+        blackwall::audio::GuestAvSyncFeed reverse_feed(&reverse);
+        reverse_feed.NoteVoiceFormat(48000);
+        reverse_feed.NoteFramesQueued(480);
+        SX_REQUIRE(reverse_feed.Step(0));
+        NullOutputStep(reverse, 10000, 480, 480);
+        SX_REQUIRE(reverse.Result().audio_callbacks == 1);
+        SX_REQUIRE(reverse.Result().samples_produced == 480);
+    }
+
+    // The switch off path: a feed with no recorder records nothing and takes no
+    // pass, and the guest evidence document passes the playability audio
+    // criterion as the record's audio member.
+    {
+        blackwall::audio::GuestAvSyncFeed off(nullptr);
+        SX_REQUIRE(!off.Armed());
+        off.NoteVoiceFormat(48000);
+        off.NoteFramesQueued(480);
+        SX_REQUIRE(!off.Step(0));
+        SX_REQUIRE(off.queued_frames() == 480);
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(PlayabilityRecordWithAudio(guest_run.EvidenceJson()));
+        SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kPass);
+        const blackwall::bench::PlayabilityCriterionResult* audio =
+            verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+        SX_REQUIRE(audio != nullptr && audio->passed);
+        SX_REQUIRE(verdict.missing_fields.empty());
+    }
+    std::printf("[test_audio_video_sync] guest output path: 300 frames, %llu callbacks, max drift "
+                "%lld sample(s), same document as the null output, no double counting\n",
+                static_cast<unsigned long long>(result.audio_callbacks),
+                static_cast<long long>(result.max_abs_drift_samples));
+}
+
 void TestLiveFeedFrameOnlyRunWithinBudget() {
     // Issue #923 and #948: a live run that presented frames but fed no audio
     // pass writes one AV-sync document. The audio device never started, so no
@@ -1076,6 +1289,7 @@ int main(int argc, char** argv) {
     TestLiveFeedClockSkewShapes();
     TestLiveFeedStalledAudioShapes();
     TestLiveFeedOverrunShape();
+    TestLiveFeedGuestOutputPath();
     TestLiveFeedEvidenceAndCheckpoints();
     TestLiveFeedFrameOnlyRunWithinBudget();
     TestLiveFeedSwitchOff();
