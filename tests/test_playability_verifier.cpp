@@ -762,9 +762,9 @@ void TestInputLatency() {
     SX_REQUIRE(over_verdict.ExitCode() == 1);
     SX_REQUIRE(!RowPassed(over_verdict, PlayabilityCriterion::InputPresent));
     SX_REQUIRE(Contains(Row(over_verdict, PlayabilityCriterion::InputPresent).detail,
-                        "max_latency_frames=3 frames"));
+                        "input max latency 3 frames"));
     SX_REQUIRE(Contains(Row(over_verdict, PlayabilityCriterion::InputPresent).detail,
-                        "budget=2.000 frames"));
+                        "budget of 2.000 frames"));
     SX_REQUIRE(Row(over_verdict, PlayabilityCriterion::InputPresent).missing_fields.empty());
     SX_REQUIRE(RowPassed(over_verdict, PlayabilityCriterion::EvidenceCompleteness));
     SX_REQUIRE(Contains(over_verdict.summary, "input_present"));
