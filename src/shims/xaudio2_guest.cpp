@@ -23,6 +23,7 @@
 #include "xma2_decoder.h"
 
 #include "blackwall/audio/audio_guardrails.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/audio/xaudio2_abi.h"
 
 #if defined(_WIN32)
@@ -596,6 +597,7 @@ struct CallbackBridge {
     void* guest;        // the title's callback object, may be null
     Xma2DecodeState* xma2 = nullptr;  // set on an XMA2 voice: translates block handles
     Xma2DecodeWorker* worker = nullptr;  // set on the internal decode-completion callback
+    EngineProxy* owner = nullptr;  // set on the internal live AV-sync pass callback (issue #933)
 };
 
 void WINAPI VoiceCbPassStart(CallbackBridge* b, uint32_t bytes) {
@@ -704,13 +706,25 @@ struct VoiceProxy {
     // instead of the PCM format the host voice was created with.
     uint16_t guest_channels = 0;
     uint32_t guest_sample_rate = 0;
+    // The guest frame stride, so a submitted buffer's frames are counted for
+    // the live AV-sync feed at the submission boundary (issue #933).
+    uint32_t guest_block_align = 0;
+    // True while the voice is started, so the engine knows a source voice is
+    // playing (issue #933).
+    bool started = false;
 };
 
 struct EngineProxy {
     void* const* vtbl;
     std::atomic<uint32_t> refs{1};
     std::atomic<void*> host{nullptr};  // host IXAudio2, or the silent engine
-    bool silent = false;
+    std::atomic<bool> silent{false};
+    // Issue #933: the guest output path's live AV-sync feed. Null with the
+    // evidence switch off and on an engine whose host is the silent output
+    // engine, which feeds the same live accumulator on its own pass thread.
+    blackwall::audio::GuestAvSyncFeed* av_feed = nullptr;
+    // Started source voices, so an idle engine reports no audio pass.
+    std::atomic<uint32_t> started_sources{0};
     std::mutex mu;
     std::vector<CallbackBridge*> callbacks;
     std::vector<VoiceProxy*> voices;  // not yet destroyed by the title
@@ -769,6 +783,27 @@ void* const kXmaPassVtbl[] = {
     reinterpret_cast<void*>(&XmaPassStart),
     reinterpret_cast<void*>(&XmaPassEnd),
     reinterpret_cast<void*>(&XmaPassCriticalError),
+};
+
+// Issue #933: one host processing pass of the guest output path reported to the
+// live AV-sync feed. The guest path feeds the accumulator only while its host
+// is the real output engine and at least one source voice is started: an engine
+// on the silent output engine is fed by that engine itself and must not record
+// the same pass twice. One steady clock read per pass, never per sample, and
+// nothing at all while the evidence switch is off (no feed, no bridge).
+void WINAPI AvPassStart(CallbackBridge* b) {
+    EngineProxy* e = b->owner;
+    if (e == nullptr || e->av_feed == nullptr) return;
+    if (e->silent.load(std::memory_order_relaxed)) return;
+    if (e->started_sources.load(std::memory_order_relaxed) == 0) return;
+    e->av_feed->Step(blackwall::audio::AvSyncSteadyNowUs());
+}
+void WINAPI AvPassEnd(CallbackBridge*) {}
+void WINAPI AvPassCriticalError(CallbackBridge*, int32_t) {}
+void* const kAvPassVtbl[] = {
+    reinterpret_cast<void*>(&AvPassStart),
+    reinterpret_cast<void*>(&AvPassEnd),
+    reinterpret_cast<void*>(&AvPassCriticalError),
 };
 
 // xaudio2_null_output.cpp
@@ -990,7 +1025,16 @@ void WINAPI VoiceGetOutputMatrix(VoiceProxy* v, void* dest, uint32_t src_channel
     VCall<void, void*, uint32_t, uint32_t, float*>(v->host, 17, host_dest, src_channels, dst_channels, matrix);
 }
 
+// Clears the started state a source voice held, so an engine with no playing
+// source reports no live audio pass (issue #933).
+void NoteSourceStopped(VoiceProxy* v) {
+    if (!v->started) return;
+    v->started = false;
+    if (v->engine != nullptr) v->engine->started_sources.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void WINAPI VoiceDestroy(VoiceProxy* v) {
+    NoteSourceStopped(v);
     XA2_TRACE(16, "voice %p DestroyVoice", static_cast<void*>(v));
     if (v->xma2) {
         Xma2DecodeState& state = *v->xma2;
@@ -1024,8 +1068,24 @@ void WINAPI VoiceDestroy(VoiceProxy* v) {
 
 int32_t WINAPI SourceStart(VoiceProxy* v, uint32_t flags, uint32_t op_set) {
     const int32_t hr = VCall<int32_t, uint32_t, uint32_t>(v->host, 19, flags, op_set);
+    if (hr >= 0 && !v->started) {
+        v->started = true;
+        if (v->engine != nullptr) {
+            v->engine->started_sources.fetch_add(1, std::memory_order_relaxed);
+            // Issue #933: the first started source voice reports its format
+            // once; the live feed keeps the first rate pair and ignores a later
+            // voice's format.
+            if (v->engine->av_feed != nullptr) v->engine->av_feed->NoteVoiceFormat(v->guest_sample_rate);
+        }
+    }
     XA2_TRACE(8, "source voice %p Start(flags=0x%x, set=%u) -> 0x%08x", static_cast<void*>(v), flags, op_set,
               static_cast<uint32_t>(hr));
+    return hr;
+}
+
+int32_t WINAPI SourceStop(VoiceProxy* v, uint32_t flags, uint32_t op_set) {
+    const int32_t hr = VCall<int32_t, uint32_t, uint32_t>(v->host, 20, flags, op_set);
+    if (hr >= 0) NoteSourceStopped(v);
     return hr;
 }
 
@@ -1044,6 +1104,13 @@ int32_t WINAPI SourceSubmitBuffer(VoiceProxy* v, const void* buffer, const void*
         std::memcpy(&flags, buffer, 4);
         std::memcpy(&bytes, static_cast<const uint8_t*>(buffer) + 4, 4);
         std::memcpy(&loops, static_cast<const uint8_t*>(buffer) + 32, 4);
+        // Issue #933: the frames the host voice accepted are counted at the
+        // guest submission boundary for the live AV-sync feed, using the guest
+        // frame stride the title created the voice with.
+        if (hr >= 0 && v->engine != nullptr && v->engine->av_feed != nullptr &&
+            v->guest_block_align != 0) {
+            v->engine->av_feed->NoteFramesQueued(bytes / v->guest_block_align);
+        }
         XA2_TRACE(8, "source voice %p SubmitSourceBuffer(flags=0x%x, bytes=%u, loops=%u, wma=%p) -> 0x%08x",
                   static_cast<void*>(v), flags, bytes, loops, buffer_wma, static_cast<uint32_t>(hr));
     }
@@ -1123,6 +1190,11 @@ int32_t SubmitPreparedBlock(VoiceProxy* v, Xma2DecodeState& state, const SourceB
                             const std::shared_ptr<const std::vector<float>>& block, uint32_t frames,
                             size_t slot, const SourceBufferDesc& host) {
     const int32_t hr = VCall<int32_t, const void*, const void*>(v->host, 21, &host, nullptr);
+    // Issue #933: the decoded frames the host voice accepted are counted at the
+    // guest submission boundary for the live AV-sync feed.
+    if (hr >= 0 && v->engine != nullptr && v->engine->av_feed != nullptr) {
+        v->engine->av_feed->NoteFramesQueued(frames);
+    }
     if (hr < 0) {
         // The host did not take the buffer, so no callback will report it
         // finished; release the slot here rather than holding it forever.
@@ -1605,7 +1677,7 @@ void WINAPI SourceGetState(VoiceProxy* v, void* state, uint32_t flags) {
 void* const kSourceVoiceVtbl[29] = {
     XA2_VOICE_COMMON,
     reinterpret_cast<void*>(&SourceStart),
-    XA2_FWD(20, int32_t, uint32_t, uint32_t),       // Stop
+    reinterpret_cast<void*>(&SourceStop),           // Stop
     reinterpret_cast<void*>(&SourceSubmitBuffer),
     reinterpret_cast<void*>(&SourceFlushBuffers),   // FlushSourceBuffers
     XA2_FWD(23, int32_t),                           // Discontinuity
@@ -1646,6 +1718,8 @@ uint32_t WINAPI EngineRelease(EngineProxy* e) {
             delete e->decode_worker;
             e->decode_worker = nullptr;
         }
+        delete e->av_feed;
+        e->av_feed = nullptr;
         if (e->xma2_used) {
             std::fprintf(stderr,
                          "[Blackwall][xma2] stats decoded=%u rejected=%u frames=%llu queued=%u peak_queue=%u "
@@ -1671,6 +1745,8 @@ uint32_t WINAPI EngineRelease(EngineProxy* e) {
 
 int32_t WINAPI EngineRegisterForCallbacks(EngineProxy* e, void* guest_callback) {
     if (!guest_callback) return kInvalidArg;
+    // Issue #933: the live AV-sync feed's own pass bridge is internal and has
+    // no title callback behind it.
     auto* bridge = new CallbackBridge{kEngineCallbackVtbl, guest_callback};
     const int32_t hr = VCall<int32_t, void*>(e->host, 3, bridge);
     XA2_TRACE(8, "IXAudio2::RegisterForCallbacks(%p) -> 0x%08x", guest_callback, static_cast<uint32_t>(hr));
@@ -1766,13 +1842,15 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     VoiceSends host_sends{};
     std::vector<SendDescriptor> storage;
     if (sends && !TranslateSends(sends, &host_sends, &storage)) return kInvalidArg;
-    // WAVEFORMATEX: tag, channels, samples per second, ..., bits per sample at +14.
+    // WAVEFORMATEX: tag, channels, samples per second, ..., block align at +12,
+    // bits per sample at +14.
     const auto* w = static_cast<const uint8_t*>(format);
-    uint16_t tag, channels, bits;
+    uint16_t tag, channels, block_align, bits;
     uint32_t rate;
     std::memcpy(&tag, w, 2);
     std::memcpy(&channels, w + 2, 2);
     std::memcpy(&rate, w + 4, 4);
+    std::memcpy(&block_align, w + 12, 2);
     std::memcpy(&bits, w + 14, 2);
 
     // An XMA2 source voice is decoded here: the host engine has no XMA decoder,
@@ -1805,6 +1883,9 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
         auto* voice = static_cast<VoiceProxy*>(*out);
         voice->guest_channels = channels;
         voice->guest_sample_rate = rate;
+        // An XMA2 voice's frames arrive from the decoder, not from its packet
+        // bytes, so only a PCM voice counts frames by its guest stride.
+        voice->guest_block_align = is_xma2 ? 0u : static_cast<uint32_t>(block_align);
         if (is_xma2) {
             voice->xma2 = std::make_unique<Xma2DecodeState>();
             voice->xma2->channels = static_cast<uint16_t>(channels);
@@ -1905,6 +1986,12 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
                          "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x%08x): "
                          "no audio device, using silent output\n", static_cast<uint32_t>(hr));
             std::lock_guard<std::mutex> lock(e->mu);
+            // Mark the engine silent before its bridges move to the silent
+            // output engine, whose pass thread feeds the live AV-sync
+            // accumulator itself: the guest pass bridge must stay inert from
+            // the first pass on, or it could claim the feed ahead of the null
+            // output and the same pass would be recorded twice (issue #933).
+            e->silent.store(true, std::memory_order_relaxed);
             void* old_host = e->host;
             for (CallbackBridge* bridge : e->callbacks) {
                 VCall<void, void*>(old_host, 4, bridge);
@@ -1912,7 +1999,6 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
             }
             e->retired_hosts.push_back(old_host);
             e->host = silent_host;
-            e->silent = true;
             hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
                 silent_host, 7, &host_voice, wanted_channels, rate, flags, nullptr, nullptr, category);
         }
@@ -1987,6 +2073,29 @@ extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint3
     engine->host = host;
     engine->silent = silent;
     engine->xma2_sync_decode = Xma2SyncDecodeRequested();
+    // Issue #933: an engine on the real output path feeds the guest XAudio2
+    // path into the live AV-sync accumulator. The silent output engine feeds the
+    // same accumulator from its own pass thread, so an engine already on it
+    // registers no guest feed and no pass bridge and the same pass is never
+    // recorded twice. With the evidence switch off nothing here is allocated
+    // and the host engine sees one fewer callback.
+    if (!engine->silent) {
+        blackwall::audio::AvSyncLiveRecorder* av_recorder =
+            blackwall::audio::AvSyncLiveRecorder::FromEnvironment();
+        if (av_recorder != nullptr) {
+            engine->av_feed = new blackwall::audio::GuestAvSyncFeed(av_recorder);
+            auto* av_bridge = new CallbackBridge{kAvPassVtbl, nullptr, nullptr, nullptr, engine};
+            const int32_t registered = VCall<int32_t, void*>(engine->host, 3, av_bridge);
+            if (registered < 0) {
+                delete av_bridge;
+                delete engine->av_feed;
+                engine->av_feed = nullptr;
+            } else {
+                std::lock_guard<std::mutex> lock(engine->mu);
+                engine->callbacks.push_back(av_bridge);
+            }
+        }
+    }
     if (!engine->xma2_sync_decode) {
         engine->decode_worker = new Xma2DecodeWorker();
         auto* bridge = new CallbackBridge{kXmaPassVtbl, nullptr, nullptr, engine->decode_worker};

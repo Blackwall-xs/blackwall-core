@@ -792,9 +792,15 @@ latch or the runner observed them, and folds input or audio evidence only when i
 document; a run with those switches unset still states `input.present: false`
 and `audio.present: false` and fails those criteria rather than inventing them.
 The audio document is written by the live AV-sync producer, armed from
-`--run-dir` or an explicit caller path, and is fed only by the present pacer
-and the null XAudio2 output until the guest XAudio2 path lands (issue #933);
-a caller path for `BLACKWALL_AV_SYNC_EVIDENCE` leaves the run directory's
+`--run-dir` or an explicit caller path, and is fed by the present pacer, the
+null XAudio2 output and the guest XAudio2 output path (issue #933): a guest
+engine on the real output engine reports its active source voice format once
+and the frames queued at the guest submission boundary once per host processing
+pass, while an engine that fell back to the silent output engine registers no
+guest feed because that engine feeds the accumulator itself, and the first
+output path that reports a pass owns the feed so the null output and guest
+paths never record the same pass twice; a caller path for
+`BLACKWALL_AV_SYNC_EVIDENCE` leaves the run directory's
 `av-sync.json` absent with the named skip line, and a child-process directory
 carries the child's periodic checkpoint rather than a final summary. In child-process mode the record
 is written inside the guest process when the shim unloads, where the runner's
