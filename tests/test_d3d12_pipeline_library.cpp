@@ -71,27 +71,6 @@
 #include <dxgi1_6.h>
 #endif
 
-#define SX_CHECK(cond)                                                         \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            std::cerr << "[test_d3d12_pipeline_library] FAILED: " #cond        \
-                      << " at line " << __LINE__ << "\n";                      \
-            return 1;                                                          \
-        }                                                                      \
-    } while (0)
-
-#define SX_CHECK_EQ(a, b)                                                        \
-    do {                                                                         \
-        const auto _a = (a);                                                     \
-        const auto _b = (b);                                                     \
-        if (!(_a == _b)) {                                                       \
-            std::cerr << "[test_d3d12_pipeline_library] FAILED: " #a " == " #b   \
-                      << " (" << _a << " != " << _b << ") at line " << __LINE__  \
-                      << "\n";                                                   \
-            return 1;                                                            \
-        }                                                                        \
-    } while (0)
-
 // Issue #830: a counting allocator for the non-throwing trace helper test. The
 // helper must never allocate on its failure path, so the test arms this counter
 // around the helper call and requires zero C++ allocations. Everything else in

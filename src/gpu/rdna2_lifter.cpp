@@ -14005,6 +14005,7 @@ void LiftCache::EnforceMemoryCapLocked() {
             lru_.erase(entry_it->second.lru_position);
             memory_.erase(entry_it);
             memory_bytes_ -= entry_bytes;
+            memory_reports_.erase(key);
             ++stats_.evictions;
             evicted = true;
             break;
@@ -14186,6 +14187,12 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc,
     if (key.translator_digest != identity_.digest) return false;
     if (TakeMemoryEntryLocked(key.combined, out_dxbc)) {
         ++stats_.hits;
+        if (out_report != nullptr) {
+            const auto report_it = memory_reports_.find(key.combined);
+            *out_report = report_it == memory_reports_.end()
+                                ? LiftReport{}
+                                : report_it->second;
+        }
         return true;
     }
     if (directory_.empty()) return false;
@@ -14206,6 +14213,7 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc,
     StoreMemoryEntryLocked(key.combined, payload);
     memory_reports_[key.combined] = std::move(report);
     out_dxbc = std::move(payload);
+    if (out_report != nullptr) *out_report = memory_reports_[key.combined];
     ++stats_.disk_reloads;
     ++stats_.hits;
     return true;
