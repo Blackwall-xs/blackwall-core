@@ -735,7 +735,7 @@ void TestInputLatency() {
     SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
                         "max_latency_frames=1 frames"));
     SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
-                        "latency_sample_count=5 frames"));
+                        "latency_sample_count=5, budget=2.000 frames"));
     SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
                         "budget=2.000 frames"));
     SX_REQUIRE(RowPassed(in_budget_verdict, PlayabilityCriterion::EvidenceCompleteness));
