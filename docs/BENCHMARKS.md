@@ -1023,7 +1023,11 @@ run frame log by two markers: every `adapters[]` row carries `source =
 frame_log`, and the report carries a report-level source marker (`arms` names
 `frame-log`, or a top-level `source` field carries `frame_log`). A harness
 report carries `source = workload` and no such marker, so it never takes this
-path. A frame-log report is judged by the baseline's `frame_log` profile instead
+path. A frame-log adapter row carries an empty `cache_mode` and a zero `cache`
+block because no translation cache was exercised; the gate accepts the empty
+`cache_mode` as undeclared, skips the cache counts for a frame-log row as not
+applicable, and still refuses an empty `cache_mode` on a harness row. A
+frame-log report is judged by the baseline's `frame_log` profile instead
 of by adapter pattern host-class selection, because its one adapter row is
 described as `frame log` and names no host adapter. The shipped profile carries
 the two frame-time rows with the same ceilings and tolerances as the runner

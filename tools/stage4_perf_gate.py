@@ -271,13 +271,17 @@ def read_cache(adapter, index):
     """Validate and return (declared_mode, stats) for one adapter.
 
     stats is None when the adapter carries no `cache` block, which is tolerated.
-    A declared `cache_mode` must be one of CACHE_MODES. A cache block is held to
+    A declared `cache_mode` must be one of CACHE_MODES, except that a frame-log
+    adapter row carries an empty `cache_mode` because no translation cache was
+    exercised: that reads as undeclared (issue #951). A cache block is held to
     non-negative whole `hits` and `misses`, with `entries` validated when present.
     """
     what = "report.adapters[%d]" % index
     declared = adapter.get("cache_mode")
     if "cache_mode" in adapter:
-        if not isinstance(declared, str) or declared not in CACHE_MODES:
+        if declared == "" and adapter.get("source") == FRAME_LOG_SOURCE:
+            declared = None
+        elif not isinstance(declared, str) or declared not in CACHE_MODES:
             raise GateError(
                 "%s.cache_mode is not one of %s: %r"
                 % (what, ", ".join(CACHE_MODES), declared)
@@ -791,6 +795,11 @@ def evaluate_cache(adapter, index, floors):
     rule fails. Issue #841: the same checks apply to the additive
     `shader_cache` and `pso_cache` sub-objects when they are present.
     """
+    if adapter.get("source") == FRAME_LOG_SOURCE:
+        # A frame log opens no adapter and runs no translation workload, so its
+        # cache block stays at its zero values and is not a measurement (issue
+        # #951, docs/BENCHMARKS.md section 6.8).
+        return True, ["  cache: not applicable to a frame-log report (skipped)"]
     declared, stats = read_cache(adapter, index)
     if stats is None:
         return True, ["  cache: not reported (skipped)"]

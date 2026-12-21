@@ -1307,6 +1307,32 @@ class TestStage4PerfGate(unittest.TestCase):
                     "REGRESSED" in line and field in line for line in lines
                 ))
 
+    def test_frame_log_report_accepts_empty_cache_mode_and_zero_cache(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        row = frame_log_adapter(mean_ms=12.0, p99_ms=15.0)
+        row["cache_mode"] = ""
+        zero = {"hits": 0, "misses": 0, "entries": 0}
+        row["cache"] = dict(zero, shader_cache=dict(zero), pso_cache=dict(zero))
+        rep = write_json(self.tmp, "report.json", frame_log_report([row]))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "cache: not applicable to a frame-log report (skipped)" in line
+            for line in lines
+        ))
+        self.assertFalse(any("status=FAILED" in line for line in lines))
+
+    def test_harness_report_with_empty_cache_mode_is_still_refused(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        row = adapter("WARP", 10.0, 10.0)
+        row["source"] = "workload"
+        row["cache_mode"] = ""
+        rep = write_json(self.tmp, "report.json", report([row]))
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.evaluate(
+                read_json(rep), stage4_perf_gate.load_baseline(base))
+
     def test_frame_log_report_needs_the_source_marker(self):
         base = write_json(self.tmp, "baseline.json", frame_log_baseline())
         content = frame_log_report([frame_log_adapter(mean_ms=12.0, p99_ms=15.0)],
