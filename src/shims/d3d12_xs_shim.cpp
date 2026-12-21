@@ -4189,6 +4189,41 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
     return true;
 }
 
+// Issue #938: translates a title GPU descriptor handle computed over a mirrored
+// heap's host GPU start. With twins armed the host pool's upper half is the
+// write-twin half, so a handle there names a write twin while a submitted root
+// table must read the pair's read slot. The mirror maps a resident upper-half
+// twin to its read slot; an upper-half handle whose pair is not resident is
+// reported untranslatable and counted by the mirror, and the handle is left as
+// it came. A handle outside the pool (including the reserved null bank), an
+// unaligned handle, and every handle of an untwinned mirror are unchanged.
+uint64_t TranslateMirroredGpuDescriptorHandle(uint64_t gpu_handle) {
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return gpu_handle;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr || heap->mirror == nullptr || !heap->mirror->twin_slots() ||
+            heap->increment == 0 || heap->pc_heap == nullptr) {
+            continue;
+        }
+        const uint64_t gpu_start = heap->pc_heap->GetGPUDescriptorHandleForHeapStart().ptr;
+        const uint64_t pool_bytes =
+            static_cast<uint64_t>(heap->mirror->host_slots()) * heap->increment;
+        if (gpu_handle < gpu_start || gpu_handle >= gpu_start + pool_bytes) continue;
+        const uint64_t offset = gpu_handle - gpu_start;
+        if (offset % heap->increment != 0) continue;
+        const uint32_t slot = static_cast<uint32_t>(offset / heap->increment);
+        const blackwall::gpu::DescriptorGpuHandleTranslation translation =
+            heap->mirror->TranslateGpuHandleSlot(slot);
+        if (!translation.translated ||
+            translation.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+            return gpu_handle;
+        }
+        return gpu_start +
+               static_cast<uint64_t>(translation.host_slot) * heap->increment;
+    }
+    return gpu_handle;
+}
+
 // Issue #583: records a completed descriptor write into a mirrored heap: the
 // dirty mark and the slot's kind in the mirror's side table. Issue #647: a view
 // that names a resource also records its opaque token, so the resource's
@@ -4263,8 +4298,15 @@ void SyncMirroredHeapsBeforeExecute() {
     if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
-        if (!HeapProxyMirrorIsTwinned(heap) || heap->native_device == nullptr ||
-            heap->increment == 0) {
+        if (!HeapProxyMirrorIsTwinned(heap)) continue;
+        // Issue #938: the COM mirror execute path drains the heap's released
+        // resource tokens in one bounded batch per submission, oldest first.
+        // A token the title overwrote or a recycle retired is acknowledged
+        // here, and the count is reported as `released_drained`.
+        const std::vector<uint64_t> released = heap->mirror->DrainReleasedResources(
+            blackwall::gpu::kComMirrorReleasedDrainBudget);
+        (void)released;
+        if (heap->native_device == nullptr || heap->increment == 0) {
             continue;
         }
         const blackwall::gpu::DescriptorMirrorSyncPass pass = heap->mirror->SyncBeforeExecute();
@@ -14716,7 +14758,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     // Issue #763: the waiting draw and dispatch calls reach the host list first.
     DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
-        D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        // Issue #938: an upper-half twin handle names the pair's read slot.
+        const uint64_t translated = static_cast<uint64_t>(
+            TranslateMirroredGpuDescriptorHandle(static_cast<uint64_t>(baseDesc)));
+        D3D12_GPU_DESCRIPTOR_HANDLE h{translated};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
         // F10: a table names the resources a shader writes only inside a heap the
         // runner mirrors, so a run that binds one is not one the writeback elision
@@ -14745,7 +14790,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
                   << ", param=" << rootParamIdx << ", gpu=0x" << std::hex << baseDesc << std::dec << ")\n";
     }
     if (obj->pc_list) {
-        D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        // Issue #938: an upper-half twin handle names the pair's read slot.
+        const uint64_t translated = static_cast<uint64_t>(
+            TranslateMirroredGpuDescriptorHandle(static_cast<uint64_t>(baseDesc)));
+        D3D12_GPU_DESCRIPTOR_HANDLE h{translated};
         if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
             capture.SetGraphicsRootDescriptorTable(static_cast<std::uint32_t>(rootParamIdx),
                                                    static_cast<std::uint32_t>(baseDesc), 0,
@@ -31495,6 +31543,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     out_stats->SyncedSlots = counters.synced_slots;
     out_stats->RefusedDoubleSync = counters.refused_double_sync;
     out_stats->StaleMarks = counters.stale_marks;
+    out_stats->GpuHandlesTranslated = counters.gpu_handles_translated;
+    out_stats->GpuHandlesUntranslated = counters.gpu_handles_untranslated;
+    out_stats->ReleasedDrained = counters.released_drained;
     return 0;
 #else
     return -3;

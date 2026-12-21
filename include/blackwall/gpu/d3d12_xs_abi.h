@@ -1096,6 +1096,12 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     uint64_t SyncedSlots;
     uint64_t RefusedDoubleSync;
     uint64_t StaleMarks;
+    // Issue #938: upper-half GPU handles mapped to their read slot, upper-half
+    // handles reported untranslatable, and released resource tokens the COM
+    // mirror execute path drained in bounded batches.
+    uint64_t GpuHandlesTranslated;
+    uint64_t GpuHandlesUntranslated;
+    uint64_t ReleasedDrained;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
