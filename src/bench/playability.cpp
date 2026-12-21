@@ -538,29 +538,30 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
                 row.passed = true;
                 row.detail = "input evidence is present (latency_sample_count and "
                              "max_latency_frames absent; latency not judged)";
-            } else if (has_sample_count &&
-                       IsType(latency_count, Json::Type::kNumber) &&
-                       latency_count->number == 0.0) {
-                row.passed = true;
-                row.detail = "input evidence is present (latency_sample_count is 0; "
-                             "no latency samples)";
-            } else if (has_sample_count &&
-                       IsType(latency_count, Json::Type::kNumber) &&
-                       latency_count->number > 0.0 &&
-                       has_max_latency) {
+            } else {
                 double sample_count = 0.0;
                 double max_frames = 0.0;
-                const bool count_ok =
-                    sink.Count(input, "latency_sample_count",
-                               "input.latency_sample_count", &sample_count);
-                const bool max_ok =
-                    sink.Number(max_latency_object, "max_latency_frames",
-                                max_latency_path, &max_frames);
+                bool count_ok = true;
+                bool max_ok = true;
+                if (has_sample_count) {
+                    count_ok = sink.Count(input, "latency_sample_count",
+                                          "input.latency_sample_count",
+                                          &sample_count);
+                }
+                if (has_max_latency) {
+                    max_ok = sink.Number(max_latency_object, "max_latency_frames",
+                                         max_latency_path, &max_frames);
+                }
                 if (!count_ok || !max_ok) {
                     row.passed = false;
                     row.detail = "input latency members are missing or invalid: " +
                                  Join(row.missing_fields, ", ");
-                } else {
+                } else if (has_sample_count && sample_count == 0.0) {
+                    row.passed = true;
+                    row.detail = "input evidence is present (latency_sample_count is 0; "
+                                 "no latency samples)";
+                } else if (has_sample_count && has_max_latency &&
+                           sample_count > 0.0) {
                     const double budget = kMaxInputLatencyFrames;
                     if (max_frames > budget) {
                         row.passed = false;
@@ -578,11 +579,11 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
                                      FormatBytes(sample_count) + ", budget=" +
                                      FormatNumber(budget) + " frames";
                     }
+                } else {
+                    row.passed = true;
+                    row.detail = "input evidence is present (latency_sample_count and "
+                                 "max_latency_frames not both present; latency not judged)";
                 }
-            } else {
-                row.passed = true;
-                row.detail = "input evidence is present (latency_sample_count and "
-                             "max_latency_frames not both present; latency not judged)";
             }
         }
         verdict.criteria.push_back(std::move(row));
