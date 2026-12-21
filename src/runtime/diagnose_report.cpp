@@ -4,7 +4,9 @@
 #include "blackwall/runtime/diagnose_report.h"
 
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/crash_classification.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 
@@ -608,6 +610,17 @@ void BuildFindings(DiagnoseReport* report) {
                          " silent output engine(s) created; every sample was discarded";
         findings.push_back(std::move(finding));
     }
+    // Issue #954: a parsed unclean-end marker means the previous boot did not
+    // leave cleanly; rank it as its own finding below the boot-report rows.
+    if (report->unclean_end.present) {
+        Finding finding;
+        finding.kind = "unclean-end";
+        finding.score = 140;
+        finding.title = "unclean end marker from the previous boot";
+        finding.detail = "the previous boot did not leave cleanly (boot " +
+                         report->unclean_end.boot_id + ")";
+        findings.push_back(std::move(finding));
+    }
     // Issue #848: a requested boot report that is absent or refused is named
     // as its own finding, so a reader sees the fallback to the log scrape
     // instead of a missing artifact passing as a clean run.
@@ -765,6 +778,8 @@ runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& repo
         input.exit_code = static_cast<uint32_t>(outcome.exit_code);
     }
     input.memory_class = memory_class;
+    input.unclean_previous_end = report.unclean_end.present;
+    input.unclean_previous_boot_id = report.unclean_end.boot_id;
     if (!report.boot_report.present) {
         input.device_lost = device_lost_observed ||
                             runtime::BootCodeNamesDeviceLost(input.fault_code) ||
@@ -964,11 +979,23 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     }
     report.artifacts = artifacts;
     report.crash_evidence = ParseCrashEvidence(artifacts.crash_evidence);
-    // Issue #848: the bounded boot's own report is folded before the findings
-    // and the classifier read it. A document the boot wrote is parsed; a
-    // request with no document beside the artifacts is named as missing, and
-    // a document the reader refuses is named as malformed. A caller that
-    // named no report path (an older fixture) keeps the prior report shape.
+    // Issue #954: fold the unclean-end marker the previous boot left into the
+    // report and into the crash-classification input. A missing marker folds
+    // nothing and a malformed marker is counted but never fails the report.
+    if (!artifacts.unclean_end_marker.empty()) {
+        runtime::UncleanEndMarker parsed;
+        std::string parse_error;
+        if (runtime::ParseUncleanEndMarker(artifacts.unclean_end_marker, &parsed,
+                                           &parse_error)) {
+            report.unclean_end.present = true;
+            report.unclean_end.boot_id = parsed.boot_id;
+            report.unclean_end.started_unix_ms = parsed.started_unix_ms;
+            report.unclean_end.safe_mode = parsed.safe_mode;
+        } else {
+            report.unclean_end.malformed = true;
+            report.unclean_end.malformed_count = 1;
+        }
+    }
     if (!artifacts.boot_report.empty()) {
         runtime::BootReport parsed;
         std::string parse_error;
@@ -1337,6 +1364,19 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         root.Set("boot_report", std::move(object));
     }
 
+    // Issue #954: the unclean-end marker, emitted only when it parsed, so a
+    // switch-unset, missing-marker or malformed-marker run keeps the
+    // pre-#954 JSON unchanged.
+    if (report.unclean_end.present) {
+        Json unclean_end = Json::MakeObject();
+        unclean_end.Set("present", Json::MakeBool(true));
+        unclean_end.Set("boot_id", Json::MakeString(report.unclean_end.boot_id));
+        unclean_end.Set("started_unix_ms",
+                        Json::MakeNumber(static_cast<double>(report.unclean_end.started_unix_ms)));
+        unclean_end.Set("safe_mode", Json::MakeBool(report.unclean_end.safe_mode));
+        root.Set("unclean_end", std::move(unclean_end));
+    }
+
     // Issue #758: the first-match crash classification, emitted only when a
     // rule matched, so a clean run's JSON is unchanged.
     if (report.crash_classification.matched) {
@@ -1475,6 +1515,14 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
             << "` (confidence "
             << runtime::CrashConfidenceName(report.crash_classification.confidence) << "): "
             << LineText(report.crash_classification.evidence) << "\n";
+    }
+    // Issue #954: the unclean-end marker, emitted only when it parsed, so a
+    // switch-unset, missing-marker or malformed-marker run keeps the
+    // pre-#954 Markdown unchanged.
+    if (report.unclean_end.present) {
+        out << "**Unclean end.** previous boot `" << CodeText(report.unclean_end.boot_id)
+            << "` started at " << report.unclean_end.started_unix_ms
+            << " ms, safe mode " << (report.unclean_end.safe_mode ? "on" : "off") << "\n";
     }
 
     out << "\n## Ranked findings\n\n";

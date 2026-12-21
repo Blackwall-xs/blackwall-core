@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -122,6 +123,10 @@ struct Evidence {
     double pacing_seconds = kPlayabilitySustainedWindowSeconds;
     bool include_input = true;
     bool input_present = true;
+    bool include_input_latency = true;
+    double latency_sample_count = 5.0;
+    double max_latency_frames = 1.0;
+    bool latency_top_level = true;
     bool include_audio = true;
     bool audio_present = true;
     bool audio_raw = false;
@@ -183,7 +188,18 @@ struct Evidence {
         }
         if (include_input) {
             json += std::string(",\"input\":{\"present\":") +
-                    (input_present ? "true" : "false") + "}";
+                    (input_present ? "true" : "false");
+            if (include_input_latency) {
+                if (latency_top_level) {
+                    json += ",\"latency_sample_count\":" + Number(latency_sample_count) +
+                            ",\"max_latency_frames\":" + Number(max_latency_frames);
+                } else {
+                    json += ",\"high_water\":{\"max_latency_frames\":" +
+                            Number(max_latency_frames) +
+                            "},\"latency_sample_count\":" + Number(latency_sample_count);
+                }
+            }
+            json += "}";
         }
         if (include_audio) {
             if (audio_raw) {
@@ -706,6 +722,121 @@ void TestFailingInputAndAudio() {
     SX_REQUIRE(RowPassed(audio_verdict, PlayabilityCriterion::InputPresent));
     SX_REQUIRE(!RowPassed(audio_verdict, PlayabilityCriterion::AudioPresent));
     SX_REQUIRE(Contains(audio_verdict.summary, "audio_present"));
+}
+
+void TestInputLatency() {
+    // Issue #949: in-budget latency passes and names measured frames, sample
+    // count and the budget.
+    Evidence in_budget;
+    const PlayabilityVerdict in_budget_verdict =
+        VerifyPlayabilityEvidence(in_budget.Build());
+    SX_REQUIRE(in_budget_verdict.passed());
+    SX_REQUIRE(RowPassed(in_budget_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "max_latency_frames=1 frames"));
+    SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "latency_sample_count=5, budget=2.000 frames"));
+    SX_REQUIRE(Contains(Row(in_budget_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "budget=2.000 frames"));
+    SX_REQUIRE(RowPassed(in_budget_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(in_budget_verdict.missing_fields.empty());
+
+    // At the budget (2.0 frames) passes.
+    Evidence at_budget;
+    at_budget.max_latency_frames = 2.0;
+    const PlayabilityVerdict at_budget_verdict =
+        VerifyPlayabilityEvidence(at_budget.Build());
+    SX_REQUIRE(at_budget_verdict.passed());
+    SX_REQUIRE(RowPassed(at_budget_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(at_budget_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "max_latency_frames=2 frames"));
+    SX_REQUIRE(RowPassed(at_budget_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Over-budget latency fails naming the measured frames and the budget,
+    // and only input_present fails.
+    Evidence over_budget;
+    over_budget.max_latency_frames = 3.0;
+    const PlayabilityVerdict over_verdict =
+        VerifyPlayabilityEvidence(over_budget.Build());
+    SX_REQUIRE(over_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(over_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(over_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(over_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "input max latency 3 frames"));
+    SX_REQUIRE(Contains(Row(over_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "budget of 2.000 frames"));
+    SX_REQUIRE(Row(over_verdict, PlayabilityCriterion::InputPresent).missing_fields.empty());
+    SX_REQUIRE(RowPassed(over_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(over_verdict.summary, "input_present"));
+    const std::vector<std::string> over_failed = FailedCriteria(over_verdict);
+    SX_REQUIRE(over_failed.size() == 1);
+    SX_REQUIRE(over_failed[0] == "input_present");
+
+    // latency_sample_count 0 passes as no latency samples.
+    Evidence no_samples;
+    no_samples.latency_sample_count = 0.0;
+    const PlayabilityVerdict no_samples_verdict =
+        VerifyPlayabilityEvidence(no_samples.Build());
+    SX_REQUIRE(no_samples_verdict.passed());
+    SX_REQUIRE(RowPassed(no_samples_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(no_samples_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "latency_sample_count is 0"));
+    SX_REQUIRE(RowPassed(no_samples_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(no_samples_verdict.missing_fields.empty());
+
+    // max_latency_frames under high_water is judged the same way.
+    Evidence high_water_budget;
+    high_water_budget.latency_top_level = false;
+    high_water_budget.max_latency_frames = 1.0;
+    const PlayabilityVerdict high_water_verdict =
+        VerifyPlayabilityEvidence(high_water_budget.Build());
+    SX_REQUIRE(high_water_verdict.passed());
+    SX_REQUIRE(RowPassed(high_water_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(high_water_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "max_latency_frames=1 frames"));
+
+    // Legacy record with only present passes as before.
+    Evidence legacy;
+    legacy.include_input_latency = false;
+    const PlayabilityVerdict legacy_verdict = VerifyPlayabilityEvidence(legacy.Build());
+    SX_REQUIRE(legacy_verdict.passed());
+    SX_REQUIRE(RowPassed(legacy_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(Contains(Row(legacy_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "latency not judged"));
+    SX_REQUIRE(RowPassed(legacy_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(legacy_verdict.missing_fields.empty());
+
+    // Wrong value type for latency_sample_count fails naming the field.
+    Evidence bad_count;
+    bad_count.include_input_latency = false;
+    std::string bad_json = bad_count.Build();
+    const std::string present_needle = "\"present\":true";
+    const size_t present_at = bad_json.find(present_needle);
+    SX_REQUIRE(present_at != std::string::npos);
+    bad_json.insert(present_at + present_needle.size(),
+                    ",\"latency_sample_count\":\"five\"");
+    const PlayabilityVerdict bad_count_verdict =
+        VerifyPlayabilityEvidence(bad_json);
+    SX_REQUIRE(bad_count_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(bad_count_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(HasMissing(bad_count_verdict, "input.latency_sample_count"));
+    SX_REQUIRE(Contains(Row(bad_count_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "input.latency_sample_count"));
+    SX_REQUIRE(!RowPassed(bad_count_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Wrong value type for max_latency_frames under high_water fails naming it.
+    Evidence bad_max;
+    bad_max.latency_top_level = false;
+    bad_json = bad_max.Build();
+    bad_json = std::regex_replace(bad_json, std::regex("\"max_latency_frames\":1"),
+                                  "\"max_latency_frames\":\"slow\"");
+    const PlayabilityVerdict bad_max_verdict = VerifyPlayabilityEvidence(bad_json);
+    SX_REQUIRE(bad_max_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(bad_max_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(HasMissing(bad_max_verdict, "input.high_water.max_latency_frames"));
+    SX_REQUIRE(Contains(Row(bad_max_verdict, PlayabilityCriterion::InputPresent).detail,
+                        "input.high_water.max_latency_frames"));
+    SX_REQUIRE(!RowPassed(bad_max_verdict, PlayabilityCriterion::EvidenceCompleteness));
 }
 
 void TestFailingMemoryHeadroom() {
@@ -1281,6 +1412,7 @@ int main() {
     TestFailingFirstFrame();
     TestFailingFaultCriteria();
     TestFailingInputAndAudio();
+    TestInputLatency();
     TestAudioSyncQuality();
     TestFailingMemoryHeadroom();
     TestFramePacingCriterion();
