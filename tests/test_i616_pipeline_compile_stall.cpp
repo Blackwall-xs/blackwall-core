@@ -174,6 +174,29 @@ ParkedOutcome RunParked(PipelineCompileDispatcher& dispatcher, uint64_t state,
     return outcome;
 }
 
+// The same parked run with wait options: the device-removed predicate cases of
+// issue #931 wait for the job's work to enter the sink before the predicate can
+// answer true, so the gate slot and the late answer are both deterministic.
+ParkedOutcome RunParkedOptions(PipelineCompileDispatcher& dispatcher, uint64_t state,
+                               PipelineCompileDispatcher::Job job, FakeSink& sink,
+                               PipelineCompileRole role, uint32_t wait_ms,
+                               PipelineCompileWaitOptions options) {
+    ParkedOutcome outcome;
+    std::atomic<bool> returned{false};
+    std::thread caller([&]() {
+        outcome.result =
+            dispatcher.Run(state, wait_ms, std::move(job), role, std::move(options));
+        returned.store(true, std::memory_order_release);
+    });
+    WaitUntil([&]() {
+        return sink.entered.load(std::memory_order_acquire) != 0u ||
+               returned.load(std::memory_order_acquire);
+    });
+    outcome.entered = sink.entered.load(std::memory_order_acquire) != 0u;
+    caller.join();
+    return outcome;
+}
+
 // The environment spellings, the default that leaves the bound off, and the
 // named refusal the refusal path returns.
 void TheSwitchParsesAndDefaultsOff() {
@@ -573,6 +596,183 @@ void TheDispatcherMayGoBeforeTheParkedAnswer() {
     SX_REQUIRE(gate.in_flight() == 0u);
 }
 
+// Issue #931: a device-removed predicate that turns true returns the named
+// device-lost result before the stall bound, hands the gate slot back to 0, and
+// leaves no compile thread parked: the late answer is discarded once and the
+// thread that owned the record exits.
+void ADeviceRemovePredicateReturnsBeforeTheBound() {
+    PipelineCompileJobGate gate(2);
+    FakeSink sink;
+    sink.blocking = true;
+    PipelineCompileDispatcher dispatcher(gate);
+    std::atomic<uint64_t> polls{0};
+    std::atomic<uint64_t> record_dropped{0};
+    constexpr uint32_t kPollMs = 10;
+
+    PipelineCompileWaitOptions options;
+    options.poll_ms = kPollMs;
+    options.device_removed = [&](std::string* out_reason) -> bool {
+        polls.fetch_add(1, std::memory_order_relaxed);
+        // The job holds its gate slot and is blocked in the sink before the
+        // predicate answers true, so the handover and late-answer paths are
+        // the ones exercised.
+        if (sink.entered.load(std::memory_order_acquire) == 0u) return false;
+        if (out_reason != nullptr) *out_reason = "device-removed";
+        return true;
+    };
+
+    const uint64_t state = 0x61600080ull;
+    PipelineCompileDispatcher::Job job = MakeJob(sink);
+    job.retained = RetainProbe(record_dropped);
+    const Clock::time_point start = Clock::now();
+    const ParkedOutcome parked = RunParkedOptions(
+        dispatcher, state, std::move(job), sink, PipelineCompileRole::kCaller,
+        kParkedBoundMs, std::move(options));
+    const uint64_t elapsed_ms = MillisSince(start);
+    SX_REQUIRE(parked.entered);
+    const PipelineCompileDispatcher::Result result = parked.result;
+
+    SX_REQUIRE(result.device_lost);
+    SX_REQUIRE(!result.stalled);
+    SX_REQUIRE(!result.refused_before);
+    SX_REQUIRE(!result.ok());
+    SX_REQUIRE(result.hr == kPipelineCompileDeviceLostHr);
+    SX_REQUIRE(result.device_lost_reason == "device-removed");
+    SX_REQUIRE(result.value == nullptr);
+    SX_REQUIRE(result.slot < gate.cap());
+    SX_REQUIRE(result.wait_ms == kParkedBoundMs);
+    SX_REQUIRE(elapsed_ms < kParkedBoundMs);
+    SX_REQUIRE(polls.load() >= 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(dispatcher.IsStalled(state) == false);
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.bounded == 1u);
+    SX_REQUIRE(stats.completed == 0u);
+    SX_REQUIRE(stats.stalled == 0u);
+    SX_REQUIRE(stats.parked_threads == 0u);
+    SX_REQUIRE(stats.device_lost == 1u);
+    SX_REQUIRE(stats.slot_handovers == 1u);
+    SX_REQUIRE(stats.poll_iterations >= 1u);
+
+    // Let the abandoned compile answer: its value is discarded once and the
+    // record's death proves no thread is left parked on the caller or gate.
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return sink.discards.load() == 1u; }));
+    SX_REQUIRE(
+        WaitUntil([&]() { return record_dropped.load(std::memory_order_acquire) == 1u; }));
+    SX_REQUIRE(sink.discarded.load() == static_cast<void*>(&sink.payload));
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(dispatcher.Stats().late == 1u);
+    SX_REQUIRE(dispatcher.Stats().parked_threads == 0u);
+}
+
+// Issue #931: a predicate that stays false keeps the existing timeout path: the
+// caller waits out the bound, answers the stalled refusal, records the state
+// and hands the gate slot back.
+void AFalseDeviceRemovePredicateKeepsTheStallBound() {
+    PipelineCompileJobGate gate(1);
+    FakeSink sink;
+    sink.blocking = true;
+    PipelineCompileDispatcher dispatcher(gate);
+    std::atomic<uint64_t> polls{0};
+
+    PipelineCompileWaitOptions options;
+    options.poll_ms = 10;
+    options.device_removed = [&](std::string* /*out_reason*/) -> bool {
+        polls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+
+    const uint64_t state = 0x61600081ull;
+    const Clock::time_point start = Clock::now();
+    const ParkedOutcome parked =
+        RunParkedOptions(dispatcher, state, MakeJob(sink), sink, PipelineCompileRole::kWorker,
+                         kParkedBoundMs, std::move(options));
+    const uint64_t elapsed_ms = MillisSince(start);
+    SX_REQUIRE(parked.entered);
+    const PipelineCompileDispatcher::Result result = parked.result;
+
+    SX_REQUIRE(result.stalled);
+    SX_REQUIRE(!result.device_lost);
+    SX_REQUIRE(!result.refused_before);
+    SX_REQUIRE(!result.ok());
+    SX_REQUIRE(result.hr == kPipelineCompileStalledHr);
+    SX_REQUIRE(result.device_lost_reason.empty());
+    SX_REQUIRE(result.value == nullptr);
+    SX_REQUIRE(result.slot < gate.cap());
+    SX_REQUIRE(elapsed_ms >= kParkedBoundMs);
+    SX_REQUIRE(elapsed_ms < 15000u);
+    SX_REQUIRE(polls.load() >= 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(dispatcher.IsStalled(state));
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.stalled == 1u);
+    SX_REQUIRE(stats.parked_threads == 1u);
+    SX_REQUIRE(stats.device_lost == 0u);
+    SX_REQUIRE(stats.slot_handovers == 1u);
+    SX_REQUIRE(stats.poll_iterations >= 1u);
+
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return dispatcher.Stats().late == 1u; }));
+    SX_REQUIRE(sink.discards.load() == 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// Issue #931: a device removal during one compile leaves no stale refusal, so
+// the same state compiles on a healthy device afterwards and the gate returns
+// to zero in both cases.
+void AHealthyCompileSucceedsAfterADeviceRemovedOne() {
+    PipelineCompileJobGate gate(2);
+    FakeSink lost_sink;
+    lost_sink.blocking = true;
+    PipelineCompileDispatcher dispatcher(gate);
+    std::atomic<uint64_t> record_dropped{0};
+
+    PipelineCompileWaitOptions options;
+    options.poll_ms = 10;
+    options.device_removed = [&](std::string* out_reason) -> bool {
+        if (lost_sink.entered.load(std::memory_order_acquire) == 0u) return false;
+        if (out_reason != nullptr) *out_reason = "device-removed";
+        return true;
+    };
+
+    const uint64_t state = 0x61600082ull;
+    PipelineCompileDispatcher::Job lost_job = MakeJob(lost_sink);
+    lost_job.retained = RetainProbe(record_dropped);
+    const ParkedOutcome parked =
+        RunParkedOptions(dispatcher, state, std::move(lost_job), lost_sink,
+                         PipelineCompileRole::kCaller, kParkedBoundMs, std::move(options));
+    SX_REQUIRE(parked.entered);
+    SX_REQUIRE(parked.result.device_lost);
+    SX_REQUIRE(!parked.result.stalled);
+    SX_REQUIRE(parked.result.hr == kPipelineCompileDeviceLostHr);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(!dispatcher.IsStalled(state));
+
+    lost_sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return lost_sink.discards.load() == 1u; }));
+    SX_REQUIRE(
+        WaitUntil([&]() { return record_dropped.load(std::memory_order_acquire) == 1u; }));
+    SX_REQUIRE(gate.in_flight() == 0u);
+
+    // Same state, healthy device: a plain bounded compile succeeds and the gate
+    // is whole again.
+    FakeSink healthy;
+    const PipelineCompileDispatcher::Result next =
+        dispatcher.Run(state, 5000, MakeJob(healthy), PipelineCompileRole::kCaller);
+    SX_REQUIRE(next.ok());
+    SX_REQUIRE(!next.stalled);
+    SX_REQUIRE(!next.device_lost);
+    SX_REQUIRE(next.hr == 0);
+    SX_REQUIRE(next.value == static_cast<void*>(&healthy.payload));
+    SX_REQUIRE(healthy.calls.load() == 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.device_lost == 1u);
+    SX_REQUIRE(stats.completed == 1u);
+    SX_REQUIRE(stats.stalled == 0u);
+}
+
 // A refusal that lands before the compile thread has entered its work names the
 // gate's cap as the slot (the job held none at expiry), runs no sink call and
 // is still counted as one stalled compile with one parked thread. The test
@@ -644,6 +844,9 @@ int main() {
     TheRetainedDeviceOutlivesTheCaller();
     TheDispatcherMayGoBeforeTheParkedAnswer();
     ARefusalBeforeWorkNamesNoSlotAndRunsNothing();
+    ADeviceRemovePredicateReturnsBeforeTheBound();
+    AFalseDeviceRemovePredicateKeepsTheStallBound();
+    AHealthyCompileSucceedsAfterADeviceRemovedOne();
     std::cout << "[test_i616_pipeline_compile_stall] all checks passed\n";
     return 0;
 }

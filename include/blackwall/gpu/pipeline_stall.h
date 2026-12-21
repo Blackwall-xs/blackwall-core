@@ -48,6 +48,16 @@
 // reference keeps the device alive underneath it. A compile that never returns
 // keeps its device reference, like its job state and its thread, by design.
 //
+// Issue #931: the caller may pass a device-removed predicate with the wait.
+// The predicate is asked outside the job record's lock at most once per poll
+// interval while the caller waits on an unfinished compile, and a poll never
+// starts past the wait bound. When it answers true the caller returns the named
+// device-lost refusal `kPipelineCompileDeviceLostHr` with the removal reason it
+// reported, releases the gate slot the same way the expiry path does, and does
+// not remember the state as stalled: a device removal is not the state's fault,
+// so the same state may compile later on a healthy device. A predicate that is
+// unset or stays false leaves the stall bound and the refusal path unchanged.
+//
 // With `wait_ms` zero nothing here runs a thread: the job runs inline on the
 // calling thread, which is the unbounded call the runtime had before the switch
 // existed. The switch's default is zero.
@@ -55,6 +65,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include "blackwall/gpu/pipeline_pool.h"
@@ -79,6 +90,15 @@ uint32_t PipelineStallMsFromValue(const char* value);
 inline constexpr uint32_t kPipelineCompileStalledHrBits = 0x80040616u;
 inline constexpr int32_t kPipelineCompileStalledHr =
     static_cast<int32_t>(kPipelineCompileStalledHrBits);
+
+// Issue #931: the refusal a compile that was waiting when the device was
+// removed returns: DXGI_ERROR_DEVICE_REMOVED. Defined as a constant here so the
+// core needs no Windows or DXGI header, and spelled in the shim where it is
+// returned. A shim whose device reports its own removal reason answers that
+// reason instead.
+inline constexpr uint32_t kPipelineCompileDeviceLostHrBits = 0x887A0005u;
+inline constexpr int32_t kPipelineCompileDeviceLostHr =
+    static_cast<int32_t>(kPipelineCompileDeviceLostHrBits);
 
 // Which thread submitted the job: the title's own, or one of the pipeline
 // pool's workers (see `OnPipelineWorkerThread`).
@@ -106,6 +126,21 @@ struct PipelineCompileAnswer {
     void* value = nullptr;
 };
 
+// Issue #931: the optional device-removed predicate a bounded wait carries. It
+// answers true when the device the compile is issued on is gone, and may write
+// a short reason description through `out_reason`. The wait asks it outside the
+// job record's lock, at most once per poll interval, and only while the job is
+// still running. A predicate that throws is read as false.
+using PipelineCompileDeviceRemovedPredicate = std::function<bool(std::string* out_reason)>;
+
+// Issue #931: the options one bounded wait carries. An empty predicate keeps the
+// wait the single bounded wait it was, with no poll at all. `poll_ms` zero keeps
+// `kDefaultPipelineDevicePollMs` so a poll interval of zero cannot spin.
+struct PipelineCompileWaitOptions {
+    PipelineCompileDeviceRemovedPredicate device_removed;
+    uint32_t poll_ms = kDefaultPipelineDevicePollMs;
+};
+
 struct PipelineStallStats {
     uint64_t bounded = 0;         // jobs run under a bound or inline by request
     uint64_t completed = 0;       // jobs that answered within the bound
@@ -114,6 +149,8 @@ struct PipelineStallStats {
     uint64_t late = 0;            // parked jobs that answered after the refusal
     uint64_t refused = 0;         // submissions refused because the state had stalled
     uint64_t slot_handovers = 0;  // gate slots the caller took back from a parked job
+    uint64_t device_lost = 0;     // Issue #931: jobs answered by the removal predicate
+    uint64_t poll_iterations = 0;  // Issue #931: device-removed predicate polls run
 };
 
 class PipelineCompileDispatcher {
@@ -141,6 +178,10 @@ public:
         bool stalled = false;
         // The state had already stalled; nothing was started and no work ran.
         bool refused_before = false;
+        // Issue #931: the device-removed predicate answered true while the
+        // caller waited: `hr` is kPipelineCompileDeviceLostHr (or the shim's
+        // own removal reason) and `device_lost_reason` is what it reported.
+        bool device_lost = false;
         // The job's own answer, or the refusal.
         int32_t hr = 0;
         // The value the job produced. Valid only when `ok()` is true.
@@ -149,8 +190,10 @@ public:
         // `cap()` when the job held none at the moment of expiry.
         uint32_t slot = 0;
         uint32_t wait_ms = 0;
+        // Issue #931: the reason the removal predicate reported, or empty.
+        std::string device_lost_reason;
 
-        bool ok() const noexcept { return !stalled && !refused_before; }
+        bool ok() const noexcept { return !stalled && !refused_before && !device_lost; }
     };
 
     struct Hooks {
@@ -173,8 +216,10 @@ public:
     PipelineCompileDispatcher& operator=(const PipelineCompileDispatcher&) = delete;
 
     // Runs one job under a bound. A state already remembered as stalled is
-    // refused with no thread started and no work run.
-    Result Run(uint64_t state, uint32_t wait_ms, Job job, PipelineCompileRole role);
+    // refused with no thread started and no work run. Issue #931: `options`
+    // may carry a device-removed predicate polled while the caller waits.
+    Result Run(uint64_t state, uint32_t wait_ms, Job job, PipelineCompileRole role,
+               PipelineCompileWaitOptions options = {});
 
     bool IsStalled(uint64_t state) const;
     PipelineStallStats Stats() const;

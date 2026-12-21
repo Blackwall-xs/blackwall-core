@@ -5860,6 +5860,28 @@ blackwall::gpu::PipelineCompileRole PipelineCompileSubmitterRole() {
                : blackwall::gpu::PipelineCompileRole::kCaller;
 }
 
+// Issue #931: the device-removed predicate the bounded compile dispatcher polls
+// while a caller waits, with the device's own removal reason when it has one.
+// `GetDeviceRemovedReason()` is safe at any point and answers S_OK until the
+// device is gone.
+blackwall::gpu::PipelineCompileDeviceRemovedPredicate PipelineCompileDeviceRemoved(
+    ID3D12Device* device) {
+    return [device](std::string* out_reason) -> bool {
+        if (device == nullptr) {
+            if (out_reason != nullptr) *out_reason = "device-null";
+            return true;
+        }
+        const HRESULT reason = device->GetDeviceRemovedReason();
+        if (reason == S_OK) return false;
+        if (out_reason != nullptr) {
+            char hex[24] = {};
+            std::snprintf(hex, sizeof(hex), "0x%08X", static_cast<unsigned int>(reason));
+            *out_reason = hex;
+        }
+        return true;
+    };
+}
+
 HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                       ID3D12PipelineState** out, uint64_t state_digest,
@@ -5912,11 +5934,18 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
     job.discard = [](void* value) {
         if (value != nullptr) static_cast<ID3D12PipelineState*>(value)->Release();
     };
+    blackwall::gpu::PipelineCompileWaitOptions wait_options;
+    wait_options.device_removed = PipelineCompileDeviceRemoved(device);
     const blackwall::gpu::PipelineCompileDispatcher::Result dispatched =
         ShimPipelineStallDispatcher().Run(state_digest, ShimPipelineStallMs(), std::move(job),
-                                          PipelineCompileSubmitterRole());
+                                          PipelineCompileSubmitterRole(),
+                                          std::move(wait_options));
     if (!dispatched.ok()) {
         *out = nullptr;
+        if (dispatched.device_lost) {
+            const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : E_FAIL;
+            return reason != S_OK ? reason : static_cast<HRESULT>(dispatched.hr);
+        }
         return static_cast<HRESULT>(dispatched.hr);
     }
     auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
@@ -5979,11 +6008,18 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
     job.discard = [](void* value) {
         if (value != nullptr) static_cast<ID3D12PipelineState*>(value)->Release();
     };
+    blackwall::gpu::PipelineCompileWaitOptions wait_options;
+    wait_options.device_removed = PipelineCompileDeviceRemoved(device);
     const blackwall::gpu::PipelineCompileDispatcher::Result dispatched =
         ShimPipelineStallDispatcher().Run(state_digest, ShimPipelineStallMs(), std::move(job),
-                                          PipelineCompileSubmitterRole());
+                                          PipelineCompileSubmitterRole(),
+                                          std::move(wait_options));
     if (!dispatched.ok()) {
         *out = nullptr;
+        if (dispatched.device_lost) {
+            const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : E_FAIL;
+            return reason != S_OK ? reason : static_cast<HRESULT>(dispatched.hr);
+        }
         return static_cast<HRESULT>(dispatched.hr);
     }
     auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
