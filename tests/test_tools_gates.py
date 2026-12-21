@@ -2313,7 +2313,7 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
 
     def test_baseline_records_the_development_host_class_and_findings(self):
         doc = self.load("baseline.json")
-        self.assertEqual(len(doc["adapters"]), 2)
+        self.assertEqual(len(doc["adapters"]), 3)
         adapter = doc["adapters"][0]
         self.assertEqual(
             (
@@ -2347,6 +2347,36 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
         self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
         self.assertEqual(len(adapter["cases"]), 17)
         self.assertNotIn("fail", outcomes.values())
+        self.assertEqual(len(doc["adapters"]), 3)
+        warp = doc["adapters"][1]
+        other = doc["adapters"][2]
+        self.assertEqual(
+            (other["vendor"], other["device_family_class"], other["driver_version_class"]),
+            ("0x1414", "other", "10.0"),
+        )
+        other_outcomes = {case["case"]: case["outcome"] for case in other["cases"]}
+        self.assertEqual(
+            other_outcomes,
+            {
+                "alu_i32": "pass",
+                "alu_f32_exact": "pass",
+                "i64_alu": "pass",
+                "trig_preop_f64": "finding",
+                "lds_atomics": "skip",
+                "global_atomic": "skip",
+                "quad_swizzle": "skip",
+                "crosslane_bpermute": "skip",
+                "wave_reduce_u32": "skip",
+                "cfg_divergence": "skip",
+                "descriptor_table": "skip",
+                "driver_fma_contraction": "skip",
+                "driver_signed_zero": "skip",
+                "driver_nan_compare": "skip",
+                "driver_i32_signed_div": "skip",
+                "driver_i64_unsigned_div": "skip",
+                "driver_i64_loop_carry": "skip",
+            },
+        )
         warp = doc["adapters"][1]
         self.assertEqual(
             (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),

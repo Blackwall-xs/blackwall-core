@@ -48,6 +48,30 @@
         {"case": "driver_i64_unsigned_div", "outcome": "skip"},
         {"case": "driver_i64_loop_carry", "outcome": "skip"}
       ]
+    },
+    {
+      "vendor": "0x1414",
+      "device_family_class": "other",
+      "driver_version_class": "10.0",
+      "cases": [
+        {"case": "alu_i32", "outcome": "pass"},
+        {"case": "alu_f32_exact", "outcome": "pass"},
+        {"case": "i64_alu", "outcome": "pass"},
+        {"case": "trig_preop_f64", "outcome": "finding"},
+        {"case": "lds_atomics", "outcome": "skip"},
+        {"case": "global_atomic", "outcome": "skip"},
+        {"case": "quad_swizzle", "outcome": "skip"},
+        {"case": "crosslane_bpermute", "outcome": "skip"},
+        {"case": "wave_reduce_u32", "outcome": "skip"},
+        {"case": "cfg_divergence", "outcome": "skip"},
+        {"case": "descriptor_table", "outcome": "skip"},
+        {"case": "driver_fma_contraction", "outcome": "skip"},
+        {"case": "driver_signed_zero", "outcome": "skip"},
+        {"case": "driver_nan_compare", "outcome": "skip"},
+        {"case": "driver_i32_signed_div", "outcome": "skip"},
+        {"case": "driver_i64_unsigned_div", "outcome": "skip"},
+        {"case": "driver_i64_loop_carry", "outcome": "skip"}
+      ]
     }
   ]
 }
