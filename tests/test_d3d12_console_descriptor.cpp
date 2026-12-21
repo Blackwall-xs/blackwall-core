@@ -28,6 +28,7 @@
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/shader_ir.h"
 
 #define SX_CHECK(cond)                                                          \
@@ -1677,6 +1678,151 @@ int TestAddressSrvLiveOnWarp() {
 #endif
 }
 
+// Issue #938: the COM mirrored heap execute path drains its released-resource
+// list in bounded batches. Writes over a twinned COM heap recycle pairs and
+// report their resource tokens as released; each guest queue submission drains
+// up to the execute budget and reports the cumulative count through the heap
+// mirror stats.
+int TestComMirrorExecuteDrainsReleasedTokens() {
+#if !defined(_WIN32)
+    return 0;
+#else
+    constexpr int kGuestDevCreateCommandQueue = 8;
+    constexpr int kGuestDevCreateCommandAllocator = 9;
+    constexpr int kGuestDevCreateCommandList = 12;
+    constexpr int kGuestDevCreateCommittedResource = 27;
+    constexpr int kQueueExecuteCommandLists = 10;
+    constexpr int kAllocReset = 8;
+    constexpr int kListClose = 9;
+    constexpr int kListReset = 10;
+    constexpr int kComSlotRelease = 2;
+
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+
+    // A guest resource proxy the COM view writes record as their kept token.
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC res_desc{};
+    res_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    res_desc.Width = 256;
+    res_desc.Height = 1;
+    res_desc.DepthOrArraySize = 1;
+    res_desc.MipLevels = 1;
+    res_desc.Format = DXGI_FORMAT_UNKNOWN;
+    res_desc.SampleDesc.Count = 1;
+    res_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* guest_resource = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommittedResource,
+                            reinterpret_cast<uintptr_t>(&heap_props), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&res_desc),
+                            static_cast<uintptr_t>(D3D12_RESOURCE_STATE_COMMON),
+                            uintptr_t{0}, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&guest_resource)),
+                0);
+    SX_CHECK(guest_resource != nullptr);
+
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    desc.NumDescriptors = 200;
+    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                            reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&heap)),
+                0);
+    SX_CHECK(heap != nullptr);
+    const uintptr_t cpu_start =
+        static_cast<uintptr_t>(CallComSlot(heap, kHeapSlotGetCPUStart));
+    const uintptr_t increment = static_cast<uintptr_t>(CallComSlot(
+        guest_device, kDeviceSlotGetDescriptorIncrement,
+        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+    SX_CHECK(cpu_start != 0 && increment != 0);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = 64;
+    // The COM heap is twinned: 59 pool slots split into 29 read/write pairs.
+    // 120 console writes recycle pairs once the pool is full, and each retired
+    // slot hands its kept resource token to the mirror's released-resource
+    // list. The shard hashing leaves a few pairs unused, so the released count
+    // is checked against the execute budget rather than a fixed figure.
+    for (uint32_t slot = 0; slot < 120u; ++slot) {
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView,
+                                reinterpret_cast<uintptr_t>(guest_resource),
+                                reinterpret_cast<uintptr_t>(&srv),
+                                cpu_start + slot * increment),
+                    0);
+    }
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Mirrored, 1u);
+    SX_CHECK(stats.ResourcesReleased >
+             static_cast<uint64_t>(blackwall::gpu::kComMirrorReleasedDrainBudget));
+    SX_CHECK_EQ(stats.ReleasedDrained, 0ull);
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandQueue,
+                            reinterpret_cast<uintptr_t>(&queue_desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&queue)),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandAllocator,
+                            static_cast<uintptr_t>(D3D12_COMMAND_LIST_TYPE_DIRECT),
+                            uintptr_t{0}, reinterpret_cast<uintptr_t>(&allocator)),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandList, uintptr_t{0},
+                            static_cast<uintptr_t>(D3D12_COMMAND_LIST_TYPE_DIRECT),
+                            reinterpret_cast<uintptr_t>(allocator), uintptr_t{0}, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&list)),
+                0);
+    SX_CHECK(queue != nullptr && allocator != nullptr && list != nullptr);
+    SX_CHECK_EQ(CallComSlot(list, kListClose), 0);
+    void* lists[1] = {list};
+    SX_CHECK_EQ(CallComSlot(queue, kQueueExecuteCommandLists, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(lists), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    // One execute drains one bounded batch of the released tokens.
+    SX_CHECK_EQ(stats.ReleasedDrained,
+                static_cast<uint64_t>(blackwall::gpu::kComMirrorReleasedDrainBudget));
+
+    // A second submission drains the remaining tokens and the counter is total.
+    SX_CHECK_EQ(CallComSlot(allocator, kAllocReset, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListReset, reinterpret_cast<uintptr_t>(allocator),
+                            uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListClose), 0);
+    SX_CHECK_EQ(CallComSlot(queue, kQueueExecuteCommandLists, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(lists), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.ReleasedDrained, stats.ResourcesReleased);
+
+    SX_CHECK_EQ(CallComSlot(list, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(allocator, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(queue, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(guest_resource, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Issue #583: the per-slot kind side table and the typed null bank, live on
 // WARP, with the host debug layer requested through the shim device path.
@@ -1957,6 +2103,7 @@ int main() {
     if (TestBulkDescriptorCopyThroughMirror() != 0) return 1;
     if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
     if (TestAddressSrvLiveOnWarp() != 0) return 1;
+    if (TestComMirrorExecuteDrainsReleasedTokens() != 0) return 1;
     if (TestTypedNullBankAndSideTable() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_console_descriptor\n";
