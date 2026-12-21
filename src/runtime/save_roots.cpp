@@ -812,6 +812,7 @@ void LoadLedgerOnce(const std::string& ledger_path) {
     page.ledger_ignored += ignored;
     page.ledger_loaded = 1;
     UnlockPage(page);
+    runtime::ChildRunStateNoteSaveLedgerIgnored(ignored);
 }
 
 // Rewrites the ledger from the shared table after a commit. Best-effort: a
@@ -893,7 +894,12 @@ std::string SaveEvidenceKeyForConfiguration(const std::string& configuration_id)
 SaveEvidenceProviderToken SaveEvidenceNoteProviderOpened(const std::string& configuration_id,
                                                          const std::string& root_path) {
     SaveEvidenceProviderToken token;
-    if (!SaveEvidenceArmed()) {
+    // Issue #926: the guest save path mirrors its counters into the child
+    // run-state page whenever the page is armed, even when the save evidence
+    // switch itself is unset, so the parent can finalize the child record.
+    const bool evidence_armed = SaveEvidenceArmed();
+    const bool child_armed = runtime::ChildRunStateAttached();
+    if (!evidence_armed && !child_armed) {
         return token;
     }
     const uint64_t root_id = Fnv1a64String(root_path);
@@ -911,15 +917,18 @@ SaveEvidenceProviderToken SaveEvidenceNoteProviderOpened(const std::string& conf
     token.session = session;
     token.root = root_id;
     UnlockPage(page);
-    token.ledger_path = LedgerPathForRoot(root_path);
-    LoadLedgerOnce(token.ledger_path);
+    runtime::ChildRunStateNoteSaveProviderOpened(page.key);
+    if (evidence_armed) {
+        token.ledger_path = LedgerPathForRoot(root_path);
+        LoadLedgerOnce(token.ledger_path);
+    }
     return token;
 }
 
 void SaveEvidenceNoteBlobWritten(const SaveEvidenceProviderToken& provider,
                                  const std::string& container, const std::string& blob,
                                  const uint8_t* bytes, size_t size) {
-    if (provider.session == 0 || !SaveEvidenceArmed()) {
+    if (provider.session == 0) {
         return;
     }
     const uint64_t entry_id = BlobEntryId(provider.root, container, blob);
@@ -934,6 +943,7 @@ void SaveEvidenceNoteBlobWritten(const SaveEvidenceProviderToken& provider,
                                                                  : page.bytes_written + added;
     StoreBlobLocked(page, entry_id, provider.session, added, digest, page.sequence, true);
     UnlockPage(page);
+    runtime::ChildRunStateNoteSaveBlobWritten(added);
     // Issue #835: persist the committed entry beside the save root, best-effort.
     RewriteLedgerBestEffort(provider.ledger_path);
 }
@@ -941,7 +951,7 @@ void SaveEvidenceNoteBlobWritten(const SaveEvidenceProviderToken& provider,
 void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
                               const std::string& container, const std::string& blob,
                               const uint8_t* bytes, size_t size) {
-    if (provider.session == 0 || !SaveEvidenceArmed()) {
+    if (provider.session == 0) {
         return;
     }
     const uint64_t entry_id = BlobEntryId(provider.root, container, blob);
@@ -951,6 +961,9 @@ void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
     page.present = 1;
     page.sequence += 1;
     page.readback_count += 1;
+    bool readback_ok = false;
+    bool restart_ok = false;
+    bool restart_cross_process = false;
     for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
         const RecordedBlob& slot = page.blobs[i];
         if (slot.used == 0 || slot.entry_id != entry_id) {
@@ -959,17 +972,21 @@ void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
         if (slot.bytes != static_cast<uint64_t>(size) || slot.content_hash != digest) {
             continue;
         }
+        readback_ok = true;
         page.readback_ok = 1;
         if (slot.session != provider.session) {
+            restart_ok = true;
             page.restart_ok = 1;
             if (slot.session == 0) {
                 // Session 0 marks an entry loaded from the ledger, written by
                 // an earlier provider session in a different process.
+                restart_cross_process = true;
                 page.restart_cross_process = 1;
             }
         }
     }
     UnlockPage(page);
+    runtime::ChildRunStateNoteSaveBlobRead(readback_ok, restart_ok, restart_cross_process);
 }
 
 SaveEvidenceSnapshot SnapshotSaveEvidence() {
@@ -992,6 +1009,25 @@ SaveEvidenceSnapshot SnapshotSaveEvidence() {
                                                         : kSaveRestartScopeProcess;
     out.ledger_ignored = page.ledger_ignored;
     UnlockPage(page);
+    return out;
+}
+
+SaveEvidenceSnapshot SnapshotSaveEvidenceForChild(
+    const runtime::ChildRunStateSnapshot& child) {
+    SaveEvidenceSnapshot out;
+    if (!child.present) return out;
+    const runtime::ChildSaveCounters& save = child.save;
+    out.key = save.key;
+    out.present = save.present;
+    out.write_count = save.write_count;
+    out.readback_count = save.readback_count;
+    out.bytes_written = save.bytes_written;
+    out.sequence = save.sequence;
+    out.readback_ok = save.readback_ok;
+    out.restart_ok = save.restart_ok;
+    out.restart_scope = save.restart_cross_process ? kSaveRestartScopeCrossProcess
+                                                   : kSaveRestartScopeProcess;
+    out.ledger_ignored = save.ledger_ignored;
     return out;
 }
 
