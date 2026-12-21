@@ -141,12 +141,61 @@ def tier_report(adapters, tier="30fps", measured_per_title=True, metrics=None):
 
 def frame_log_adapter(mean_ms=10.0, p99_ms=12.0, rendered_fps=60.0, presented_fps=60.0,
                       source="frame_log"):
+    """The exact adapter row shape WriteAdapter emits for a frame-log report.
+
+    The rendered and presented counters are flat prefixed keys, not nested
+    objects; there is no rendered or presented object on the row, and the
+    frame-log adapter leaves cache_mode empty and the cache, memory and rungs
+    values at their zero or empty values.
+    """
+    zero_kind = {"hits": 0, "misses": 0, "entries": 0}
     return {
         "description": "frame log",
+        "class": "unknown",
+        "heap_plan": "",
+        "needs_staging_copy": False,
+        "dedicated_video_memory": 0,
+        "shared_system_memory": 0,
+        "r2_rung": "",
+        "output_resolution": {"width": 0, "height": 0},
+        "cache_mode": "",
         "source": source,
-        "frame_time": {"mean_ms": mean_ms, "p99_ms": p99_ms},
-        "rendered": {"fps": rendered_fps},
-        "presented": {"fps": presented_fps},
+        "cache": {"hits": 0, "misses": 0, "entries": 0,
+                  "shader_cache": dict(zero_kind), "pso_cache": dict(zero_kind)},
+        "frame_time": {
+            "frames": 120,
+            "mean_ms": mean_ms,
+            "min_ms": mean_ms,
+            "max_ms": p99_ms,
+            "p50_ms": mean_ms,
+            "p95_ms": p99_ms,
+            "p99_ms": p99_ms,
+            "stddev_ms": 0.0,
+            "fps": rendered_fps,
+        },
+        "rendered_frames": 120,
+        "rendered_fps": rendered_fps,
+        "rendered_frame_ms_mean": mean_ms,
+        "rendered_frame_ms_p99": p99_ms,
+        "rendered_one_percent_low_fps": 1000.0 / p99_ms if p99_ms else 0.0,
+        "rendered_dropped_presents": 0,
+        "rendered_coalesced_presents": 0,
+        "rendered_paced_presents": 0,
+        "presented_frames": 120,
+        "presented_fps": presented_fps,
+        "presented_frame_ms_mean": mean_ms,
+        "presented_frame_ms_p99": p99_ms,
+        "presented_one_percent_low_fps": 1000.0 / p99_ms if p99_ms else 0.0,
+        "presented_dropped_presents": 0,
+        "presented_coalesced_presents": 0,
+        "presented_paced_presents": 0,
+        "page_ops": {},
+        "copies": {},
+        "memory": {"measured": False, "samples": 0, "rss_bytes": 0, "peak_rss_bytes": 0,
+                   "commit_bytes": 0, "peak_commit_bytes": 0,
+                   "observed_peak_rss_bytes": 0, "observed_peak_commit_bytes": 0,
+                   "page_faults": 0, "tracked_gpu_bytes": 0, "peak_tracked_gpu_bytes": 0},
+        "rungs": [],
     }
 
 
@@ -1332,6 +1381,54 @@ class TestStage4PerfGate(unittest.TestCase):
         with self.assertRaises(stage4_perf_gate.GateError):
             stage4_perf_gate.evaluate(
                 read_json(rep), stage4_perf_gate.load_baseline(base))
+
+    def test_frame_log_report_reads_flat_rate_keys_without_rendered_objects(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        row = frame_log_adapter(mean_ms=12.0, p99_ms=15.0,
+                                rendered_fps=59.0, presented_fps=58.0)
+        self.assertNotIn("rendered", row)
+        self.assertNotIn("presented", row)
+        rep = write_json(self.tmp, "report.json", frame_log_report([row]))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "rendered_fps: value=59" in line and "status=ok" in line for line in lines
+        ))
+        self.assertTrue(any(
+            "presented_fps: value=58" in line and "status=ok" in line for line in lines
+        ))
+
+    def test_frame_log_report_tolerates_null_or_absent_transport_objects(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        null_keys = ("rendered", "presented", "memory", "rungs", "cache")
+        omitted_keys = ("cache", "memory", "rungs", "rendered", "presented")
+        variants = (("nulls", null_keys, False), ("omitted", omitted_keys, True))
+        for name, keys, remove in variants:
+            with self.subTest(variant=name):
+                row = frame_log_adapter(mean_ms=12.0, p99_ms=15.0)
+                for key in keys:
+                    if remove:
+                        row.pop(key, None)
+                    else:
+                        row[key] = None
+                rep = write_json(self.tmp, "report-%s.json" % name,
+                                 frame_log_report([row]))
+                passed, lines = stage4_perf_gate.evaluate(
+                    read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
+                self.assertTrue(passed)
+
+    def test_frame_log_report_without_a_rate_key_is_refused(self):
+        base = write_json(self.tmp, "baseline.json", frame_log_baseline())
+        for key in ("rendered_fps", "presented_fps"):
+            with self.subTest(key=key):
+                row = frame_log_adapter()
+                del row[key]
+                rep = write_json(self.tmp, "report-%s.json" % key,
+                                 frame_log_report([row]))
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.evaluate(
+                        read_json(rep), stage4_perf_gate.load_baseline(base), "60fps")
 
     def test_frame_log_report_needs_the_source_marker(self):
         base = write_json(self.tmp, "baseline.json", frame_log_baseline())

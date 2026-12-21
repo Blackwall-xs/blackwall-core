@@ -656,16 +656,21 @@ def is_frame_log_report(report):
 
 
 def read_frame_log_rates(adapter, index):
-    """Validate and return the two rate readings of one frame-log adapter row."""
+    """Validate and return the two rate readings of one frame-log adapter row.
+
+    `WriteAdapter` writes the rendered and presented counters as flat prefixed
+    keys (docs/BENCHMARKS.md section 2); there is no `rendered` or `presented`
+    object on the adapter row, and a report built from a frame log omits those
+    objects as well as `memory` and `rungs`.
+    """
     what = "report.adapters[%d]" % index
     values = {}
-    for metric, group in (("rendered_fps", "rendered"), ("presented_fps", "presented")):
-        block = require_mapping(adapter.get(group), "%s.%s" % (what, group))
-        if "fps" not in block:
-            raise GateError("%s.%s is missing field(s): fps" % (what, group))
-        value = require_number(block.get("fps"), "%s.%s.fps" % (what, group))
+    for metric in RATE_METRICS:
+        if metric not in adapter:
+            raise GateError("%s is missing field(s): %s" % (what, metric))
+        value = require_number(adapter.get(metric), "%s.%s" % (what, metric))
         if value < 0:
-            raise GateError("%s.%s.fps must not be negative: %s" % (what, group, value))
+            raise GateError("%s.%s must not be negative: %s" % (what, metric, value))
         values[metric] = value
     return values
 
