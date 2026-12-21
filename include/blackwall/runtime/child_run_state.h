@@ -26,7 +26,17 @@
 //
 // The page layout is one struct of lock-free atomics inside the mapping. It is
 // an internal detail of child_run_state.cpp; no header consumer sees it.
+//
+// Issue #926: the page also carries the guest process's input counters and a
+// fixed save-counter block, so a child boot's evidence record can be finalized
+// by the parent after the child is reaped. The guest input and save paths
+// mirror their counters into the page whenever the page is armed, and the
+// parent's input and save evidence guards read the same snapshot for a child
+// boot. A page whose layout version does not match this build still reads as
+// absent, so an older or newer child module can never publish a mismatched
+// block.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -41,6 +51,29 @@ inline constexpr char kChildRunStateSwitchName[] = "BLACKWALL_CHILD_RUN_STATE";
 // every process on the host).
 int64_t ChildRunStateSteadyNowMs() noexcept;
 
+// The input device kinds the guest input counters track (the three virtual
+// devices the GameInput shim serves, in input_evidence.h order).
+inline constexpr uint32_t kChildRunStateInputKindCount = 3;
+
+// Issue #926: the fixed save-counter block the guest save path mirrors into
+// the child run-state page. `key` is the generated redacted save key of the
+// save evidence producer; it holds at most kChildRunStateSaveKeyCapacity - 1
+// characters. The block is fixed-size so the page layout stays one flat struct
+// of atomics.
+inline constexpr size_t kChildRunStateSaveKeyCapacity = 24;
+struct ChildSaveCounters {
+    std::string key;
+    bool present = false;
+    uint64_t write_count = 0;
+    uint64_t readback_count = 0;
+    uint64_t bytes_written = 0;
+    uint64_t sequence = 0;
+    bool readback_ok = false;
+    bool restart_ok = false;
+    bool restart_cross_process = false;
+    uint64_t ledger_ignored = 0;
+};
+
 // What the parent reads from one child run-state page. `present` is true only
 // when the page exists, carries this build's layout and the child published
 // its ready marker.
@@ -51,6 +84,16 @@ struct ChildRunStateSnapshot {
     int64_t last_present_tick_ms = 0;
     // Issue #834: maximum-frames cap stops the child shim requested.
     uint64_t max_frames_stops = 0;
+    // Issue #926: the guest input counters the input evidence snapshot reads.
+    uint64_t input_devices_connected[kChildRunStateInputKindCount] = {};
+    uint64_t input_disconnects[kChildRunStateInputKindCount] = {};
+    uint64_t input_polls[kChildRunStateInputKindCount] = {};
+    uint64_t input_readings[kChildRunStateInputKindCount] = {};
+    uint64_t input_changes[kChildRunStateInputKindCount] = {};
+    uint64_t input_presented_frames = 0;
+    uint64_t input_changes_recorded = 0;
+    // Issue #926: the fixed save-counter block the guest save path wrote.
+    ChildSaveCounters save;
 };
 
 // Child-side producers. Each is inert (one cached switch check, no page write)
@@ -69,6 +112,28 @@ void ChildRunStateNotePresented();
 void ChildRunStateNoteRefused();
 // Issue #834: one clean stop the maximum-frames cap requested.
 void ChildRunStateNoteFrameCapStop();
+
+// Issue #926: guest input producers. Each mirrors one input evidence counter
+// into the page while it is armed (one cached switch check and no page write
+// when the page name is unset). `kind` is the input kind index in [0, 3).
+void ChildRunStateNoteInputDeviceConnected(uint32_t kind);
+void ChildRunStateNoteInputDeviceDisconnected(uint32_t kind);
+void ChildRunStateNoteInputReading(uint32_t kind, bool changed);
+void ChildRunStateNoteInputPresentedFrame();
+
+// Issue #926: guest save producers for the fixed save-counter block. The
+// provider open records the redacted key once, each write and read-back moves
+// the sequence and its own counter, and the read verdicts are sticky.
+void ChildRunStateNoteSaveProviderOpened(const char* key);
+void ChildRunStateNoteSaveBlobWritten(uint64_t bytes);
+void ChildRunStateNoteSaveBlobRead(bool readback_ok, bool restart_ok,
+                                   bool restart_cross_process);
+void ChildRunStateNoteSaveLedgerIgnored(uint64_t ignored);
+
+// Issue #926: true when this process has an armed child run-state page mapped.
+// The guest save path asks it so its counters still reach the page when the
+// save evidence switch itself is unset.
+bool ChildRunStateAttached();
 
 // Clears this module's cached switch answer and closes the page it opened, so
 // a test can set the switch and open again. Test-only.
@@ -96,6 +161,11 @@ public:
     // Reads the page. For a page that was not created, or that the child never
     // marked ready, answers a snapshot with `present` false.
     ChildRunStateSnapshot Read() const noexcept;
+
+    // Issue #926: test-only. Rewrites the page layout version so a test can
+    // check that a mismatched version reads as absent and is refused by a
+    // child producer. An uncreated page ignores it.
+    void SetVersionForTest(uint32_t version) noexcept;
 
 private:
     void* mapping_ = nullptr;  // HANDLE on Windows

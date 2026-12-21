@@ -58,6 +58,8 @@
 #include <cstdint>
 #include <string>
 
+#include "blackwall/runtime/child_run_state.h"
+
 namespace blackwall::save_evidence {
 
 inline constexpr char kSaveEvidenceSchema[] = "blackwall.save-evidence/1";
@@ -139,6 +141,12 @@ struct SaveEvidenceSnapshot {
 };
 
 SaveEvidenceSnapshot SnapshotSaveEvidence();
+
+// Issue #926: the save snapshot the parent's evidence guard writes for a
+// child-process boot, built from the fixed save-counter block the child
+// run-state page carried. An absent page answers an all-zero snapshot.
+SaveEvidenceSnapshot SnapshotSaveEvidenceForChild(
+    const runtime::ChildRunStateSnapshot& child);
 
 // One `blackwall.save-evidence/1` JSON document, without a trailing newline.
 // Deterministic: the same snapshot always formats to the same bytes.

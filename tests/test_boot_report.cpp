@@ -980,6 +980,82 @@ void TestChildRunStatePageThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+// Issue #926: a child boot's evidence record is finalized by the parent after
+// the child is reaped. A child that exits zero leaves a record whose exit
+// class is clean and which passes no_fatal_fault; a child that exits non-zero
+// records guest_exit_nonzero.
+void TestChildEvidenceFinalizeThroughRunner() {
+    const std::string log_path = TempPath("blackwall_boot_report_child_evidence.log");
+    const std::string record_path = TempPath("blackwall_boot_report_child_evidence.json");
+    const auto passed = [](const blackwall::bench::PlayabilityVerdict& verdict,
+                           blackwall::bench::PlayabilityCriterion criterion) {
+        const auto* row = verdict.Find(criterion);
+        return row != nullptr && row->passed;
+    };
+
+    std::remove(record_path.c_str());
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    const ProcessResult clean = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--mode", "child", "--headless", "--warp",
+         "--evidence-out", record_path, "--evidence-tier", "30fps"},
+        log_path);
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    SX_REQUIRE(clean.started);
+    if (clean.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] child evidence clean output:\n%s\n",
+                     clean.output.c_str());
+    }
+    SX_REQUIRE(clean.exit_code == 0);
+    SX_REQUIRE(std::filesystem::exists(record_path));
+    {
+        const std::string record = ReadText(record_path);
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* boot = doc.Find("boot_report");
+        SX_REQUIRE(boot != nullptr);
+        const blackwall::diag::Json* exit_class = boot->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->type == blackwall::diag::Json::Type::kString);
+        SX_REQUIRE(exit_class->text == "clean");
+        SX_REQUIRE(!Contains(record, record_path));
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(passed(verdict, blackwall::bench::PlayabilityCriterion::Boot));
+        SX_REQUIRE(passed(verdict, blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    }
+    std::remove(record_path.c_str());
+
+    // A child that runs its frame budget out exits 42; the parent reaps it and
+    // records guest_exit_nonzero, which fails no_fatal_fault.
+    const ProcessResult nonzero = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--mode", "child", "--headless", "--warp",
+         "--evidence-out", record_path, "--evidence-tier", "30fps"},
+        log_path);
+    SX_REQUIRE(nonzero.started);
+    SX_REQUIRE(nonzero.exit_code == 1);
+    SX_REQUIRE(std::filesystem::exists(record_path));
+    {
+        const std::string record = ReadText(record_path);
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* boot = doc.Find("boot_report");
+        SX_REQUIRE(boot != nullptr);
+        const blackwall::diag::Json* exit_class = boot->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->type == blackwall::diag::Json::Type::kString);
+        SX_REQUIRE(exit_class->text == "guest_exit_nonzero");
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!passed(verdict, blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    }
+    std::remove(record_path.c_str());
+    std::remove(log_path.c_str());
+}
+
 // Issue #834: the published maximum-frames cap is enforced by the d3d12_xs
 // present path. An unbounded synthetic title that ignores BLACKWALL_MAX_FRAMES
 // exits cleanly after exactly three presented frames in-process, as a child
@@ -2585,6 +2661,7 @@ int main() {
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
     TestChildRunStatePageThroughRunner();
+    TestChildEvidenceFinalizeThroughRunner();
     TestFrameCapThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
