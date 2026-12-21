@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -360,16 +361,22 @@ void WriteRawEntry(const std::filesystem::path& dir, const LiftKey& key,
     header.header_checksum =
         blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
     const std::string path = (dir / TestEntryFileName(key.combined)).string();
-    std::FILE* file = std::fopen(path.c_str(), "wb");
-    SX_CHECK(file != nullptr);
-    bool ok = std::fwrite(&header, 1, sizeof(header), file) == sizeof(header);
+    std::ofstream file(path, std::ios::binary);
+    SX_CHECK(file.is_open());
+    bool ok = true;
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    ok = ok && file.good();
     if (!payload.empty()) {
-        ok = ok && std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
+        file.write(reinterpret_cast<const char*>(payload.data()),
+                   static_cast<std::streamsize>(payload.size()));
+        ok = ok && file.good();
     }
     if (!report_section.empty()) {
-        ok = ok && std::fwrite(report_section.data(), 1, report_section.size(), file) == report_section.size();
+        file.write(reinterpret_cast<const char*>(report_section.data()),
+                   static_cast<std::streamsize>(report_section.size()));
+        ok = ok && file.good();
     }
-    std::fclose(file);
+    file.close();
     SX_CHECK(ok);
 }
 
@@ -377,24 +384,20 @@ void WriteRawEntry(const std::filesystem::path& dir, const LiftKey& key,
 std::vector<uint8_t> ReadReportSection(const std::filesystem::path& dir,
                                        const LiftKey& key) {
     const std::string path = (dir / TestEntryFileName(key.combined)).string();
-    std::FILE* file = std::fopen(path.c_str(), "rb");
-    if (file == nullptr) return {};
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return {};
     LiftCacheEntryHeader header{};
-    if (std::fread(&header, 1, sizeof(header), file) != sizeof(header)) {
-        std::fclose(file);
-        return {};
-    }
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!file.good()) return {};
     std::vector<uint8_t> section(static_cast<size_t>(header.report_bytes));
-    if (std::fseek(file, static_cast<long>(sizeof(header) + header.payload_bytes), SEEK_SET) != 0) {
-        std::fclose(file);
-        return {};
+    file.seekg(static_cast<std::streamoff>(sizeof(header) + header.payload_bytes),
+               std::ios::beg);
+    if (!file.good()) return {};
+    if (!section.empty()) {
+        file.read(reinterpret_cast<char*>(section.data()),
+                  static_cast<std::streamsize>(section.size()));
+        if (!file.good()) return {};
     }
-    if (!section.empty() &&
-        std::fread(section.data(), 1, section.size(), file) != section.size()) {
-        std::fclose(file);
-        return {};
-    }
-    std::fclose(file);
     return section;
 }
 
@@ -403,13 +406,18 @@ std::vector<uint8_t> ReadReportSection(const std::filesystem::path& dir,
 void RewriteReportSection(const std::filesystem::path& dir, const LiftKey& key,
                           const std::vector<uint8_t>& section) {
     const std::string path = (dir / TestEntryFileName(key.combined)).string();
-    std::FILE* file = std::fopen(path.c_str(), "rb+");
-    SX_CHECK(file != nullptr);
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    SX_CHECK(file.is_open());
     LiftCacheEntryHeader header{};
-    SX_CHECK(std::fread(&header, 1, sizeof(header), file) == sizeof(header));
-    SX_CHECK(std::fseek(file, static_cast<long>(sizeof(header) + header.payload_bytes), SEEK_SET) == 0);
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    SX_CHECK(file.good());
+    file.seekp(static_cast<std::streamoff>(sizeof(header) + header.payload_bytes),
+               std::ios::beg);
+    SX_CHECK(file.good());
     if (!section.empty()) {
-        SX_CHECK(std::fwrite(section.data(), 1, section.size(), file) == section.size());
+        file.write(reinterpret_cast<const char*>(section.data()),
+                   static_cast<std::streamsize>(section.size()));
+        SX_CHECK(file.good());
     }
     header.report_bytes = static_cast<uint64_t>(section.size());
     header.report_checksum = section.empty()
@@ -418,9 +426,11 @@ void RewriteReportSection(const std::filesystem::path& dir, const LiftKey& key,
     header.header_checksum = 0;
     header.header_checksum =
         blackwall::rdna2::LiftCacheChecksum(&header, sizeof(header));
-    SX_CHECK(std::fseek(file, 0, SEEK_SET) == 0);
-    SX_CHECK(std::fwrite(&header, 1, sizeof(header), file) == sizeof(header));
-    std::fclose(file);
+    file.seekp(0, std::ios::beg);
+    SX_CHECK(file.good());
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    SX_CHECK(file.good());
+    file.close();
 }
 
 void CacheHitReturnsStoredReport() {
