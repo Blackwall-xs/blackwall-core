@@ -128,17 +128,38 @@ std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string*
 // Writes `run.json` into the run evidence directory. Answers whether it wrote.
 bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string& title_id,
                                  std::string* error);
+// Issue #935: the optional growth object of the run-directory memory document.
+// A boot that sampled its memory at least twice states the sample count, the
+// drift of resident, commit and tracked video memory, the growth verdict and
+// the window duration between the first and last sample. Fewer than two samples
+// omit the object so a single-sample document keeps the shape it had.
+struct RunEvidenceMemoryGrowth {
+    uint64_t samples = 0;
+    bool growth_detected = false;
+    int64_t rss_drift_bytes = 0;
+    int64_t commit_drift_bytes = 0;
+    int64_t gpu_drift_bytes = 0;
+    double window_seconds = 0.0;
+};
+
 // The memory measurement document (`memory.json`, `blackwall.run-memory/1`).
 // Measured only when host telemetry answered a process figure; a run that
 // measured nothing emits `measured: false` and invents no peak or budget. A
 // zero `budget_bytes` takes the generic VRAM-band commit ceiling for
-// `dedicated_video_memory_bytes` (issue #582).
+// `dedicated_video_memory_bytes` (issue #582). When `growth` is non-null and
+// carries at least two samples, the optional `growth` object of issue #935 is
+// emitted after the measurement members.
 std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
-                                  uint64_t dedicated_video_memory_bytes);
+                                  uint64_t dedicated_video_memory_bytes,
+                                  const RunEvidenceMemoryGrowth* growth = nullptr);
 // Writes `memory.json` into the run evidence directory.
 bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
                                 uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
                                 std::string* error);
+// Writes `memory.json` with the optional growth object of issue #935.
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                const RunEvidenceMemoryGrowth* growth, std::string* error);
 
 // The exit classes the record's `boot_report.exit_class` states. The verifier
 // (`src/bench/playability.cpp`) accepts any non-empty class for `boot` and
@@ -310,6 +331,9 @@ struct RunEvidenceRecord {
     int64_t rss_drift_bytes = 0;
     int64_t commit_drift_bytes = 0;
     int64_t gpu_drift_bytes = 0;
+    // Issue #935: the window duration a directory-built growth object states.
+    bool has_growth_window = false;
+    double growth_window_seconds = 0.0;
     // Issue #941: optional matrix key members, emitted only when known.
     bool has_host_class = false;
     std::string host_class;

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "blackwall/bench/playability.h"
+#include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
@@ -58,6 +59,7 @@ using blackwall::RunEvidenceSession;
 using blackwall::BuildRunEvidenceRecordFromDirectory;
 using blackwall::PrepareRunEvidenceDirectory;
 using blackwall::RunEvidenceDirectoryPath;
+using blackwall::RunEvidenceMemoryGrowth;
 using blackwall::RunEvidenceMemoryJson;
 using blackwall::RunEvidenceRunManifestJson;
 using blackwall::WriteRunEvidenceMemoryJson;
@@ -747,6 +749,125 @@ void TestRunEvidenceDirectoryEmitterDocuments() {
     SX_REQUIRE(!Contains(measured, temp.path()));
     SX_REQUIRE(RunEvidenceDirectoryPath(nested, kRunEvidenceRunFile) ==
                (std::filesystem::path(nested) / kRunEvidenceRunFile).string());
+}
+
+// Issue #935: the run-directory memory document carries an optional growth
+// object, the single-sample document keeps today's shape, and the offline
+// builder carries the growth object into the record's memory section so the
+// growth verdict passes inside tolerance and fails naming it above tolerance.
+void TestMemoryDocumentGrowthObject() {
+    TempDirectory temp("bw-run-evidence-memory-growth");
+    MemoryTelemetry telemetry;
+    telemetry.rss_bytes = 1000;
+    telemetry.peak_rss_bytes = 2000;
+    telemetry.commit_bytes = 500;
+    telemetry.peak_commit_bytes = 4000;
+    telemetry.tracked_gpu_bytes = 300;
+
+    // A single-sample document validates under its schema tag, carries no
+    // growth object and carries no user path.
+    const std::string single = RunEvidenceMemoryJson(telemetry, 8000, 0);
+    blackwall::diag::Json single_doc;
+    std::string parse_error;
+    SX_REQUIRE(blackwall::diag::Json::Parse(single, &single_doc, &parse_error));
+    const blackwall::diag::Json* single_schema = single_doc.Find("schema");
+    SX_REQUIRE(single_schema != nullptr &&
+               single_schema->text == kRunEvidenceMemorySchema);
+    SX_REQUIRE(single_doc.Find("growth") == nullptr);
+    SX_REQUIRE(!Contains(single, "growth"));
+    SX_REQUIRE(!Contains(single, temp.path()));
+    SX_REQUIRE(!Contains(single, "Users"));
+    SX_REQUIRE(single.find('\\') == std::string::npos);
+    // One sample through the growth argument is still below the two-sample
+    // threshold and omits the object.
+    RunEvidenceMemoryGrowth one;
+    one.samples = 1;
+    SX_REQUIRE(!Contains(RunEvidenceMemoryJson(telemetry, 8000, 0, &one), "growth"));
+
+    // Two or more samples emit the growth object with the drift bytes and the
+    // window duration.
+    RunEvidenceMemoryGrowth many;
+    many.samples = 4;
+    many.growth_detected = false;
+    many.rss_drift_bytes = 1024;
+    many.commit_drift_bytes = -2048;
+    many.gpu_drift_bytes = 0;
+    many.window_seconds = 0.5;
+    const std::string with_growth = RunEvidenceMemoryJson(telemetry, 8000, 0, &many);
+    SX_REQUIRE(Contains(with_growth,
+                        "\"growth\":{\"samples\":4,\"growth_detected\":false,"
+                        "\"rss_drift_bytes\":1024,\"commit_drift_bytes\":-2048,"
+                        "\"gpu_drift_bytes\":0,\"window_seconds\":0.500}"));
+    SX_REQUIRE(blackwall::diag::Json::Parse(with_growth, &single_doc, &parse_error));
+    SX_REQUIRE(single_doc.Find("growth") != nullptr);
+
+    // The builder accepts a single-sample memory document as today and emits no
+    // growth member.
+    RunFixture single_fixture;
+    WriteFixture(temp, single_fixture);
+    const RunEvidenceBuildResult single_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(single_result.ok);
+    SX_REQUIRE(!Contains(single_result.record_json, "\"growth\""));
+
+    // A growth object inside tolerance is carried into the record and passes
+    // memory_headroom.
+    RunFixture inside;
+    inside.memory =
+        std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+        "\",\"measured\":true,\"peak_commit_bytes\":3435973836,\"budget_bytes\":8589934592,"
+        "\"dedicated_video_memory_bytes\":17179869184,\"growth\":{\"samples\":6,"
+        "\"growth_detected\":false,\"rss_drift_bytes\":1048576,\"commit_drift_bytes\":2097152,"
+        "\"gpu_drift_bytes\":0,\"window_seconds\":0.500}}";
+    WriteFixture(temp, inside);
+    const RunEvidenceBuildResult inside_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(inside_result.ok);
+    SX_REQUIRE(Contains(inside_result.record_json,
+                        "\"growth\":{\"samples\":6,\"growth_detected\":false,"
+                        "\"rss_drift_bytes\":1048576,\"commit_drift_bytes\":2097152,"
+                        "\"gpu_drift_bytes\":0,\"window_seconds\":0.500}"));
+    const PlayabilityVerdict inside_verdict = VerifyBuilt(inside_result);
+    SX_REQUIRE(CriterionPassed(inside_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(inside_verdict.passed());
+
+    // Drift above the 16 MiB tolerance with the growth flag set fails
+    // memory_headroom naming the growth field.
+    RunFixture drifted;
+    drifted.memory =
+        std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+        "\",\"measured\":true,\"peak_commit_bytes\":3435973836,\"budget_bytes\":8589934592,"
+        "\"dedicated_video_memory_bytes\":17179869184,\"growth\":{\"samples\":6,"
+        "\"growth_detected\":true,\"rss_drift_bytes\":33554432,\"commit_drift_bytes\":33554432,"
+        "\"gpu_drift_bytes\":0,\"window_seconds\":0.500}}";
+    WriteFixture(temp, drifted);
+    const RunEvidenceBuildResult drifted_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(drifted_result.ok);
+    SX_REQUIRE(Contains(drifted_result.record_json, "\"growth_detected\":true"));
+    SX_REQUIRE(Contains(drifted_result.record_json, "\"commit_drift_bytes\":33554432"));
+    const PlayabilityVerdict drifted_verdict = VerifyBuilt(drifted_result);
+    SX_REQUIRE(drifted_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    const auto* memory_row =
+        drifted_verdict.Find(PlayabilityCriterion::MemoryHeadroom);
+    SX_REQUIRE(memory_row != nullptr && !memory_row->passed);
+    SX_REQUIRE(Contains(memory_row->detail, "memory.growth.samples"));
+    SX_REQUIRE(Contains(memory_row->detail, "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(drifted_verdict.summary, "memory_headroom"));
+
+    // A growth object of the wrong type is refused naming the artifact and the
+    // field, never silently dropped.
+    RunFixture malformed;
+    malformed.memory =
+        std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+        "\",\"measured\":true,\"peak_commit_bytes\":3435973836,\"budget_bytes\":8589934592,"
+        "\"growth\":[]}";
+    WriteFixture(temp, malformed);
+    const RunEvidenceBuildResult malformed_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(!malformed_result.ok);
+    SX_REQUIRE(Contains(malformed_result.error, "memory.json"));
+    SX_REQUIRE(Contains(malformed_result.error, "memory.growth"));
 }
 
 void TestWrongSchemaTagsAndFieldsRefused() {
@@ -1740,6 +1861,7 @@ int main() {
     TestMissingArtifactNamesFileAndCriterion();
     TestAbsentAudioEvidenceIsAudioAbsentNotRefused();
     TestRunEvidenceDirectoryEmitterDocuments();
+    TestMemoryDocumentGrowthObject();
     TestWrongSchemaTagsAndFieldsRefused();
     TestAccumulatorSynthetic60sPassesAt60Fps();
     TestAccumulatorShortRunFailsSustained();

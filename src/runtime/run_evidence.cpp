@@ -125,6 +125,18 @@ bool CountMember(const Json* object, const char* key, uint64_t* out) {
     return true;
 }
 
+// A signed whole number inside the exact-integer range (issue #935 drift bytes).
+bool SignedCountMember(const Json* object, const char* key, int64_t* out) {
+    const Json* value = Member(object, key);
+    if (value == nullptr || value->type != Json::Type::kNumber || !std::isfinite(value->number) ||
+        value->number < -kMaxExactInteger || value->number > kMaxExactInteger ||
+        std::floor(value->number) != value->number) {
+        return false;
+    }
+    *out = static_cast<int64_t>(value->number);
+    return true;
+}
+
 bool ReadTextFile(const std::filesystem::path& path, std::string* out) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
@@ -421,7 +433,8 @@ bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string
 }
 
 std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
-                                  uint64_t dedicated_video_memory_bytes) {
+                                  uint64_t dedicated_video_memory_bytes,
+                                  const RunEvidenceMemoryGrowth* growth) {
     const uint64_t peak_commit =
         telemetry.peak_commit_bytes > 0 ? telemetry.peak_commit_bytes : telemetry.commit_bytes;
     const uint64_t peak_rss =
@@ -459,16 +472,35 @@ std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t bud
         out += ",\"dedicated_video_memory_bytes\":" +
                std::to_string(dedicated_video_memory_bytes);
     }
+    // Issue #935: fewer than two samples keep the single-sample document shape.
+    if (growth != nullptr && growth->samples >= 2) {
+        out += ",\"growth\":{\"samples\":" + std::to_string(growth->samples);
+        out += ",\"growth_detected\":";
+        out += growth->growth_detected ? "true" : "false";
+        out += ",\"rss_drift_bytes\":" + std::to_string(growth->rss_drift_bytes);
+        out += ",\"commit_drift_bytes\":" + std::to_string(growth->commit_drift_bytes);
+        out += ",\"gpu_drift_bytes\":" + std::to_string(growth->gpu_drift_bytes);
+        const double window = growth->window_seconds > 0.0 ? growth->window_seconds : 0.0;
+        out += ",\"window_seconds\":" + Fixed3(window);
+        out += "}";
+    }
     out += "}";
     return out;
 }
 
 bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
                                 uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
-                                std::string* error) {
+                                const RunEvidenceMemoryGrowth* growth, std::string* error) {
     const std::string json =
-        RunEvidenceMemoryJson(telemetry, budget_bytes, dedicated_video_memory_bytes);
+        RunEvidenceMemoryJson(telemetry, budget_bytes, dedicated_video_memory_bytes, growth);
     return WriteRunEvidenceTextFile(directory, kRunEvidenceMemoryFile, json, error);
+}
+
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                std::string* error) {
+    return WriteRunEvidenceMemoryJson(directory, telemetry, budget_bytes,
+                                      dedicated_video_memory_bytes, nullptr, error);
 }
 
 // ---------------------------------------------------------------------------
@@ -613,6 +645,11 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += ",\"rss_drift_bytes\":" + std::to_string(record.rss_drift_bytes);
         out += ",\"commit_drift_bytes\":" + std::to_string(record.commit_drift_bytes);
         out += ",\"gpu_drift_bytes\":" + std::to_string(record.gpu_drift_bytes);
+        // Issue #935: a directory-built growth object carries the window
+        // duration; the live accumulator record keeps its existing shape.
+        if (record.has_growth_window) {
+            out += ",\"window_seconds\":" + Fixed3(record.growth_window_seconds);
+        }
         out += "}";
     }
     out += "}}";
@@ -1502,6 +1539,58 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
         if (!optional_count("dedicated_video_memory_bytes", &has_dedicated, &dedicated_vram)) {
             return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
                           ": memory.dedicated_video_memory_bytes is not a whole count");
+        }
+        // Issue #935: carry the optional growth object into the record's memory
+        // section. A single-sample document has none and keeps today's shape.
+        if (const Json* growth = Member(&memory_doc, "growth")) {
+            if (growth->type != Json::Type::kObject) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                              ": memory.growth is not an object");
+            }
+            uint64_t growth_samples = 0;
+            bool growth_detected = false;
+            if (!CountMember(growth, "samples", &growth_samples)) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                              ": memory.growth.samples is missing or not a whole count");
+            }
+            if (!BoolMember(growth, "growth_detected", &growth_detected)) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                              ": memory.growth.growth_detected is missing or not a boolean");
+            }
+            int64_t rss_drift = 0;
+            int64_t commit_drift = 0;
+            int64_t gpu_drift = 0;
+            const auto optional_signed = [&](const char* key, int64_t* value) -> bool {
+                if (Member(growth, key) == nullptr) {
+                    return true;
+                }
+                return SignedCountMember(growth, key, value);
+            };
+            if (!optional_signed("rss_drift_bytes", &rss_drift) ||
+                !optional_signed("commit_drift_bytes", &commit_drift) ||
+                !optional_signed("gpu_drift_bytes", &gpu_drift)) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                              ": memory.growth drift bytes is not a signed whole count");
+            }
+            bool has_window = false;
+            double window_seconds = 0.0;
+            if (const Json* window = Member(growth, "window_seconds")) {
+                if (window->type != Json::Type::kNumber || !std::isfinite(window->number) ||
+                    window->number < 0.0) {
+                    return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                                  ": memory.growth.window_seconds is not a non-negative number");
+                }
+                has_window = true;
+                window_seconds = window->number;
+            }
+            record.has_growth = true;
+            record.growth_samples = growth_samples;
+            record.growth_detected = growth_detected;
+            record.rss_drift_bytes = rss_drift;
+            record.commit_drift_bytes = commit_drift;
+            record.gpu_drift_bytes = gpu_drift;
+            record.has_growth_window = has_window;
+            record.growth_window_seconds = window_seconds;
         }
         const gpu::MemoryBudgetPolicy policy = gpu::MemoryBudgetPolicyForDevice(dedicated_vram);
         gpu::MemoryBudgetUsage usage;
