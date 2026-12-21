@@ -1120,10 +1120,10 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         const uintptr_t base = entry.second.base;
         const size_t size = entry.second.size;
         const bool exact = entry.second.exact;
+#if defined(_WIN32)
         const uintptr_t placeholder_step =
             entry.second.cluster_view ? static_cast<uintptr_t>(kXMemClusterBytes)
                                       : static_cast<uintptr_t>(kGranularity);
-#if defined(_WIN32)
         if (exact) {
             for (uintptr_t p = base; p < base + size; p += placeholder_step) {
                 if (entry.second.cluster_view &&
