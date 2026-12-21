@@ -245,6 +245,38 @@ jobs:
             frame-log-probe.log
           if-no-files-found: warn
 
+      # Issue #950: triage the RDNA2 GPU conformance runner on the shared
+      # Windows runner against the checked-in findings baseline. The runner
+      # prints one machine-readable [blackwall-conformance-findings] line; this
+      # step captures it to conformance-findings.json and uploads it as an
+      # artifact. The whole-test and partial skip lines the live half prints
+      # are left intact, so the CTest skip budget still matches. CTest -V
+      # prefixes every test output line with the test number, so the capture
+      # strips whatever precedes the findings marker on the line.
+      - name: Triage RDNA2 GPU conformance against the checked-in baseline
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        env:
+          BLACKWALL_CONFORMANCE_TRIAGE: "1"
+          BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
+        run: |
+          set -o pipefail
+          ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
+            | tee conformance-triage.log
+          sed -n 's/^.*\[blackwall-conformance-findings\] //p' conformance-triage.log \
+            > conformance-findings.json
+          test -s conformance-findings.json
+
+      - name: Keep the conformance triage findings
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-findings
+          path: |
+            conformance-findings.json
+            conformance-triage.log
+          if-no-files-found: warn
+
       - name: Runner reports its version
         if: steps.changes.outputs.docs_only != 'true'
         run: ./build/blackwall.exe --version
@@ -792,6 +824,24 @@ jobs:
         run: |
           ctest --test-dir build -L gpu --output-on-failure --output-junit live-gpu-ctest.xml | tee live-gpu-ctest.log
 
+      # Issue #950: discrete-adapter conformance triage stays a manual hardware
+      # step. The shared runner triages against the checked-in baseline in
+      # build-and-test; this lane runs the same triage on the real discrete
+      # adapter when a maintainer dispatches it.
+      - name: Triage RDNA2 GPU conformance on the discrete adapter
+        if: always()
+        shell: bash
+        env:
+          BLACKWALL_CONFORMANCE_TRIAGE: "1"
+          BLACKWALL_CONFORMANCE_BASELINE: ${{ github.workspace }}/tests/fixtures/conformance/baseline.json
+        run: |
+          set -o pipefail
+          ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure \
+            | tee conformance-triage.log
+          sed -n 's/^.*\[blackwall-conformance-findings\] //p' conformance-triage.log \
+            > conformance-findings.json
+          test -s conformance-findings.json
+
       # Issue #743: the Stage 4 benchmark on the hardware adapter with the
       # swapchain present path at the generic 30 fps tier and the tier
       # thresholds counted as a gate. The report is written before the exit
@@ -847,6 +897,8 @@ jobs:
             live-gpu-adapter.json
             live-gpu-ctest.xml
             live-gpu-ctest.log
+            conformance-findings.json
+            conformance-triage.log
             stage4-hw-30fps.json
             stage4-hw-bench.log
             stage4-hw-frame-log.log

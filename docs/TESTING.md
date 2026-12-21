@@ -168,6 +168,23 @@ shared-runner skips are allowed to be absent) and compares its durations against
 `ctest-durations.json` from the main run; any failing repeat fails the job. On
 a push or pull request the repeat step is skipped.
 
+### Conformance triage in CI
+
+The shared Windows runner (`build-and-test`) also runs conformance triage of the
+RDNA2 GPU conformance runner against the checked-in baseline. After the `cpu` and `gpu` CTest label
+sets, the job runs `ctest --test-dir build -R test_rdna2_gpu_conformance
+--output-on-failure` with `BLACKWALL_CONFORMANCE_TRIAGE=1` and
+`BLACKWALL_CONFORMANCE_BASELINE=${{ github.workspace }}/tests/fixtures/conformance/baseline.json`.
+The runner prints one machine-readable `[blackwall-conformance-findings]` line,
+which the step captures to `conformance-findings.json` and uploads as the
+`conformance-findings` artifact.
+The live half's whole-test and partial skip lines are left intact, so the CTest
+skip budget still matches `EXPECTED_SKIPS`. Triage classifies each recorded
+outcome against the baseline as `known`, `new`, `fixed` or `changed` and exits
+non-zero on a new finding; the allow-new switch is not set in CI.
+
+The shared runner's conformance triage keeps `EXPECTED_SKIPS` intact; discrete-adapter triage stays a manual hardware step: the `live-gpu-windows` lane runs the same triage on the real discrete adapter only when a maintainer dispatches it (`workflow_dispatch` with `live_gpu_windows=true`), and its findings are uploaded with the `live-gpu-windows-evidence` artifact.
+
 ## 2. Running each label set locally
 
 ### Windows (the full suite family)

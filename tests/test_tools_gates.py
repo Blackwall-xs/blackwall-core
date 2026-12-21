@@ -1871,6 +1871,96 @@ class TestSanitizerCiLane(unittest.TestCase):
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
 
 
+class TestConformanceCiLane(unittest.TestCase):
+    """Issue #950: the RDNA2 GPU conformance triage step in CI."""
+
+    WORKFLOW = ".github/workflows/ci.yml"
+    BASELINE = "${{ github.workspace }}/tests/fixtures/conformance/baseline.json"
+    TRIAGE_CAPTURE = (
+        "sed -n 's/^.*\\[blackwall-conformance-findings\\] //p' conformance-triage.log"
+    )
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _step_block(block, name):
+        marker = "      - name: " + name
+        start = block.index(marker)
+        end = block.find("\n      - ", start + 1)
+        if end == -1:
+            end = len(block)
+        return block[start:end]
+
+    def test_shared_runner_triage_step_armed_with_baseline(self):
+        block = self._workflow_block("build-and-test")
+        step = self._step_block(block, "Triage RDNA2 GPU conformance against the checked-in baseline")
+        self.assertIn("BLACKWALL_CONFORMANCE_TRIAGE: \"1\"", step)
+        self.assertIn("BLACKWALL_CONFORMANCE_BASELINE: " + self.BASELINE, step)
+        self.assertIn("ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure", step)
+        self.assertIn(self.TRIAGE_CAPTURE, step)
+        self.assertNotIn("grep '^\\[blackwall-conformance-findings\\]", step)
+        self.assertIn("conformance-triage.log", step)
+        self.assertIn("conformance-findings.json", step)
+        upload = self._step_block(block, "Keep the conformance triage findings")
+        self.assertIn("name: conformance-findings", upload)
+        self.assertIn("conformance-findings.json", upload)
+        self.assertIn("conformance-triage.log", upload)
+        self.assertIn("if: always()", upload)
+        self.assertNotIn("--allow-new", block)
+
+    def test_discrete_adapter_triage_stays_manual(self):
+        block = self._workflow_block("live-gpu-windows")
+        step = self._step_block(block, "Triage RDNA2 GPU conformance on the discrete adapter")
+        self.assertIn("BLACKWALL_CONFORMANCE_TRIAGE: \"1\"", step)
+        self.assertIn("BLACKWALL_CONFORMANCE_BASELINE: " + self.BASELINE, step)
+        self.assertIn("ctest --test-dir build -R test_rdna2_gpu_conformance -V --output-on-failure", step)
+        self.assertIn(self.TRIAGE_CAPTURE, step)
+        self.assertNotIn("grep '^\\[blackwall-conformance-findings\\]", step)
+        self.assertIn("conformance-findings.json", step)
+        self.assertIn("conformance-triage.log", step)
+        upload = self._step_block(block, "Keep the Windows GPU evidence")
+        self.assertIn("conformance-findings.json", upload)
+        self.assertIn("conformance-triage.log", upload)
+
+    def test_docs_describe_shared_runner_triage_and_manual_discrete(self):
+        testing = self._doc("docs/TESTING.md")
+        conformance = self._doc("docs/RDNA2_GPU_CONFORMANCE.md")
+        for needle in (
+            "build-and-test",
+            "conformance triage",
+            "checked-in baseline",
+            "tests/fixtures/conformance/baseline.json",
+            "discrete-adapter triage",
+            "manual",
+        ):
+            self.assertIn(needle, testing)
+        for needle in (
+            "build-and-test",
+            "conformance triage",
+            "checked-in baseline",
+            "discrete-adapter triage",
+            "manual",
+        ):
+            self.assertIn(needle, conformance)
+        self.assertIn("Issue #950", self._doc("docs/AAA_READINESS.md"))
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+
 class TestHardwareGpuStage4Lane(unittest.TestCase):
     """Issue #743: the Stage 4 benchmark on the manual hardware GPU lane."""
 
@@ -2229,7 +2319,7 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
 
     def test_baseline_records_the_development_host_class_and_findings(self):
         doc = self.load("baseline.json")
-        self.assertEqual(len(doc["adapters"]), 2)
+        self.assertEqual(len(doc["adapters"]), 3)
         adapter = doc["adapters"][0]
         self.assertEqual(
             (
@@ -2263,6 +2353,36 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
         self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
         self.assertEqual(len(adapter["cases"]), 17)
         self.assertNotIn("fail", outcomes.values())
+        self.assertEqual(len(doc["adapters"]), 3)
+        warp = doc["adapters"][1]
+        other = doc["adapters"][2]
+        self.assertEqual(
+            (other["vendor"], other["device_family_class"], other["driver_version_class"]),
+            ("0x1414", "other", "10.0"),
+        )
+        other_outcomes = {case["case"]: case["outcome"] for case in other["cases"]}
+        self.assertEqual(
+            other_outcomes,
+            {
+                "alu_i32": "pass",
+                "alu_f32_exact": "pass",
+                "i64_alu": "pass",
+                "trig_preop_f64": "finding",
+                "lds_atomics": "skip",
+                "global_atomic": "skip",
+                "quad_swizzle": "skip",
+                "crosslane_bpermute": "skip",
+                "wave_reduce_u32": "skip",
+                "cfg_divergence": "skip",
+                "descriptor_table": "skip",
+                "driver_fma_contraction": "skip",
+                "driver_signed_zero": "skip",
+                "driver_nan_compare": "skip",
+                "driver_i32_signed_div": "skip",
+                "driver_i64_unsigned_div": "skip",
+                "driver_i64_loop_carry": "skip",
+            },
+        )
         warp = doc["adapters"][1]
         self.assertEqual(
             (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
