@@ -6,10 +6,12 @@
 
 #include "blackwall/gpu/pipeline_stall.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -54,6 +56,8 @@ struct PipelineCompileDispatcher::Shared {
         std::atomic<uint64_t> late{0};
         std::atomic<uint64_t> refused{0};
         std::atomic<uint64_t> slot_handovers{0};
+        std::atomic<uint64_t> device_lost{0};
+        std::atomic<uint64_t> poll_iterations{0};
     };
 
     Shared(PipelineCompileJobGate& compile_gate, Hooks dispatcher_hooks)
@@ -160,12 +164,14 @@ PipelineStallStats PipelineCompileDispatcher::Stats() const {
     stats.late = counters->late.load(std::memory_order_relaxed);
     stats.refused = counters->refused.load(std::memory_order_relaxed);
     stats.slot_handovers = counters->slot_handovers.load(std::memory_order_relaxed);
+    stats.device_lost = counters->device_lost.load(std::memory_order_relaxed);
+    stats.poll_iterations = counters->poll_iterations.load(std::memory_order_relaxed);
     return stats;
 }
 
-PipelineCompileDispatcher::Result PipelineCompileDispatcher::Run(uint64_t state, uint32_t wait_ms,
-                                                                 Job job,
-                                                                 PipelineCompileRole role) {
+PipelineCompileDispatcher::Result PipelineCompileDispatcher::Run(
+    uint64_t state, uint32_t wait_ms, Job job, PipelineCompileRole role,
+    PipelineCompileWaitOptions options) {
     const std::shared_ptr<Shared> shared = shared_;
     const std::shared_ptr<Shared::Counters> counters = shared->counters;
     Result result;
@@ -223,22 +229,114 @@ PipelineCompileDispatcher::Result PipelineCompileDispatcher::Run(uint64_t state,
     }
     bool finished = false;
     bool handover = false;
+    bool device_lost = false;
     uint32_t slot_at_expiry = shared->gate->cap();
-    {
+    std::string lost_reason;
+    // Marks the job abandoned and takes its gate slot back to the caller when
+    // it still holds one. The caller must hold `record->mutex`.
+    const auto abandon_job = [&record, &handover, &slot_at_expiry]() {
+        record->abandoned = true;
+        if (record->slot_held && !record->slot_released) {
+            // The job holds a gate slot it will never give back: the slot
+            // comes back to the caller now, and the abandoned thread is told
+            // not to release it again when (if) it answers.
+            record->slot_released = true;
+            handover = true;
+        }
+        if (record->slot_held) slot_at_expiry = record->slot;
+    };
+    if (!options.device_removed) {
         std::unique_lock<std::mutex> lock(record->mutex);
         finished = record->cv.wait_for(lock, std::chrono::milliseconds(wait_ms),
                                        [&record]() { return record->finished; });
-        if (!finished) {
-            record->abandoned = true;
-            if (record->slot_held && !record->slot_released) {
-                // The job holds a gate slot it will never give back: the slot
-                // comes back to the caller now, and the parked thread is told
-                // not to release it again when (if) it answers.
-                record->slot_released = true;
-                handover = true;
+        if (!finished) abandon_job();
+    } else {
+        // Issue #931: poll the device-removed predicate while the caller waits.
+        // The wait stays bounded by `wait_ms`: a poll never starts past the
+        // deadline, and a poll that answers true returns the named device-lost
+        // refusal before the bound expires.
+        const uint32_t interval =
+            options.poll_ms == 0 ? kDefaultPipelineDevicePollMs : options.poll_ms;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        auto next_poll =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(interval);
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(record->mutex);
+                if (record->finished) {
+                    finished = true;
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    abandon_job();
+                    break;
+                }
+                const auto wake = std::min(deadline, next_poll);
+                record->cv.wait_until(lock, wake,
+                                      [&record]() { return record->finished; });
+                if (record->finished) {
+                    finished = true;
+                    break;
+                }
+                const auto after = std::chrono::steady_clock::now();
+                if (after >= deadline) {
+                    abandon_job();
+                    break;
+                }
+                // A spurious wake before the next poll goes back to waiting.
+                if (after < next_poll) continue;
             }
-            if (record->slot_held) slot_at_expiry = record->slot;
+            // The predicate asks the device, not the dispatcher: it runs with
+            // the job record's lock released so a device query cannot hold the
+            // compile thread's answer path.
+            bool gone = false;
+            std::string reason;
+            try {
+                gone = options.device_removed(&reason);
+            } catch (...) {
+                gone = false;
+            }
+            counters->poll_iterations.fetch_add(1, std::memory_order_relaxed);
+            if (!gone) {
+                next_poll =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(interval);
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> lock(record->mutex);
+                // A clean compile that finished first is the job's own answer.
+                if (record->finished) {
+                    finished = true;
+                    break;
+                }
+                device_lost = true;
+                lost_reason = std::move(reason);
+                abandon_job();
+            }
+            break;
         }
+    }
+
+    if (device_lost) {
+        // Issue #931: the device was removed while the caller waited. Release
+        // the gate slot the same way the expiry path does, do not remember the
+        // state as stalled (a removal is not the state's fault), and detach the
+        // compile thread so the caller is never parked behind it. The thread
+        // owns the last reference to the job record and its late answer is
+        // discarded and counted once when it arrives.
+        if (handover) {
+            shared->gate->ReleaseSlot(slot_at_expiry);
+            counters->slot_handovers.fetch_add(1, std::memory_order_relaxed);
+        }
+        counters->device_lost.fetch_add(1, std::memory_order_relaxed);
+        worker.detach();
+        result.device_lost = true;
+        result.device_lost_reason = std::move(lost_reason);
+        result.slot = slot_at_expiry;
+        result.hr = kPipelineCompileDeviceLostHr;
+        return result;
     }
 
     if (!finished) {
