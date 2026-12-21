@@ -615,6 +615,10 @@ from the adapter query, refined by the shim at device creation), samples
 memory on a 100 ms timer along the frame path, and writes the record and logs
 one `[Blackwall][run-evidence] wrote record` summary line when it finishes.
 With the switch unset no session exists and the run is unchanged (PR class B).
+Issue #924 arms the run's own evidence producers beside the record when the
+caller named none: for a record at `dir/name.json` the sibling artifacts are
+`dir/name.av-sync.json` (the AV-sync producer and the audio fold),
+`dir/name.input.json` and `dir/name.save.json`.
 
 **The exit class.** The record's `boot_report.exit_class` is the class the
 runner states for the run, from the vocabulary in
@@ -705,7 +709,41 @@ and its `present` member must be a boolean; a valid document sets the matching
 after re-serialization, so the record never carries malformed JSON. A missing,
 unreadable, malformed, wrong-schema or present-less document leaves the member
 at its default (`present: false`) and logs one `[Blackwall][run-evidence]` line
-naming the switch; the record is still written. The device-lost trap callback
+naming the switch; the record is still written.
+
+**Folding the run's own sibling artifacts (issue #924).** `blackwall boot
+--evidence-out PATH` is one command: when the caller named no audio, input or
+save evidence document, the boot publishes the derived sibling paths beside the
+record (`PATH` with its extension replaced, so `dir/name.json` gives
+`dir/name.av-sync.json`, `dir/name.input.json` and `dir/name.save.json`) to the
+AV-sync producer switch (`BLACKWALL_AV_SYNC_EVIDENCE`), the audio fold switch
+(`BLACKWALL_AUDIO_EVIDENCE`), `BLACKWALL_INPUT_EVIDENCE` and
+`BLACKWALL_SAVE_EVIDENCE_OUT` before the guest and the shim modules start. The
+publication runs inside the boot-mode environment guard, which snapshots those
+switches first and restores them when the boot returns, so a second boot in the
+same process never inherits the derived paths. An explicit caller value wins:
+a named document path is kept and written, nothing appears under the derived
+sibling name, and when the caller names only one of the AV-sync producer and
+the audio fold path, the other follows that explicit path. At `Finish` the live
+session folds the document named by the explicit switch, or the sibling
+artifact beside the record when the switch is unset or already restored, parses
+it under the same schema and `present` check as issue #744, and passes it whole
+into the `input` or `audio` member. A derived document that is absent (no audio
+pass and no presented frame, or no input event) logs one
+`[Blackwall][run-evidence] <switch> not folded: document is missing or
+unreadable` line, leaves its member at `present: false`, and the record is
+still written; the verifier then fails `audio_present` or `input_present`
+naming the absence. Verified in `test_run_evidence` (sibling path derivation,
+the arming helper with unset, explicit and empty paths, and the live session
+folding derived siblings, explicit paths winning and absent siblings leaving
+the record written) and `test_boot_report` (an in-process synthetic probe boot
+with only --evidence-out, a gamepad reading and audio passes folding both
+documents present true, explicit caller document paths kept with no derived
+siblings written, a boot with no audio pass and no input event writing the
+record and failing both criteria naming the absence, and the derived switches
+restored between in-process boots for an unset caller and a caller sentinel).
+
+The device-lost trap callback
 and the present path's device-removal HRESULT check record a process-wide flag
 and the first fault line in one page every module of the process maps (keyed by
 the process id), and `RunEvidenceSession::Finish` folds them into
@@ -813,9 +851,12 @@ comes from the runner as above, so a non-zero guest exit is recorded
 #569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
 so the live record's band stays `under-4gib`. A live record states device loss
 and a fault line only when the device-lost trap, the present path, the removal
-latch or the runner observed them, and folds input or audio evidence only when its switch names a
-document; a run with those switches unset still states `input.present: false`
-and `audio.present: false` and fails those criteria rather than inventing them.
+latch or the runner observed them, and folds input or audio evidence from the
+explicit switch or, when it is unset, from the sibling artifact beside the
+`--evidence-out` record (issue #924). A run with `--evidence-out` and no
+explicit document switch whose derived document is absent still states
+`input.present: false` and `audio.present: false` and fails those criteria
+rather than inventing them.
 The audio document is written by the live AV-sync producer, armed from
 `--run-dir` or an explicit caller path, and is fed by the present pacer, the
 null XAudio2 output and the guest XAudio2 output path (issue #933): a guest

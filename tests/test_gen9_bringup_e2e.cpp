@@ -60,6 +60,7 @@
 #include "blackwall/loader/xvd_container.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
 #include "synthetic_games/gen9_bringup/bringup_assets.h"
 
@@ -923,11 +924,19 @@ void LegRunEvidenceLiveFold(const std::filesystem::path& package_dir,
                     polls != nullptr ? polls->number : 0.0);
     }
 
-    // With the input switch unset the record states today's minimal member.
+    // Issue #924: with the input switch unset the boot derives the sibling
+    // input document beside the record and folds it, so one --evidence-out
+    // flag still states input.present true.
     SetEnv("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string plain_input_path =
+        blackwall::RunEvidenceSiblingPath(plain_record_path.string(),
+                                          blackwall::kRunEvidenceInputFile);
+    std::error_code ec;
+    std::filesystem::remove(plain_input_path, ec);
     const int plain_exit = boot(plain_record_path, package_dir / "blackwall_evidence_plain.log");
     CHECK(plain_exit == 0);
     CHECK(std::filesystem::exists(plain_record_path));
+    CHECK(std::filesystem::exists(plain_input_path));
     if (plain_exit == 0 && std::filesystem::exists(plain_record_path)) {
         std::ifstream in(plain_record_path, std::ios::binary);
         const std::string record((std::istreambuf_iterator<char>(in)),
@@ -937,16 +946,16 @@ void LegRunEvidenceLiveFold(const std::filesystem::path& package_dir,
         CHECK(verdict.error.empty());
         const blackwall::bench::PlayabilityCriterionResult* input_row =
             verdict.Find(blackwall::bench::PlayabilityCriterion::InputPresent);
-        CHECK(input_row != nullptr && !input_row->passed);
+        CHECK(input_row != nullptr && input_row->passed);
         blackwall::diag::Json doc;
         std::string parse_error;
         CHECK(blackwall::diag::Json::Parse(record, &doc, &parse_error));
         const blackwall::diag::Json* input = doc.Find("input");
         const blackwall::diag::Json* schema = input != nullptr ? input->Find("schema") : nullptr;
-        CHECK(schema == nullptr);
+        CHECK(schema != nullptr && schema->text == blackwall::input::kInputEvidenceSchema);
         const blackwall::diag::Json* present = input != nullptr ? input->Find("present") : nullptr;
         CHECK(present != nullptr && present->type == blackwall::diag::Json::Type::kBool &&
-              !present->boolean);
+              present->boolean);
     }
 }
 
