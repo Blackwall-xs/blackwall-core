@@ -642,7 +642,7 @@ static int TestReportSection() {
     RewriteReportSection(entry_path, entry.header, section);
     LiftCache tampered(temp.path());
     std::vector<uint8_t> out;
-    SX_CHECK(tampered.Lift(program, plain, out).ok());
+    SX_CHECK(tampered.Lift(program, plain, out, 0, &report).ok());
     SX_CHECK_EQ(tampered.Stats().corrupt_rejections, uint64_t{1});
     SX_CHECK_EQ(tampered.Stats().misses, uint64_t{1});
     SX_CHECK_EQ(tampered.Stats().writes, uint64_t{1});

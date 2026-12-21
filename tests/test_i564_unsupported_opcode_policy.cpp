@@ -586,16 +586,16 @@ void ThePolicyIsPartOfTheLiftKey() {
 
     // A second diagnose translation of the same program is answered from the
     // in-memory cache: the module is the same one and the lift did not run
-    // again. The entry carries module bytes only, so a cache hit reports no
-    // forms and is not counted a second time; the cold lift above is the one
-    // that named them.
+    // again. LiftCache v4 restores the stored report on a cache hit, so the
+    // hit names the same unsupported forms the cold lift named, without
+    // running the translator or counting a second time.
     SetPolicyEnv(nullptr);
     const ShaderUnsupportedOpcodeCounters before_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     ShaderTranslationResult hit{};
     SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), hit, &cache).ok());
     SX_REQUIRE(hit.pc_bytecode == first.pc_bytecode);
-    SX_REQUIRE(hit.unsupported_opcodes.empty());
+    SX_REQUIRE(hit.unsupported_opcodes == first.unsupported_opcodes);
     const ShaderUnsupportedOpcodeCounters after_hit =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     SX_REQUIRE(after_hit.diagnosed == before_hit.diagnosed);

@@ -640,14 +640,15 @@ int main() {
         I531_CHECK(second_module != first_module);
         I531_CHECK(cache.Lookup(key_small, second_module));
 
-        // A cache hit reports 0 clamps: the counter is a lift-time count and is
-        // not stored in the module.
+        // A cache hit restores the stored report: LiftCache v4 carries the
+        // report section beside the module payload, so the hit reports the same
+        // clamp count as the cold lift that wrote it.
         const uint64_t hits_before = cache.Stats().hits;
         std::vector<uint8_t> hit_module;
         LiftReport hit_report{};
         I531_CHECK(cache.Lift(prog, options, hit_module, 0, &hit_report).ok());
         I531_CHECK(hit_module == second_module);
-        I531_CHECK(hit_report.view_index_clamps == 0u);
+        I531_CHECK(hit_report.view_index_clamps == second_report.view_index_clamps);
         I531_CHECK(cache.Stats().hits == hits_before + 1u);
 
         SetLimitEnv("");
