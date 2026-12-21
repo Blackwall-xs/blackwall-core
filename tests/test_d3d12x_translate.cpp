@@ -1639,6 +1639,175 @@ void TestCopyShapeCompatibility() {
     SX_REQUIRE(CopyRefusalReasonName(CopyRefusalReason::ExtentMismatch) == "extent-mismatch");
 }
 
+// --- Issue #928: resolve validation ---------------------------------------
+
+void TestResolveValidationPlan() {
+    auto texture2d = []() {
+        ResolveShape shape;
+        shape.dimension = 3;  // Texture2D
+        shape.width = 64;
+        shape.height = 64;
+        shape.depth_or_array_size = 1;
+        shape.mip_levels = 1;
+        shape.sample_count = 1;
+        shape.subresource = 0;
+        return shape;
+    };
+    auto request = [&]() {
+        ResolveValidationRequest r;
+        r.dst = texture2d();
+        r.src = texture2d();
+        r.src.sample_count = 4;
+        return r;
+    };
+
+    // A matching pair records whole, with the whole selected mip or its rect.
+    {
+        const ResolveValidationPlan plan = PlanResolveValidation(request());
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveWhole);
+        SX_REQUIRE(plan.reason == ResolveRefusalReason::None);
+        SX_REQUIRE(plan.dst_mip == 0u);
+        SX_REQUIRE(plan.src_mip == 0u);
+        SX_REQUIRE(plan.rect.left == 0u);
+        SX_REQUIRE(plan.rect.top == 0u);
+        SX_REQUIRE(plan.rect.right == 64u);
+        SX_REQUIRE(plan.rect.bottom == 64u);
+    }
+    {
+        ResolveValidationRequest r = request();
+        r.has_source_rect = true;
+        r.source_rect = {4, 8, 20, 30};
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveWhole);
+        SX_REQUIRE(plan.rect.left == 4u);
+        SX_REQUIRE(plan.rect.top == 8u);
+        SX_REQUIRE(plan.rect.right == 20u);
+        SX_REQUIRE(plan.rect.bottom == 30u);
+    }
+
+    // An unlike base extent records a region bounded by both selected mips.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.width = 32;
+        r.dst.height = 32;
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveRegion);
+        SX_REQUIRE(plan.reason == ResolveRefusalReason::None);
+        SX_REQUIRE(plan.rect.left == 0u);
+        SX_REQUIRE(plan.rect.top == 0u);
+        SX_REQUIRE(plan.rect.right == 32u);
+        SX_REQUIRE(plan.rect.bottom == 32u);
+    }
+    // A rectangle larger than the bounded region is clipped to it.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.width = 32;
+        r.dst.height = 32;
+        r.has_source_rect = true;
+        r.source_rect = {8, 8, 48, 48};
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveRegion);
+        SX_REQUIRE(plan.rect.left == 8u);
+        SX_REQUIRE(plan.rect.top == 8u);
+        SX_REQUIRE(plan.rect.right == 32u);
+        SX_REQUIRE(plan.rect.bottom == 32u);
+    }
+    // An unlike array size also records a region bounded by both mips.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.depth_or_array_size = 2;
+        r.src.depth_or_array_size = 1;
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveRegion);
+        SX_REQUIRE(plan.rect.right == 64u);
+        SX_REQUIRE(plan.rect.bottom == 64u);
+    }
+    // An unlike mip selection records the region bounded by both selected mips.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.mip_levels = 2;
+        r.dst.subresource = 1;  // mip 1: 32x32
+        r.src.mip_levels = 1;
+        r.src.subresource = 0;  // mip 0: 64x64
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::ResolveRegion);
+        SX_REQUIRE(plan.dst_mip == 1u);
+        SX_REQUIRE(plan.src_mip == 0u);
+        SX_REQUIRE(plan.rect.right == 32u);
+        SX_REQUIRE(plan.rect.bottom == 32u);
+    }
+
+    // A 3D texture is refused, source and destination alike.
+    {
+        ResolveValidationRequest r = request();
+        r.src.dimension = 4;  // Texture3D
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::Refuse);
+        SX_REQUIRE(plan.reason == ResolveRefusalReason::NotTexture2D);
+        r = request();
+        r.dst.dimension = 4;
+        SX_REQUIRE(PlanResolveValidation(r).reason == ResolveRefusalReason::NotTexture2D);
+    }
+    // A single-sample source is refused.
+    {
+        ResolveValidationRequest r = request();
+        r.src.sample_count = 1;
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::Refuse);
+        SX_REQUIRE(plan.reason == ResolveRefusalReason::SingleSampleSource);
+    }
+    // A destination that is not single-sampled is refused.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.sample_count = 4;
+        const ResolveValidationPlan plan = PlanResolveValidation(r);
+        SX_REQUIRE(plan.kind == ResolvePlanKind::Refuse);
+        SX_REQUIRE(plan.reason == ResolveRefusalReason::DestinationSampleCount);
+    }
+    // An out-of-range subresource on either side is refused.
+    {
+        ResolveValidationRequest r = request();
+        r.dst.subresource = 2;
+        SX_REQUIRE(PlanResolveValidation(r).reason ==
+                   ResolveRefusalReason::SubresourceOutOfRange);
+        r = request();
+        r.src.mip_levels = 2;
+        r.src.depth_or_array_size = 2;
+        r.src.subresource = 4;  // mips * slices is 4
+        SX_REQUIRE(PlanResolveValidation(r).reason ==
+                   ResolveRefusalReason::SubresourceOutOfRange);
+    }
+    // A rectangle outside the selected source mip extent is refused.
+    {
+        ResolveValidationRequest r = request();
+        r.has_source_rect = true;
+        r.source_rect = {0, 0, 65, 64};
+        SX_REQUIRE(PlanResolveValidation(r).reason ==
+                   ResolveRefusalReason::MipExtentOutsideRect);
+        r.source_rect = {10, 10, 10, 20};
+        SX_REQUIRE(PlanResolveValidation(r).reason ==
+                   ResolveRefusalReason::MipExtentOutsideRect);
+        r.source_rect = {60, 0, 70, 10};
+        SX_REQUIRE(PlanResolveValidation(r).reason ==
+                   ResolveRefusalReason::MipExtentOutsideRect);
+    }
+
+    // Every outcome has its own name.
+    SX_REQUIRE(ResolvePlanKindName(ResolvePlanKind::ResolveWhole) == "resolve-whole");
+    SX_REQUIRE(ResolvePlanKindName(ResolvePlanKind::ResolveRegion) == "resolve-region");
+    SX_REQUIRE(ResolvePlanKindName(ResolvePlanKind::Refuse) == "refuse");
+    SX_REQUIRE(ResolveRefusalReasonName(ResolveRefusalReason::NotTexture2D) ==
+               "not-2d-texture");
+    SX_REQUIRE(ResolveRefusalReasonName(ResolveRefusalReason::SingleSampleSource) ==
+               "single-sample-source");
+    SX_REQUIRE(ResolveRefusalReasonName(ResolveRefusalReason::DestinationSampleCount) ==
+               "dest-sample-count");
+    SX_REQUIRE(ResolveRefusalReasonName(ResolveRefusalReason::SubresourceOutOfRange) ==
+               "subresource-out-of-range");
+    SX_REQUIRE(ResolveRefusalReasonName(ResolveRefusalReason::MipExtentOutsideRect) ==
+               "mip-extent-outside-rect");
+}
+
 int main() {
     TestDeviceRoleMapFollowsAnchors();
     TestDeviceRoleMapReportsASegmentThatDisagrees();
@@ -1682,6 +1851,7 @@ int main() {
     TestRenderTargetStandIn();
     TestTextureUploadTiming();
     TestCopyShapeCompatibility();
+    TestResolveValidationPlan();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

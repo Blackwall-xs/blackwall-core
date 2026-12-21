@@ -1870,6 +1870,144 @@ CopyCompatibilityPlan PlanCopyCompatibility(const CopyCompatibilityRequest& requ
 }
 
 // ---------------------------------------------------------------------------
+// Resolve validation (issue #928)
+// ---------------------------------------------------------------------------
+
+std::string_view ResolvePlanKindName(ResolvePlanKind kind) {
+    switch (kind) {
+        case ResolvePlanKind::ResolveWhole:
+            return "resolve-whole";
+        case ResolvePlanKind::ResolveRegion:
+            return "resolve-region";
+        case ResolvePlanKind::Refuse:
+            return "refuse";
+    }
+    return "refuse";
+}
+
+std::string_view ResolveRefusalReasonName(ResolveRefusalReason reason) {
+    switch (reason) {
+        case ResolveRefusalReason::None:
+            return "none";
+        case ResolveRefusalReason::NotTexture2D:
+            return "not-2d-texture";
+        case ResolveRefusalReason::SingleSampleSource:
+            return "single-sample-source";
+        case ResolveRefusalReason::DestinationSampleCount:
+            return "dest-sample-count";
+        case ResolveRefusalReason::SubresourceOutOfRange:
+            return "subresource-out-of-range";
+        case ResolveRefusalReason::MipExtentOutsideRect:
+            return "mip-extent-outside-rect";
+    }
+    return "none";
+}
+
+namespace {
+
+bool ResolveSubresourceInRange(const ResolveShape& shape, std::uint32_t* out_mip) {
+    *out_mip = 0;
+    const std::uint32_t mips = std::max(1u, shape.mip_levels);
+    const std::uint32_t slices = std::max(1u, shape.depth_or_array_size);
+    const std::uint64_t total = static_cast<std::uint64_t>(mips) * slices;
+    if (static_cast<std::uint64_t>(shape.subresource) >= total) return false;
+    *out_mip = shape.subresource % mips;
+    return true;
+}
+
+void ResolveMipExtent(const ResolveShape& shape, std::uint32_t mip, std::uint32_t* out_w,
+                      std::uint32_t* out_h) {
+    const std::uint32_t shift = std::min(mip, 31u);
+    *out_w = std::max(1u, shape.width >> shift);
+    *out_h = std::max(1u, shape.height >> shift);
+}
+
+ResolveValidationPlan RefuseResolve(ResolveValidationPlan plan, ResolveRefusalReason reason) {
+    plan.kind = ResolvePlanKind::Refuse;
+    plan.reason = reason;
+    return plan;
+}
+
+}  // namespace
+
+ResolveValidationPlan PlanResolveValidation(const ResolveValidationRequest& request) {
+    ResolveValidationPlan plan;
+    const ResolveShape& dst = request.dst;
+    const ResolveShape& src = request.src;
+    constexpr std::uint32_t kTexture2D =
+        static_cast<std::uint32_t>(ResourceDimension::Texture2D);
+
+    if (dst.dimension != kTexture2D || src.dimension != kTexture2D) {
+        return RefuseResolve(plan, ResolveRefusalReason::NotTexture2D);
+    }
+    if (src.sample_count <= 1u) {
+        return RefuseResolve(plan, ResolveRefusalReason::SingleSampleSource);
+    }
+    if (dst.sample_count != 1u) {
+        return RefuseResolve(plan, ResolveRefusalReason::DestinationSampleCount);
+    }
+
+    std::uint32_t dst_mip = 0;
+    std::uint32_t src_mip = 0;
+    if (!ResolveSubresourceInRange(dst, &dst_mip) ||
+        !ResolveSubresourceInRange(src, &src_mip)) {
+        return RefuseResolve(plan, ResolveRefusalReason::SubresourceOutOfRange);
+    }
+    plan.dst_mip = dst_mip;
+    plan.src_mip = src_mip;
+
+    std::uint32_t src_w = 0;
+    std::uint32_t src_h = 0;
+    std::uint32_t dst_w = 0;
+    std::uint32_t dst_h = 0;
+    ResolveMipExtent(src, src_mip, &src_w, &src_h);
+    ResolveMipExtent(dst, dst_mip, &dst_w, &dst_h);
+
+    ResolveRect rect;
+    if (request.has_source_rect) {
+        rect = request.source_rect;
+    } else {
+        rect.left = 0;
+        rect.top = 0;
+        rect.right = src_w;
+        rect.bottom = src_h;
+    }
+    if (rect.right <= rect.left || rect.bottom <= rect.top || rect.left >= src_w ||
+        rect.top >= src_h || rect.right > src_w || rect.bottom > src_h) {
+        return RefuseResolve(plan, ResolveRefusalReason::MipExtentOutsideRect);
+    }
+
+    const bool matching = dst.width == src.width && dst.height == src.height &&
+                          dst.depth_or_array_size == src.depth_or_array_size &&
+                          dst_mip == src_mip;
+    if (matching) {
+        plan.kind = ResolvePlanKind::ResolveWhole;
+        plan.reason = ResolveRefusalReason::None;
+        plan.rect = rect;
+        return plan;
+    }
+
+    // Unlike base extents, array size or mip selection: bound the region by
+    // both selected mips.
+    const std::uint32_t bound_w = std::min(src_w, dst_w);
+    const std::uint32_t bound_h = std::min(src_h, dst_h);
+    const std::uint32_t left = std::min(rect.left, bound_w);
+    const std::uint32_t top = std::min(rect.top, bound_h);
+    const std::uint32_t right = std::min(rect.right, bound_w);
+    const std::uint32_t bottom = std::min(rect.bottom, bound_h);
+    if (right <= left || bottom <= top) {
+        return RefuseResolve(plan, ResolveRefusalReason::MipExtentOutsideRect);
+    }
+    plan.kind = ResolvePlanKind::ResolveRegion;
+    plan.reason = ResolveRefusalReason::None;
+    plan.rect.left = left;
+    plan.rect.top = top;
+    plan.rect.right = right;
+    plan.rect.bottom = bottom;
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
 // F71: the placed-texture upload debounce
 // ---------------------------------------------------------------------------
 

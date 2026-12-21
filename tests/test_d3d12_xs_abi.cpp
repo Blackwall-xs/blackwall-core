@@ -1823,6 +1823,266 @@ int RunCopyShapeCompatibilityWarpProbe() {
     return 0;
 }
 
+// Issue #928: the resolve validation plan on a live WARP title device. A
+// matching multisampled-to-single-sample resolve is recorded whole and its
+// bytes read back; an unlike base extent is recorded as the region bounded by
+// both selected mips; a 3D texture, a single-sample source, an unsampled
+// destination, an out-of-range subresource and a rectangle outside the selected
+// mip are each refused before the host call; and the same WARP device still
+// reports S_OK and carries a following valid resolve after the refusals.
+int RunResolveValidationWarpProbe() {
+    constexpr int kResolveListReset = 10;
+    constexpr int kResolveAllocatorReset = 8;
+    constexpr int kResolveDeviceGetRemovedReason = 37;
+    const char* previous_real = std::getenv("BLACKWALL_REAL_TITLE");
+    const std::string saved_real = previous_real ? previous_real : "";
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+
+    void* device = nullptr;
+    ASSERT_OK((CreateParityDevice(0x20001u, &device)));
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandQueue, &queue_desc,
+                        static_cast<void*>(nullptr), &queue)));
+    void* allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                        static_cast<void*>(nullptr), &allocator)));
+    void* list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list)));
+    void* fence = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), &fence)));
+
+    auto create_texture = [&](D3D12_RESOURCE_DIMENSION dimension, UINT width, UINT height,
+                              UINT depth_or_array, UINT mips, UINT samples,
+                              D3D12_RESOURCE_FLAGS flags,
+                              D3D12_RESOURCE_STATES state) -> void* {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = dimension;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = static_cast<UINT16>(depth_or_array);
+        desc.MipLevels = static_cast<UINT16>(mips);
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = samples;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = flags;
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+        void* resource = nullptr;
+        const intptr_t hr = CallSlot(device, kDevCreateCommittedResource, &props, uintptr_t{0},
+                                     &desc, static_cast<uintptr_t>(state),
+                                     static_cast<void*>(nullptr),
+                                     static_cast<void*>(nullptr), &resource);
+        if (hr != 0) return nullptr;
+        return resource;
+    };
+
+    void* src_msaa = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, kF43Width, kF43Height,
+                                    1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+    void* dst_64 = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, kF43Width, kF43Height,
+                                  1, 1, 1, D3D12_RESOURCE_FLAG_NONE,
+                                  D3D12_RESOURCE_STATE_COMMON);
+    void* dst_32 = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 32, 32,
+                                  1, 1, 1, D3D12_RESOURCE_FLAG_NONE,
+                                  D3D12_RESOURCE_STATE_COMMON);
+    void* src_1x = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, kF43Width, kF43Height,
+                                  1, 1, 1, D3D12_RESOURCE_FLAG_NONE,
+                                  D3D12_RESOURCE_STATE_COMMON);
+    void* dst_msaa = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, kF43Width, kF43Height,
+                                    1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+    void* tex_3d = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16, 16, 4, 1, 1,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    SX_CHECK(src_msaa != nullptr);
+    SX_CHECK(dst_64 != nullptr);
+    SX_CHECK(dst_32 != nullptr);
+    SX_CHECK(src_1x != nullptr);
+    SX_CHECK(dst_msaa != nullptr);
+    SX_CHECK(tex_3d != nullptr);
+
+    const uint64_t readback_bytes = static_cast<uint64_t>(kF43Width) * kF43Height * 4u;
+    void* readback = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK, readback_bytes,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+    void* readback_after = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK, readback_bytes,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST);
+    SX_CHECK(readback != nullptr);
+    SX_CHECK(readback_after != nullptr);
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+    rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_heap_desc.NumDescriptors = 1;
+    void* rtv_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &rtv_heap_desc,
+                        static_cast<void*>(nullptr), &rtv_heap)));
+    const uintptr_t rtv = static_cast<uintptr_t>(CallSlot(rtv_heap, kF43HeapCpuStart));
+    ASSERT_OK((CallSlot(device, kDevCreateRenderTargetView, src_msaa,
+                        static_cast<void*>(nullptr), rtv)));
+
+    const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    CallSlot(list, kF43ListClearRenderTargetView, rtv, clear, uintptr_t{0},
+             static_cast<void*>(nullptr));
+
+    auto transition = [&](void* resource, D3D12_RESOURCE_STATES before,
+                          D3D12_RESOURCE_STATES after) -> int {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = static_cast<ID3D12Resource*>(resource);
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        ASSERT_OK((CallSlot(list, kF43ListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0})));
+        return 0;
+    };
+
+    auto copy_to_readback = [&](void* destination, void* destination_readback) -> int {
+        D3D12_TEXTURE_COPY_LOCATION readback_dst{};
+        readback_dst.pResource = static_cast<ID3D12Resource*>(destination_readback);
+        readback_dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        readback_dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        readback_dst.PlacedFootprint.Footprint.Width = kF43Width;
+        readback_dst.PlacedFootprint.Footprint.Height = kF43Height;
+        readback_dst.PlacedFootprint.Footprint.Depth = 1;
+        readback_dst.PlacedFootprint.Footprint.RowPitch = kF43Width * 4u;
+        D3D12_TEXTURE_COPY_LOCATION readback_src{};
+        readback_src.pResource = static_cast<ID3D12Resource*>(destination);
+        readback_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        readback_src.SubresourceIndex = 0;
+        ASSERT_OK((CallSlot(list, kF43ListCopyTextureRegion, &readback_dst, uintptr_t{0},
+                            uintptr_t{0}, uintptr_t{0}, &readback_src,
+                            static_cast<void*>(nullptr))));
+        return 0;
+    };
+
+    auto wait_for_fence = [&](uint64_t value) -> int {
+        int spins = 0;
+        while (static_cast<uint64_t>(CallSlot(fence, kF43FenceGetCompletedValue)) < value &&
+               spins < 20000) {
+            Sleep(1);
+            ++spins;
+        }
+        SX_CHECK(spins < 20000);
+        return 0;
+    };
+
+    auto submit_list = [&]() -> int {
+        ASSERT_OK((CallSlot(list, kF43ListClose)));
+        void* lists[] = {list};
+        ASSERT_OK((CallSlot(queue, kQueueExecuteCommandLists, uintptr_t{1}, lists,
+                            uintptr_t{0})));
+        return 0;
+    };
+
+    auto check_cleared_centre = [&](void* source_readback) -> int {
+        void* mapped = nullptr;
+        D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_bytes)};
+        ASSERT_OK((CallSlot(source_readback, kF43ResMap, uintptr_t{0}, &read_range, &mapped)));
+        SX_CHECK(mapped != nullptr);
+        const auto* pixels = static_cast<const uint8_t*>(mapped);
+        const size_t centre = ((size_t{kF43Height} / 2) * kF43Width + kF43Width / 2) * 4;
+        SX_CHECK(std::abs(static_cast<int>(pixels[centre + 0]) - 64) <= 2);
+        SX_CHECK(std::abs(static_cast<int>(pixels[centre + 1]) - 128) <= 2);
+        SX_CHECK(std::abs(static_cast<int>(pixels[centre + 2]) - 191) <= 2);
+        D3D12_RANGE no_write{0, 0};
+        ASSERT_OK((CallSlot(source_readback, kF43ResUnmap, uintptr_t{0}, &no_write)));
+        return 0;
+    };
+
+    // A matching multisampled-to-single-sample pair records whole and reads back.
+    ASSERT_OK((transition(src_msaa, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_RESOLVE_SOURCE)));
+    ASSERT_OK((transition(dst_64, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_RESOLVE_DEST)));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{0}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((transition(dst_64, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE)));
+    ASSERT_OK((copy_to_readback(dst_64, readback)));
+    ASSERT_OK((submit_list()));
+    ASSERT_OK((CallSlot(queue, kQueueSignal, fence, uintptr_t{1}, uintptr_t{0})));
+    ASSERT_OK((wait_for_fence(1u)));
+    ASSERT_OK((check_cleared_centre(readback)));
+
+    // Refusals: 3D texture, single-sample source, mismatched destination sample
+    // count, out-of-range subresource and a rectangle outside the selected mip.
+    ASSERT_OK((CallSlot(allocator, kResolveAllocatorReset)));
+    ASSERT_OK((CallSlot(list, kResolveListReset, allocator, static_cast<void*>(nullptr))));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, tex_3d, uintptr_t{0}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{0}, src_1x,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_msaa, uintptr_t{0}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{3}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    D3D12_RECT outside{0, 0, static_cast<LONG>(kF43Width * 2),
+                       static_cast<LONG>(kF43Height)};
+    ASSERT_OK((CallSlot(list, kListResolveSubresourceRegion, dst_64, uintptr_t{0}, uintptr_t{0},
+                        uintptr_t{0}, src_msaa, uintptr_t{0}, &outside,
+                        uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                        uintptr_t{D3D12_RESOLVE_MODE_AVERAGE})));
+    // Unlike base extent records the region bounded by both selected mips.
+    D3D12_RECT full{0, 0, static_cast<LONG>(kF43Width), static_cast<LONG>(kF43Height)};
+    ASSERT_OK((CallSlot(list, kListResolveSubresourceRegion, dst_32, uintptr_t{0}, uintptr_t{0},
+                        uintptr_t{0}, src_msaa, uintptr_t{0}, &full,
+                        uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                        uintptr_t{D3D12_RESOLVE_MODE_AVERAGE})));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_32, uintptr_t{0}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((submit_list()));
+    ASSERT_OK((CallSlot(queue, kQueueSignal, fence, uintptr_t{2}, uintptr_t{0})));
+    ASSERT_OK((wait_for_fence(2u)));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(device, kResolveDeviceGetRemovedReason)),
+                int32_t{0});
+
+    // The same WARP device still resolves a following valid pair and reads it back.
+    ASSERT_OK((CallSlot(allocator, kResolveAllocatorReset)));
+    ASSERT_OK((CallSlot(list, kResolveListReset, allocator, static_cast<void*>(nullptr))));
+    void* dst_after = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, kF43Width, kF43Height,
+                                     1, 1, 1, D3D12_RESOURCE_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_COMMON);
+    SX_CHECK(dst_after != nullptr);
+    ASSERT_OK((transition(dst_after, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_RESOLVE_DEST)));
+    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_after, uintptr_t{0}, src_msaa,
+                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    ASSERT_OK((transition(dst_after, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE)));
+    ASSERT_OK((copy_to_readback(dst_after, readback_after)));
+    ASSERT_OK((submit_list()));
+    ASSERT_OK((CallSlot(queue, kQueueSignal, fence, uintptr_t{3}, uintptr_t{0})));
+    ASSERT_OK((wait_for_fence(3u)));
+    ASSERT_OK((check_cleared_centre(readback_after)));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(device, kResolveDeviceGetRemovedReason)),
+                int32_t{0});
+
+    ReleaseGuest(dst_after);
+    ReleaseGuest(readback_after);
+    ReleaseGuest(readback);
+    ReleaseGuest(rtv_heap);
+    ReleaseGuest(tex_3d);
+    ReleaseGuest(dst_msaa);
+    ReleaseGuest(src_1x);
+    ReleaseGuest(dst_32);
+    ReleaseGuest(dst_64);
+    ReleaseGuest(src_msaa);
+    ReleaseGuest(fence);
+    ReleaseGuest(list);
+    ReleaseGuest(allocator);
+    ReleaseGuest(queue);
+    ReleaseGuest(device);
+    _putenv_s("BLACKWALL_REAL_TITLE", saved_real.c_str());
+    std::cout << "[test_d3d12_xs_abi] #928: matching resolve read back, unlike base "
+                 "recorded as a bounded region, five refusals skipped, and the WARP device "
+                 "alive and resolving afterwards\n";
+    return 0;
+}
+
 }  // namespace
 #endif  // _WIN32
 
@@ -2746,6 +3006,7 @@ int main() {
     if (RunOutOfLineHeaderLive() != 0) return 1;
     if (RunResidencyPriorityWarpProbe() != 0) return 1;
     if (RunCopyShapeCompatibilityWarpProbe() != 0) return 1;
+    if (RunResolveValidationWarpProbe() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName
