@@ -616,3 +616,58 @@ Not verified: no retail title was run; the format-family table is this tree's
 reading of the desktop DXGI formats; and the host call the refused copy never
 made is the one that removes a device, so the WARP run's survival is the
 synthetic evidence for that refusal.
+
+## Resolve validation (issue #928)
+
+Both console resolve entry points (`CmdListResolveSubresource` and
+`CmdListResolveSubresourceRegion`) used to forward whatever pair of textures and
+subresources they were handed to the host. `PlanResolveValidation` in
+`include/blackwall/gpu/d3d12x_translate.h` and `src/gpu/d3d12x_translate.cpp`
+is the device-free decision both entry points now consult before they record a
+resolve:
+
+- **Both textures are 2D.** A 1D, 3D or buffer resource is refused with
+  `not-2d-texture`.
+- **Multisampled source, single-sampled destination.** A source with a sample
+  count of one or less is refused with `single-sample-source`, and a destination
+  whose sample count is not one is refused with `dest-sample-count`.
+- **Subresource bounds.** Each side's subresource index must name a mip and an
+  array slice the texture has; an out-of-range index is refused with
+  `subresource-out-of-range`.
+- **Rectangle inside the selected mip.** The source rectangle, or the whole
+  selected source mip when no rectangle is named, must lie inside the selected
+  source mip's extent and be non-empty; a rectangle reaching outside it is
+  refused with `mip-extent-outside-rect`.
+- **Matching pair records whole.** When both sides share their base extents,
+  array size and selected mip, the resolve records whole, and the region
+  entry point keeps the rectangle it named.
+- **Unlike pair records a bounded region.** An unlike base extent, array size or
+  mip selection records the region bounded by both selected mips: the
+  intersection of the requested rectangle (or the full source mip) with the
+  smaller selected mip extent.
+
+A matching or bounded region resolve records as before, an unlike pair through
+`CmdListResolveSubresource` is recorded through
+`ID3D12GraphicsCommandList1::ResolveSubresourceRegion` with the bounded rectangle
+and average mode, and a refused resolve returns before the host resolve and
+before the shadow bookkeeping: it is logged once per reason with
+`[Blackwall][d3d12_xs] resolve refused: entry=<entry> reason=<name>` and moves
+the `resolve_refused=` counter on the shim `[STATS]` line beside
+`resolve_region=`. The check is the class B switch
+`BLACKWALL_D3D12X_RESOLVE_VALIDATION`, on by default: exact `0` restores the
+unchecked forwarding, and any other value or unset keeps the check on.
+
+`tests/test_d3d12x_translate.cpp` covers the plan device-free (a matching pair
+whole and with a rectangle, unlike base extent, array size and mip selection
+falling back to the bounded region, a rectangle clipped to it, and each refusal:
+3D texture, single-sample source, non-single-sampled destination, out-of-range
+subresource on both sides and a rectangle outside the mip).
+`tests/test_d3d12_xs_abi.cpp` drives the guest COM list on WARP: a matching
+multisampled resolve is read back pixel for pixel, an unlike base extent is
+recorded as the bounded region, each refused case is skipped before the host
+call, and the same WARP device still reports `S_OK` and resolves a following
+valid pair afterwards.
+
+Not verified: no retail title was run; the switch-off path is the old forwarding
+and is not driven by a live test; and the WARP device staying alive is the
+synthetic evidence that a refused resolve no longer reaches the host.

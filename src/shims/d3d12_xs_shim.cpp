@@ -2430,6 +2430,18 @@ bool CopyShapeCheckEnabled() {
     return enabled;
 }
 
+// Issue #928: the resolve validation plan in front of the two resolve entry
+// points. Class B and on by default: an exact 0 restores the unchecked
+// forwarding the two calls had, and any other value or unset keeps the check on.
+// Read once per process.
+bool ResolveValidationEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_RESOLVE_VALIDATION");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 // N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
 // B change, so it is off unless the run asks for it. The runner publishes the
 // switch in the process environment (`--shader-heap-ceiling`), because this DLL
@@ -13387,6 +13399,12 @@ std::atomic<uint64_t> g_copy_compat_refused{0};
 std::atomic<uint64_t> g_copy_compat_clipped{0};
 std::atomic<uint32_t> g_copy_compat_last_reason{0};
 std::atomic<uint64_t> g_copy_refusal_log_mask{0};
+// Issue #928: the resolve validation outcomes. Refused counts resolves the
+// plan stopped before the host call; Region counts the unlike pairs the plan
+// recorded as a region bounded by both selected mips.
+std::atomic<uint64_t> g_resolve_refused{0};
+std::atomic<uint64_t> g_resolve_region{0};
+std::atomic<uint64_t> g_resolve_refusal_log_mask{0};
 
 #if defined(_WIN32)
 d3d12x::CopyShape CopyShapeFromResource(ID3D12Resource* resource, uint32_t subresource) {
@@ -13469,6 +13487,28 @@ void NoteCopyRefusal(const d3d12x::CopyCompatibilityPlan& plan, const char* entr
 void NoteCopyAccepted(const d3d12x::CopyCompatibilityPlan& plan) {
     g_copy_compat_accepted.fetch_add(1, std::memory_order_relaxed);
     if (plan.clipped) g_copy_compat_clipped.fetch_add(1, std::memory_order_relaxed);
+}
+
+// A refused resolve is counted and named once per reason: the first refusal of
+// each reason prints one diagnostic line, and later refusals of the same reason
+// move the counter without repeating the line. It never reaches the host call.
+void NoteResolveRefusal(const d3d12x::ResolveValidationPlan& plan, const char* entry) {
+    g_resolve_refused.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t code = static_cast<uint32_t>(plan.reason);
+    if (code > 0 && code <= 63) {
+        const uint64_t bit = 1ull << (code - 1);
+        if ((g_resolve_refusal_log_mask.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) return;
+    }
+    const std::string_view name = d3d12x::ResolveRefusalReasonName(plan.reason);
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] resolve refused: entry=%s reason=%.*s\n", entry,
+                 static_cast<int>(name.size()), name.data());
+    std::fflush(stderr);
+}
+
+void NoteResolvePlan(const d3d12x::ResolveValidationPlan& plan) {
+    if (plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+        g_resolve_region.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // Runs the plan over one whole-resource copy. False means the copy is refused
@@ -13883,6 +13923,15 @@ void MaybePrintStats(uint64_t frame) {
             command_allocator_fields, sizeof(command_allocator_fields),
             g_command_allocator_null_device.load(std::memory_order_relaxed),
             g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #928: the resolve validation outcomes, always present so a stats
+        // run states both the refused resolves and the region fallbacks.
+        char resolve_plan_fields[96] = {};
+        std::snprintf(resolve_plan_fields, sizeof(resolve_plan_fields),
+                      "resolve_refused=%llu resolve_region=%llu ",
+                      static_cast<unsigned long long>(
+                          g_resolve_refused.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(
+                          g_resolve_region.load(std::memory_order_relaxed)));
         // Issue #922: the live GPU timestamp tick source outcomes, always on the
         // line so a stats run states whether the source answered or refused;
         // both stay zero with the switch off, when no pair is ever made.
@@ -13956,7 +14005,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -13974,8 +14023,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     frame_gpu_fields, command_allocator_fields, host_exception_fields,
-                     guest_call_site_fields, stall_fields,
+                     frame_gpu_fields, command_allocator_fields, resolve_plan_fields,
+                     host_exception_fields, guest_call_site_fields, stall_fields,
                      frame_gate_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
@@ -15519,6 +15568,49 @@ uint32_t TrackedStateOfHandle(uintptr_t handle) {
     if (proxy->lpVtbl != kXboxResourceProxyVtbl.data()) return 0;
     return proxy->tracked_state.load(std::memory_order_relaxed);
 }
+
+// Issue #928: one side of a resolve as the plain values the device-free plan
+// reads, from the host resource and the selected subresource.
+d3d12x::ResolveShape ResolveShapeFromResource(ID3D12Resource* resource, uint32_t subresource) {
+    d3d12x::ResolveShape shape;
+    if (!resource) return shape;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    shape.dimension = static_cast<uint32_t>(desc.Dimension);
+    shape.width = static_cast<uint32_t>(desc.Width);
+    shape.height = desc.Height;
+    shape.depth_or_array_size = desc.DepthOrArraySize;
+    shape.mip_levels = desc.MipLevels;
+    shape.sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+    shape.subresource = subresource;
+    return shape;
+}
+
+// Runs the resolve plan over one pair. False means the resolve is refused and
+// must not reach the host call; otherwise the plan carries the rectangle the
+// shim records (whole for a matching pair, bounded by both selected mips for an
+// unlike pair).
+bool CheckResolveShape(ID3D12Resource* dst, uint32_t dst_subresource, ID3D12Resource* src,
+                       uint32_t src_subresource, bool has_rect, const D3D12_RECT* rect,
+                       d3d12x::ResolveValidationPlan* out_plan, const char* entry) {
+    d3d12x::ResolveValidationRequest request;
+    request.dst = ResolveShapeFromResource(dst, dst_subresource);
+    request.src = ResolveShapeFromResource(src, src_subresource);
+    if (has_rect && rect != nullptr) {
+        request.has_source_rect = true;
+        request.source_rect.left = static_cast<uint32_t>(rect->left);
+        request.source_rect.top = static_cast<uint32_t>(rect->top);
+        request.source_rect.right = static_cast<uint32_t>(rect->right);
+        request.source_rect.bottom = static_cast<uint32_t>(rect->bottom);
+    }
+    const d3d12x::ResolveValidationPlan plan = d3d12x::PlanResolveValidation(request);
+    *out_plan = plan;
+    if (plan.kind == d3d12x::ResolvePlanKind::Refuse) {
+        NoteResolveRefusal(plan, entry);
+        return false;
+    }
+    NoteResolvePlan(plan);
+    return true;
+}
 #endif
 
 // ID3D12GraphicsCommandList::ResolveSubresource.
@@ -15532,9 +15624,35 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
     if (!obj || !obj->pc_list || !dst || !src) return static_cast<intptr_t>(E_INVALIDARG);
-    obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
-                                    static_cast<UINT>(srcSubresource),
-                                    static_cast<DXGI_FORMAT>(format));
+    d3d12x::ResolveValidationPlan resolve_plan;
+    if (ResolveValidationEnabled() &&
+        !CheckResolveShape(dst, static_cast<uint32_t>(dstSubresource), src,
+                           static_cast<uint32_t>(srcSubresource), false, nullptr, &resolve_plan,
+                           "ResolveSubresource")) {
+        return 0;
+    }
+    if (ResolveValidationEnabled() &&
+        resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+        // Unlike base extents, array size or mip selection records the region
+        // bounded by both selected mips through the region resolve call.
+        auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj->pc_list);
+        if (list) {
+            D3D12_RECT rect{};
+            rect.left = static_cast<LONG>(resolve_plan.rect.left);
+            rect.top = static_cast<LONG>(resolve_plan.rect.top);
+            rect.right = static_cast<LONG>(resolve_plan.rect.right);
+            rect.bottom = static_cast<LONG>(resolve_plan.rect.bottom);
+            list->ResolveSubresourceRegion(
+                dst, static_cast<UINT>(dstSubresource), 0, 0, src,
+                static_cast<UINT>(srcSubresource), &rect, static_cast<DXGI_FORMAT>(format),
+                D3D12_RESOLVE_MODE_AVERAGE);
+            list->Release();
+        }
+    } else {
+        obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
+                                        static_cast<UINT>(srcSubresource),
+                                        static_cast<DXGI_FORMAT>(format));
+    }
     // The copy is recorded after the command, as `CmdListCopyResource` records
     // its own: a write that comes later cannot be mistaken for one the copy
     // already saw.
@@ -15780,6 +15898,28 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // Issue #928: both resolve entry points consult the device-free plan before
+    // the host call. A matching pair keeps the rectangle it named, an unlike
+    // pair records the region bounded by both selected mips, and a refusal
+    // returns before the host resolve and the shadow bookkeeping.
+    D3D12_RECT* host_rect = reinterpret_cast<D3D12_RECT*>(pSrcRect);
+    D3D12_RECT clipped_rect{};
+    if (ResolveValidationEnabled()) {
+        d3d12x::ResolveValidationPlan resolve_plan;
+        if (!CheckResolveShape(dst, static_cast<uint32_t>(dstSub), src,
+                               static_cast<uint32_t>(srcSub), host_rect != nullptr, host_rect,
+                               &resolve_plan, "ResolveSubresourceRegion")) {
+            list->Release();
+            return 0;
+        }
+        if (resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+            clipped_rect.left = static_cast<LONG>(resolve_plan.rect.left);
+            clipped_rect.top = static_cast<LONG>(resolve_plan.rect.top);
+            clipped_rect.right = static_cast<LONG>(resolve_plan.rect.right);
+            clipped_rect.bottom = static_cast<LONG>(resolve_plan.rect.bottom);
+            host_rect = &clipped_rect;
+        }
+    }
     // i443: a decompress resolve reads the source surface through the copy
     // engine, so the fast-clear/compression table decides whether the host
     // resolve is still needed. A second decompress of a surface the first read
@@ -15807,8 +15947,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     }
     list->ResolveSubresourceRegion(dst, static_cast<UINT>(dstSub), static_cast<UINT>(dstX),
                                   static_cast<UINT>(dstY), src, static_cast<UINT>(srcSub),
-                                  reinterpret_cast<D3D12_RECT*>(pSrcRect),
-                                  static_cast<DXGI_FORMAT>(format),
+                                  host_rect, static_cast<DXGI_FORMAT>(format),
                                   static_cast<D3D12_RESOLVE_MODE>(mode));
     // The destination holds whatever the resolve wrote, not the metadata the
     // table may have held for it, so the write ends it.

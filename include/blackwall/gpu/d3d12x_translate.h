@@ -1317,4 +1317,76 @@ struct CopyCompatibilityPlan {
 
 CopyCompatibilityPlan PlanCopyCompatibility(const CopyCompatibilityRequest& request);
 
+// ---------------------------------------------------------------------------
+// Resolve validation (issue #928)
+// ---------------------------------------------------------------------------
+//
+// Both console resolve entry points handed the host whatever pair they were
+// given. This plan is the device-free answer both entry points consult before
+// they record a resolve: both resources are 2D textures, the source is
+// multisampled and the destination is single-sampled, both subresources exist,
+// and the rectangle lies inside the selected source mip. A matching pair (same
+// base extents, array size and selected mip) records whole; an unlike pair
+// records the region bounded by both selected mips.
+
+enum class ResolvePlanKind : std::uint8_t {
+    ResolveWhole,
+    ResolveRegion,
+    Refuse,
+};
+
+enum class ResolveRefusalReason : std::uint32_t {
+    None = 0,
+    NotTexture2D,
+    SingleSampleSource,
+    DestinationSampleCount,
+    SubresourceOutOfRange,
+    MipExtentOutsideRect,
+};
+
+std::string_view ResolvePlanKindName(ResolvePlanKind kind);
+std::string_view ResolveRefusalReasonName(ResolveRefusalReason reason);
+
+// One side of a resolve as plain values.
+struct ResolveShape {
+    // ResourceDimension values: 1 buffer, 2 to 4 texture.
+    std::uint32_t dimension = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 1;
+    std::uint32_t depth_or_array_size = 1;
+    std::uint32_t mip_levels = 1;
+    std::uint32_t sample_count = 1;
+    std::uint32_t subresource = 0;
+};
+
+struct ResolveRect {
+    std::uint32_t left = 0;
+    std::uint32_t top = 0;
+    std::uint32_t right = 0;
+    std::uint32_t bottom = 0;
+};
+
+struct ResolveValidationRequest {
+    ResolveShape dst;
+    ResolveShape src;
+    // A region resolve with no source rectangle names the whole selected
+    // source mip.
+    bool has_source_rect = false;
+    ResolveRect source_rect;
+};
+
+struct ResolveValidationPlan {
+    ResolvePlanKind kind = ResolvePlanKind::Refuse;
+    ResolveRefusalReason reason = ResolveRefusalReason::None;
+    // Selected mip index of each side (subresource modulo mip levels).
+    std::uint32_t dst_mip = 0;
+    std::uint32_t src_mip = 0;
+    // The source rectangle the shim records. For a matching pair it is the
+    // request's rectangle or the whole selected source mip; for an unlike pair
+    // it is bounded by both selected mips.
+    ResolveRect rect;
+};
+
+ResolveValidationPlan PlanResolveValidation(const ResolveValidationRequest& request);
+
 }  // namespace blackwall::gpu::d3d12x
