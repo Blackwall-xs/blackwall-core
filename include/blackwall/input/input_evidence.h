@@ -63,6 +63,8 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/runtime/child_run_state.h"
+
 namespace blackwall::input {
 
 // The schema tag of the document this module writes. A reader refuses any
@@ -169,6 +171,13 @@ struct InputEvidenceSnapshot {
 // The counters and the ring as one snapshot. Answers an all-zero snapshot when
 // the switch is unset.
 InputEvidenceSnapshot SnapshotInputEvidence();
+
+// Issue #926: the input snapshot the parent's evidence guard writes for a
+// child-process boot, built from the guest counters the child run-state page
+// carried. An absent page answers an all-zero snapshot; the change-event ring
+// stays empty because the page carries counters only.
+InputEvidenceSnapshot SnapshotInputEvidenceForChild(
+    const runtime::ChildRunStateSnapshot& child);
 
 // One `blackwall.input-evidence/1` JSON document. Zero latency samples are
 // written (an empty array and a count of zero) when no change event was

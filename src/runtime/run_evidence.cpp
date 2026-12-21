@@ -28,8 +28,10 @@
 #include <vector>
 
 #include "blackwall/audio/av_sync_live.h"
+#include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
 
@@ -1006,6 +1008,122 @@ const char* RunEvidenceExitClassForBootStatus(const Status& status) {
         }
     }
     return kRunEvidenceExitBootError;
+}
+
+const char* RunEvidenceExitClassForChildExit(bool timed_out, int exit_code,
+                                             bool frame_stall_armed) {
+    if (timed_out) return kRunEvidenceExitGuestTimeout;
+    if (exit_code == 0) return kRunEvidenceExitClean;
+    if (frame_stall_armed &&
+        runtime::BootCodeNamesFrameStall(static_cast<uint32_t>(exit_code))) {
+        return kRunEvidenceExitStall;
+    }
+    return kRunEvidenceExitGuestNonZero;
+}
+
+namespace {
+
+Json* MutableMember(Json* object, const char* key) {
+    if (object == nullptr || object->type != Json::Type::kObject) return nullptr;
+    for (auto& member : object->members) {
+        if (member.first == key) return &member.second;
+    }
+    return nullptr;
+}
+
+bool ChildWroteInputCounters(const input::InputEvidenceSnapshot& snapshot) {
+    if (snapshot.present) return true;
+    for (uint32_t k = 0; k < input::kInputEvidenceKindCount; ++k) {
+        const input::InputKindCounts& counts = snapshot.counts[k];
+        if (counts.devices_connected != 0 || counts.polls != 0 || counts.readings != 0 ||
+            counts.changes != 0 || counts.disconnects != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChildWroteSaveCounters(const save_evidence::SaveEvidenceSnapshot& snapshot) {
+    return snapshot.present || snapshot.write_count != 0 || snapshot.readback_count != 0 ||
+           snapshot.bytes_written != 0 || snapshot.sequence != 0 || snapshot.readback_ok ||
+           snapshot.restart_ok || snapshot.ledger_ignored != 0 || !snapshot.key.empty();
+}
+
+void LogChildRecordNotFinalized(const char* reason) {
+    std::fprintf(stderr, "[Blackwall][run-evidence] child record not finalized: %s\n", reason);
+    std::fflush(stderr);
+}
+
+}  // namespace
+
+bool FinalizeChildRunEvidenceRecord(const std::string& record_path,
+                                    const std::string& exit_class,
+                                    const runtime::ChildRunStateSnapshot& child_run_state) {
+    if (record_path.empty()) return false;
+    std::string text;
+    if (!ReadTextFile(std::filesystem::path(record_path), &text)) {
+        return false;
+    }
+    Json doc;
+    std::string parse_error;
+    if (!Json::Parse(text, &doc, &parse_error) || doc.type != Json::Type::kObject) {
+        LogChildRecordNotFinalized("document is not a JSON object");
+        return false;
+    }
+    std::string schema;
+    if (!StringMember(&doc, "schema", &schema) || schema != kRunEvidenceSchema) {
+        LogChildRecordNotFinalized("schema is not the run evidence schema");
+        return false;
+    }
+    Json* boot = MutableMember(&doc, "boot_report");
+    if (boot == nullptr || boot->type != Json::Type::kObject) {
+        LogChildRecordNotFinalized("boot_report is missing or not an object");
+        return false;
+    }
+    std::string existing_class;
+    const Json* existing = Member(boot, "exit_class");
+    if (existing == nullptr || existing->type != Json::Type::kString) {
+        LogChildRecordNotFinalized("boot_report.exit_class is missing or not a string");
+        return false;
+    }
+    existing_class = existing->text;
+    if (!existing_class.empty() && existing_class != kRunEvidenceExitUnknown) {
+        // The record already carries a determined exit class: leave it alone.
+        return false;
+    }
+    boot->Set("exit_class", Json::MakeString(exit_class.empty() ? std::string(kRunEvidenceExitUnknown)
+                                                                : exit_class));
+    if (child_run_state.present) {
+        const input::InputEvidenceSnapshot input_snapshot =
+            input::SnapshotInputEvidenceForChild(child_run_state);
+        if (ChildWroteInputCounters(input_snapshot)) {
+            Json input_doc;
+            if (Json::Parse(input::FormatInputEvidenceJson(input_snapshot), &input_doc,
+                            &parse_error) &&
+                input_doc.type == Json::Type::kObject) {
+                doc.Set("input", std::move(input_doc));
+            }
+        }
+        const save_evidence::SaveEvidenceSnapshot save_snapshot =
+            save_evidence::SnapshotSaveEvidenceForChild(child_run_state);
+        if (ChildWroteSaveCounters(save_snapshot)) {
+            Json save_doc;
+            if (Json::Parse(save_evidence::FormatSaveEvidenceJson(save_snapshot), &save_doc,
+                            &parse_error) &&
+                save_doc.type == Json::Type::kObject) {
+                doc.Set("save", std::move(save_doc));
+            }
+        }
+    }
+    std::string out = doc.Dump();
+    out.push_back('\n');
+    const AtomicWriteOutcome outcome =
+        WriteFileAtomicWithRetry(record_path, out.data(), out.size());
+    if (!outcome.ok) {
+        LogChildRecordNotFinalized("record could not be rewritten atomically");
+        return false;
+    }
+    return true;
 }
 
 // Issue #744: the process-wide device-lost flag and fault line.

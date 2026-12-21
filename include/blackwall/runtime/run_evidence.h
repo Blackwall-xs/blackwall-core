@@ -51,6 +51,7 @@
 
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/status.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/save_evidence.h"
 
@@ -192,6 +193,28 @@ inline constexpr char kRunEvidenceExitClassSwitchName[] = "BLACKWALL_EVIDENCE_EX
 // exit and child-process timeout statuses, and `boot_error` for any other
 // failure.
 const char* RunEvidenceExitClassForBootStatus(const Status& status);
+
+// Issue #926: maps a reaped child-process exit to the record's exit class:
+// `guest_timeout` when the bounded wait expired, `clean` for exit code 0,
+// `stall` for the frame-stall exit code while the watchdog switch is armed,
+// and `guest_exit_nonzero` for every other non-zero guest exit.
+const char* RunEvidenceExitClassForChildExit(bool timed_out, int exit_code,
+                                             bool frame_stall_armed = false);
+
+// Issue #926: finalizes the evidence record a child-process boot wrote when
+// its shim unloaded, after the parent reaped the child. The record at
+// `record_path` (the path the evidence-out switch named) is parsed with the
+// JSON parser and field-checked; an absent or `unknown` exit class is replaced
+// with `exit_class`, the guest input and save counters carried by
+// `child_run_state` are merged into the `input` and `save` members when the
+// child wrote any, and the document is rewritten atomically. A record that
+// already carries a determined exit class, and one whose counters are empty,
+// are left as they were; a missing, unreadable, malformed or wrong-schema
+// record is left untouched with one log line for a corrupt one. Answers true
+// only when the record was rewritten.
+bool FinalizeChildRunEvidenceRecord(const std::string& record_path,
+                                    const std::string& exit_class,
+                                    const runtime::ChildRunStateSnapshot& child_run_state);
 
 // Issue #744: the process-wide device-lost state. The device-lost trap and the
 // present path record it, and any module's RunEvidenceSession::Finish folds it

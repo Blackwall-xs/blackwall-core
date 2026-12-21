@@ -232,18 +232,24 @@ void InputEvidenceBeginRun() {
 }
 
 void InputEvidenceNoteDeviceConnected(InputKind kind) {
+    // Issue #926: mirror the guest counter into the child run-state page first;
+    // it is inert when the page is not armed and does not depend on the input
+    // evidence switch.
+    blackwall::runtime::ChildRunStateNoteInputDeviceConnected(KindIndex(kind));
     if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
     page.devices_connected[KindIndex(kind)].fetch_add(1, std::memory_order_relaxed);
 }
 
 void InputEvidenceNoteDeviceDisconnected(InputKind kind) {
+    blackwall::runtime::ChildRunStateNoteInputDeviceDisconnected(KindIndex(kind));
     if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
     page.disconnects[KindIndex(kind)].fetch_add(1, std::memory_order_relaxed);
 }
 
 void InputEvidenceNoteReading(InputKind kind, bool changed, uint64_t sequence, uint64_t detail) {
+    blackwall::runtime::ChildRunStateNoteInputReading(KindIndex(kind), changed);
     if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
     const uint32_t k = KindIndex(kind);
@@ -263,6 +269,7 @@ void InputEvidenceNotePresentedFrame() {
     // run-state page. Inert when BLACKWALL_CHILD_RUN_STATE is unset, and
     // updated even when the input evidence record itself is off.
     blackwall::runtime::ChildRunStateNotePresented();
+    blackwall::runtime::ChildRunStateNoteInputPresentedFrame();
     if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
     page.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -301,6 +308,26 @@ InputEvidenceSnapshot SnapshotInputEvidence() {
         out.change_events.push_back(event);
     }
     UnlockPage(page);
+    return out;
+}
+
+InputEvidenceSnapshot SnapshotInputEvidenceForChild(
+    const runtime::ChildRunStateSnapshot& child) {
+    InputEvidenceSnapshot out;
+    if (!child.present) return out;
+    uint64_t devices = 0;
+    for (uint32_t k = 0; k < kInputEvidenceKindCount; ++k) {
+        InputKindCounts& counts = out.counts[k];
+        counts.devices_connected = child.input_devices_connected[k];
+        counts.disconnects = child.input_disconnects[k];
+        counts.polls = child.input_polls[k];
+        counts.readings = child.input_readings[k];
+        counts.changes = child.input_changes[k];
+        devices += counts.devices_connected;
+    }
+    out.present = devices > 0;
+    out.presented_frames = child.input_presented_frames;
+    out.changes_recorded = child.input_changes_recorded;
     return out;
 }
 

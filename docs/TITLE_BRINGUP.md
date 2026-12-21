@@ -474,7 +474,28 @@ in-process one, and reads it at child exit to fill `frames_presented` and
 `frames_refused` of the boot report. A page the child never marked ready is
 reported absent (`[Blackwall][child-run-state] present=no`) and the frames stay
 zero; a child that loaded the shim and presented nothing reports a ready page
-with zero frames.
+with zero frames. **Issue
+[#926](https://github.com/Blackwall-xs/blackwall-core/issues/926)** raises the
+page layout to version 3 with the guest input counters (per-kind devices
+connected, disconnects, polls, readings, changes, presented frames and changes
+recorded) and a fixed save-counter block (generated key, present, write and
+read-back counts, bytes written, sequence, read-back and restart verdicts and
+ledger-ignored count). The guest input and save paths mirror their counters
+into the page whenever it is armed, even when the input or save evidence switch
+is unset; a page whose layout version does not match this build reads as absent
+and is not mapped by a producer. After reaping the child, the parent maps the
+observed exit code to the record's exit class (`clean` for zero,
+`guest_exit_nonzero`, `stall` for the stall code while the watchdog switch is
+armed, `guest_timeout` for the bounded wait), opens the record the evidence-out
+switch names, parses it with the existing JSON parser, replaces an absent or
+`unknown` exit class, merges the guest input and save counters into the `input`
+and `save` members when the child wrote any, and rewrites the record atomically.
+A record that already carries a determined exit class and a child that wrote no
+counters are left as they were; a missing, unreadable, malformed or wrong-schema
+record is left untouched, with one `[Blackwall][run-evidence] child record not
+finalized:` line for a corrupt one. The parent's input and save evidence guards
+read the same page snapshot for a child boot, and the in-process record path is
+unchanged.
 
 **No title meets this bar yet.** No commercial title boots to a frame on this
 runner today (section 1 and issue
@@ -807,9 +828,12 @@ paths never record the same pass twice; a caller path for
 `BLACKWALL_AV_SYNC_EVIDENCE` leaves the run directory's
 `av-sync.json` absent with the named skip line, and a child-process directory
 carries the child's periodic checkpoint rather than a final summary. In child-process mode the record
-is written inside the guest process when the shim unloads, where the runner's
-exit class is not available, so it states `exit_class` `unknown` and fails
-`no_fatal_fault` even after a clean guest exit. A run that crashes writes no
+is written inside the guest process when the shim unloads with `exit_class`
+`unknown`, and the parent finalizes it after the child is reaped with the
+observed exit class and the guest input and save counters of the run-state page
+(issue #926). The page carries counters only, so a merged `input` document keeps
+an empty change-event ring; a child killed before its shim unloads (the parent's
+frame-stall termination) leaves no record to finalize. A run that crashes writes no
 record; a destructive kill during the write can leave a partial file, which
 the verifier refuses (exit 2). `first_frame_ms` is the accumulator's own
 first-frame measurement (first present slot to first presented frame); it is
@@ -837,5 +861,5 @@ synthetic records and the built fixtures only. The save evidence restart verdict
 is judged inside one process by reopening a fresh provider on the same root and
 across processes through the persisted ledger beside the save root, exercised
 by a simulated second process session in the tests rather than a real two-launch
-title round trip, and in a child-process boot the runner's page does not carry
-the guest process's save counters.
+title round trip, and in a child-process boot the runner's input and save guards read
+the guest counters from the child run-state page.
