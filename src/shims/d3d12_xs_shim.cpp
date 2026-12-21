@@ -39,6 +39,7 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/dirty_diff.h"
+#include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
@@ -2345,6 +2346,18 @@ bool D3d12xTranslateEnabled() {
 bool ExtendedSlotsEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BLACKWALL_D3D12X_EXTENDED_SLOTS");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// F8: the memory-value wait watcher behind a class B switch. With the switch
+// off `ApplyBottomOfPipeWaits` keeps the queued path unchanged; with it on,
+// each wait on a value that was written is honoured through the lazy watcher
+// thread in src/gpu/fence_wait.cpp instead of a blocking queue wait.
+bool MemoryWaitWatcherEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_MEMORY_WAIT_WATCHER");
         return v && v[0] == '1';
     }();
     return enabled;
@@ -16405,12 +16418,35 @@ void ReleaseBottomOfPipeContext(BottomOfPipeContext* ctx) {
     delete ctx;
 }
 
+// Bounded budget for one memory-value wait honoured through the watcher
+// thread: five minutes, the same ceiling a sliced fence wait may use.
+constexpr uint32_t kMemoryWaitWatchTimeoutMs = 300000;
+
 // Orders the waits a submission carries before the submission itself. A wait is
 // a queue wait on the fence the writing queue armed, so the GPU honours it before
 // the first command of the lists and the CPU never stalls.
 void ApplyBottomOfPipeWaits(XboxD3D12CommandQueueProxy* obj,
                             const std::vector<d3d12x::BottomOfPipeCommand>& waits) {
+    const bool watcher = MemoryWaitWatcherEnabled();
     for (const auto& wait : waits) {
+        if (watcher) {
+            // Class B on: honour the wait through the lazy watcher thread
+            // instead of a blocking queue wait on the armed fence. The watched
+            // address is the host-side view of the GPU address the title named.
+            const auto outcome = blackwall::gpu::WaitOnMemoryValue(
+                reinterpret_cast<void*>(static_cast<uintptr_t>(wait.address)),
+                wait.value,
+                wait.op == d3d12x::BottomOfPipeOp::Wait64
+                    ? blackwall::gpu::kMemoryWaitWord64
+                    : blackwall::gpu::kMemoryWaitWord32,
+                kMemoryWaitWatchTimeoutMs);
+            if (outcome == blackwall::gpu::MemoryWaitOutcome::Completed) {
+                g_bop_waits_ordered.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
         d3d12x::BottomOfPipeFence armed;
         {
             std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
