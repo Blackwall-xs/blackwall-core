@@ -27,7 +27,12 @@
 #include <windows.h>
 #include <dxgi.h>
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 // Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
@@ -150,10 +155,99 @@ void ReleasePlaceholder(uintptr_t address) {
     VirtualFree(reinterpret_cast<void*>(address), 0, MEM_RELEASE);
 }
 
+// Issue #937: one pagefile-backed section per frame on the copy fallback path,
+// so every alias of a frame maps the same private backing page.
+void* CreateSharedPageSection() {
+    return CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                              static_cast<DWORD>(kXMemPageBytes), nullptr);
+}
+
+void CloseSharedPageSection(void* section) {
+    if (section) {
+        CloseHandle(static_cast<HANDLE>(section));
+    }
+}
+
+// The fallback region is reserved one 64 KiB page at a time, so this page's own
+// reservation is released first and the shared section view takes its place.
+bool MapSharedPageAt(void* section, uintptr_t address) {
+    if (!VirtualFree(reinterpret_cast<void*>(address), 0, MEM_RELEASE)) {
+        return false;
+    }
+    void* view = nullptr;
+    {
+        MemoryStallTimer timer(MemoryStallKind::Map);
+        view = MapViewOfFileEx(static_cast<HANDLE>(section), FILE_MAP_ALL_ACCESS, 0, 0,
+                               static_cast<SIZE_T>(kXMemPageBytes),
+                               reinterpret_cast<void*>(address));
+    }
+    if (view == reinterpret_cast<void*>(address)) {
+        return true;
+    }
+    if (view) {
+        UnmapViewOfFile(view);
+    }
+    (void)VirtualAlloc(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_RESERVE, PAGE_NOACCESS);
+    return false;
+}
+
+bool UnmapSharedPageAt(uintptr_t address) {
+    if (!UnmapViewOfFile(reinterpret_cast<void*>(address))) {
+        return false;
+    }
+    return VirtualAlloc(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_RESERVE,
+                        PAGE_NOACCESS) != nullptr;
+}
+
 #else
 
 bool ReservePlaceholder(uintptr_t, size_t) { return false; }
 void ReleasePlaceholder(uintptr_t) {}
+
+// Issue #937: a POSIX shared memory object backs one frame, mapped read-write
+// at each alias address with MAP_SHARED so all aliases are the same page.
+int CreateSharedPageFd() {
+#if defined(__linux__) && defined(SYS_memfd_create)
+    const int memfd = static_cast<int>(syscall(SYS_memfd_create, "blackwall-xmem-page", 0u));
+    if (memfd >= 0) {
+        if (ftruncate(memfd, static_cast<off_t>(kXMemPageBytes)) == 0) {
+            return memfd;
+        }
+        close(memfd);
+    }
+#endif
+    static std::atomic<uint64_t> next_name{0};
+    char path[80];
+    std::snprintf(path, sizeof(path), "/tmp/blackwall-xmem-%ld-%llu", static_cast<long>(getpid()),
+                  static_cast<unsigned long long>(next_name.fetch_add(1, std::memory_order_relaxed)));
+    const int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    (void)unlink(path);
+    if (ftruncate(fd, static_cast<off_t>(kXMemPageBytes)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void CloseSharedPageFd(int fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+bool MapSharedPageAt(int fd, uintptr_t address) {
+    void* view = mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, fd, 0);
+    return view != MAP_FAILED && reinterpret_cast<uintptr_t>(view) == address;
+}
+
+bool UnmapSharedPageAt(uintptr_t address) {
+    return mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+}
 
 // Issue #806: a hintless reservation has no address to honour, and the fixed
 // arena candidate can be blocked over its whole range by the host (a sanitizer
@@ -256,6 +350,32 @@ void XMemMetrics::RecordFrameAliasReleased(uint64_t aliases_remaining) {
     }
 }
 
+void XMemMetrics::RecordSharedBackingPageCreated() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++shared_backing_pages_;
+    ++shared_backing_pages_total_;
+}
+
+void XMemMetrics::RecordSharedBackingPageReleased() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shared_backing_pages_ > 0) {
+        --shared_backing_pages_;
+    }
+}
+
+void XMemMetrics::RecordTwoMiBViewCreated() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++views_2mb_;
+    ++views_2mb_total_;
+}
+
+void XMemMetrics::RecordTwoMiBViewReleased() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (views_2mb_ > 0) {
+        --views_2mb_;
+    }
+}
+
 void XMemMetrics::RecordRungServed(XMemRung rung, XMemRangeClass range_class) {
     const size_t rung_index = static_cast<size_t>(rung);
     const size_t class_index = static_cast<size_t>(range_class);
@@ -326,6 +446,10 @@ XMemMetricsSnapshot XMemMetrics::Snapshot(uint64_t mapped_pages, uint64_t used_p
     out.aliased_frames = aliased_frames_;
     out.max_frame_aliases = max_frame_aliases_;
     out.alias_bindings_total = alias_bindings_total_;
+    out.shared_backing_pages = shared_backing_pages_;
+    out.shared_backing_pages_total = shared_backing_pages_total_;
+    out.views_2mb = views_2mb_;
+    out.views_2mb_total = views_2mb_total_;
     for (size_t rung = 0; rung < 4; ++rung) {
         for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
             out.ranges_by_rung[rung][cls] = ranges_by_rung_[rung][cls];
@@ -351,6 +475,10 @@ void XMemMetrics::Reset() {
     aliased_frames_ = 0;
     max_frame_aliases_ = 0;
     alias_bindings_total_ = 0;
+    shared_backing_pages_ = 0;
+    shared_backing_pages_total_ = 0;
+    views_2mb_ = 0;
+    views_2mb_total_ = 0;
     for (auto& rung : ranges_by_rung_) {
         for (auto& count : rung) {
             count = 0;
@@ -611,6 +739,46 @@ Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
     return Status::Ok();
 #else
     (void)pfn;
+    (void)address;
+    return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
+#endif
+}
+
+Status XMemPhysicalPageStore::MapClusterAtIdentity(XMemPfn base_pfn, void* address) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (base_pfn == kXMemInvalidPfn || base_pfn % kXMemClusterPages != 0 ||
+        static_cast<uint64_t>(base_pfn) + kXMemClusterPages > capacity_pages_) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A 2 MiB view needs a cluster-aligned base PFN");
+    }
+    if (!address || reinterpret_cast<uintptr_t>(address) % kXMemClusterBytes != 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A 2 MiB view needs a 2 MiB aligned address");
+    }
+    const size_t cluster = base_pfn / kXMemClusterPages;
+    void* section = EnsureSectionLocked(cluster);
+    if (!section) {
+        return Status::Error(StatusCode::OutOfMemory, "Physical page section is unavailable");
+    }
+    void* view = nullptr;
+    {
+        MemoryStallTimer timer(MemoryStallKind::Map);
+        view = MappingApi().map_view3(static_cast<HANDLE>(section), GetCurrentProcess(), address, 0,
+                                      static_cast<SIZE_T>(kXMemClusterBytes),
+                                      MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    }
+    if (view != address) {
+        return Status::Error(StatusCode::DeviceError,
+                             "MapViewOfFile3 failed at the 2 MiB identity address");
+    }
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        WatchViewLocked(base_pfn + i,
+                        static_cast<uint8_t*>(address) + static_cast<size_t>(i) * kXMemPageBytes);
+    }
+    return Status::Ok();
+#else
+    (void)base_pfn;
     (void)address;
     return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
 #endif
@@ -879,27 +1047,47 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
     // have.
     std::vector<detail::XMemFrameOutcome> outcomes;
     outcomes.reserve(pages_.size());
+    // Issue #937: drop every 2 MiB cluster view once, as a whole.
+    std::vector<uintptr_t> cluster_bases;
+    cluster_bases.reserve(cluster_views_.size());
+    for (const auto& entry : cluster_views_) {
+        cluster_bases.push_back(entry.first);
+    }
+    for (uintptr_t cluster_base : cluster_bases) {
+        (void)UnbindWholeCluster(cluster_base, outcomes, true);
+    }
     for (const auto& page : pages_) {
         const uintptr_t address = page.first;
         const Binding binding = page.second;
+        if (binding.cluster_view) {
+            continue;  // already dropped with its whole cluster view above
+        }
         auto frame_it = frames_.find(binding.pfn);
         const bool owned = frame_it != frames_.end() && frame_it->second.owned;
+        auto backing_it = shared_backings_.find(binding.pfn);
+        bool last_shared_view = false;
         if (!binding.exact_view && binding.pfn != kXMemInvalidPfn) {
+            last_shared_view = backing_it == shared_backings_.end() ||
+                               backing_it->second.view_count <= 1;
             // Leave the watch before reading the page back, the same order
             // UnbindPage follows; DropPageView also forgets it before the view
             // goes, which is a safe no-op for an address already unwatched.
             store_.ForgetDirtyWatch(reinterpret_cast<void*>(address),
                                     static_cast<size_t>(kXMemPageBytes));
-            try {
-                const Status copied = store_.CopyPageToStore(
-                    binding.pfn, reinterpret_cast<const void*>(address), kXMemPageBytes);
-                if (copied.ok()) {
-                    metrics_.RecordCopiedBytes(kXMemPageBytes);
-                } else {
+            if (last_shared_view) {
+                // The shared backing page holds every alias's writes; copy it
+                // back once, when the last view of the frame goes.
+                try {
+                    const Status copied = store_.CopyPageToStore(
+                        binding.pfn, reinterpret_cast<const void*>(address), kXMemPageBytes);
+                    if (copied.ok()) {
+                        metrics_.RecordCopiedBytes(kXMemPageBytes);
+                    } else {
+                        metrics_.RecordFailedCopy();
+                    }
+                } catch (...) {
                     metrics_.RecordFailedCopy();
                 }
-            } catch (...) {
-                metrics_.RecordFailedCopy();
             }
         }
         detail::XMemFrameOutcome outcome;
@@ -907,21 +1095,50 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         outcome.owned = owned;
         outcome.bound = true;
         outcome.unbound = DropPageView(address, binding.exact_view);
+        if (!binding.exact_view && binding.pfn != kXMemInvalidPfn &&
+            backing_it != shared_backings_.end()) {
+            if (backing_it->second.view_count > 0) {
+                --backing_it->second.view_count;
+            }
+            if (backing_it->second.view_count == 0) {
+                CloseSharedBacking(backing_it->second);
+                shared_backings_.erase(backing_it);
+                metrics_.RecordSharedBackingPageReleased();
+            }
+        }
         DropFrameAlias(binding.pfn);
         outcomes.push_back(outcome);
     }
+    for (auto& entry : shared_backings_) {
+        CloseSharedBacking(entry.second);
+    }
+    shared_backings_.clear();
+    cluster_views_.clear();
+    split_cluster_placeholders_.clear();
 
     for (const auto& entry : regions_) {
         const uintptr_t base = entry.second.base;
         const size_t size = entry.second.size;
         const bool exact = entry.second.exact;
+        const uintptr_t placeholder_step =
+            entry.second.cluster_view ? static_cast<uintptr_t>(kXMemClusterBytes)
+                                      : static_cast<uintptr_t>(kGranularity);
 #if defined(_WIN32)
         if (exact) {
-            for (uintptr_t p = base; p < base + size; p += kGranularity) {
-                ReleasePlaceholder(p);
+            for (uintptr_t p = base; p < base + size; p += placeholder_step) {
+                if (entry.second.cluster_view &&
+                    split_cluster_placeholders_.find(p) != split_cluster_placeholders_.end()) {
+                    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+                        ReleasePlaceholder(p + static_cast<uintptr_t>(i) * kXMemPageBytes);
+                    }
+                } else {
+                    ReleasePlaceholder(p);
+                }
             }
         } else {
-            VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+            for (uintptr_t p = base; p < base + size; p += kGranularity) {
+                VirtualFree(reinterpret_cast<void*>(p), 0, MEM_RELEASE);
+            }
         }
 #else
         (void)exact;
@@ -956,14 +1173,14 @@ bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noex
         return MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
                                         MEM_PRESERVE_PLACEHOLDER) != FALSE;
     }
-    return VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT) != 0;
+    // Issue #937: a fallback view is the frame's shared backing page. Drop the
+    // view and restore the page's own reservation for a later bind.
+    return UnmapSharedPageAt(address);
 #else
-    // The copy fallback puts a private page at the identity address. The
-    // callers that copy a fallback page back to the store (UnbindPage and the
-    // destructor) do so before dropping the view, so this only drops the page.
+    // The copy fallback maps the frame's shared backing page at the identity
+    // address; restore the PROT_NONE reservation placeholder at the address.
     (void)exact_view;
-    return mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+    return UnmapSharedPageAt(address);
 #endif
 }
 
@@ -976,6 +1193,12 @@ bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
 #else
     return false;
 #endif
+}
+
+bool XMemVirtualAllocator::TwoMiBViewSupported() noexcept {
+    // One 2 MiB placeholder and one 2 MiB MapViewOfFile3 need the same exact
+    // mapping API set; a fallback host keeps the 64 KiB path.
+    return ExactHostVaSupported();
 }
 
 void XMemVirtualAllocator::SetForceCopyFallbackForTest(bool force) noexcept {
@@ -997,11 +1220,11 @@ Status XMemVirtualAllocator::DescribeSpan(uintptr_t base, size_t bytes,
     const uintptr_t end = base + bytes;
     for (uintptr_t va = base; va < end; va += kXMemPageBytes) {
         auto it = pages_.find(va);
-        if (it == pages_.end() || !it->second.exact_view ||
+        if (it == pages_.end() || !it->second.exact_view || it->second.cluster_view ||
             it->second.pfn == kXMemInvalidPfn) {
             out.clear();
             return Status::Error(StatusCode::NotFound,
-                                 "A page of the span is not an exact view of a valid frame");
+                                 "A page of the span is not an exact 64 KiB view of a valid frame");
         }
         XMemSpanPage page;
         page.va = va;
@@ -1077,12 +1300,15 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Reserve);
 
+    const bool cluster_view = exact && page_size == XMemPageSize::Page2MB;
+
     auto place = [&](uintptr_t base) {
         Region region{};
         region.base = base;
         region.size = aligned_size;
         region.page_size = page_size;
         region.exact = exact;
+        region.cluster_view = cluster_view;
         regions_[base] = region;
         if (!hint) {
             next_va_ = base + aligned_size;
@@ -1107,22 +1333,41 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
 
         bool ok = true;
         if (exact) {
+            // Issue #937: a Page2MB reservation takes one 2 MiB placeholder per
+            // cluster where the host supports the single 2 MiB view; every
+            // other reservation keeps the 64 KiB placeholders.
+            const size_t step = cluster_view ? static_cast<size_t>(kXMemClusterBytes)
+                                             : static_cast<size_t>(kGranularity);
+            size_t reserved = 0;
+            for (; reserved < aligned_size; reserved += step) {
+                if (!ReservePlaceholder(base + reserved, step)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                for (size_t p = 0; p < reserved; p += step) {
+                    ReleasePlaceholder(base + p);
+                }
+            }
+        } else {
+#if defined(_WIN32)
+            // Issue #937: a fallback page may become a shared section view, so
+            // each 64 KiB page is its own reservation that the view can replace.
             size_t reserved = 0;
             for (; reserved < aligned_size; reserved += kGranularity) {
-                if (!ReservePlaceholder(base + reserved, kGranularity)) {
+                void* got = VirtualAlloc(reinterpret_cast<void*>(base + reserved), kGranularity,
+                                         MEM_RESERVE, PAGE_NOACCESS);
+                if (got == nullptr || reinterpret_cast<uintptr_t>(got) != base + reserved) {
                     ok = false;
                     break;
                 }
             }
             if (!ok) {
                 for (size_t p = 0; p < reserved; p += kGranularity) {
-                    ReleasePlaceholder(base + p);
+                    VirtualFree(reinterpret_cast<void*>(base + p), 0, MEM_RELEASE);
                 }
             }
-        } else {
-#if defined(_WIN32)
-            void* got = VirtualAlloc(reinterpret_cast<void*>(base), aligned_size, MEM_RESERVE, PAGE_NOACCESS);
-            ok = got != nullptr && reinterpret_cast<uintptr_t>(got) == base;
 #else
             // MAP_FIXED_NOREPLACE places the mapping at base or fails with
             // EEXIST when the range is already in use; without a hint the
@@ -1165,6 +1410,72 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     return Status::Error(StatusCode::OutOfMemory, "Could not reserve an identity range");
 }
 
+void XMemVirtualAllocator::CloseSharedBacking(SharedBacking& backing) noexcept {
+#if defined(_WIN32)
+    CloseSharedPageSection(backing.section);
+    backing.section = nullptr;
+#else
+    CloseSharedPageFd(backing.fd);
+    backing.fd = -1;
+#endif
+}
+
+Status XMemVirtualAllocator::BindFallbackPage(uintptr_t address, XMemPfn pfn) {
+    // Issue #937: all aliases of a fallback frame map one shared backing page
+    // keyed by PFN. The first bind creates it and seeds it from the store; a
+    // later alias maps the same page and copies nothing.
+    auto it = shared_backings_.find(pfn);
+    bool created = false;
+    if (it == shared_backings_.end()) {
+        SharedBacking backing{};
+#if defined(_WIN32)
+        backing.section = CreateSharedPageSection();
+        if (!backing.section) {
+            return Status::Error(StatusCode::OutOfMemory,
+                                 "A shared fallback backing page could not be created");
+        }
+#else
+        backing.fd = CreateSharedPageFd();
+        if (backing.fd < 0) {
+            return Status::Error(StatusCode::OutOfMemory,
+                                 "A shared fallback backing page could not be created");
+        }
+#endif
+        it = shared_backings_.emplace(pfn, backing).first;
+        created = true;
+    }
+#if defined(_WIN32)
+    const bool mapped = MapSharedPageAt(it->second.section, address);
+#else
+    const bool mapped = MapSharedPageAt(it->second.fd, address);
+#endif
+    if (!mapped) {
+        if (created) {
+            CloseSharedBacking(it->second);
+            shared_backings_.erase(it);
+        }
+        return Status::Error(StatusCode::DeviceError,
+                             "The shared fallback backing page could not be mapped at the identity address");
+    }
+    if (created) {
+        const Status copied = store_.CopyPageFromStore(pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
+        if (!copied.ok()) {
+            (void)UnmapSharedPageAt(address);
+            CloseSharedBacking(it->second);
+            shared_backings_.erase(it);
+            return copied;
+        }
+        metrics_.RecordCopiedBytes(kXMemPageBytes);
+        metrics_.RecordSharedBackingPageCreated();
+    }
+    ++it->second.view_count;
+    // The shared page is the frame's only copy while it is mapped, so a write
+    // through it is a write to the frame: it goes under the same watch the
+    // section views use.
+    (void)store_.WatchView(pfn, reinterpret_cast<void*>(address));
+    return Status::Ok();
+}
+
 Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned) {
     if (!store_.IsAllocated(pfn)) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated");
@@ -1174,51 +1485,19 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     }
     // A frame may be bound at more than one address. Each bind adds a view and
     // one alias to the frame's count; the views share the frame's pages on the
-    // exact path, so a write through one is visible through every other. The
-    // copy fallback gives each view a private page seeded from the store.
+    // exact path, and on the fallback path every alias maps the frame's one
+    // shared backing page, so a write through one is visible through every
+    // other on both paths.
     if (exact) {
         const Status mapped = store_.MapPageAtIdentity(pfn, reinterpret_cast<void*>(address));
         if (!mapped.ok()) {
             return mapped;
         }
     } else {
-        // Fallback: commit a private page at the exact address and copy the
-        // frame in. The address is still identical to the game VA.
-#if defined(_WIN32)
-        void* committed = nullptr;
-        {
-            MemoryStallTimer timer(MemoryStallKind::Map);
-            committed = VirtualAlloc(reinterpret_cast<void*>(address), kXMemPageBytes,
-                                     MEM_COMMIT, PAGE_READWRITE);
+        const Status mapped = BindFallbackPage(address, pfn);
+        if (!mapped.ok()) {
+            return mapped;
         }
-        if (!committed) {
-            return Status::Error(StatusCode::OutOfMemory, "VirtualAlloc commit failed at the identity address");
-        }
-#else
-        void* committed = mmap(reinterpret_cast<void*>(address), kXMemPageBytes,
-                               PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (committed == MAP_FAILED) {
-            return Status::Error(StatusCode::OutOfMemory, "mmap commit failed at the identity address");
-        }
-#endif
-        const Status copied = store_.CopyPageFromStore(pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
-        if (!copied.ok()) {
-            // The page was committed for this binding only: give it back so a
-            // failed bind does not leak a committed page.
-#if defined(_WIN32)
-            VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
-#else
-            mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-#endif
-            return copied;
-        }
-        metrics_.RecordCopiedBytes(kXMemPageBytes);
-        // The private page is the frame's only copy while it is mapped, so a
-        // write through it is a write to the frame: it goes under the same
-        // watch the section views use.
-        (void)store_.WatchView(pfn, reinterpret_cast<void*>(address));
     }
     Binding binding{};
     binding.pfn = pfn;
@@ -1279,6 +1558,169 @@ void XMemVirtualAllocator::MarkLingeringFrames(
     }
 }
 
+Status XMemVirtualAllocator::BindClusterView(uintptr_t address, XMemPfn base_pfn, bool owned) {
+    if (base_pfn == kXMemInvalidPfn || base_pfn % kXMemClusterPages != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A 2 MiB view needs a cluster-aligned base PFN");
+    }
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        if (!store_.IsAllocated(base_pfn + i)) {
+            return Status::Error(StatusCode::InvalidArgument, "A 2 MiB cluster frame is not allocated");
+        }
+        if (pages_.find(address + static_cast<uintptr_t>(i) * kXMemPageBytes) != pages_.end()) {
+            return Status::Error(StatusCode::InvalidArgument, "Cluster view address is already mapped");
+        }
+    }
+    const Status mapped = store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(address));
+    if (!mapped.ok()) {
+        return mapped;
+    }
+    ClusterView view{};
+    view.base_pfn = base_pfn;
+    cluster_views_[address] = view;
+    metrics_.RecordTwoMiBViewCreated();
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        const uintptr_t page = address + static_cast<uintptr_t>(i) * kXMemPageBytes;
+        const XMemPfn pfn = base_pfn + i;
+        Binding binding{};
+        binding.pfn = pfn;
+        binding.exact_view = true;
+        binding.cluster_view = true;
+        binding.cluster_base = address;
+        pages_[page] = binding;
+        auto frame_it = frames_.find(pfn);
+        if (frame_it == frames_.end()) {
+            FrameAliases frame{};
+            frame.alias_count = 1;
+            frame.owned = owned;
+            frames_[pfn] = frame;
+            metrics_.RecordFrameAlias(1);
+        } else {
+            frame_it->second.owned = frame_it->second.owned || owned;
+            ++frame_it->second.alias_count;
+            metrics_.RecordFrameAlias(frame_it->second.alias_count);
+        }
+    }
+    InvalidateHostPermissionCache();
+    return Status::Ok();
+}
+
+Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t skip_page) {
+#if defined(_WIN32)
+    auto cv_it = cluster_views_.find(cluster_base);
+    if (cv_it == cluster_views_.end()) {
+        return Status::Error(StatusCode::NotFound, "The 2 MiB cluster view is not tracked");
+    }
+    const XMemPfn base_pfn = cv_it->second.base_pfn;
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        store_.ForgetDirtyWatch(reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
+                                static_cast<size_t>(kXMemPageBytes));
+    }
+    if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(cluster_base),
+                                 MEM_PRESERVE_PLACEHOLDER)) {
+        return Status::Error(StatusCode::DeviceError, "UnmapViewOfFile2 failed for the 2 MiB cluster view");
+    }
+    if (!VirtualFree(reinterpret_cast<void*>(cluster_base), 0, MEM_RELEASE)) {
+        (void)store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base));
+        return Status::Error(StatusCode::DeviceError, "The 2 MiB placeholder could not be split");
+    }
+    size_t reserved = 0;
+    for (; reserved < kXMemClusterPages; ++reserved) {
+        if (!ReservePlaceholder(cluster_base + reserved * kXMemPageBytes, kXMemPageBytes)) {
+            break;
+        }
+    }
+    if (reserved < kXMemClusterPages) {
+        for (size_t p = 0; p < reserved; ++p) {
+            ReleasePlaceholder(cluster_base + p * kXMemPageBytes);
+        }
+        if (ReservePlaceholder(cluster_base, kXMemClusterBytes)) {
+            (void)store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base));
+        }
+        return Status::Error(StatusCode::OutOfMemory,
+                             "The 2 MiB placeholder could not be split into 64 KiB placeholders");
+    }
+    split_cluster_placeholders_.insert(cluster_base);
+    Status first_error = Status::Ok();
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        if (i == skip_page) {
+            continue;
+        }
+        const uintptr_t page = cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes;
+        auto pit = pages_.find(page);
+        if (pit == pages_.end()) {
+            continue;
+        }
+        const Status mapped = store_.MapPageAtIdentity(pit->second.pfn, reinterpret_cast<void*>(page));
+        if (!mapped.ok()) {
+            if (first_error.ok()) {
+                first_error = mapped;
+            }
+            continue;
+        }
+        pit->second.cluster_view = false;
+        pit->second.cluster_base = 0;
+        pit->second.exact_view = true;
+    }
+    cluster_views_.erase(cv_it);
+    metrics_.RecordTwoMiBViewReleased();
+    InvalidateHostPermissionCache();
+    return first_error;
+#else
+    (void)cluster_base;
+    (void)skip_page;
+    return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
+#endif
+}
+
+Status XMemVirtualAllocator::UnbindWholeCluster(uintptr_t cluster_base,
+                                               std::vector<detail::XMemFrameOutcome>& outcomes,
+                                               bool force_drop) {
+    auto cv_it = cluster_views_.find(cluster_base);
+    if (cv_it == cluster_views_.end()) {
+        return Status::Error(StatusCode::NotFound, "The 2 MiB cluster view is not tracked");
+    }
+    bool dropped = false;
+#if defined(_WIN32)
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        store_.ForgetDirtyWatch(reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
+                                static_cast<size_t>(kXMemPageBytes));
+    }
+    dropped = MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(cluster_base),
+                                       MEM_PRESERVE_PLACEHOLDER) != FALSE;
+#endif
+    if (!dropped && !force_drop) {
+        return Status::Error(StatusCode::DeviceError, "UnmapViewOfFile2 failed for the 2 MiB cluster view");
+    }
+    cluster_views_.erase(cv_it);
+    metrics_.RecordTwoMiBViewReleased();
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        const uintptr_t page = cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes;
+        auto pit = pages_.find(page);
+        if (pit == pages_.end()) {
+            continue;
+        }
+        const XMemPfn pfn = pit->second.pfn;
+        auto frame_it = frames_.find(pfn);
+        detail::XMemFrameOutcome outcome{};
+        outcome.pfn = pfn;
+        outcome.owned = frame_it != frames_.end() && frame_it->second.owned;
+        outcome.bound = true;
+        outcome.unbound = dropped;
+        outcome.keep_allocated = false;
+        pages_.erase(pit);
+        if (!dropped && frame_it != frames_.end()) {
+            frame_it->second.retained = true;
+        }
+        DropFrameAlias(pfn);
+        outcomes.push_back(outcome);
+    }
+    if (dropped) {
+        InvalidateHostPermissionCache();
+        return Status::Ok();
+    }
+    return Status::Error(StatusCode::DeviceError, "UnmapViewOfFile2 failed for the 2 MiB cluster view");
+}
+
 Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutcome* outcome) {
     auto it = pages_.find(address);
     if (it == pages_.end()) {
@@ -1296,6 +1738,20 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
         outcome->unbound = false;
         outcome->keep_allocated = false;
     }
+    if (binding.cluster_view) {
+        const uint32_t skip = static_cast<uint32_t>((address - binding.cluster_base) / kXMemPageBytes);
+        const Status demoted = DemoteClusterView(binding.cluster_base, skip);
+        if (!demoted.ok()) {
+            return demoted;
+        }
+        if (outcome) {
+            outcome->unbound = true;
+        }
+        pages_.erase(it);
+        DropFrameAlias(binding.pfn);
+        InvalidateHostPermissionCache();
+        return Status::Ok();
+    }
     // The page goes out of the watch before the view goes: the frame the
     // watch would re-arm is no longer at this address. Restoring the page to
     // writable also lets the copy fallback read it without a fault.
@@ -1310,20 +1766,34 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
         return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
 #endif
     } else {
-        // Copy the frame back before the private page goes away. On failure the
-        // binding and the page stay in place, so the caller can retry and the
-        // frame is never orphaned.
-        const Status copied = store_.CopyPageToStore(binding.pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
-        if (!copied.ok()) {
-            return copied;
+        // Issue #937: the frame's one shared backing page is copied back to the
+        // store once, when the last alias unbinds. An earlier alias drop only
+        // removes its view.
+        auto backing_it = shared_backings_.find(binding.pfn);
+        const bool last_view = backing_it == shared_backings_.end() ||
+                               backing_it->second.view_count <= 1;
+        if (last_view) {
+            const Status copied =
+                store_.CopyPageToStore(binding.pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
+            if (!copied.ok()) {
+                return copied;
+            }
+            metrics_.RecordCopiedBytes(kXMemPageBytes);
         }
-        metrics_.RecordCopiedBytes(kXMemPageBytes);
-#if defined(_WIN32)
-        VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
-#else
-        mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-#endif
+        if (!UnmapSharedPageAt(address)) {
+            return Status::Error(StatusCode::DeviceError,
+                                 "The shared fallback page view could not be dropped");
+        }
+        if (backing_it != shared_backings_.end()) {
+            if (backing_it->second.view_count > 0) {
+                --backing_it->second.view_count;
+            }
+            if (backing_it->second.view_count == 0) {
+                CloseSharedBacking(backing_it->second);
+                shared_backings_.erase(backing_it);
+                metrics_.RecordSharedBackingPageReleased();
+            }
+        }
     }
     if (outcome) {
         outcome->unbound = true;
@@ -1348,9 +1818,26 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address) {
         MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
                                  MEM_PRESERVE_PLACEHOLDER);
     } else {
-        VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
+        (void)UnmapSharedPageAt(address);
+    }
+#else
+    if (!binding.exact_view) {
+        (void)UnmapSharedPageAt(address);
     }
 #endif
+    if (!binding.exact_view) {
+        auto backing_it = shared_backings_.find(binding.pfn);
+        if (backing_it != shared_backings_.end()) {
+            if (backing_it->second.view_count > 0) {
+                --backing_it->second.view_count;
+            }
+            if (backing_it->second.view_count == 0) {
+                CloseSharedBacking(backing_it->second);
+                shared_backings_.erase(backing_it);
+                metrics_.RecordSharedBackingPageReleased();
+            }
+        }
+    }
     // The frame is deliberately not handed back to anyone. This path is only
     // reached when the unbind failed, so a platform view of the frame may still
     // be mapped at this address; returning the frame to the store would let a
@@ -1437,6 +1924,46 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
         return allocated;
     }
     const bool exact = region->exact;
+    const bool use_cluster_view = exact && region->cluster_view && page_size == XMemPageSize::Page2MB;
+    if (use_cluster_view) {
+        const size_t clusters = pages / kXMemClusterPages;
+        Status bound = Status::Ok();
+        size_t bound_clusters = 0;
+        for (; bound_clusters < clusters; ++bound_clusters) {
+            const uintptr_t cluster_va = address + bound_clusters * static_cast<uintptr_t>(kXMemClusterBytes);
+            bound = BindClusterView(cluster_va,
+                                    pfns[bound_clusters * kXMemClusterPages], true);
+            if (!bound.ok()) {
+                break;
+            }
+        }
+        if (bound.ok()) {
+            return Status::Ok();
+        }
+        std::vector<detail::XMemFrameOutcome> outcomes;
+        outcomes.reserve(pages);
+        for (size_t c = 0; c < bound_clusters; ++c) {
+            const uintptr_t cluster_va = address + c * static_cast<uintptr_t>(kXMemClusterBytes);
+            (void)UnbindWholeCluster(cluster_va, outcomes, true);
+        }
+        for (size_t j = bound_clusters * kXMemClusterPages; j < pages; ++j) {
+            detail::XMemFrameOutcome outcome;
+            outcome.pfn = pfns[j];
+            outcome.owned = true;
+            outcome.bound = false;
+            outcomes.push_back(outcome);
+        }
+        MarkLingeringFrames(outcomes);
+        const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+        if (!to_free.empty()) {
+            const Status freed = store_.FreePages(to_free);
+            if (!freed.ok()) {
+                return Status::Error(bound.code,
+                                     bound.message + "; rollback free failed: " + freed.message);
+            }
+        }
+        return bound;
+    }
     for (size_t i = 0; i < pages; ++i) {
         const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], exact, true);
         if (!bound.ok()) {
@@ -1603,8 +2130,27 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
     bool any = false;
     for (size_t i = 0; i < pages; ++i) {
         const uintptr_t page = address + i * kXMemPageBytes;
-        if (pages_.find(page) == pages_.end()) {
+        auto pit = pages_.find(page);
+        if (pit == pages_.end()) {
             continue;
+        }
+        if (pit->second.cluster_view) {
+            const uintptr_t cluster_base = pit->second.cluster_base;
+            const uintptr_t range_end = address + static_cast<uintptr_t>(aligned);
+            if (address <= cluster_base && range_end >= cluster_base + kXMemClusterBytes) {
+                const Status dropped = UnbindWholeCluster(cluster_base, outcomes, false);
+                if (!dropped.ok()) {
+                    if (first_error.ok()) {
+                        first_error = dropped;
+                    }
+                } else {
+                    any = true;
+                }
+                if (i + kXMemClusterPages <= pages) {
+                    i += kXMemClusterPages - 1;
+                }
+                continue;
+            }
         }
         detail::XMemFrameOutcome outcome;
         const Status unbound = UnbindPage(page, &outcome);
@@ -1668,8 +2214,23 @@ Status XMemVirtualAllocator::Decommit(void* va, size_t size) {
     Status first_error = Status::Ok();
     for (size_t i = 0; i < pages; ++i) {
         const uintptr_t page = address + i * kXMemPageBytes;
-        if (pages_.find(page) == pages_.end()) {
+        auto pit = pages_.find(page);
+        if (pit == pages_.end()) {
             continue;
+        }
+        if (pit->second.cluster_view) {
+            const uintptr_t cluster_base = pit->second.cluster_base;
+            const uintptr_t range_end = address + static_cast<uintptr_t>(aligned);
+            if (address <= cluster_base && range_end >= cluster_base + kXMemClusterBytes) {
+                const Status dropped = UnbindWholeCluster(cluster_base, outcomes, false);
+                if (!dropped.ok() && first_error.ok()) {
+                    first_error = dropped;
+                }
+                if (i + kXMemClusterPages <= pages) {
+                    i += kXMemClusterPages - 1;
+                }
+                continue;
+            }
         }
         detail::XMemFrameOutcome outcome;
         const Status unbound = UnbindPage(page, &outcome);
@@ -1725,6 +2286,15 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
         for (auto it = pages_.lower_bound(region.base);
              it != pages_.end() && it->first < region.base + region.size;) {
             const uintptr_t page = it->first;
+            if (it->second.cluster_view) {
+                const uintptr_t cluster_base = it->second.cluster_base;
+                const Status dropped = UnbindWholeCluster(cluster_base, outcomes, true);
+                if (!dropped.ok() && first_error.ok()) {
+                    first_error = dropped;
+                }
+                it = pages_.lower_bound(region.base);
+                continue;
+            }
             detail::XMemFrameOutcome outcome;
             const Status unbound = UnbindPage(page, &outcome);
             outcomes.push_back(outcome);
@@ -1766,8 +2336,19 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
         // Placeholders are released synchronously off the allocator lock: the
         // address itself is part of the reservation contract, so the next
         // Reserve at the same hint must see it free when Release returns.
-        for (uintptr_t p = region.base; p < region.base + region.size; p += kGranularity) {
-            ReleasePlaceholder(p);
+        const uintptr_t placeholder_step =
+            region.cluster_view ? static_cast<uintptr_t>(kXMemClusterBytes)
+                                : static_cast<uintptr_t>(kGranularity);
+        for (uintptr_t p = region.base; p < region.base + region.size; p += placeholder_step) {
+            if (region.cluster_view &&
+                split_cluster_placeholders_.find(p) != split_cluster_placeholders_.end()) {
+                for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+                    ReleasePlaceholder(p + static_cast<uintptr_t>(i) * kXMemPageBytes);
+                }
+                split_cluster_placeholders_.erase(p);
+            } else {
+                ReleasePlaceholder(p);
+            }
         }
     } else {
         // Issue #404 review fix: a non-exact reservation is released
@@ -1776,7 +2357,9 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
         // queued VirtualFree would leave the range reserved in the OS while
         // the allocator no longer saw it: Reserve at the same hint would fail
         // and ChooseFreeVa could hand out an address inside a pending free.
-        VirtualFree(reinterpret_cast<void*>(region.base), 0, MEM_RELEASE);
+        for (uintptr_t p = region.base; p < region.base + region.size; p += kGranularity) {
+            VirtualFree(reinterpret_cast<void*>(p), 0, MEM_RELEASE);
+        }
     }
 #else
     munmap(reinterpret_cast<void*>(region.base), region.size);
