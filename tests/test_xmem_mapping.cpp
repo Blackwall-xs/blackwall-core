@@ -2524,6 +2524,92 @@ void TestGuestRouteArmedWatch() {
     SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
 }
 
+void TestGuestRouteProtectionCounters() {
+    // Issue #942: the router counts the section view protections and the
+    // guest section backing the shim reports, and a protection failure is
+    // counted without moving the protected ranges or watched bytes.
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    const XMemGuestAllocationRouter::Stats before = router.GetStats();
+    SX_REQUIRE(before.protected_ranges == 0);
+    SX_REQUIRE(before.watched_bytes == 0);
+    SX_REQUIRE(before.protection_failures == 0);
+    SX_REQUIRE(before.file_backed_sections == 0);
+    SX_REQUIRE(before.file_backed_fallbacks == 0);
+
+    router.RecordProtectedRange(kXMemPageBytes);
+    router.RecordProtectedRange(2 * kXMemPageBytes);
+    router.RecordProtectionFailure();
+    router.RecordFileBackedSection(false);
+    router.RecordFileBackedSection(true);
+    const XMemGuestAllocationRouter::Stats after = router.GetStats();
+    SX_REQUIRE(after.protected_ranges == 2);
+    SX_REQUIRE(after.watched_bytes == 3 * kXMemPageBytes);
+    SX_REQUIRE(after.protection_failures == 1);
+    SX_REQUIRE(after.file_backed_sections == 1);
+    SX_REQUIRE(after.file_backed_fallbacks == 1);
+}
+
+void TestDirtyWatchProtectionCounters() {
+    // Issue #942: a successful watch protection moves the protected range and
+    // watched byte counters, a write faults, the take reports the frame and
+    // re-arms it, and a refused protection moves the page failure counter.
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t ranges_before = watch.ProtectedRangeCount();
+    const uint64_t bytes_before = watch.WatchedByteCount();
+#if defined(_WIN32)
+    void* block = VirtualAlloc(nullptr, 2 * kXMemPageBytes, MEM_RESERVE | MEM_COMMIT,
+                               PAGE_READWRITE);
+    SX_REQUIRE(block != nullptr);
+    const uint64_t token = 0x0000000094200001ull;
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, token, 7).ok());
+    SX_REQUIRE(watch.ProtectedRangeCount() == ranges_before + 1);
+    SX_REQUIRE(watch.WatchedByteCount() == bytes_before + kXMemPageBytes);
+
+    auto* view = static_cast<volatile uint8_t*>(block);
+    view[0] = 0x5A;  // read-only fault handled by the watch handler
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 7);
+    dirty.clear();
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+
+    view[0] = 0xA5;  // re-armed page faults again
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 7);
+
+    // A range that cannot be protected is refused whole and counted.
+    void* reserved = VirtualAlloc(nullptr, kXMemPageBytes, MEM_RESERVE, PAGE_NOACCESS);
+    SX_REQUIRE(reserved != nullptr);
+    const uint64_t failures_before = watch.PageFailureCount();
+    const Status refused = watch.Watch(reserved, kXMemPageBytes, token + 1, 1);
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(watch.PageFailureCount() > failures_before);
+    SX_REQUIRE(watch.ProtectedRangeCount() == ranges_before + 1);
+    SX_REQUIRE(watch.WatchedByteCount() == bytes_before + kXMemPageBytes);
+    VirtualFree(reserved, 0, MEM_RELEASE);
+
+    watch.Unwatch(block, kXMemPageBytes);
+    VirtualFree(block, 0, MEM_RELEASE);
+    const uint64_t range_base = 0x0000015900000000ull;
+    const uint64_t range_size = 3 * kXMemPageBytes;
+    const size_t registered_before = watch.RegisteredRangeCount();
+    SX_REQUIRE(watch.RegisterRange(range_base, range_size).ok());
+    SX_REQUIRE(watch.IsRangeRegistered(range_base, range_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before + 1);
+    watch.UnregisterRange(range_base, range_size);
+    SX_REQUIRE(!watch.IsRangeRegistered(range_base, range_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
+#else
+    (void)ranges_before;
+    (void)bytes_before;
+#endif
+}
+
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
     adapter.description = "synthetic";
@@ -2721,6 +2807,8 @@ int main(int argc, char** argv) {
         {"guest-route-placement-every-rung", TestGuestRoutePlacementOnEveryRung},
         {"guest-route-descriptor-options", TestGuestRouteDescriptorOptions},
         {"guest-route-armed-watch", TestGuestRouteArmedWatch},
+        {"guest-route-protection-counters", TestGuestRouteProtectionCounters},
+        {"dirty-watch-protection-counters", TestDirtyWatchProtectionCounters},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)

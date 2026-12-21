@@ -92,6 +92,11 @@ public:
     uint64_t HandledFaultCount() const;
     uint64_t RejectedFaultCount() const;
     uint64_t PageFailureCount() const;
+    // Issue #942: successful range protections and the bytes they covered, so
+    // a caller that protects guest section views can report them beside the
+    // existing page failure count.
+    uint64_t ProtectedRangeCount() const;
+    uint64_t WatchedByteCount() const;
 
 private:
     XMemDirtyPageWatch() = default;

@@ -900,6 +900,16 @@ public:
     size_t WatchedRangeCount() const;
     bool IsRangeWatched(uint64_t base, uint64_t size) const;
 
+    // Issue #942: the guest XMem shim reports what it applied to a routed
+    // allocation's mapped section views and guest physical-page section.
+    // Protected ranges and their bytes are counted only when the watch took;
+    // a refused protection increments the failure count and leaves the view
+    // writable. A file-backed section that was refused and replaced by the
+    // pagefile increments the fallback count.
+    void RecordProtectedRange(uint64_t bytes);
+    void RecordProtectionFailure();
+    void RecordFileBackedSection(bool fell_back_to_pagefile);
+
     struct Stats {
         uint64_t observed = 0;
         uint64_t opened_heap = 0;
@@ -919,6 +929,13 @@ public:
         uint64_t armed_file_backed = 0;
         uint64_t watched_ranges = 0;
         uint64_t watched_range_bytes = 0;
+        // Issue #942: mapped section view protections and guest section
+        // backing, counted by the shim on the guest allocation route.
+        uint64_t protected_ranges = 0;
+        uint64_t watched_bytes = 0;
+        uint64_t protection_failures = 0;
+        uint64_t file_backed_sections = 0;
+        uint64_t file_backed_fallbacks = 0;
     };
     Stats GetStats() const;
 

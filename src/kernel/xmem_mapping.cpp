@@ -2462,6 +2462,26 @@ bool XMemGuestAllocationRouter::IsRangeWatched(uint64_t base, uint64_t size) con
     return false;
 }
 
+void XMemGuestAllocationRouter::RecordProtectedRange(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_.protected_ranges;
+    stats_.watched_bytes += bytes;
+}
+
+void XMemGuestAllocationRouter::RecordProtectionFailure() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_.protection_failures;
+}
+
+void XMemGuestAllocationRouter::RecordFileBackedSection(bool fell_back_to_pagefile) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fell_back_to_pagefile) {
+        ++stats_.file_backed_fallbacks;
+    } else {
+        ++stats_.file_backed_sections;
+    }
+}
+
 XMemGuestAllocationRouter::Stats XMemGuestAllocationRouter::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;

@@ -749,6 +749,33 @@ typedef struct XMEM_VIRTUAL_ALLOC_STATS {
 BLACKWALL_XGR_API XGameResult BlackwallXMemVirtualAllocStats(
     XMEM_VIRTUAL_ALLOC_STATS* pOutStats);
 
+// Guest XMem section watch and backing statistics (issue #942). The counters
+// report the mapped section view protections and the guest physical-page
+// section backing the shim applied on the routed guest allocation path. All
+// fields are zero while the watch and file-backed switches are off.
+typedef struct XMEM_GUEST_SECTION_STATS {
+    uint64_t FileBackedSections;
+    uint64_t FileBackedFallbacks;
+    uint64_t ProtectedRanges;
+    uint64_t WatchedBytes;
+    uint64_t ProtectionFailures;
+    uint64_t RegisteredRanges;
+    uint64_t WatchedPages;
+    uint64_t HandledFaults;
+} XMEM_GUEST_SECTION_STATS;
+
+BLACKWALL_XGR_API XGameResult BlackwallXMemGuestSectionStats(
+    XMEM_GUEST_SECTION_STATS* pOutStats);
+
+// Takes the dirty frame indices the guest watch recorded for `token` (one
+// allocation's guest frame base), re-arming them. `outCount` is the number of
+// indices copied, at most `capacity`.
+BLACKWALL_XGR_API XGameResult BlackwallXMemGuestTakeDirty(
+    uint64_t token,
+    uint32_t* outIndices,
+    uint32_t capacity,
+    uint32_t* outCount);
+
 typedef struct XMEM_PHYSICAL_MEMORY_STATS {
     uint64_t TotalPhysicalBytes;
     uint64_t ActivePhysicalCount;
