@@ -365,6 +365,37 @@ for these audio fields, and unknown members are ignored.
 
 ---
 
+## 5.3 `blackwall.playability.evidence/1` input member and the latency rule (issue #949)
+
+The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
+10.1 carries an `input` object that the verifier's `input_present` criterion
+reads. It may be the whole `blackwall.input-evidence/1` document of
+`include/blackwall/input/input_evidence.h`, folded in by the live session or
+the offline directory builder. The criterion judges the latency members below
+when the object carries them:
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `input.present` | boolean | Whether input evidence was recorded. Required; false or absent fails `input_present`. |
+| `input.latency_sample_count` | number | Whole count of change-to-consumer latency samples recorded. Required with `max_latency_frames`; 0 passes as no latency samples. |
+| `input.max_latency_frames` | number | The worst observed change-to-consumer latency, in presented frames. Required with `latency_sample_count`; must not exceed the tier's input latency budget of 2 presented frames (`kMaxInputLatencyFrames`). May also appear under `input.high_water.max_latency_frames`. |
+
+**The `input_present` rule.** When the `input` object carries
+`latency_sample_count` and `max_latency_frames`, `max_latency_frames` must not
+exceed the tier's input latency budget of 2 presented frames; the detail names
+the measured value, the sample count and the budget whether the criterion
+passes or fails. A latency member of the wrong type fails naming the field
+(`input.latency_sample_count`, `input.max_latency_frames` or
+`input.high_water.max_latency_frames`), and the field joins the verdict's
+missing-fields union, so `evidence_completeness` fails with it. When neither
+latency field is present the criterion keeps the legacy presence-only pass and
+names latency as not judged in the detail; when `latency_sample_count` is 0 it
+passes as no latency samples. A legacy record whose `input` object carries only
+`present` keeps the presence-only pass and names the absent latency fields in
+the detail instead of failing, so older records keep parsing. The criterion
+never refuses the record for these latency fields, and unknown members are
+ignored.
+
 ## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
 
 Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
