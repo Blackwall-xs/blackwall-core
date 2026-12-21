@@ -209,7 +209,7 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
 
 int main() {
     const FindingsSummary baseline = LoadFixture("baseline.json");
-    SX_REQUIRE(baseline.adapters.size() == 2u);
+    SX_REQUIRE(baseline.adapters.size() == 3u);
     SX_REQUIRE(baseline.adapters[0].vendor == "0x1002");
     SX_REQUIRE(baseline.adapters[0].device_family_class == "RDNA 2");
     SX_REQUIRE(baseline.adapters[0].driver_version_class == "32.0");
