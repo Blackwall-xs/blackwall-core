@@ -29,6 +29,8 @@ One `CrashClassificationInput` value carries what the runner already records:
 | Boot report | `memory_class` | `commit-limit` (the commit valve at or over its ceiling), `commit-headroom` (the commit-headroom shed) or empty. |
 | Device-lost state | `device_lost` | True when a removal was observed, from the flag, the trap's log line or a removal code. |
 | Device-lost state | `device_lost_reason` | `removed`, `hung`, `reset`, `driver-internal-error`, `unknown`, `none` or empty. |
+| Unclean-end marker | `unclean_previous_end` | True when the diagnose run read a marker from `BLACKWALL_UNCLEAN_END_DIR` that parsed as `blackwall.unclean-end/1`. |
+| Unclean-end marker | `unclean_previous_boot_id` | The marker's `boot_id` token, empty when the marker was malformed or its id was absent. |
 
 The exception codes the table knows are public Windows and DXGI status values:
 `0xC0000005` (access violation), `0xC0000017` (no memory), `0xC000012D`
@@ -64,7 +66,8 @@ one, so the order is part of the contract.
 | 9 | `hang-or-watchdog` | medium | `boot_exit_class` is `timeout` (the bounded boot outlived its limit). |
 | 10 | `no-boot` | high | `boot_exit_class` is `boot-error` (the boot did not reach the guest). |
 | 11 | `clean-exit` | high | `boot_exit_class` is `clean` with no record, fault class, code, device loss or memory class. |
-| 12 | `other-fault` | low | Any other crash evidence: a record, a fault code, a fault class or a non-clean exit class. |
+| 12 | `other-fault` | low | The diagnose run read an unclean-end marker from `BLACKWALL_UNCLEAN_END_DIR` that parsed as `blackwall.unclean-end/1`, and no more specific fault matched. |
+| 13 | `other-fault` | low | Any other crash evidence: a record, a fault code, a fault class or a non-clean exit class. |
 
 When no row matches, the answer is class `none` with `matched` false and
 confidence low. That is a run that carries no crash evidence at all.

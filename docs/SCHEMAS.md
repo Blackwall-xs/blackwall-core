@@ -241,7 +241,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
 | `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
 | `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest`; `tools/support_bundle.py`, `assemble` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py), [`tools/support_bundle.py`](../tools/support_bundle.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
-| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
+| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, optional `unclean_end`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
 | `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`. |
@@ -541,6 +541,7 @@ Markdown unchanged.
 | `device_lost_reason` | string | The report's device-lost reason (`none`, `removed`, `hung`, `reset`, `driver-internal-error` or `unknown`), parsed state only. |
 | `frames_presented` | number | The report's presented frame count, present only when the report carried a non-zero value. |
 | `max_frames_stops` | number | The report's maximum-frames cap stop count, present only when the report carried a non-zero value. |
+| `unclean_end` | object | The unclean-end marker the previous boot left in `BLACKWALL_UNCLEAN_END_DIR`: `present`, `boot_id`, `started_unix_ms` and `safe_mode`, emitted only when the marker parsed as `blackwall.unclean-end/1`. |
 
 When `state` is `"parsed"` the crash classifier reads its `boot_exit_class`,
 `fault_class`, `fault_code`, `device_lost` and `device_lost_reason` input
@@ -554,6 +555,29 @@ line beside the artifact line. The object carries no path, title name or guest
 address.
 
 ---
+
+## 9.1 `blackwall.diagnose/1` `unclean_end` member (issue #954)
+
+`blackwall diagnose` reads the marker file at `BLACKWALL_UNCLEAN_END_DIR` /
+`blackwall-unclean-end.marker` when the switch names a directory. A marker
+that parses as `blackwall.unclean-end/1` folds into the additive top-level
+`unclean_end` object of `blackwall.diagnose/1`: `present` is true, `boot_id`,
+`started_unix_ms` and `safe_mode` carry the marker's values, and the crash
+classifier reads `unclean_previous_end` / `unclean_previous_boot_id` from it.
+A missing marker folds nothing and a malformed marker is counted once and
+emits nothing, so a run without a clean marker keeps the earlier JSON and
+Markdown byte-identical.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `present` | boolean | True only when the marker existed and parsed as `blackwall.unclean-end/1`. |
+| `boot_id` | string | The marker's `boot_id` token (`0x` plus hex digits), present state only. |
+| `started_unix_ms` | number | The marker's UTC start time in whole milliseconds, present state only. |
+| `safe_mode` | boolean | The marker's safe-mode state of the run that wrote it, present state only. |
+
+When `present` is false (switch unset, marker missing or marker malformed) the
+object is absent entirely, and the JSON and Markdown are byte-identical to the
+pre-#954 output. The object carries no title name, package name or path.
 
 ## 10. `blackwall.title-profile/1` title profile document (`profiles/<title_id>.json`)
 

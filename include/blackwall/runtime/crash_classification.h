@@ -68,6 +68,13 @@ struct CrashClassificationInput {
     // "commit-headroom" (the commit-headroom shed); empty when the run named none.
     std::string memory_class;
 
+    // Issue #954: the diagnose run read an unclean-end marker from
+    // BLACKWALL_UNCLEAN_END_DIR on the previous boot. When true the previous
+    // boot did not leave cleanly, and `unclean_previous_boot_id` is that
+    // marker's boot id when it parsed.
+    bool unclean_previous_end = false;
+    std::string unclean_previous_boot_id;
+
     // Device-lost state.
     bool device_lost = false;
     // "removed", "hung", "reset", "driver-internal-error", "unknown", "none"

@@ -10,6 +10,7 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/virtual_drive.h"
 
 #include <cstdlib>
@@ -243,6 +244,16 @@ int RunDiagnoseCommand(int argc, char** argv) {
     artifacts.minidumps = CountFiles(dump_dir, ".dmp");
     artifacts.crash_evidence = ReadNewestCrashEvidence(dump_dir);
     artifacts.boot_report = ReadWholeFile(options.report_path);
+    // Issue #954: read the unclean-end marker the previous boot left, if the
+    // switch names a directory; never fail the command for a missing marker.
+    const std::string unclean_dir = runtime::UncleanEndDirFromEnvironment();
+    if (!unclean_dir.empty()) {
+        const std::string marker_path = runtime::UncleanEndMarkerPath(unclean_dir);
+        std::error_code error;
+        if (std::filesystem::exists(marker_path, error)) {
+            artifacts.unclean_end_marker = ReadWholeFile(marker_path);
+        }
+    }
 
     const std::string log = ReadWholeFile(log_path);
     const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, artifacts);
