@@ -2392,6 +2392,90 @@ void TestRunEvidenceDirectoryThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+// Issue #935: a slow synthetic boot with the armed run directory writes a
+// memory document carrying a growth object of at least three samples and a
+// window duration, and the offline builder carries it into the record's memory
+// section so memory_headroom passes inside the drift threshold.
+void TestRunEvidenceDirectoryMemoryGrowthThroughRunner() {
+    ScopedEnvVar av_sync_env("BLACKWALL_AV_SYNC_EVIDENCE");
+    const std::string run_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_growth").string();
+    const std::string log_path = TempPath("blackwall_boot_report_run_evidence_growth.log");
+    std::error_code ec;
+    std::filesystem::remove_all(run_dir, ec);
+
+    // 30 frames at the 60 Hz pacer interval keep the boot alive for about half
+    // a second, so the 100 ms memory timer takes at least three samples.
+    const ProcessResult boot = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+         run_dir, "--frames", "30"},
+        log_path);
+    SX_REQUIRE(boot.started);
+    if (boot.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] slow run-dir boot output:\n%s\n",
+                     boot.output.c_str());
+    }
+    SX_REQUIRE(boot.exit_code == 0);
+    SX_REQUIRE(boot.leaked_letters.empty());
+
+    const std::string memory_path =
+        (std::filesystem::path(run_dir) / blackwall::kRunEvidenceMemoryFile).string();
+    SX_REQUIRE(std::filesystem::exists(memory_path));
+    const std::string memory_text = ReadText(memory_path);
+    SX_REQUIRE(!Contains(memory_text, run_dir));
+    SX_REQUIRE(!Contains(memory_text, BLACKWALL_BINARY_DIR));
+    SX_REQUIRE(!Contains(memory_text, "Users"));
+    SX_REQUIRE(memory_text.find('\\') == std::string::npos);
+    blackwall::diag::Json memory_doc;
+    std::string parse_error;
+    SX_REQUIRE(blackwall::diag::Json::Parse(memory_text, &memory_doc, &parse_error));
+    const blackwall::diag::Json* schema = memory_doc.Find("schema");
+    SX_REQUIRE(schema != nullptr && schema->text == blackwall::kRunEvidenceMemorySchema);
+    const blackwall::diag::Json* growth = memory_doc.Find("growth");
+    SX_REQUIRE(growth != nullptr &&
+               growth->type == blackwall::diag::Json::Type::kObject);
+    const blackwall::diag::Json* samples = growth->Find("samples");
+    const blackwall::diag::Json* detected = growth->Find("growth_detected");
+    const blackwall::diag::Json* window = growth->Find("window_seconds");
+    SX_REQUIRE(samples != nullptr &&
+               samples->type == blackwall::diag::Json::Type::kNumber &&
+               samples->number >= 3.0);
+    SX_REQUIRE(detected != nullptr &&
+               detected->type == blackwall::diag::Json::Type::kBool);
+    SX_REQUIRE(window != nullptr &&
+               window->type == blackwall::diag::Json::Type::kNumber &&
+               window->number > 0.0);
+    SX_REQUIRE(growth->Find("rss_drift_bytes") != nullptr);
+    SX_REQUIRE(growth->Find("commit_drift_bytes") != nullptr);
+    SX_REQUIRE(growth->Find("gpu_drift_bytes") != nullptr);
+
+    // The builder carries the growth object into the record and memory_headroom
+    // passes inside the drift threshold.
+    const blackwall::RunEvidenceBuildResult built =
+        blackwall::BuildRunEvidenceRecordFromDirectory(
+            run_dir, blackwall::bench::PlayabilityTier::k30Fps);
+    if (!built.ok) {
+        std::fprintf(stderr, "[test_boot_report] slow directory build error: %s\n",
+                     built.error.c_str());
+    }
+    SX_REQUIRE(built.ok);
+    SX_REQUIRE(Contains(built.record_json, "\"growth\":{\"samples\":"));
+    SX_REQUIRE(Contains(built.record_json, "\"window_seconds\":"));
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(built.record_json);
+    const auto* memory_row =
+        verdict.Find(blackwall::bench::PlayabilityCriterion::MemoryHeadroom);
+    if (memory_row == nullptr || !memory_row->passed) {
+        std::fprintf(stderr, "[test_boot_report] memory_headroom detail: %s\n",
+                     memory_row != nullptr ? memory_row->detail.c_str() : "missing");
+    }
+    SX_REQUIRE(memory_row != nullptr && memory_row->passed);
+
+    std::filesystem::remove_all(run_dir, ec);
+    std::remove(log_path.c_str());
+}
+
 // Issue #923: the run directory's AV-sync switch is snapshotted by the
 // boot-mode environment guard and restored when the boot returns, so a second
 // boot in the same process never inherits the first boot's path and a caller
@@ -2506,6 +2590,7 @@ int main() {
     TestFaultedSyntheticGuestThroughRunner();
     TestDeviceRemovalProbeThroughRunner();
     TestRunEvidenceDirectoryThroughRunner();
+    TestRunEvidenceDirectoryMemoryGrowthThroughRunner();
     TestBootPlanInProcess();
     TestBootPrintPlanThroughRunner();
     TestFrameLogSessionThroughRunner();

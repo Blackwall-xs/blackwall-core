@@ -238,7 +238,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`, optional `host_class`, optional `adapter`, optional `date`, optional `runner_version`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
-| `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
+| `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`, optional `growth`. |
 | `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
 | `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest`; `tools/support_bundle.py`, `assemble` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py), [`tools/support_bundle.py`](../tools/support_bundle.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, optional `unclean_end`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
@@ -314,6 +314,10 @@ fields:
 | `memory.budget_status` | string | The generic VRAM-band overall budget status: `pass`, `warn` or `fail`. `pass` and `warn` pass; `fail` fails `memory_headroom`. A missing, non-string or unknown value fails naming `memory.budget_status`. |
 | `memory.growth.samples` | number | The number of memory samples the growth tracker saw, a non-negative whole number. Required when `memory.growth` is present or when the run is longer than 300 s. |
 | `memory.growth.growth_detected` | boolean | The growth tracker's verdict over its samples. Required with `memory.growth.samples`; true at `samples` of at least 3 fails `memory_headroom`. |
+| `memory.growth.rss_drift_bytes` | number | Optional signed drift of resident memory in bytes from the first to the last sample. Emitted by the live accumulator and carried from `memory.json` by the directory builder; not read by `memory_headroom`. |
+| `memory.growth.commit_drift_bytes` | number | Optional signed drift of private commit in bytes. Emitted by the live accumulator and carried from `memory.json` by the directory builder; not read by `memory_headroom`. |
+| `memory.growth.gpu_drift_bytes` | number | Optional signed drift of tracked video memory in bytes. Emitted by the live accumulator and carried from `memory.json` by the directory builder; not read by `memory_headroom`. |
+| `memory.growth.window_seconds` | number | Optional non-negative window duration in seconds between the first and last memory sample. Emitted by the run-directory memory document of issue #935 and carried through by the builder; not read by `memory_headroom`. |
 | `sustained.seconds` | number | The sustained measurement window in seconds. A run longer than 300 s (`kPlayabilityMemoryGrowthRequiredSeconds`) must carry `memory.growth` with both fields above. |
 
 The growth sample minimum is 3 (`kPlayabilityMemoryGrowthMinSamples`, matching
@@ -321,8 +325,13 @@ The growth sample minimum is 3 (`kPlayabilityMemoryGrowthMinSamples`, matching
 below 3 samples `growth_detected` is not a valid growth report and does not
 fail `memory_headroom`. The emitted `band`, `rss_bytes`, `peak_rss_bytes`,
 `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the ceilings,
-the per-metric statuses and the drift byte fields are not read by this
-criterion. An older record without `memory.budget_status` still parses and
+the per-metric statuses, the drift byte fields and the window duration are not
+read by this criterion. The `blackwall.run-memory/1` document of
+[`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.3 carries an optional
+`growth` object with the same `samples`, `growth_detected`, drift byte fields
+and `window_seconds` when the boot sampled its memory at least twice; the
+directory builder carries it into the record's `memory.growth` member and a
+single-sample document omits it. An older record without `memory.budget_status` still parses and
 fails `memory_headroom` naming `memory.budget_status`; a long run without
 `memory.growth` fails naming `memory.growth`, `memory.growth.samples` and
 `memory.growth.growth_detected`. The criterion never refuses the record for

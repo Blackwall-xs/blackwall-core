@@ -178,7 +178,7 @@ EMITTERS = (
             "src/runtime/run_evidence.cpp",
             ("measured", "peak_commit_bytes", "budget_bytes"),
             ("rss_bytes", "peak_rss_bytes", "commit_bytes", "tracked_gpu_bytes",
-             "peak_tracked_gpu_bytes", "dedicated_video_memory_bytes")),
+             "peak_tracked_gpu_bytes", "dedicated_video_memory_bytes", "growth")),
     Emitter("crash_evidence",
             ("const", "include/blackwall/runtime/crash_report.h", "kCrashEvidenceSchema"),
             "src/runtime/crash_report.cpp",

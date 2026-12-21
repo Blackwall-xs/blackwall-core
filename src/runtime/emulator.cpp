@@ -5,11 +5,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -356,6 +358,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Issue #923: constructed before the AV-sync guard below, so the AV-sync
     // guard's destructor writes the audio document before this guard runs and
     // counts the artifacts.
+    // Issue #935: while the boot runs, a bounded timer samples process memory
+    // at the live accumulator's cadence (kRunEvidenceMemorySampleIntervalUs)
+    // into the constant-memory growth tracker, so the memory document states a
+    // growth object with drift, verdict and window duration when at least two
+    // samples exist. The timer is stopped and joined before the document is
+    // written; a boot with fewer than two samples keeps the single-sample
+    // document shape.
     struct RunEvidenceDirectoryGuard {
         bool armed = false;
         std::string directory;
@@ -366,8 +375,77 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         bool first_memory_sampled = false;
         MemoryTelemetry first_memory;
         runtime::BootReport* report = nullptr;
+        bool memory_sampler_started = false;
+        std::thread memory_sampler_thread;
+        std::mutex memory_sampler_mutex;
+        std::condition_variable memory_sampler_cv;
+        bool memory_sampler_stop = false;
+        MemoryGrowthTracker memory_growth;
+        bool growth_sample_seen = false;
+        std::chrono::steady_clock::time_point first_growth_sample_time;
+        std::chrono::steady_clock::time_point last_growth_sample_time;
+        uint64_t observed_peak_rss_bytes = 0;
+        uint64_t observed_peak_commit_bytes = 0;
+        uint64_t observed_peak_tracked_gpu_bytes = 0;
+
+        void RecordGrowthSample(const MemoryTelemetry& telemetry) {
+            MemoryGrowthSample sample;
+            sample.rss_bytes = telemetry.rss_bytes;
+            sample.commit_bytes = telemetry.commit_bytes;
+            sample.tracked_gpu_bytes = telemetry.tracked_gpu_bytes;
+            memory_growth.Record(sample);
+            const auto now = std::chrono::steady_clock::now();
+            if (!growth_sample_seen) {
+                growth_sample_seen = true;
+                first_growth_sample_time = now;
+            }
+            last_growth_sample_time = now;
+            const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
+            observed_peak_rss_bytes =
+                max_u64(observed_peak_rss_bytes, max_u64(telemetry.rss_bytes,
+                                                         telemetry.peak_rss_bytes));
+            observed_peak_commit_bytes =
+                max_u64(observed_peak_commit_bytes,
+                        max_u64(telemetry.commit_bytes, telemetry.peak_commit_bytes));
+            observed_peak_tracked_gpu_bytes =
+                max_u64(observed_peak_tracked_gpu_bytes, telemetry.tracked_gpu_bytes);
+        }
+
+        void MemorySamplerLoop() {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lock(memory_sampler_mutex);
+                    if (memory_sampler_cv.wait_for(
+                            lock, std::chrono::microseconds(kRunEvidenceMemorySampleIntervalUs),
+                            [this]() { return memory_sampler_stop; })) {
+                        return;
+                    }
+                }
+                RecordGrowthSample(SampleMemoryTelemetry());
+            }
+        }
+
+        void StartMemorySampler() {
+            if (!armed || memory_sampler_started) return;
+            memory_sampler_started = true;
+            RecordGrowthSample(first_memory_sampled ? first_memory
+                                                    : SampleMemoryTelemetry());
+            memory_sampler_thread = std::thread([this]() { MemorySamplerLoop(); });
+        }
+
+        void StopMemorySampler() {
+            if (!memory_sampler_started) return;
+            {
+                std::lock_guard<std::mutex> lock(memory_sampler_mutex);
+                memory_sampler_stop = true;
+            }
+            memory_sampler_cv.notify_all();
+            if (memory_sampler_thread.joinable()) memory_sampler_thread.join();
+        }
+
         void Finish() {
             if (!armed) return;
+            StopMemorySampler();
             if (!title_id.empty()) {
                 std::string error;
                 if (!WriteRunEvidenceRunManifest(directory, title_id, &error)) {
@@ -388,6 +466,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 }
             }
             MemoryTelemetry telemetry = SampleMemoryTelemetry();
+            RecordGrowthSample(telemetry);
             if (first_memory_sampled) {
                 const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
                 telemetry.peak_rss_bytes =
@@ -399,9 +478,33 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 telemetry.tracked_gpu_bytes =
                     max_u64(telemetry.tracked_gpu_bytes, first_memory.tracked_gpu_bytes);
             }
+            const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
+            telemetry.peak_rss_bytes =
+                max_u64(telemetry.peak_rss_bytes, observed_peak_rss_bytes);
+            telemetry.peak_commit_bytes =
+                max_u64(telemetry.peak_commit_bytes, observed_peak_commit_bytes);
+            telemetry.tracked_gpu_bytes =
+                max_u64(telemetry.tracked_gpu_bytes, observed_peak_tracked_gpu_bytes);
+            const MemoryGrowthReport growth = memory_growth.Report();
+            RunEvidenceMemoryGrowth growth_document;
+            const bool has_growth = growth.samples >= 2;
+            if (has_growth) {
+                growth_document.samples = growth.samples;
+                growth_document.growth_detected = growth.growth_detected;
+                growth_document.rss_drift_bytes = growth.rss.drift_bytes;
+                growth_document.commit_drift_bytes = growth.commit.drift_bytes;
+                growth_document.gpu_drift_bytes = growth.tracked_gpu.drift_bytes;
+                if (growth_sample_seen && last_growth_sample_time > first_growth_sample_time) {
+                    growth_document.window_seconds =
+                        std::chrono::duration<double>(last_growth_sample_time -
+                                                      first_growth_sample_time)
+                            .count();
+                }
+            }
             std::string error;
             if (!WriteRunEvidenceMemoryJson(directory, telemetry, budget_bytes,
-                                            dedicated_video_memory_bytes, &error)) {
+                                            dedicated_video_memory_bytes,
+                                            has_growth ? &growth_document : nullptr, &error)) {
                 std::cerr << "[Blackwall][run-evidence-dir] memory.json not written: "
                           << error << "\n";
             }
@@ -610,6 +713,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         run_evidence_dir_guard.budget_bytes = explicit_budget;
         run_evidence_dir_guard.first_memory = SampleMemoryTelemetry();
         run_evidence_dir_guard.first_memory_sampled = true;
+        run_evidence_dir_guard.StartMemorySampler();
     }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
