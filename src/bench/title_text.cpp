@@ -397,6 +397,8 @@ std::string Stage4Amount(Stage4Metric metric, double value) {
         case Stage4Metric::FrameTimeMeanMs:
         case Stage4Metric::FrameTimeP95Ms:
         case Stage4Metric::FrameTimeP99Ms:
+        case Stage4Metric::GpuTimeMeanMs:
+        case Stage4Metric::GpuTimeP95Ms:
             return detail::FormatFixed(value) + " ms";
         case Stage4Metric::LadderRungs:
         case Stage4Metric::LadderScaledRungs:

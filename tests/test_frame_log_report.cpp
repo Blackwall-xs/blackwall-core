@@ -15,7 +15,10 @@
 // writing the JSON and the readable form with exit codes 0, 1 and 2.
 // Issue #757: a v3 log whose records carry `gpu_us` exposes the optional GPU
 // execution time as a measured field beside the Stage 4 rows, never inside the
-// frame period; a log without it leaves the field unmeasured.
+// frame period; a log without it leaves the field unmeasured. Issue #952: the
+// `gpu_time_mean_ms` and `gpu_time_p95_ms` rows are filled from those same
+// records, and a log without `gpu_us` leaves both rows unmeasured with a named
+// reason.
 
 #include <cmath>
 #include <cstdint>
@@ -284,15 +287,16 @@ void TestSteadyLogYieldsHandComputedNumbers() {
     SX_REQUIRE(adapter.rendered.dropped_presents == 0);
 
     const Stage4Verdict& verdict = measurement.stage4;
-    SX_REQUIRE(verdict.metrics.size() == 10);
+    SX_REQUIRE(verdict.metrics.size() == 12);
     const Stage4Metric order[] = {
         Stage4Metric::FrameTimeMeanMs,    Stage4Metric::FrameTimeP95Ms,
         Stage4Metric::FrameTimeP99Ms,     Stage4Metric::RenderedFps,
         Stage4Metric::PresentedFps,       Stage4Metric::BytesCopiedPerFrame,
         Stage4Metric::PeakRssBytes,       Stage4Metric::PeakCommitBytes,
         Stage4Metric::LadderRungs,        Stage4Metric::LadderScaledRungs,
+        Stage4Metric::GpuTimeMeanMs,      Stage4Metric::GpuTimeP95Ms,
     };
-    for (size_t index = 0; index < 10; ++index) {
+    for (size_t index = 0; index < 12; ++index) {
         SX_REQUIRE(verdict.metrics[index].metric == order[index]);
         SX_REQUIRE(verdict.metrics[index].name == Stage4MetricName(order[index]));
     }
@@ -307,6 +311,15 @@ void TestSteadyLogYieldsHandComputedNumbers() {
         SX_REQUIRE(row != nullptr && row->measured);
         SX_REQUIRE(Near(row->value, expected[index]));
         SX_REQUIRE(row->note.empty());
+    }
+    // A log with no gpu_us leaves the two GPU time rows unmeasured, and the
+    // note names the missing records rather than showing a zero GPU time.
+    for (const Stage4Metric metric :
+         {Stage4Metric::GpuTimeMeanMs, Stage4Metric::GpuTimeP95Ms}) {
+        const Stage4MetricResult* row = FindMetric(verdict, metric);
+        SX_REQUIRE(row != nullptr && !row->measured);
+        SX_REQUIRE(Contains(row->note, "gpu_us"));
+        SX_REQUIRE(Contains(row->note, "frame log"));
     }
 }
 
@@ -537,8 +550,22 @@ void TestGpuUsOptionalMeasuredField() {
     SX_REQUIRE(Near(with_gpu.gpu_time.mean_ms, 3.495));
     SX_REQUIRE(Near(with_gpu.gpu_time.p95_ms, 3.940));
     SX_REQUIRE(Near(with_gpu.gpu_time.max_ms, 3.990));
-    // The GPU time is not a Stage 4 metric row: the section 6.1 rows are the
-    // same ten the bridge reports for a log without gpu_us.
+    // Issue #952: the two GPU time rows are filled from the same gpu_us
+    // records, with the mean and p95 in milliseconds and an at-most direction.
+    const Stage4MetricResult* gpu_mean =
+        FindMetric(with_gpu.stage4, Stage4Metric::GpuTimeMeanMs);
+    const Stage4MetricResult* gpu_p95 =
+        FindMetric(with_gpu.stage4, Stage4Metric::GpuTimeP95Ms);
+    SX_REQUIRE(gpu_mean != nullptr && gpu_mean->measured && !gpu_mean->at_least);
+    SX_REQUIRE(gpu_p95 != nullptr && gpu_p95->measured && !gpu_p95->at_least);
+    SX_REQUIRE(Near(gpu_mean->value, 3.495));
+    SX_REQUIRE(Near(gpu_p95->value, 3.940));
+    SX_REQUIRE(gpu_mean->name == "gpu_time_mean_ms");
+    SX_REQUIRE(gpu_p95->name == "gpu_time_p95_ms");
+    SX_REQUIRE(with_gpu.stage4.metrics.size() == 12);
+
+    // A log without gpu_us reports the same twelve rows and leaves both GPU
+    // time rows unmeasured with a reason naming the missing gpu_us records.
     std::vector<FrameLogSample> no_gpu = parsed;
     for (FrameLogSample& sample : no_gpu) sample.gpu_us.reset();
     const TitleMeasurement without_gpu = Stage4ReportFromFrameLog(
@@ -547,31 +574,52 @@ void TestGpuUsOptionalMeasuredField() {
     SX_REQUIRE(with_gpu.stage4.metrics.size() == without_gpu.stage4.metrics.size());
     for (size_t i = 0; i < with_gpu.stage4.metrics.size(); ++i) {
         SX_REQUIRE(with_gpu.stage4.metrics[i].name == without_gpu.stage4.metrics[i].name);
+        const Stage4Metric metric = with_gpu.stage4.metrics[i].metric;
+        if (metric == Stage4Metric::GpuTimeMeanMs || metric == Stage4Metric::GpuTimeP95Ms) {
+            continue;
+        }
         SX_REQUIRE(with_gpu.stage4.metrics[i].value == without_gpu.stage4.metrics[i].value);
     }
+    for (const Stage4Metric metric :
+         {Stage4Metric::GpuTimeMeanMs, Stage4Metric::GpuTimeP95Ms}) {
+        const Stage4MetricResult* row = FindMetric(without_gpu.stage4, metric);
+        SX_REQUIRE(row != nullptr && !row->measured);
+        SX_REQUIRE(!row->note.empty());
+        SX_REQUIRE(Contains(row->note, "gpu_us"));
+        SX_REQUIRE(Contains(row->note, "frame log"));
+    }
 
-    // The writers carry the field when measured and leave a report without it
-    // byte-identical to before (no gpu_time member or section).
+    // The writers carry the gpu_time object when measured and leave a report
+    // without it with no gpu_time object or section, while the metric rows
+    // still name the two GPU time rows.
     std::string with_json;
     std::string without_json;
     SX_REQUIRE(WriteTitleJson(with_gpu, with_json).ok());
     SX_REQUIRE(WriteTitleJson(without_gpu, without_json).ok());
     SX_REQUIRE(Contains(with_json, "\"gpu_time\": {"));
     SX_REQUIRE(Contains(with_json, "\"mean_ms\": 3.495"));
-    SX_REQUIRE(!Contains(without_json, "gpu_time"));
+    SX_REQUIRE(!Contains(without_json, "\"gpu_time\": {"));
+    SX_REQUIRE(Contains(without_json, "\"metric\": \"gpu_time_mean_ms\""));
+    SX_REQUIRE(Contains(without_json, "\"metric\": \"gpu_time_p95_ms\""));
+    SX_REQUIRE(Contains(without_json, "the frame log carries no gpu_us record"));
     std::string with_text;
     std::string without_text;
     SX_REQUIRE(WriteTitleText(with_gpu, with_text).ok());
     SX_REQUIRE(WriteTitleText(without_gpu, without_text).ok());
     SX_REQUIRE(Contains(with_text, "frame-log gpu time (ms)"));
     SX_REQUIRE(!Contains(without_text, "frame-log gpu time"));
+    SX_REQUIRE(Contains(without_text, "gpu_time_mean_ms"));
 
-    // An older v2 log carrying no gpu_us leaves the field unmeasured.
+    // An older v2 log carrying no gpu_us leaves the field and both rows
+    // unmeasured.
     std::vector<FrameLogSample> v2;
     SX_REQUIRE(ParseFrameLogText(LogText("blackwall-frame-log v2", no_gpu), &v2, &error));
     const TitleMeasurement from_v2 =
         Stage4ReportFromFrameLog(v2, "gpu-title", DefaultStage4Targets("gpu-title"), false);
     SX_REQUIRE(!from_v2.gpu_time.measured);
+    SX_REQUIRE(!FindMetric(from_v2.stage4, Stage4Metric::GpuTimeMeanMs)->measured);
+    SX_REQUIRE(Contains(FindMetric(from_v2.stage4, Stage4Metric::GpuTimeMeanMs)->note,
+                        "gpu_us"));
 }
 
 void TestMissingMetricsReportUnmeasuredAndFailTheGate() {
@@ -586,6 +634,8 @@ void TestMissingMetricsReportUnmeasuredAndFailTheGate() {
         Stage4Metric::PeakCommitBytes,
         Stage4Metric::LadderRungs,
         Stage4Metric::LadderScaledRungs,
+        Stage4Metric::GpuTimeMeanMs,
+        Stage4Metric::GpuTimeP95Ms,
     };
     for (const Stage4Metric metric : missing) {
         const Stage4MetricResult* row = FindMetric(verdict, metric);
@@ -601,12 +651,12 @@ void TestMissingMetricsReportUnmeasuredAndFailTheGate() {
     SX_REQUIRE(!verdict.targets_met);
     SX_REQUIRE(!Stage4Passed(verdict));
     SX_REQUIRE(Contains(verdict.summary, "measured per title: FAIL"));
-    SX_REQUIRE(Contains(verdict.summary, "5 of 10 Stage 4 metrics have no reading"));
+    SX_REQUIRE(Contains(verdict.summary, "7 of 12 Stage 4 metrics have no reading"));
 
     // A log with no record at all measures nothing: every row is unmeasured.
     const TitleMeasurement empty =
         Stage4ReportFromFrameLog({}, "empty-title", DefaultStage4Targets("empty-title"), false);
-    SX_REQUIRE(empty.stage4.metrics.size() == 10);
+    SX_REQUIRE(empty.stage4.metrics.size() == 12);
     for (const Stage4MetricResult& row : empty.stage4.metrics) {
         SX_REQUIRE(!row.measured);
         SX_REQUIRE(!row.note.empty());
@@ -637,6 +687,8 @@ void TestBothTiersCarryDocumentedThresholds() {
         const Stage4MetricResult* presented = FindMetric(verdict, Stage4Metric::PresentedFps);
         const Stage4MetricResult* rungs = FindMetric(verdict, Stage4Metric::LadderRungs);
         const Stage4MetricResult* scaled = FindMetric(verdict, Stage4Metric::LadderScaledRungs);
+        const Stage4MetricResult* gpu_mean = FindMetric(verdict, Stage4Metric::GpuTimeMeanMs);
+        const Stage4MetricResult* gpu_p95 = FindMetric(verdict, Stage4Metric::GpuTimeP95Ms);
         SX_REQUIRE(mean->has_target && Near(mean->target, budget.frame_time_mean_ms) && !mean->at_least);
         SX_REQUIRE(p95->has_target && Near(p95->target, budget.frame_time_p95_ms) && !p95->at_least);
         SX_REQUIRE(p99->has_target && Near(p99->target, budget.frame_time_p99_ms) && !p99->at_least);
@@ -647,6 +699,14 @@ void TestBothTiersCarryDocumentedThresholds() {
         SX_REQUIRE(rungs->has_target && Near(rungs->target, budget.ladder_rungs) && rungs->at_least);
         SX_REQUIRE(scaled->has_target && Near(scaled->target, budget.ladder_scaled_rungs) &&
                    scaled->at_least);
+        // Issue #952: both tiers threshold the GPU time rows at most; the
+        // steady log carries no gpu_us, so the rows stay unmeasured.
+        SX_REQUIRE(gpu_mean->has_target && Near(gpu_mean->target, budget.gpu_time_mean_ms) &&
+                   !gpu_mean->at_least);
+        SX_REQUIRE(gpu_p95->has_target && Near(gpu_p95->target, budget.gpu_time_p95_ms) &&
+                   !gpu_p95->at_least);
+        SX_REQUIRE(!gpu_mean->measured && Contains(gpu_mean->note, "gpu_us"));
+        SX_REQUIRE(!gpu_p95->measured && Contains(gpu_p95->note, "gpu_us"));
         // The 10 ms periods and 100 fps settle the measured rows as met, and
         // the tier leaves the memory and copy rows unthresholded.
         SX_REQUIRE(mean->measured && mean->target_met);
@@ -702,6 +762,8 @@ void TestReportIsDeterministicAndCarriesTheSource() {
     SX_REQUIRE(Contains(first_json, "\"metric\": \"frame_time_mean_ms\""));
     SX_REQUIRE(Contains(first_json, "\"metric\": \"bytes_copied_per_frame\""));
     SX_REQUIRE(Contains(first_json, "\"metric\": \"ladder_scaled_rungs\""));
+    SX_REQUIRE(Contains(first_json, "\"metric\": \"gpu_time_mean_ms\""));
+    SX_REQUIRE(Contains(first_json, "\"metric\": \"gpu_time_p95_ms\""));
     SX_REQUIRE(Contains(first_json, "\"measured_per_title\": false"));
     SX_REQUIRE(Contains(first_json, "\"note\": \"adapter 'frame log': the frame log records no copy traffic\""));
     SX_REQUIRE(Contains(first_text, "source"));

@@ -182,6 +182,32 @@ AdapterReading ReadLadder(const AdapterMeasurement& adapter, Stage4Metric metric
     return reading;
 }
 
+// Issue #952: the per-frame GPU execution time rows come from the adapter row's
+// `Stage4GpuTime` reading. A log without `gpu_us` and a workload frame with no
+// GPU work leave the reading unmeasured, and the note names that cause instead
+// of reporting a zero GPU time.
+AdapterReading ReadGpuTime(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    AdapterReading reading;
+    const Stage4GpuTime& gpu = adapter.gpu_time;
+    if (!gpu.measured || gpu.frames == 0) {
+        reading.note = FromFrameLog(adapter)
+                           ? "the frame log carries no gpu_us record"
+                           : "the workload records no per-frame GPU execution time";
+        return reading;
+    }
+    const double value =
+        metric == Stage4Metric::GpuTimeMeanMs ? gpu.mean_ms : gpu.p95_ms;
+    if (!Positive(value)) {
+        reading.note = FromFrameLog(adapter)
+                           ? "the frame log's gpu_us records carry no positive GPU time"
+                           : "the GPU time reading carries no positive interval";
+        return reading;
+    }
+    reading.measured = true;
+    reading.value = value;
+    return reading;
+}
+
 AdapterReading ReadMetric(const AdapterMeasurement& adapter, Stage4Metric metric) {
     switch (metric) {
         case Stage4Metric::FrameTimeMeanMs:
@@ -199,6 +225,9 @@ AdapterReading ReadMetric(const AdapterMeasurement& adapter, Stage4Metric metric
         case Stage4Metric::LadderRungs:
         case Stage4Metric::LadderScaledRungs:
             return ReadLadder(adapter, metric);
+        case Stage4Metric::GpuTimeMeanMs:
+        case Stage4Metric::GpuTimeP95Ms:
+            return ReadGpuTime(adapter, metric);
     }
     AdapterReading reading;
     reading.note = "the metric is not one this gate reads";
@@ -220,6 +249,7 @@ const Stage4Metric kAllMetrics[] = {
     Stage4Metric::PresentedFps,        Stage4Metric::BytesCopiedPerFrame,
     Stage4Metric::PeakRssBytes,        Stage4Metric::PeakCommitBytes,
     Stage4Metric::LadderRungs,         Stage4Metric::LadderScaledRungs,
+    Stage4Metric::GpuTimeMeanMs,       Stage4Metric::GpuTimeP95Ms,
 };
 
 constexpr size_t kMetricCount = sizeof(kAllMetrics) / sizeof(kAllMetrics[0]);
@@ -264,8 +294,9 @@ Stage4Targets SyntheticProfile() {
         "mean / 11.233 ms p99 at 2560x1440 on WARP, with 84.1 MiB observed peak commit. The "
         "floor here is 60 fps (16.667 ms mean, 25 ms p95, 33.333 ms p99), the ladder keeps its "
         "three default rungs with two of them at an internal resolution other than the output (the "
-        "1280x720 upscale and the 2560x1440 downscale), and the memory and copy ceilings are the "
-        "recorded peaks with headroom, not the peaks.";
+        "1280x720 upscale and the 2560x1440 downscale), the two GPU time rows carry the same "
+        "16.667 ms mean and 25 ms p95 frame-budget ceilings, and the memory and copy ceilings "
+        "are the recorded peaks with headroom, not the peaks.";
     targets.targets = {
         {Stage4Metric::FrameTimeMeanMs, 16.667},
         {Stage4Metric::FrameTimeP95Ms, 25.0},
@@ -277,6 +308,8 @@ Stage4Targets SyntheticProfile() {
         {Stage4Metric::PeakCommitBytes, 1024.0 * kMebibyte},
         {Stage4Metric::LadderRungs, 3.0},
         {Stage4Metric::LadderScaledRungs, 2.0},
+        {Stage4Metric::GpuTimeMeanMs, 16.667},
+        {Stage4Metric::GpuTimeP95Ms, 25.0},
     };
     return targets;
 }
@@ -295,6 +328,8 @@ const char* Stage4MetricName(Stage4Metric metric) noexcept {
         case Stage4Metric::PeakCommitBytes: return "peak_commit_bytes";
         case Stage4Metric::LadderRungs: return "ladder_rungs";
         case Stage4Metric::LadderScaledRungs: return "ladder_scaled_rungs";
+        case Stage4Metric::GpuTimeMeanMs: return "gpu_time_mean_ms";
+        case Stage4Metric::GpuTimeP95Ms: return "gpu_time_p95_ms";
     }
     return "unknown";
 }
@@ -312,6 +347,8 @@ bool Stage4MetricAtLeast(Stage4Metric metric) noexcept {
         case Stage4Metric::BytesCopiedPerFrame:
         case Stage4Metric::PeakRssBytes:
         case Stage4Metric::PeakCommitBytes:
+        case Stage4Metric::GpuTimeMeanMs:
+        case Stage4Metric::GpuTimeP95Ms:
             return false;
     }
     return false;
@@ -322,6 +359,8 @@ const char* Stage4MetricUnit(Stage4Metric metric) noexcept {
         case Stage4Metric::FrameTimeMeanMs:
         case Stage4Metric::FrameTimeP95Ms:
         case Stage4Metric::FrameTimeP99Ms:
+        case Stage4Metric::GpuTimeMeanMs:
+        case Stage4Metric::GpuTimeP95Ms:
             return "ms";
         case Stage4Metric::RenderedFps:
         case Stage4Metric::PresentedFps:
@@ -430,6 +469,10 @@ Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier, const Stage4MemoryBa
     budget.frame_time_mean_ms = frame_budget_ms;
     budget.frame_time_p95_ms = kP95BudgetFactor * frame_budget_ms;
     budget.frame_time_p99_ms = kP99BudgetFactor * frame_budget_ms;
+    // Issue #952: GPU work alone must fit the frame, so its mean ceiling is the
+    // frame budget and its p95 ceiling is 1.5x the budget like the frame time.
+    budget.gpu_time_mean_ms = frame_budget_ms;
+    budget.gpu_time_p95_ms = kP95BudgetFactor * frame_budget_ms;
     budget.ladder_rungs = kGenericTierLadderRungs;
     budget.ladder_scaled_rungs = kGenericTierLadderScaledRungs;
     if (band.has_band) {
@@ -464,7 +507,10 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         detail::FormatFixed(budget.target_fps, 1) + " fps frame budget), " +
         detail::FormatFixed(budget.frame_time_p95_ms) + " ms p95 and " +
         detail::FormatFixed(budget.frame_time_p99_ms) + " ms p99 ceilings (1.5x and 2x the budget), " +
-        "rendered and presented fps floors at " + detail::FormatFixed(budget.target_fps, 1) +
+        detail::FormatFixed(budget.gpu_time_mean_ms) + " ms GPU-time mean and " +
+        detail::FormatFixed(budget.gpu_time_p95_ms) + " ms GPU-time p95 ceilings (the budget " +
+        "and 1.5x the budget), rendered and presented fps floors at " +
+        detail::FormatFixed(budget.target_fps, 1) +
         ", at least " + std::to_string(static_cast<uint32_t>(budget.ladder_rungs)) +
         " ladder rung with " +
         std::to_string(static_cast<uint32_t>(budget.ladder_scaled_rungs)) +
@@ -490,6 +536,8 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         {Stage4Metric::PresentedFps, budget.target_fps},
         {Stage4Metric::LadderRungs, budget.ladder_rungs},
         {Stage4Metric::LadderScaledRungs, budget.ladder_scaled_rungs},
+        {Stage4Metric::GpuTimeMeanMs, budget.gpu_time_mean_ms},
+        {Stage4Metric::GpuTimeP95Ms, budget.gpu_time_p95_ms},
     };
     if (budget.has_memory_band) {
         targets.targets.push_back(
@@ -785,15 +833,18 @@ TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogS
     measurement.notes.push_back(
         "A frame log carries no copy traffic, no process memory and no resolution ladder, so "
         "those Stage 4 metrics are reported unmeasured and fail the measured-per-title gate.");
-    // Issue #757: the optional GPU execution time is reported on its own field
-    // when the records carry gpu_us, separately from the frame period and never
-    // as a Stage 4 metric row.
+    // Issue #757 / issue #952: the optional GPU execution time is reported on
+    // its own field when the records carry gpu_us and fills the two GPU time
+    // metric rows, separately from the frame period.
     if (period.gpu_frames > 0) {
         measurement.gpu_time.measured = true;
         measurement.gpu_time.frames = period.gpu_frames;
         measurement.gpu_time.mean_ms = static_cast<double>(period.gpu_mean_us) / 1000.0;
         measurement.gpu_time.p95_ms = static_cast<double>(period.gpu_p95_us) / 1000.0;
         measurement.gpu_time.max_ms = static_cast<double>(period.gpu_max_us) / 1000.0;
+        // Issue #952: the adapter row carries the same reading so the two GPU
+        // time metric rows are filled from the log's gpu_us records.
+        measurement.adapters.front().gpu_time = measurement.gpu_time;
     }
     measurement.stage4 = EvaluateStage4(measurement, targets, enforce_targets);
     return measurement;

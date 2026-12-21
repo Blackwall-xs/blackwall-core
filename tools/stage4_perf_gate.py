@@ -162,6 +162,8 @@ STAGE4_METRICS = (
     "peak_commit_bytes",
     "ladder_rungs",
     "ladder_scaled_rungs",
+    "gpu_time_mean_ms",
+    "gpu_time_p95_ms",
 )
 
 DEFAULT_TOLERANCE_PCT = 25.0

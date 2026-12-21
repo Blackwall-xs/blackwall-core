@@ -304,6 +304,11 @@ struct RunEvidenceRecord {
     uint64_t pacing_hitches = 0;
     uint64_t pacing_frames = 0;
     double pacing_seconds = 0.0;
+    // Issue #952: the optional GPU p95 member of the pacing object. Written
+    // only when the frames carried gpu_us, so a record without GPU time keeps
+    // its earlier pacing shape.
+    bool has_pacing_gpu_p95 = false;
+    uint64_t pacing_gpu_p95_us = 0;
 
     bool input_present = false;
     std::string input_json;

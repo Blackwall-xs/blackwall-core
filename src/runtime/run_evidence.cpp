@@ -571,6 +571,10 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += std::to_string(record.pacing_frames);
         out += ",\"seconds\":";
         out += Fixed3(record.pacing_seconds);
+        if (record.has_pacing_gpu_p95) {
+            out += ",\"gpu_p95_us\":";
+            out += std::to_string(record.pacing_gpu_p95_us);
+        }
         out += "}";
     }
 
@@ -912,6 +916,10 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
             record.pacing_hitches = period.hitches;
             record.pacing_frames = static_cast<uint64_t>(period.frames);
             record.pacing_seconds = pacing_seconds;
+            if (period.gpu_frames > 0u) {
+                record.has_pacing_gpu_p95 = true;
+                record.pacing_gpu_p95_us = period.gpu_p95_us;
+            }
         }
     }
     record.input_present = input_present_;
@@ -1508,6 +1516,10 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
         record.pacing_hitches = static_cast<uint64_t>(period.hitches);
         record.pacing_frames = static_cast<uint64_t>(period.frames);
         record.pacing_seconds = seconds;
+        if (period.gpu_frames > 0u) {
+            record.has_pacing_gpu_p95 = true;
+            record.pacing_gpu_p95_us = period.gpu_p95_us;
+        }
     }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),

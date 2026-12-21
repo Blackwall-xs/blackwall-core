@@ -446,11 +446,15 @@ against the selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings
 from the same Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section
 6.3.1, converted to microseconds. The hitch budget is this bar's own rule: at
 most 1 percent of the sampled frames, rounded down (`pacing.frames / 100`), so
-a 3600-frame sample allows 36 hitches. A record without `pacing` still parses
-and fails `frame_pacing`, naming `pacing.p95_us`, `pacing.p99_us`,
-`pacing.hitches`, `pacing.frames` and `pacing.seconds` as missing; a pacing
-field of the wrong type or an invalid value (zero frames, non-positive
-seconds, fractional counts, hitches over frames) fails the same way.
+a 3600-frame sample allows 36 hitches. Issue #952 adds the optional
+`pacing.gpu_p95_us` member (a non-negative whole number of microseconds): when
+present it must not exceed the tier's `gpu_time_p95_ms` ceiling converted to
+microseconds, and a record without it keeps the earlier verdict. A record
+without `pacing` still parses and fails `frame_pacing`, naming `pacing.p95_us`,
+`pacing.p99_us`, `pacing.hitches`, `pacing.frames` and `pacing.seconds` as
+missing; a pacing field of the wrong type or an invalid value (zero frames,
+non-positive seconds, fractional counts, hitches over frames) fails the same
+way.
 
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of
@@ -521,7 +525,7 @@ One JSON object per title run, on one host:
 | `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
-| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
+| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window), and the optional `gpu_p95_us` (nearest-rank p95 per-frame GPU execution time in microseconds, compared against the tier's `gpu_time_p95_ms` ceiling when present). Older records without it still parse and fail `frame_pacing` with the missing fields named, and a record without `gpu_p95_us` keeps its earlier verdict |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above. When it also carries the AV-sync quality members (`within_budget`, `failure_count`, `underrun_events`, `overrun_events` and optionally `worst_drift_samples`), `audio_present` requires `within_budget` true and `failure_count` zero and names the worst drift and the starvation counts in its detail; a legacy record with only `present` passes on presence and names the absent quality fields in the detail |
 | `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |

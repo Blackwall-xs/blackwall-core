@@ -283,13 +283,18 @@ statistics. The verifier's `frame_pacing` criterion reads it.
 | `hitches` | number | Frames whose period is strictly over the frame log's hitch threshold (50000 us by default). |
 | `frames` | number | The sampled frame count, a positive whole number. |
 | `seconds` | number | The sampled window in seconds, positive. |
+| `gpu_p95_us` | number | Optional (issue #952): nearest-rank 95th percentile of the per-frame GPU execution time in microseconds, a non-negative whole number. |
 
 **Threshold rule.** `pacing.p95_us` and `pacing.p99_us` must not exceed the
 selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings from the
 Stage 4 budget tiers ([`docs/BENCHMARKS.md`](BENCHMARKS.md) section 6.3.1,
-`Stage4TierBudgetFor`), converted to microseconds. `pacing.hitches` must not
-exceed the hitch budget: at most 1 percent of `pacing.frames`, rounded down
-(`frames / 100`).
+`Stage4TierBudgetFor`), converted to microseconds. When the optional
+`pacing.gpu_p95_us` member is present it must not exceed the tier's
+`gpu_time_p95_ms` ceiling converted to microseconds (25000 us at 60fps and
+50000 us at 30fps); a present value that is not a non-negative whole number is
+named as an invalid field. A record without `gpu_p95_us` keeps the earlier
+verdict. `pacing.hitches` must not exceed the hitch budget: at most 1 percent
+of `pacing.frames`, rounded down (`frames / 100`).
 
 An older record without `pacing` still parses and fails `frame_pacing`, naming
 `pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames` and
