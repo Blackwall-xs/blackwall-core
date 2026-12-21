@@ -261,6 +261,22 @@ pull request:
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 | `sanitizers-linux` (display name `Linux ASan and UBSan (portable host targets)`) | `ubuntu-latest` | Issue #775: the same portable Linux host targets in a separate `build-sanitize` tree configured with the address and undefined sanitizers, run with the documented sanitizer options and the log uploaded as `linux-sanitizers-log`. Not a required check. |
 
+### Per-job `timeout-minutes`
+
+Every job in `.github/workflows/ci.yml` sets `timeout-minutes` sized from observed healthy runtimes with generous headroom, so a stalled job is aborted instead of running until GitHub's default ceiling. A timeout is raised **only** when observed healthy runtime approaches the ceiling: the new limit keeps the observed maximum well below it with headroom, and the change is justified by a measured rerun, never by guesswork.
+
+| Job | `timeout-minutes` | Rationale |
+| :--- | :---: | :--- |
+| `gates` | `10` | Runs only `check_gates.py` and the standard library unit tests on `ubuntu-latest`; well under ten minutes. |
+| `build-and-test` | `30` | Windows configure, build, two CTest label sets, skip budget, evidence upload and optional frame-log probe; headroom for cache misses on the shared runner. |
+| `stage4-bench` | `20` | Three bench attempts with retries, warm-cache coverage and sccache stats; the retry wrapper is bounded to three attempts. |
+| `cpu-shader-linux` | `20` | Configure, four host targets, one directly-run host test; small Linux build. |
+| `xmem-mapping-linux` | `15` | Single mapping-engine target build and run on `ubuntu-latest`. |
+| `vulkan-portable-linux` | `15` | Four portable Vulkan host targets with no device; quick Linux build. |
+| `sanitizers-linux` | `30` | ASan/UBSan build of eight host targets in a separate tree plus two runs under sanitizer instrumentation; keeps the existing `30`. |
+| `live-gpu-windows` | `30` | Manual hardware GPU lane; doctor, gpu CTest set, Stage 4 bench at 30 fps and frame-log probe on a self-hosted runner. |
+| `live-vulkan-linux` | `30` | Manual Vulkan lane; four portable Vulkan host targets run against the host device on a self-hosted runner. |
+
 ### Sanitizer lane (issue #775)
 
 The `sanitizers-linux` job on `ubuntu-latest` builds the portable Linux host
