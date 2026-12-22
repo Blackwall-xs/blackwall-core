@@ -788,7 +788,8 @@ void TestI1014AffinityPreviousMaskAcrossThreads() {
     });
     void* worker_handle = worker.native_handle();
     // The guest topology is 7 cores with 2 threads, so the default console
-    // mask is 0x3FFF.
+    // mask is 0x3FFF. Both 0x1 and 0x3 map onto at least the first host
+    // processor, so the remap applies even on a one-processor runner.
     const uint64_t default_mask = 0x3FFFull;
     CHECK_EQ(TestSetThreadAffinityMask(worker_handle, 0x1ull), default_mask);
 
@@ -796,13 +797,13 @@ void TestI1014AffinityPreviousMaskAcrossThreads() {
     // returned has to be the target thread's 0x1, not the caller's own state.
     uint64_t caller_previous = 0;
     std::thread caller([&] {
-        caller_previous = TestSetThreadAffinityMask(worker_handle, 0x2ull);
+        caller_previous = TestSetThreadAffinityMask(worker_handle, 0x3ull);
     });
     caller.join();
     CHECK_EQ(caller_previous, 0x1ull);
 
-    // Back on the first calling thread, the target's prior mask is now 0x2.
-    CHECK_EQ(TestSetThreadAffinityMask(worker_handle, 0x4ull), 0x2ull);
+    // Back on the first calling thread, the target's prior mask is now 0x3.
+    CHECK_EQ(TestSetThreadAffinityMask(worker_handle, 0x1ull), 0x3ull);
 
     done.store(true, std::memory_order_release);
     worker.join();

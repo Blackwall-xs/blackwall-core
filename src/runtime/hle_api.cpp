@@ -2390,7 +2390,10 @@ extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR co
         // host's own scheduling is better than stranding the thread, and the
         // failure is counted so a report can say the remap did not happen.
         service.RecordRemap(false);
-        return real != nullptr ? real(thread, console_mask) : 0;
+        const DWORD_PTR fallback = real != nullptr ? real(thread, console_mask) : 0;
+        // The target's console mask was recorded before the remap, so a
+        // successful pass-through still answers in the console's own terms.
+        return fallback != 0 ? static_cast<DWORD_PTR>(previous) : 0;
     }
     const bool applied = ApplyAffinityMask(remap.group, remap.mask, thread);
     service.RecordRemap(applied);

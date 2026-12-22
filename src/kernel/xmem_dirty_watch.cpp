@@ -727,9 +727,9 @@ bool XMemDirtyPageWatch::IsRangeRegistered(uint64_t base, uint64_t size) const {
     UnlockSharedWatch(block);
     return found;
 #else
-    (void)base;
-    (void)size;
-    return false;
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    return table.ranges.find(std::make_pair(base, size)) != table.ranges.end();
 #endif
 }
 
@@ -741,7 +741,9 @@ size_t XMemDirtyPageWatch::RegisteredRangeCount() const {
     UnlockSharedWatch(block);
     return count;
 #else
-    return 0;
+    RegisteredRangeTable& table = RegisteredRanges();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    return table.ranges.size();
 #endif
 }
 
