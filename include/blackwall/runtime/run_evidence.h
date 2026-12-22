@@ -199,6 +199,7 @@ bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTeleme
 //   device_lost         the removal latch recorded a lost device (issue #837)
 //   boot_error          the boot failed before a guest exit status
 //   stall               the frame-stall watchdog ended the run (issue #617)
+//   crash               the crash fault path ended the run (issue #925)
 //   unknown             the session ended without a class from the runner
 inline constexpr char kRunEvidenceExitClean[] = "clean";
 inline constexpr char kRunEvidenceExitGuestNonZero[] = "guest_exit_nonzero";
@@ -206,6 +207,7 @@ inline constexpr char kRunEvidenceExitGuestTimeout[] = "guest_timeout";
 inline constexpr char kRunEvidenceExitDeviceLost[] = "device_lost";
 inline constexpr char kRunEvidenceExitBootError[] = "boot_error";
 inline constexpr char kRunEvidenceExitStall[] = "stall";
+inline constexpr char kRunEvidenceExitCrash[] = "crash";
 inline constexpr char kRunEvidenceExitUnknown[] = "unknown";
 
 // The process variable the runner (`src/runtime/emulator.cpp`) publishes the
@@ -422,6 +424,11 @@ public:
     // The start of the run on the same clock, for the first-frame timing.
     void MarkRunStart(int64_t timestamp_us);
 
+    // Issue #925: raises the presented frame count to the observation a
+    // terminating path took from a shared page. Never lowers it and never
+    // changes the sliding window, so the pacer feed stays the only source of
+    // frame timing.
+    void NoteObservedFramesPresented(uint64_t frames_presented) noexcept;
     void SetExitClass(std::string exit_class);
     void SetDeviceLost(bool device_lost);
     void SetFault(std::string fault);
@@ -525,6 +532,32 @@ std::string RunEvidenceCurrentDateUtc(std::string* out);
 // Issue #941: the boot probe adapter description the live writer's config
 // states (the adapter the device was created on).
 
+// Issue #925: the observations one terminating path supplies to the live
+// session. `exit_class` is the class the terminator states, `observed_frames_presented`
+// is the presented frame count the terminator observed (the writer keeps the
+// larger of it and its own count), `has_memory_sample` carries one memory
+// reading taken at termination in `memory_sample`, `fault` names the fault
+// line the terminator knows (empty keeps the process-wide device-lost fault
+// line), and `device_lost` states a lost device.
+struct RunEvidenceExitFlush {
+    std::string exit_class;
+    uint64_t observed_frames_presented = 0;
+    bool has_memory_sample = false;
+    MemoryTelemetry memory_sample;
+    std::string fault;
+    bool device_lost = false;
+};
+// Issue #925: the one exported flush entry point for termination paths that
+// end the process without returning through the runner entry point (the
+// frame-stall watchdog hook, the off-thread frame-cap monitor, the child
+// frame-cap stop and the crash path). It finalizes the process-wide live
+// session with the supplied exit class, observed frame count and memory
+// sample, writes the record once and logs one summary line. Idempotent with
+// Finish: whichever runs first writes the record and the other only answers
+// whether the record reached the file. Answers false when no session is armed
+// or the record could not be written.
+bool FlushRunEvidenceOnExit(const RunEvidenceExitFlush& observation);
+
 // The process-wide live writer the present pacer feeds. `FromEnvironment`
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
 // not ask for a record pays one cached pointer check per frame and writes
@@ -574,6 +607,12 @@ public:
     const std::string& output_path() const noexcept { return output_path_; }
 
 private:
+    friend bool FlushRunEvidenceOnExit(const RunEvidenceExitFlush& observation);
+    bool FlushOnExit(const RunEvidenceExitFlush& observation);
+    bool FinishInternal(const std::string& exit_class, bool device_lost,
+                        const std::string& fault, const MemoryTelemetry* memory_sample,
+                        bool take_live_memory_sample);
+
     RunEvidenceAccumulator accumulator_;
     std::string output_path_;
     bool finished_ = false;

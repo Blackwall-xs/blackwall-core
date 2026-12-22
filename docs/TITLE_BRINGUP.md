@@ -626,15 +626,40 @@ runner states for the run, from the vocabulary in
 with code 0 and no device removal was recorded, `guest_exit_nonzero` for a
 non-zero in-process or child-process guest exit, `guest_timeout` for the
 child-process timeout, `device_lost` when the removal latch recorded a lost
-device (issue #837), `boot_error` for any other boot failure, and `unknown`
-when a session ends without a class from the runner. The verifier accepts any non-empty class for `boot` and passes
-`no_fatal_fault` only for `clean`, so a failed run passes `boot` and fails
-`no_fatal_fault` instead of claiming a clean exit. In an in-process run the
-present pacer runs in the shim module, which links its own copy of the writer;
-the runner publishes the class in the process environment
+device (issue #837), `boot_error` for any other boot failure, `stall` when the
+frame-stall watchdog ended the run (issue #617), `crash` when the crash fault
+path ended the run (issue #925), and `unknown` when a session ends without a
+class from the runner. The verifier accepts any non-empty class for `boot` and
+passes `no_fatal_fault` only for `clean`, so a failed run passes `boot` and
+fails `no_fatal_fault` instead of claiming a clean exit. In an in-process run
+the present pacer runs in the shim module, which links its own copy of the
+writer; the runner publishes the class in the process environment
 (`BLACKWALL_EVIDENCE_EXIT_CLASS`) before the shim module unloads, and the
 session that holds the measurements reads it at finalization. A session that
 observed no frame writes no record.
+
+**Flushing a terminated exit (issue #925).** A path that ends the process
+without returning through the runner entry point cannot rely on the shim
+unload destructor. `FlushRunEvidenceOnExit` (`include/blackwall/runtime/run_evidence.h`,
+`src/runtime/run_evidence.cpp`) is the one exported entry point for those
+paths: it takes a `RunEvidenceExitFlush` carrying the supplied exit class, the
+observed presented frame count, an optional memory sample and an optional
+fault line, folds the frame count into the live accumulator (raising it to the
+observation, never lowering it), records the supplied memory sample, and
+finalizes the process-wide session through the same writer as `Finish`. It is
+idempotent with `Finish`: whichever runs first writes the record and logs one
+summary line, and the other only answers whether the record reached the file,
+so a run writes one record. `src/runtime/emulator.cpp` calls it before
+termination from the frame-stall watchdog hook (in-process class `stall` with
+the shared page frame count, and the child stall hook with the child run-state
+snapshot), from the off-thread frame-cap monitor (class `clean` with the capped
+frame count), and `src/shims/d3d12_xs_shim.cpp` calls it from the child
+frame-cap stop before `TerminateProcess` (class `clean` with the capped frame
+count). `src/runtime/crash_report.cpp` calls it after the
+`blackwall.crash-evidence/1` record is written, naming class `crash` and the
+fault line (`crash <exception name> (0x<code>) phase=<phase>`); the call is
+skipped entirely while `BLACKWALL_EVIDENCE_OUT` is unset so the allocation-free
+fault path is unchanged. With the evidence writer unset every flush is inert.
 
 **The offline builder.** `BuildRunEvidenceRecordFromDirectory` reads one run
 evidence directory. Every artifact is required; a missing or malformed artifact
@@ -873,10 +898,12 @@ is written inside the guest process when the shim unloads with `exit_class`
 `unknown`, and the parent finalizes it after the child is reaped with the
 observed exit class and the guest input and save counters of the run-state page
 (issue #926). The page carries counters only, so a merged `input` document keeps
-an empty change-event ring; a child killed before its shim unloads (the parent's
-frame-stall termination) leaves no record to finalize. A run that crashes writes no
-record; a destructive kill during the write can leave a partial file, which
-the verifier refuses (exit 2). `first_frame_ms` is the accumulator's own
+an empty change-event ring. A child killed before its shim unloads is covered by
+the parent's flush in the child frame-stall hook (issue #925), which writes the
+record with the `stall` class and the run-state frame count; a run that crashes
+flushes the live session after the crash evidence record is written, with the
+`crash` class and the fault line (issue #925); a destructive kill during the
+write can still leave a partial file, which the verifier refuses (exit 2). `first_frame_ms` is the accumulator's own
 first-frame measurement (first present slot to first presented frame); it is
 not a record member, because the record's `first_frame` criterion reads
 `boot_report.frames_presented`. The offline builder's `input.json` reads the `blackwall.input-evidence/1`

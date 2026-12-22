@@ -21,6 +21,7 @@
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/impact_counter.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/thread_dump.h"
 #include "blackwall/runtime/throw_info.h"
 
@@ -818,6 +819,25 @@ void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
     // The evidence record goes beside the dump whether or not the dump itself
     // could be written: a failed dump is the crash that most needs a record.
     WriteCrashEvidence(info, phase, dir, pid, tick, dump_written);
+    // Issue #925: after the crash evidence record is written, flush the live
+    // run evidence session with the crash class and the fault line. The check
+    // runs before any allocation so a run that asked for no evidence record
+    // keeps the allocation-free fault path unchanged.
+    if (const char* evidence_out = std::getenv(kRunEvidenceOutSwitchName);
+        evidence_out != nullptr && evidence_out[0] != '\0') {
+        const unsigned long code = info != nullptr && info->ExceptionRecord != nullptr
+                                       ? static_cast<unsigned long>(
+                                             info->ExceptionRecord->ExceptionCode)
+                                       : 0ul;
+        char fault_line[kRunEvidenceFaultLineCapacity] = {};
+        std::snprintf(fault_line, sizeof(fault_line), "crash %s (0x%08lX) phase=%s",
+                      ExceptionCodeName(code), code, phase != nullptr ? phase : "");
+        RunEvidenceExitFlush observation;
+        observation.exit_class = kRunEvidenceExitCrash;
+        observation.fault = fault_line;
+        observation.device_lost = RunEvidenceDeviceLostObserved();
+        (void)FlushRunEvidenceOnExit(observation);
+    }
     // Retention runs last, once the dump and the record are closed, and deletes
     // the runner's own names only. The group this call just wrote is exempt so
     // a pre-existing file with a larger stamp never removes the fresh pair.
