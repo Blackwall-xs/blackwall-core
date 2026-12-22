@@ -12908,6 +12908,14 @@ Status LiftRdna2ToDxil(
     if (options.optimize && hazard_count_fold) {
         count_test_edges_folded = static_cast<uint32_t>(mod.FoldRepeatedCountTest());
     }
+    // Issue #994: the opt-in DXIL barrier-elision and serial-LDS
+    // parallelization passes sit behind the class B switch and run only on
+    // compute modules, ahead of the optimizer so its cleanup sees the rewritten
+    // IR. With the switch off this block is skipped and the module bytes stay
+    // byte for byte what they were.
+    if (program.stage == HwStage::Cs && blackwall::gpu::DxilBarrierLdsEnabled()) {
+        (void)blackwall::gpu::RunDxilBarrierLdsPasses(mod, nullptr);
+    }
     if (options.optimize) (void)mod.Optimize();
     // Issue #993: the opt-in DXIL register-pressure relief and wave-uniform
     // promotion passes, behind the class B switch. With the switch off no pass
@@ -13730,6 +13738,9 @@ uint64_t LiftOptionsDigest(
     // Issue #993: the opt-in DXIL register-pressure and wave-uniform passes
     // change the emitted module, so a run with the switch flipped is its own entry.
     h = Fold(h, dxil::DxilRegPressureEnabled() ? 1u : 0u);
+    // Issue #994: the barrier-elision and serial-LDS passes change the lifted
+    // compute module, so the switch state is part of the options digest.
+    h = Fold(h, blackwall::gpu::DxilBarrierLdsEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.

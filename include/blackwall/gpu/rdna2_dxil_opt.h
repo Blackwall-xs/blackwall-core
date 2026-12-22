@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -101,3 +102,58 @@ private:
 };
 
 }  // namespace blackwall::dxil
+
+// Issue #994: opt-in DXIL passes that remove redundant group barriers proven
+// unnecessary by LDS read/write dataflow, elide monotonic waveAnyTrue checks
+// and hoist uniform lane-0 broadcasts out of divergent blocks, parallelize
+// thread-0-only LDS clear loops across the full wave, and fuse/hoist duplicate
+// cross-half wave exchanges. The whole set sits behind the class B switch
+// BLACKWALL_DXIL_BARRIER_LDS (exact "1", off by default); with the switch off
+// a lift never calls these passes and its DXIL bytes are unchanged.
+
+namespace blackwall::gpu {
+
+inline constexpr const char* kDxilBarrierLdsEnv = "BLACKWALL_DXIL_BARRIER_LDS";
+
+// Pure parser: exact "1" arms the passes; unset, empty or any other value
+// leaves them off.
+bool DxilBarrierLdsEnabled(const char* env_value) noexcept;
+
+// Reads kDxilBarrierLdsEnv fresh on every call.
+bool DxilBarrierLdsEnabled() noexcept;
+
+struct DxilBarrierLdsReport {
+    uint32_t barriers_elided = 0;
+    uint32_t wave_any_true_elided = 0;
+    uint32_t broadcasts_hoisted = 0;
+    uint32_t lds_clears_parallelized = 0;
+    uint32_t wave_exchanges_fused = 0;
+};
+
+// Removes dx.op.barrier calls that separate no cross-lane LDS write/read
+// hazard (and are not needed for another memory fence). Required barriers
+// across genuine cross-lane LDS writes and reads are kept.
+size_t ElideRedundantBarriers(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Eliminates duplicate monotonic dx.op.waveAnyTrue checks dominated by an
+// earlier check on the same predicate, and folds checks on a path dominated by
+// a true or false result to that constant.
+size_t ElideMonotonicWaveAnyTrue(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Hoists uniform dx.op.waveReadLaneFirst lane-0 broadcasts out of divergent
+// blocks to the nearest dominating point where the operand is available.
+size_t HoistUniformLaneBroadcasts(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Fuses duplicate dx.op.waveReadLaneAt/WaveReadLaneFirst exchanges with the
+// same operands into the first result along dominance order.
+size_t FuseCrossHalfWaveExchanges(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Rewrites a thread-0-only loop that clears group-shared memory into a
+// per-lane strided clear over the whole wave (lane index start, wave lane
+// count step) and drops the lane-0 guard.
+size_t ParallelizeSerialLdsClears(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Runs every pass in a fixed order and sweeps unused declarations.
+size_t RunDxilBarrierLdsPasses(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+}  // namespace blackwall::gpu

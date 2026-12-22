@@ -343,6 +343,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_DUMP_FRAME", "path"},
     {"BLACKWALL_DUMP_FRAME_AT", "string"},
     {"BLACKWALL_DXIL", "path"},
+    {"BLACKWALL_DXIL_BARRIER_LDS", "bool"},
     {"BLACKWALL_DXIL_DUMP_DIR", "path"},
     {"BLACKWALL_DXIL_PASSTHROUGH", "enum"},
     {"BLACKWALL_DXIL_REG_PRESSURE", "bool"},

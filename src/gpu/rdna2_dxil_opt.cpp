@@ -4,6 +4,8 @@
 #include "blackwall/gpu/rdna2_dxil_opt.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -1021,3 +1023,1185 @@ size_t DxilRegPressureOptimizer::Run() {
 }
 
 }  // namespace blackwall::dxil
+
+namespace blackwall::gpu {
+
+namespace dx = blackwall::dxil;
+using Mod = dx::BitcodeModule;
+using V = dx::V;
+using Ty = dx::Ty;
+
+bool DxilBarrierLdsEnabled(const char* env_value) noexcept {
+    return env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+bool DxilBarrierLdsEnabled() noexcept {
+    const char* value = std::getenv(kDxilBarrierLdsEnv);
+    return DxilBarrierLdsEnabled(value);
+}
+
+// One friend access point for the module's internal IR, so every pass below
+// can share the same conservative helpers. Nothing here changes a module by
+// itself except the explicit mutation helpers.
+struct DxilBarrierLdsAccess {
+    using InstDef = Mod::InstDef;
+    using BlockDef = Mod::BlockDef;
+    using TypeDef = Mod::TypeDef;
+    using ConstDef = Mod::ConstDef;
+
+    static const std::vector<InstDef>& Insts(const Mod& mod) { return mod.insts_; }
+    static std::vector<InstDef>& Insts(Mod& mod) { return mod.insts_; }
+    static const std::vector<BlockDef>& Blocks(const Mod& mod) { return mod.blocks_; }
+    static std::vector<BlockDef>& Blocks(Mod& mod) { return mod.blocks_; }
+    static const std::vector<TypeDef>& Types(const Mod& mod) { return mod.types_; }
+    static const std::vector<ConstDef>& Consts(const Mod& mod) { return mod.consts_; }
+    static const std::vector<Mod::GlobalDef>& Globals(const Mod& mod) { return mod.globals_; }
+    static const std::vector<Mod::FuncDef>& Funcs(const Mod& mod) { return mod.funcs_; }
+    static size_t FoldedSize(const Mod& mod) { return mod.folded_.size(); }
+    static size_t DroppedSize(const Mod& mod) { return mod.dropped_.size(); }
+    static uint8_t Dropped(const Mod& mod, size_t b) {
+        return b < mod.dropped_.size() ? mod.dropped_[b] : 0u;
+    }
+    static uint8_t Folded(const Mod& mod, size_t id) {
+        return id < mod.folded_.size() ? mod.folded_[id] : 0u;
+    }
+
+    static bool Live(const Mod& mod, size_t b) {
+        return b < mod.blocks_.size() && (b >= mod.dropped_.size() || mod.dropped_[b] == 0u);
+    }
+
+    static bool LiveInst(const Mod& mod, uint32_t id) {
+        return id < mod.insts_.size() &&
+               (id >= mod.folded_.size() || mod.folded_[id] == 0u);
+    }
+
+    static const std::string& CallName(const Mod& mod, const InstDef& inst) {
+        static const std::string kEmpty;
+        if (inst.kind != InstDef::Kind::Call || inst.u32 >= mod.funcs_.size()) return kEmpty;
+        return mod.funcs_[inst.u32].name;
+    }
+
+    static bool CallNamed(const Mod& mod, const InstDef& inst, const char* name) {
+        if (inst.kind != InstDef::Kind::Call || inst.u32 >= mod.funcs_.size()) return false;
+        return mod.funcs_[inst.u32].name == name;
+    }
+
+    static bool CallStarts(const Mod& mod, const InstDef& inst, const char* prefix) {
+        if (inst.kind != InstDef::Kind::Call || inst.u32 >= mod.funcs_.size()) return false;
+        return mod.funcs_[inst.u32].name.rfind(prefix, 0) == 0;
+    }
+
+    static bool ConstInt(const Mod& mod, V v, uint64_t& out) {
+        if (v.kind != V::Kind::Const || v.id >= mod.consts_.size()) return false;
+        const ConstDef& c = mod.consts_[v.id];
+        if (c.kind != ConstDef::Kind::Int) return false;
+        if (c.ty.id >= mod.types_.size() || mod.types_[c.ty.id].kind != TypeDef::Kind::Int) {
+            return false;
+        }
+        out = static_cast<uint64_t>(c.iv);
+        return true;
+    }
+
+    static bool IsLdsRoot(const Mod& mod, V v) {
+        for (int n = 0; n < 64; ++n) {
+            if (v.kind == V::Kind::Global) {
+                if (v.id >= mod.globals_.size()) return false;
+                const auto& g = mod.globals_[v.id];
+                return g.space == 3u || g.name == "lds";
+            }
+            if (v.kind != V::Kind::Inst || v.id >= mod.insts_.size()) return false;
+            const InstDef& inst = mod.insts_[v.id];
+            if (inst.kind != InstDef::Kind::Gep || inst.args.empty()) return false;
+            v = inst.args[0];
+        }
+        return false;
+    }
+
+    static bool IsLdsAccess(const Mod& mod, const InstDef& inst, bool& is_read, bool& is_write) {
+        is_read = false;
+        is_write = false;
+        if (inst.kind == InstDef::Kind::Load && !inst.args.empty()) {
+            if (IsLdsRoot(mod, inst.args[0])) {
+                is_read = true;
+                return true;
+            }
+        } else if (inst.kind == InstDef::Kind::Store && !inst.args.empty()) {
+            if (IsLdsRoot(mod, inst.args[0])) {
+                is_write = true;
+                return true;
+            }
+        } else if ((inst.kind == InstDef::Kind::AtomicRmw ||
+                    inst.kind == InstDef::Kind::CmpXchg) &&
+                   !inst.args.empty()) {
+            if (IsLdsRoot(mod, inst.args[0])) {
+                is_read = true;
+                is_write = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Memory side effects that are not LDS (UAV/global/unknown calls). A
+    // barrier that also fences UAV memory is kept whenever one sits beside it.
+    static bool IsOtherMemoryEffect(const Mod& mod, const InstDef& inst) {
+        if (inst.kind == InstDef::Kind::Load || inst.kind == InstDef::Kind::Store ||
+            inst.kind == InstDef::Kind::AtomicRmw || inst.kind == InstDef::Kind::CmpXchg) {
+            bool r = false, w = false;
+            if (IsLdsAccess(mod, inst, r, w)) return false;
+            return true;
+        }
+        if (inst.kind == InstDef::Kind::Call) {
+            const std::string& name = CallName(mod, inst);
+            if (name.rfind("dx.op.barrier", 0) == 0) return false;
+            if (name.rfind("dx.op.wave", 0) == 0) return false;
+            if (name.rfind("dx.op.unary", 0) == 0 || name.rfind("dx.op.binary", 0) == 0 ||
+                name.rfind("dx.op.tertiary", 0) == 0 || name.rfind("dx.op.dot", 0) == 0) {
+                return false;
+            }
+            if (name.rfind("dx.op.threadId", 0) == 0 ||
+                name.rfind("dx.op.flattenedThreadIdInGroup", 0) == 0 ||
+                name.rfind("dx.op.groupId", 0) == 0) {
+                return false;
+            }
+            // Resource loads/stores and any unrecognised call are a side
+            // effect this LDS analysis cannot prove away.
+            return true;
+        }
+        return false;
+    }
+
+    static void MarkFolded(Mod& mod, uint32_t id) {
+        if (mod.folded_.size() < mod.insts_.size()) mod.folded_.resize(mod.insts_.size(), 0u);
+        if (id < mod.folded_.size()) mod.folded_[id] = 1u;
+    }
+
+    static bool RemoveFromBody(Mod& mod, size_t block, uint32_t id) {
+        if (block >= mod.blocks_.size()) return false;
+        auto& body = mod.blocks_[block].body;
+        auto it = std::find(body.begin(), body.end(), id);
+        if (it == body.end()) return false;
+        body.erase(it);
+        MarkFolded(mod, id);
+        return true;
+    }
+
+    static bool RemovePhi(Mod& mod, size_t block, uint32_t id) {
+        if (block >= mod.blocks_.size()) return false;
+        auto& phis = mod.blocks_[block].phis;
+        auto it = std::find(phis.begin(), phis.end(), id);
+        if (it == phis.end()) return false;
+        phis.erase(it);
+        MarkFolded(mod, id);
+        return true;
+    }
+
+    static std::vector<std::vector<size_t>> Succs(const Mod& mod) {
+        const size_t n = mod.blocks_.size();
+        std::vector<std::vector<size_t>> out(n);
+        for (size_t b = 0; b < n; ++b) {
+            if (!Live(mod, b) || !mod.blocks_[b].term.has_value()) continue;
+            const auto& t = *mod.blocks_[b].term;
+            if (t.kind == dx::Term::Kind::Br) {
+                if (t.target < n) out[b].push_back(t.target);
+            } else if (t.kind == dx::Term::Kind::CondBr) {
+                if (t.target < n) out[b].push_back(t.target);
+                if (t.false_target < n && t.false_target != t.target) {
+                    out[b].push_back(t.false_target);
+                }
+            }
+        }
+        return out;
+    }
+
+    static std::vector<std::vector<size_t>> Preds(const Mod& mod,
+                                                  const std::vector<std::vector<size_t>>& succs) {
+        std::vector<std::vector<size_t>> preds(mod.blocks_.size());
+        for (size_t b = 0; b < succs.size(); ++b) {
+            if (!Live(mod, b)) continue;
+            for (size_t s : succs[b]) {
+                if (Live(mod, s)) preds[s].push_back(b);
+            }
+        }
+        return preds;
+    }
+
+    static std::vector<size_t> BodyRoots(const Mod& mod) {
+        std::vector<size_t> roots;
+        for (const auto& [func, members] : mod.FunctionBodies()) {
+            (void)func;
+            for (size_t b : members) {
+                if (Live(mod, b)) {
+                    roots.push_back(b);
+                    break;
+                }
+            }
+        }
+        if (roots.empty()) {
+            for (size_t b = 0; b < mod.blocks_.size(); ++b) {
+                if (Live(mod, b)) {
+                    roots.push_back(b);
+                    break;
+                }
+            }
+        }
+        return roots;
+    }
+
+    // Continuous dominance matrix: dom[b][x] is true when block x dominates b.
+    static std::vector<std::vector<uint8_t>> Dominators(
+        const Mod& mod, const std::vector<std::vector<size_t>>& preds) {
+        const size_t n = mod.blocks_.size();
+        std::vector<std::vector<uint8_t>> dom(n, std::vector<uint8_t>(n, 0u));
+        const std::vector<size_t> roots = BodyRoots(mod);
+        std::vector<uint8_t> reachable(n, 0u);
+        std::vector<size_t> work;
+        for (size_t r : roots) {
+            if (!Live(mod, r)) continue;
+            reachable[r] = 1u;
+            work.push_back(r);
+        }
+        while (!work.empty()) {
+            const size_t b = work.back();
+            work.pop_back();
+            if (!mod.blocks_[b].term.has_value()) continue;
+            const auto& t = *mod.blocks_[b].term;
+            auto visit = [&](size_t s) {
+                if (s >= n || !Live(mod, s) || reachable[s] != 0u) return;
+                reachable[s] = 1u;
+                work.push_back(s);
+            };
+            if (t.kind == dx::Term::Kind::Br) {
+                visit(t.target);
+            } else if (t.kind == dx::Term::Kind::CondBr) {
+                visit(t.target);
+                visit(t.false_target);
+            }
+        }
+        for (size_t b = 0; b < n; ++b) {
+            if (!Live(mod, b) || reachable[b] == 0u) continue;
+            for (size_t x = 0; x < n; ++x) dom[b][x] = 1u;
+        }
+        const std::vector<size_t> roots2 = BodyRoots(mod);
+        for (size_t r : roots2) {
+            if (r < n && reachable[r] != 0u) {
+                std::fill(dom[r].begin(), dom[r].end(), 0u);
+                dom[r][r] = 1u;
+            }
+        }
+        for (int iter = 0; iter < 128; ++iter) {
+            bool changed = false;
+            for (size_t b = 0; b < n; ++b) {
+                if (!Live(mod, b) || reachable[b] == 0u) continue;
+                if (std::find(roots2.begin(), roots2.end(), b) != roots2.end()) continue;
+                std::vector<uint8_t> next(n, 1u);
+                bool any = false;
+                for (size_t p : preds[b]) {
+                    if (!Live(mod, p) || reachable[p] == 0u) continue;
+                    any = true;
+                    for (size_t x = 0; x < n; ++x) next[x] &= dom[p][x];
+                }
+                if (!any) continue;
+                next[b] = 1u;
+                if (next != dom[b]) {
+                    dom[b] = std::move(next);
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+        return dom;
+    }
+
+    static void ReplaceUses(Mod& mod, const std::unordered_map<uint32_t, V>& raw) {
+        if (raw.empty()) return;
+        auto resolve = [&](V v) -> V {
+            for (int n = 0; n < 64 && v.kind == V::Kind::Inst; ++n) {
+                auto it = raw.find(v.id);
+                if (it == raw.end()) break;
+                v = it->second;
+            }
+            return v;
+        };
+        for (size_t b = 0; b < mod.blocks_.size(); ++b) {
+            if (!Live(mod, b)) continue;
+            auto& blk = mod.blocks_[b];
+            for (uint32_t id : blk.body) {
+                auto& inst = mod.insts_[id];
+                for (V& a : inst.args) a = resolve(a);
+                for (auto& [v, pred] : inst.phi_in) {
+                    (void)pred;
+                    v = resolve(v);
+                }
+            }
+            for (uint32_t pi : blk.phis) {
+                for (auto& [v, pred] : mod.insts_[pi].phi_in) {
+                    (void)pred;
+                    v = resolve(v);
+                }
+            }
+            if (blk.term.has_value() && blk.term->kind == dx::Term::Kind::CondBr) {
+                blk.term->cond = resolve(blk.term->cond);
+            }
+        }
+    }
+
+    static void DropPhiEdge(Mod& mod, size_t from, size_t to, size_t keep) {
+        if (to >= mod.blocks_.size() || !Live(mod, to)) return;
+        for (uint32_t pi : mod.blocks_[to].phis) {
+            auto& inc = mod.insts_[pi].phi_in;
+            std::vector<std::pair<V, size_t>> kept;
+            kept.reserve(inc.size());
+            size_t seen = 0;
+            for (const auto& pair : inc) {
+                if (pair.second == from) {
+                    ++seen;
+                    if (seen > keep) continue;
+                }
+                kept.push_back(pair);
+            }
+            inc = std::move(kept);
+        }
+    }
+
+    static size_t CountCall(const Mod& mod, const char* name) {
+        size_t count = 0;
+        for (size_t b = 0; b < mod.blocks_.size(); ++b) {
+            if (!Live(mod, b)) continue;
+            for (uint32_t id : mod.blocks_[b].body) {
+                if (!LiveInst(mod, id)) continue;
+                if (CallNamed(mod, mod.insts_[id], name)) ++count;
+            }
+        }
+        return count;
+    }
+
+    static bool IsUniformValue(const Mod& mod, V v,
+                               std::unordered_map<uint32_t, bool>& memo, int depth = 0) {
+        if (v.kind == V::Kind::Const) return true;
+        if (v.kind != V::Kind::Inst) return false;
+        auto it = memo.find(v.id);
+        if (it != memo.end()) return it->second;
+        if (depth > 32 || v.id >= mod.insts_.size()) return false;
+        const InstDef& inst = mod.insts_[v.id];
+        bool out = false;
+        if (inst.kind == InstDef::Kind::Call) {
+            const std::string& name = CallName(mod, inst);
+            out = name.rfind("dx.op.waveReadLaneFirst", 0) == 0 ||
+                  name.rfind("dx.op.waveGetLaneCount", 0) == 0 ||
+                  name.rfind("dx.op.groupId", 0) == 0 ||
+                  name.rfind("dx.op.threadGroupId", 0) == 0;
+        } else if (inst.kind == InstDef::Kind::Bin || inst.kind == InstDef::Kind::Cast ||
+                   inst.kind == InstDef::Kind::Cmp || inst.kind == InstDef::Kind::Select ||
+                   inst.kind == InstDef::Kind::Extract) {
+            out = true;
+            for (const V& a : inst.args) {
+                if (!IsUniformValue(mod, a, memo, depth + 1)) {
+                    out = false;
+                    break;
+                }
+            }
+        }
+        memo[v.id] = out;
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Pass 1: redundant group barrier removal from LDS read/write dataflow.
+// ---------------------------------------------------------------------------
+
+size_t ElideRedundantBarriers(Mod& mod, DxilBarrierLdsReport* report) {
+    using A = DxilBarrierLdsAccess;
+    size_t total = 0;
+    auto succs = A::Succs(mod);
+    const auto preds = A::Preds(mod, succs);
+
+    // Greedy one-at-a-time removal keeps a chain of adjacent barriers from
+    // being removed together: once the first is gone the next one sees the
+    // real LDS accesses on its predecessor side and stays.
+    for (size_t guard = 0; guard < DxilBarrierLdsAccess::Insts(mod).size() + 1u; ++guard) {
+        bool removed = false;
+        for (size_t b = 0; b < DxilBarrierLdsAccess::Blocks(mod).size() && !removed; ++b) {
+            if (!A::Live(mod, b)) continue;
+            auto& blk = DxilBarrierLdsAccess::Blocks(mod)[b];
+            for (size_t pos = 0; pos < blk.body.size() && !removed; ++pos) {
+                const uint32_t id = blk.body[pos];
+                if (!A::LiveInst(mod, id)) continue;
+                const auto& call = DxilBarrierLdsAccess::Insts(mod)[id];
+                if (!A::CallNamed(mod, call, "dx.op.barrier")) continue;
+                if (call.args.size() < 2u) continue;
+                uint64_t flags = 0;
+                if (!A::ConstInt(mod, call.args[1], flags)) continue;
+                // Only group-sync barriers. A barrier with an unknown flag bit
+                // beyond group sync / group shared / UAV global is kept.
+                if ((flags & ~0x0Dull) != 0u) continue;
+                if ((flags & 0x1ull) == 0u) continue;
+                const bool fences_uav = (flags & 0x4ull) != 0u;
+
+                // Scan backward from this point until the previous barrier.
+                bool before_lds = false;
+                bool before_lds_write = false;
+                bool before_other = false;
+                bool before_stops_at_barrier = false;
+                std::vector<size_t> before_work;
+                std::vector<uint8_t> before_seen(DxilBarrierLdsAccess::Blocks(mod).size(), 0u);
+                for (size_t i = 0; i < pos; ++i) {
+                    const uint32_t xid = blk.body[i];
+                    if (!A::LiveInst(mod, xid)) continue;
+                    const auto& inst = DxilBarrierLdsAccess::Insts(mod)[xid];
+                    if (A::CallNamed(mod, inst, "dx.op.barrier")) {
+                        before_stops_at_barrier = true;
+                        break;
+                    }
+                    bool r = false, w = false;
+                    if (A::IsLdsAccess(mod, inst, r, w)) {
+                        before_lds = true;
+                        before_lds_write = before_lds_write || w;
+                    } else if (A::IsOtherMemoryEffect(mod, inst)) {
+                        before_other = true;
+                    }
+                }
+                if (!before_stops_at_barrier) {
+                    before_seen[b] = 1u;
+                    for (size_t p : preds[b]) before_work.push_back(p);
+                    while (!before_work.empty()) {
+                        const size_t pb = before_work.back();
+                        before_work.pop_back();
+                        if (pb >= DxilBarrierLdsAccess::Blocks(mod).size() || !A::Live(mod, pb) ||
+                            before_seen[pb] != 0u) {
+                            continue;
+                        }
+                        before_seen[pb] = 1u;
+                        auto& pblk = DxilBarrierLdsAccess::Blocks(mod)[pb];
+                        bool stop = false;
+                        for (size_t k = pblk.body.size(); k > 0; --k) {
+                            const uint32_t xid = pblk.body[k - 1u];
+                            if (!A::LiveInst(mod, xid)) continue;
+                            const auto& inst = DxilBarrierLdsAccess::Insts(mod)[xid];
+                            if (A::CallNamed(mod, inst, "dx.op.barrier")) {
+                                stop = true;
+                                before_stops_at_barrier = true;
+                                break;
+                            }
+                            bool r = false, w = false;
+                            if (A::IsLdsAccess(mod, inst, r, w)) {
+                                before_lds = true;
+                                before_lds_write = before_lds_write || w;
+                            } else if (A::IsOtherMemoryEffect(mod, inst)) {
+                                before_other = true;
+                            }
+                        }
+                        if (stop) continue;
+                        for (size_t p2 : preds[pb]) before_work.push_back(p2);
+                    }
+                }
+
+                // Scan forward from this point until the next barrier.
+                bool after_lds = false;
+                bool after_lds_write = false;
+                bool after_other = false;
+                bool after_stops_at_barrier = false;
+                std::vector<size_t> after_work;
+                std::vector<uint8_t> after_seen(DxilBarrierLdsAccess::Blocks(mod).size(), 0u);
+                for (size_t i = pos + 1u; i < blk.body.size(); ++i) {
+                    const uint32_t xid = blk.body[i];
+                    if (!A::LiveInst(mod, xid)) continue;
+                    const auto& inst = DxilBarrierLdsAccess::Insts(mod)[xid];
+                    if (A::CallNamed(mod, inst, "dx.op.barrier")) {
+                        after_stops_at_barrier = true;
+                        break;
+                    }
+                    bool r = false, w = false;
+                    if (A::IsLdsAccess(mod, inst, r, w)) {
+                        after_lds = true;
+                        after_lds_write = after_lds_write || w;
+                    } else if (A::IsOtherMemoryEffect(mod, inst)) {
+                        after_other = true;
+                    }
+                }
+                if (!after_stops_at_barrier) {
+                    after_seen[b] = 1u;
+                    for (size_t s : succs[b]) after_work.push_back(s);
+                    while (!after_work.empty()) {
+                        const size_t sb = after_work.back();
+                        after_work.pop_back();
+                        if (sb >= DxilBarrierLdsAccess::Blocks(mod).size() || !A::Live(mod, sb) ||
+                            after_seen[sb] != 0u) {
+                            continue;
+                        }
+                        after_seen[sb] = 1u;
+                        auto& sblk = DxilBarrierLdsAccess::Blocks(mod)[sb];
+                        bool stop = false;
+                        for (uint32_t xid : sblk.body) {
+                            if (!A::LiveInst(mod, xid)) continue;
+                            const auto& inst = DxilBarrierLdsAccess::Insts(mod)[xid];
+                            if (A::CallNamed(mod, inst, "dx.op.barrier")) {
+                                stop = true;
+                                after_stops_at_barrier = true;
+                                break;
+                            }
+                            bool r = false, w = false;
+                            if (A::IsLdsAccess(mod, inst, r, w)) {
+                                after_lds = true;
+                                after_lds_write = after_lds_write || w;
+                            } else if (A::IsOtherMemoryEffect(mod, inst)) {
+                                after_other = true;
+                            }
+                        }
+                        if (stop) continue;
+                        for (size_t s2 : succs[sb]) after_work.push_back(s2);
+                    }
+                }
+
+                // A UAV-fencing barrier stays whenever other memory effects
+                // sit beside it; only an LDS-only barrier is proved by dataflow.
+                if (fences_uav && (before_other || after_other)) continue;
+
+                const bool lds_hazard =
+                    (before_lds && after_lds && (before_lds_write || after_lds_write)) ||
+                    (before_lds_write && after_lds) || (before_lds && after_lds_write);
+                const bool duplicate_cover =
+                    (after_stops_at_barrier && !after_lds) ||
+                    (before_stops_at_barrier && !before_lds);
+                if (!lds_hazard || duplicate_cover) {
+                    if (A::RemoveFromBody(mod, b, id)) {
+                        ++total;
+                        removed = true;
+                    }
+                }
+            }
+        }
+        if (!removed) break;
+    }
+    if (total != 0u) (void)mod.SweepUnusedDeclarations();
+    if (report != nullptr) report->barriers_elided += static_cast<uint32_t>(total);
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: monotonic dx.op.waveAnyTrue elision.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t ValueKey(V v) {
+    return (static_cast<uint64_t>(v.kind) << 32) | static_cast<uint64_t>(v.id);
+}
+
+bool IsWaveAnyTrue(const Mod& mod, const DxilBarrierLdsAccess::InstDef& inst) {
+    return DxilBarrierLdsAccess::CallStarts(mod, inst, "dx.op.waveAnyTrue");
+}
+
+bool IsBroadcastFirst(const Mod& mod, const DxilBarrierLdsAccess::InstDef& inst) {
+    return DxilBarrierLdsAccess::CallStarts(mod, inst, "dx.op.waveReadLaneFirst");
+}
+
+bool IsReadLaneAt(const Mod& mod, const DxilBarrierLdsAccess::InstDef& inst) {
+    return DxilBarrierLdsAccess::CallStarts(mod, inst, "dx.op.waveReadLaneAt");
+}
+
+bool IsLaneIndexCall(const Mod& mod, V v, bool allow_group_id) {
+    if (v.kind != V::Kind::Inst || v.id >= DxilBarrierLdsAccess::Insts(mod).size()) return false;
+    const auto& inst = DxilBarrierLdsAccess::Insts(mod)[v.id];
+    if (inst.kind != DxilBarrierLdsAccess::InstDef::Kind::Call) return false;
+    const std::string& name = DxilBarrierLdsAccess::CallName(mod, inst);
+    if (name.rfind("dx.op.waveGetLaneIndex", 0) == 0) return true;
+    if (allow_group_id &&
+        (name.rfind("dx.op.flattenedThreadIdInGroup", 0) == 0 ||
+         name.rfind("dx.op.threadIdInGroup", 0) == 0 || name.rfind("dx.op.threadId", 0) == 0)) {
+        if (inst.args.size() < 2u) return true;
+        uint64_t component = 0;
+        if (DxilBarrierLdsAccess::ConstInt(mod, inst.args[1], component)) {
+            return component == 0u;
+        }
+    }
+    return false;
+}
+
+bool IsLaneZeroPredicate(const Mod& mod, V cond, bool& zero_when_true) {
+    if (cond.kind != V::Kind::Inst || cond.id >= DxilBarrierLdsAccess::Insts(mod).size()) return false;
+    const auto& inst = DxilBarrierLdsAccess::Insts(mod)[cond.id];
+    if (inst.kind != DxilBarrierLdsAccess::InstDef::Kind::Cmp || inst.args.size() < 2u) return false;
+    if (inst.sub != dx::pred::kEq && inst.sub != dx::pred::kNe) return false;
+    uint64_t c0 = 0, c1 = 0;
+    const bool a_const = DxilBarrierLdsAccess::ConstInt(mod, inst.args[0], c0);
+    const bool b_const = DxilBarrierLdsAccess::ConstInt(mod, inst.args[1], c1);
+    V lane{};
+    if (a_const && c0 == 0u && !b_const) lane = inst.args[1];
+    else if (b_const && c1 == 0u && !a_const) lane = inst.args[0];
+    else return false;
+    if (!IsLaneIndexCall(mod, lane, true)) return false;
+    zero_when_true = (inst.sub == dx::pred::kEq);
+    return true;
+}
+
+}  // namespace
+
+size_t ElideMonotonicWaveAnyTrue(Mod& mod, DxilBarrierLdsReport* report) {
+    using A = DxilBarrierLdsAccess;
+    const auto succs = A::Succs(mod);
+    const auto preds = A::Preds(mod, succs);
+    const auto dom = A::Dominators(mod, preds);
+    const size_t n = DxilBarrierLdsAccess::Blocks(mod).size();
+
+    // A true/false edge of a branch on a waveAnyTrue result gives that
+    // predicate a monotonic constant value on the dominated path when the target
+    // has no other predecessor.
+    std::vector<std::unordered_map<uint64_t, bool>> forced(n);
+    for (size_t b = 0; b < n; ++b) {
+        if (!A::Live(mod, b) || !DxilBarrierLdsAccess::Blocks(mod)[b].term.has_value()) continue;
+        const auto& term = *DxilBarrierLdsAccess::Blocks(mod)[b].term;
+        if (term.kind != dx::Term::Kind::CondBr || term.target == term.false_target) continue;
+        if (term.cond.kind != V::Kind::Inst || term.cond.id >= DxilBarrierLdsAccess::Insts(mod).size()) continue;
+        const auto& call = DxilBarrierLdsAccess::Insts(mod)[term.cond.id];
+        if (!IsWaveAnyTrue(mod, call) || call.args.empty()) continue;
+        const V predicate = call.args.back();
+        const uint64_t key = ValueKey(predicate);
+        auto seed = [&](size_t target, bool value) {
+            if (target >= n || !A::Live(mod, target)) return;
+            if (preds[target].size() != 1u || preds[target][0] != b) return;
+            forced[target][key] = value;
+        };
+        seed(term.target, true);
+        seed(term.false_target, false);
+    }
+    // A fact holds in a block only when every dominating block agrees on it.
+    std::vector<std::unordered_map<uint64_t, bool>> known(n);
+    for (size_t b = 0; b < n; ++b) {
+        if (!A::Live(mod, b)) continue;
+        std::unordered_map<uint64_t, uint8_t> agreement;
+        for (size_t x = 0; x < n; ++x) {
+            if ((x == b || dom[b][x] != 0u) && A::Live(mod, x)) {
+                for (const auto& [key, value] : forced[x]) {
+                    agreement[key] |= value ? 1u : 2u;
+                }
+            }
+        }
+        for (const auto& [key, mask] : agreement) {
+            if (mask == 1u) known[b][key] = true;
+            else if (mask == 2u) known[b][key] = false;
+        }
+    }
+
+    // Dominance-tree order: parents first, then copy the available map down.
+    std::vector<size_t> order;
+    for (size_t b = 0; b < n; ++b) {
+        if (A::Live(mod, b)) order.push_back(b);
+    }
+    auto dom_count = [&](size_t b) {
+        size_t c = 0;
+        for (size_t x = 0; x < n; ++x) c += dom[b][x];
+        return c;
+    };
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return dom_count(a) < dom_count(b);
+    });
+
+    std::unordered_map<uint32_t, V> subst;
+    size_t total = 0;
+    for (size_t b : order) {
+        std::unordered_map<uint64_t, V> avail;
+        std::vector<size_t> chain;
+        for (size_t x = 0; x < n; ++x) {
+            if (x != b && dom[b][x] != 0u && A::Live(mod, x)) chain.push_back(x);
+        }
+        std::sort(chain.begin(), chain.end(), [&](size_t a, size_t c) {
+            return dom_count(a) < dom_count(c);
+        });
+        // Replay earlier waveAnyTrue calls on the dominating chain so a
+        // dominating call's result is available here.
+        for (size_t x : chain) {
+            for (uint32_t id : DxilBarrierLdsAccess::Blocks(mod)[x].body) {
+                if (!A::LiveInst(mod, id)) continue;
+                const auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+                if (!IsWaveAnyTrue(mod, inst) || inst.args.empty()) continue;
+                if (subst.count(id) != 0u) continue;
+                const uint64_t key = ValueKey(inst.args.back());
+                avail[key] = V::Inst(id);
+            }
+        }
+        auto& blk = DxilBarrierLdsAccess::Blocks(mod)[b];
+        std::vector<uint32_t> kept;
+        kept.reserve(blk.body.size());
+        for (uint32_t id : blk.body) {
+            if (!A::LiveInst(mod, id)) continue;
+            auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+            if (!IsWaveAnyTrue(mod, inst) || inst.args.empty()) {
+                kept.push_back(id);
+                continue;
+            }
+            const V predicate = inst.args.back();
+            const uint64_t key = ValueKey(predicate);
+            V replacement{};
+            bool fold = false;
+            uint64_t c = 0;
+            if (A::ConstInt(mod, predicate, c)) {
+                replacement = mod.Bool(c != 0u);
+                fold = true;
+            } else if (auto it = known[b].find(key); it != known[b].end()) {
+                replacement = mod.Bool(it->second);
+                fold = true;
+            } else if (auto it = avail.find(key); it != avail.end()) {
+                replacement = it->second;
+                fold = true;
+            }
+            if (!fold && predicate.kind == V::Kind::Inst &&
+                predicate.id < DxilBarrierLdsAccess::Insts(mod).size() &&
+                IsWaveAnyTrue(mod, DxilBarrierLdsAccess::Insts(mod)[predicate.id])) {
+                replacement = predicate;
+                fold = true;
+            }
+            if (fold) {
+                subst[id] = replacement;
+                A::MarkFolded(mod, id);
+                ++total;
+                continue;
+            }
+            avail[key] = V::Inst(id);
+            kept.push_back(id);
+        }
+        blk.body = std::move(kept);
+    }
+    if (total != 0u) {
+        A::ReplaceUses(mod, subst);
+        (void)mod.SweepUnusedDeclarations();
+    }
+    if (report != nullptr) {
+        report->wave_any_true_elided += static_cast<uint32_t>(total);
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: hoist uniform lane-0 broadcasts out of divergent blocks.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool ValueDominates(const Mod& mod,
+                    const std::vector<std::vector<uint8_t>>& dom,
+                    const std::vector<size_t>& def_block,
+                    V v, size_t target) {
+    if (v.kind == V::Kind::Const) return true;
+    if (v.kind != V::Kind::Inst || v.id >= def_block.size()) return false;
+    const size_t db = def_block[v.id];
+    if (db >= DxilBarrierLdsAccess::Blocks(mod).size()) return false;
+    return db == target || (target < dom.size() && db < dom[target].size() && dom[target][db] != 0u);
+}
+
+size_t IdOfDominator(const std::vector<std::vector<uint8_t>>& dom, size_t b) {
+    size_t best = b;
+    size_t best_count = 0;
+    for (size_t x = 0; x < dom[b].size(); ++x) {
+        if (x == b || dom[b][x] == 0u) continue;
+        size_t count = 0;
+        for (size_t y = 0; y < dom[b].size(); ++y) count += dom[x][y];
+        if (best == b || count > best_count) {
+            best = x;
+            best_count = count;
+        }
+    }
+    return best;
+}
+
+std::vector<size_t> DefinitionBlocks(const Mod& mod) {
+    std::vector<size_t> def_block(DxilBarrierLdsAccess::Insts(mod).size(), DxilBarrierLdsAccess::Blocks(mod).size());
+    for (size_t b = 0; b < DxilBarrierLdsAccess::Blocks(mod).size(); ++b) {
+        if (!DxilBarrierLdsAccess::Live(mod, b)) continue;
+        for (uint32_t id : DxilBarrierLdsAccess::Blocks(mod)[b].phis) {
+            if (id < def_block.size()) def_block[id] = b;
+        }
+        for (uint32_t id : DxilBarrierLdsAccess::Blocks(mod)[b].body) {
+            if (id < def_block.size()) def_block[id] = b;
+        }
+    }
+    return def_block;
+}
+
+std::vector<uint8_t> DivergentBlocks(const Mod& mod,
+                                     const std::vector<std::vector<size_t>>& preds,
+                                     const std::vector<std::vector<size_t>>& succs) {
+    const size_t n = DxilBarrierLdsAccess::Blocks(mod).size();
+    std::vector<uint8_t> non_divergent(n, 0u);
+    for (size_t root : DxilBarrierLdsAccess::BodyRoots(mod)) {
+        if (root < n && DxilBarrierLdsAccess::Live(mod, root)) non_divergent[root] = 1u;
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t b = 0; b < n; ++b) {
+            if (!DxilBarrierLdsAccess::Live(mod, b) || non_divergent[b] != 0u) continue;
+            if (preds[b].size() != 1u) continue;
+            const size_t p = preds[b][0];
+            if (non_divergent[p] == 0u) continue;
+            if (!DxilBarrierLdsAccess::Blocks(mod)[p].term.has_value()) continue;
+            if (DxilBarrierLdsAccess::Blocks(mod)[p].term->kind != dx::Term::Kind::Br) continue;
+            if (DxilBarrierLdsAccess::Blocks(mod)[p].term->target != b) continue;
+            non_divergent[b] = 1u;
+            changed = true;
+        }
+    }
+    std::vector<uint8_t> divergent(n, 0u);
+    for (size_t b = 0; b < n; ++b) {
+        if (!DxilBarrierLdsAccess::Live(mod, b)) continue;
+        divergent[b] = non_divergent[b] == 0u ? 1u : 0u;
+    }
+    (void)succs;
+    return divergent;
+}
+
+}  // namespace
+
+size_t HoistUniformLaneBroadcasts(Mod& mod, DxilBarrierLdsReport* report) {
+    using A = DxilBarrierLdsAccess;
+    const auto succs = A::Succs(mod);
+    const auto preds = A::Preds(mod, succs);
+    const auto dom = A::Dominators(mod, preds);
+    const std::vector<uint8_t> divergent = DivergentBlocks(mod, preds, succs);
+    const std::vector<size_t> def_block = DefinitionBlocks(mod);
+
+    std::unordered_map<uint32_t, bool> uniform_memo;
+    std::unordered_set<uint32_t> hoisted;
+    size_t total = 0;
+    for (size_t b = 0; b < DxilBarrierLdsAccess::Blocks(mod).size(); ++b) {
+        if (!A::Live(mod, b) || divergent[b] == 0u) continue;
+        size_t pos = 0;
+        while (pos < DxilBarrierLdsAccess::Blocks(mod)[b].body.size()) {
+            const uint32_t id = DxilBarrierLdsAccess::Blocks(mod)[b].body[pos];
+            if (!A::LiveInst(mod, id)) {
+                ++pos;
+                continue;
+            }
+            const auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+            if (!IsBroadcastFirst(mod, inst) || inst.args.size() < 2u) {
+                ++pos;
+                continue;
+            }
+            const V operand = inst.args[1];
+            if (!A::IsUniformValue(mod, operand, uniform_memo)) {
+                ++pos;
+                continue;
+            }
+            size_t cur = b;
+            size_t moved_to = cur;
+            while (cur < divergent.size() && divergent[cur] != 0u) {
+                const size_t idom = IdOfDominator(dom, cur);
+                if (idom == cur) break;
+                if (!ValueDominates(mod, dom, def_block, operand, idom)) break;
+                moved_to = idom;
+                cur = idom;
+            }
+            if (moved_to == b) {
+                ++pos;
+                continue;
+            }
+            auto& source = DxilBarrierLdsAccess::Blocks(mod)[b].body;
+            source.erase(source.begin() + static_cast<std::ptrdiff_t>(pos));
+            auto& target = DxilBarrierLdsAccess::Blocks(mod)[moved_to].body;
+            target.push_back(id);
+            if (hoisted.insert(id).second) ++total;
+        }
+    }
+    if (report != nullptr) {
+        report->broadcasts_hoisted += static_cast<uint32_t>(total);
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: fuse duplicate cross-half wave exchanges.
+// ---------------------------------------------------------------------------
+
+size_t FuseCrossHalfWaveExchanges(Mod& mod, DxilBarrierLdsReport* report) {
+    using A = DxilBarrierLdsAccess;
+    const auto succs = A::Succs(mod);
+    const auto preds = A::Preds(mod, succs);
+    const auto dom = A::Dominators(mod, preds);
+    const size_t n = DxilBarrierLdsAccess::Blocks(mod).size();
+    std::vector<size_t> order;
+    for (size_t b = 0; b < n; ++b) {
+        if (A::Live(mod, b)) order.push_back(b);
+    }
+    auto dom_count = [&](size_t b) {
+        size_t c = 0;
+        for (size_t x = 0; x < n; ++x) c += dom[b][x];
+        return c;
+    };
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return dom_count(a) < dom_count(b);
+    });
+
+    auto exchange_key = [&](const DxilBarrierLdsAccess::InstDef& inst) -> uint64_t {
+        uint64_t h = 1469598103934665603ull;
+        auto fold = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        fold(IsReadLaneAt(mod, inst) ? 1u : 2u);
+        for (size_t i = 1; i < inst.args.size(); ++i) {
+            fold(ValueKey(inst.args[i]));
+        }
+        return h;
+    };
+
+    std::unordered_map<uint32_t, V> subst;
+    size_t total = 0;
+    for (size_t b : order) {
+        std::unordered_map<uint64_t, V> avail;
+        std::vector<size_t> chain;
+        for (size_t x = 0; x < n; ++x) {
+            if (x != b && dom[b][x] != 0u && A::Live(mod, x)) chain.push_back(x);
+        }
+        std::sort(chain.begin(), chain.end(), [&](size_t a, size_t c) {
+            return dom_count(a) < dom_count(c);
+        });
+        for (size_t x : chain) {
+            for (uint32_t id : DxilBarrierLdsAccess::Blocks(mod)[x].body) {
+                if (!A::LiveInst(mod, id) || subst.count(id) != 0u) continue;
+                const auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+                if (!IsReadLaneAt(mod, inst) && !IsBroadcastFirst(mod, inst)) continue;
+                avail[exchange_key(inst)] = V::Inst(id);
+            }
+        }
+        auto& blk = DxilBarrierLdsAccess::Blocks(mod)[b];
+        std::vector<uint32_t> kept;
+        kept.reserve(blk.body.size());
+        for (uint32_t id : blk.body) {
+            if (!A::LiveInst(mod, id)) continue;
+            const auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+            if (!IsReadLaneAt(mod, inst) && !IsBroadcastFirst(mod, inst)) {
+                kept.push_back(id);
+                continue;
+            }
+            const uint64_t key = exchange_key(inst);
+            if (auto it = avail.find(key); it != avail.end()) {
+                subst[id] = it->second;
+                A::MarkFolded(mod, id);
+                ++total;
+                continue;
+            }
+            avail[key] = V::Inst(id);
+            kept.push_back(id);
+        }
+        blk.body = std::move(kept);
+    }
+    if (total != 0u) {
+        A::ReplaceUses(mod, subst);
+        (void)mod.SweepUnusedDeclarations();
+    }
+    if (report != nullptr) {
+        report->wave_exchanges_fused += static_cast<uint32_t>(total);
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5: parallelize thread-0-only serial LDS clear loops.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct SerialClearCandidate {
+    size_t guard = 0;
+    size_t header = 0;
+    size_t skip = 0;
+    size_t latch = 0;
+    uint32_t phi_id = 0;
+    uint32_t step_id = 0;
+    size_t step_arg = 0;
+    bool zero_when_true = true;
+};
+
+bool FindSerialClear(const Mod& mod, SerialClearCandidate& out) {
+    using A = DxilBarrierLdsAccess;
+    const auto succs = A::Succs(mod);
+    const auto preds = A::Preds(mod, succs);
+    const auto dom = A::Dominators(mod, preds);
+    const size_t n = DxilBarrierLdsAccess::Blocks(mod).size();
+    for (size_t g = 0; g < n; ++g) {
+        if (!A::Live(mod, g) || !DxilBarrierLdsAccess::Blocks(mod)[g].term.has_value()) continue;
+        const auto& term = *DxilBarrierLdsAccess::Blocks(mod)[g].term;
+        if (term.kind != dx::Term::Kind::CondBr || term.target == term.false_target) continue;
+        bool zero_when_true = true;
+        if (!IsLaneZeroPredicate(mod, term.cond, zero_when_true)) continue;
+        const size_t t = zero_when_true ? term.target : term.false_target;
+        const size_t f = zero_when_true ? term.false_target : term.target;
+        if (t >= n || f >= n || !A::Live(mod, t) || !A::Live(mod, f) || t == f) continue;
+        if (t == g || !DxilBarrierLdsAccess::Blocks(mod)[t].term.has_value()) continue;
+        std::vector<size_t> latches;
+        for (size_t p : preds[t]) {
+            if (p == g || !A::Live(mod, p)) continue;
+            if (dom[p][t] != 0u) latches.push_back(p);
+        }
+        if (latches.empty()) continue;
+        std::vector<uint8_t> in_loop(n, 0u);
+        std::vector<size_t> work;
+        in_loop[t] = 1u;
+        for (size_t l : latches) {
+            if (!in_loop[l]) {
+                in_loop[l] = 1u;
+                work.push_back(l);
+            }
+        }
+        while (!work.empty()) {
+            const size_t b = work.back();
+            work.pop_back();
+            for (size_t p : preds[b]) {
+                if (p >= n || !A::Live(mod, p) || p == g || in_loop[p] != 0u) continue;
+                in_loop[p] = 1u;
+                work.push_back(p);
+            }
+        }
+        if (in_loop[g] != 0u) continue;
+        bool shape_ok = true;
+        for (size_t p : preds[t]) {
+            if (p != g && in_loop[p] == 0u) shape_ok = false;
+        }
+        for (size_t b = 0; b < n && shape_ok; ++b) {
+            if (in_loop[b] == 0u) continue;
+            for (size_t s : succs[b]) {
+                if (in_loop[s] == 0u && s != f) shape_ok = false;
+            }
+        }
+        if (!shape_ok) continue;
+
+        uint32_t phi_id = 0xFFFFFFFFu;
+        size_t latch = 0;
+        uint32_t step_id = 0xFFFFFFFFu;
+        size_t step_arg = 0;
+        for (uint32_t pi : DxilBarrierLdsAccess::Blocks(mod)[t].phis) {
+            if (!A::LiveInst(mod, pi)) continue;
+            const auto& phi = DxilBarrierLdsAccess::Insts(mod)[pi];
+            if (phi.kind != DxilBarrierLdsAccess::InstDef::Kind::Phi || phi.phi_in.size() != 2u) continue;
+            V init{};
+            V next{};
+            size_t next_pred = 0;
+            bool have_init = false, have_next = false;
+            for (const auto& [v, p] : phi.phi_in) {
+                if (p == g) {
+                    init = v;
+                    have_init = true;
+                } else if (p < n && in_loop[p] != 0u) {
+                    next = v;
+                    next_pred = p;
+                    have_next = true;
+                }
+            }
+            if (!have_init || !have_next) continue;
+            uint64_t c = 0;
+            if (!A::ConstInt(mod, init, c) || c != 0u) continue;
+            if (next.kind != V::Kind::Inst || next.id >= DxilBarrierLdsAccess::Insts(mod).size()) continue;
+            const auto& step = DxilBarrierLdsAccess::Insts(mod)[next.id];
+            if (step.kind != DxilBarrierLdsAccess::InstDef::Kind::Bin || step.args.size() < 2u) continue;
+            if (static_cast<dx::Bin>(step.sub) != dx::Bin::Add) continue;
+            const V self = V::Inst(pi);
+            size_t one_pos = 2u;
+            if (step.args[0] == self) one_pos = 1u;
+            else if (step.args[1] == self) one_pos = 0u;
+            else continue;
+            uint64_t one = 0;
+            if (!A::ConstInt(mod, step.args[one_pos], one) || one != 1u) continue;
+            phi_id = pi;
+            latch = next_pred;
+            step_id = next.id;
+            step_arg = one_pos;
+            break;
+        }
+        if (phi_id == 0xFFFFFFFFu || latch == 0u) continue;
+
+        bool clear_seen = false;
+        bool body_ok = true;
+        for (size_t b = 0; b < n && body_ok; ++b) {
+            if (in_loop[b] == 0u) continue;
+            for (uint32_t id : DxilBarrierLdsAccess::Blocks(mod)[b].body) {
+                if (!A::LiveInst(mod, id)) continue;
+                const auto& inst = DxilBarrierLdsAccess::Insts(mod)[id];
+                switch (inst.kind) {
+                    case DxilBarrierLdsAccess::InstDef::Kind::Gep:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Bin:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Cast:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Cmp:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Select:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Extract:
+                    case DxilBarrierLdsAccess::InstDef::Kind::Phi:
+                        break;
+                    case DxilBarrierLdsAccess::InstDef::Kind::Store: {
+                        if (inst.args.size() < 2u || !A::IsLdsRoot(mod, inst.args[0])) {
+                            body_ok = false;
+                            break;
+                        }
+                        uint64_t zero = 0;
+                        if (!A::ConstInt(mod, inst.args[1], zero) || zero != 0u) {
+                            body_ok = false;
+                            break;
+                        }
+                        clear_seen = true;
+                        break;
+                    }
+                    default:
+                        body_ok = false;
+                        break;
+                }
+                if (!body_ok) break;
+            }
+        }
+        if (!body_ok || !clear_seen) continue;
+        out.guard = g;
+        out.header = t;
+        out.skip = f;
+        out.latch = latch;
+        out.phi_id = phi_id;
+        out.step_id = step_id;
+        out.step_arg = step_arg;
+        out.zero_when_true = zero_when_true;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+size_t ParallelizeSerialLdsClears(Mod& mod, DxilBarrierLdsReport* report) {
+    using A = DxilBarrierLdsAccess;
+    size_t total = 0;
+    for (size_t iter = 0; iter < DxilBarrierLdsAccess::Blocks(mod).size() + 1u; ++iter) {
+        SerialClearCandidate candidate{};
+        if (!FindSerialClear(mod, candidate)) break;
+        const Ty i32_t = mod.Int(32);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}), dx::Attr::ReadNone, false);
+        const V count_fn = mod.Function("dx.op.waveGetLaneCount",
+                                        mod.FuncTy(i32_t, {i32_t}), dx::Attr::ReadNone, false);
+        const V lane = mod.EmitCall(candidate.guard, lane_fn, {mod.I32(111u)});
+        const V count = mod.EmitCall(candidate.guard, count_fn, {mod.I32(112u)});
+        auto& phi = DxilBarrierLdsAccess::Insts(mod)[candidate.phi_id];
+        for (auto& [v, pred] : phi.phi_in) {
+            if (pred == candidate.guard) v = lane;
+        }
+        auto& step = DxilBarrierLdsAccess::Insts(mod)[candidate.step_id];
+        if (candidate.step_arg < step.args.size()) step.args[candidate.step_arg] = count;
+        A::DropPhiEdge(mod, candidate.guard, candidate.skip, 0u);
+        DxilBarrierLdsAccess::Blocks(mod)[candidate.guard].term = dx::Term::Br(candidate.header);
+        ++total;
+    }
+    if (report != nullptr) {
+        report->lds_clears_parallelized += static_cast<uint32_t>(total);
+    }
+    return total;
+}
+
+size_t RunDxilBarrierLdsPasses(Mod& mod, DxilBarrierLdsReport* report) {
+    DxilBarrierLdsReport local{};
+    DxilBarrierLdsReport* out = report != nullptr ? report : &local;
+    const size_t changes =
+        ElideRedundantBarriers(mod, out) +
+        ElideMonotonicWaveAnyTrue(mod, out) +
+        HoistUniformLaneBroadcasts(mod, out) +
+        FuseCrossHalfWaveExchanges(mod, out) +
+        ParallelizeSerialLdsClears(mod, out);
+    if (changes != 0u) (void)mod.SweepUnusedDeclarations();
+    return changes;
+}
+
+}  // namespace blackwall::gpu
