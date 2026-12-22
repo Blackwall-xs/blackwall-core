@@ -717,6 +717,16 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
         sample.gpu_us = SampleGpuEnd();
         log->Record(sample);
     }
+    // Issue #1000: the lock-free 64-frame CPU flight recorder. The frame gap is
+    // the period since the previous closed frame and the pre-submit gap is the
+    // frame's own post-slot work this schedule already timed. With the switch
+    // off this is one relaxed atomic load and a return.
+    {
+        const uint64_t frame_gap_us = has_previous_end_ && now > previous_end_us_
+                                          ? static_cast<uint64_t>(now - previous_end_us_)
+                                          : 0;
+        CpuFlightNoteFrame(closed_frames_, frame_gap_us, latency);
+    }
     previous_end_us_ = now;
     has_previous_end_ = true;
     ++closed_frames_;

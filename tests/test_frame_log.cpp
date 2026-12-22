@@ -30,13 +30,19 @@
 //   * the writer is armed by `BLACKWALL_FRAME_LOG=1` alone, and the pacer
 //     appends one record per closed frame with the timeout and dropped flags.
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/pass_profiler.h"
@@ -51,6 +57,26 @@
 #else
 #include <sys/wait.h>
 #endif
+
+// Issue #1000: thread-local allocation counting for the flight recorder hot
+// path. Only the thread that arms the flag counts, so the background formatter
+// thread of the recorder and the test's own setup never contribute.
+namespace {
+thread_local bool t_count_allocations = false;
+thread_local std::size_t t_allocations = 0;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (t_count_allocations) ++t_allocations;
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) throw std::bad_alloc();
+    return memory;
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -2631,6 +2657,198 @@ void TestBottleneckVerdict() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1000: the lock-free 64-frame CPU frame-gap flight recorder.
+// ---------------------------------------------------------------------------
+struct FlightSnapshotCapture {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::string> blocks;
+
+    void Add(const std::string& text) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            blocks.push_back(text);
+        }
+        cv.notify_all();
+    }
+
+    bool WaitFor(std::size_t count, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, timeout, [&] { return blocks.size() >= count; });
+    }
+
+    std::string At(std::size_t index) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return index < blocks.size() ? blocks[index] : std::string();
+    }
+
+    std::size_t Count() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return blocks.size();
+    }
+};
+
+void TestCpuFlightRecorderSwitch() {
+    CHECK(!blackwall::CpuFlightRecorderSwitchOn(nullptr));
+    CHECK(!blackwall::CpuFlightRecorderSwitchOn(""));
+    CHECK(!blackwall::CpuFlightRecorderSwitchOn("0"));
+    CHECK(!blackwall::CpuFlightRecorderSwitchOn("true"));
+    CHECK(!blackwall::CpuFlightRecorderSwitchOn("01"));
+    CHECK(blackwall::CpuFlightRecorderSwitchOn("1"));
+
+    blackwall::CpuFlightSnapshot snapshot{};
+    snapshot.sequence = 7;
+    snapshot.trigger_frame = 42;
+    snapshot.trigger_frame_gap_us = 34000;
+    snapshot.trigger_pre_submit_gap_us = 21000;
+    snapshot.frame_gap_exceeded = true;
+    snapshot.pre_submit_gap_exceeded = true;
+    snapshot.count = 2;
+    snapshot.frames[0].frame = 41;
+    snapshot.frames[0].timestamp_us = 1000;
+    snapshot.frames[0].frame_gap_us = 16667;
+    snapshot.frames[0].pre_submit_gap_us = 500;
+    snapshot.frames[1].frame = 42;
+    snapshot.frames[1].timestamp_us = 35000;
+    snapshot.frames[1].frame_gap_us = 34000;
+    snapshot.frames[1].pre_submit_gap_us = 21000;
+    const std::string text = blackwall::FormatCpuFlightSnapshot(snapshot);
+    CHECK(text.find("[Blackwall][cpu-flight] snapshot=7 trigger_frame=42 ") == 0);
+    CHECK(text.find("frame_gap_exceeded=1 pre_submit_gap_exceeded=1 armed=0 frames=2") !=
+          std::string::npos);
+    CHECK(text.find("\nframe=41 timestamp_us=1000 frame_gap_us=16667 pre_submit_gap_us=500") !=
+          std::string::npos);
+    CHECK(text.find("\nframe=42 timestamp_us=35000 frame_gap_us=34000 pre_submit_gap_us=21000") !=
+          std::string::npos);
+    CHECK(text.find("\nframe=42 ", text.find("\nframe=42 ") + 1) == std::string::npos);
+}
+
+void TestCpuFlightRecorderZeroAllocationSteadyState() {
+    using blackwall::CpuFlightRecorder;
+    auto clock_us = std::make_shared<std::atomic<uint64_t>>(1000);
+    FlightSnapshotCapture capture;
+    CpuFlightRecorder recorder;
+    recorder.SetClock([clock_us]() { return clock_us->load(std::memory_order_relaxed); });
+    recorder.SetSink([&capture](const std::string& text) { capture.Add(text); });
+    recorder.Start();
+
+    // The allocation counter itself is live: a deliberate heap allocation on
+    // this thread is counted, so a zero reading below is a real measurement.
+    t_allocations = 0;
+    t_count_allocations = true;
+    {
+        std::string deliberate(256, 'x');
+        CHECK(!deliberate.empty());
+    }
+    t_count_allocations = false;
+    CHECK(t_allocations > 0);
+
+    t_allocations = 0;
+    t_count_allocations = true;
+    for (uint64_t frame = 0; frame < 256; ++frame) {
+        clock_us->fetch_add(16667, std::memory_order_relaxed);
+        recorder.RecordFrame(frame, 16667, 1000);
+    }
+    // One gap over the threshold stays allocation free too: the snapshot copy
+    // lands in the fixed two-slot mailbox.
+    clock_us->fetch_add(16667, std::memory_order_relaxed);
+    recorder.RecordFrame(256, 33501, 1000);
+    t_count_allocations = false;
+    const std::size_t allocations = t_allocations;
+    CHECK(allocations == 0);
+    CHECK(recorder.suppressed_count() == 0);
+    CHECK(capture.WaitFor(1, std::chrono::seconds(3)));
+    CHECK(recorder.snapshot_count() == 1);
+    recorder.Stop();
+}
+
+void TestCpuFlightRecorderGapTriggerAndCooldown() {
+    using blackwall::CpuFlightRecorder;
+    auto clock_us = std::make_shared<std::atomic<uint64_t>>(1000000);
+    FlightSnapshotCapture capture;
+    CpuFlightRecorder recorder;
+    recorder.SetClock([clock_us]() { return clock_us->load(std::memory_order_relaxed); });
+    recorder.SetSink([&capture](const std::string& text) { capture.Add(text); });
+    recorder.Start();
+
+    // Steady frames under both thresholds keep the recorder quiet.
+    for (uint64_t frame = 0; frame < 70; ++frame) {
+        clock_us->fetch_add(16667, std::memory_order_relaxed);
+        recorder.RecordFrame(frame, 16667, 1000);
+    }
+    // Exactly at the threshold does not trigger: a gap must exceed it.
+    clock_us->fetch_add(16667, std::memory_order_relaxed);
+    recorder.RecordFrame(70, 33500, 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(capture.Count() == 0);
+    CHECK(recorder.suppressed_count() == 0);
+
+    // Over the frame-gap threshold: one snapshot of the last 64 frames, oldest
+    // first, carrying the triggering frame as newest.
+    clock_us->fetch_add(16667, std::memory_order_relaxed);
+    recorder.RecordFrame(71, 33501, 1000);
+    CHECK(capture.WaitFor(1, std::chrono::seconds(3)));
+    const std::string first = capture.At(0);
+    CHECK(first.find("[Blackwall][cpu-flight] snapshot=1 trigger_frame=71 ") == 0);
+    CHECK(first.find("frame_gap_us=33501 pre_submit_gap_us=1000 ") != std::string::npos);
+    CHECK(first.find("frame_gap_exceeded=1 pre_submit_gap_exceeded=0 armed=0 frames=64") !=
+          std::string::npos);
+    CHECK(first.find("\nframe=8 ") != std::string::npos);
+    CHECK(first.find("\nframe=71 ") != std::string::npos);
+    CHECK(first.find("\nframe=7 ") == std::string::npos);
+
+    // Cooldown: a second big gap inside 1000 ms is suppressed, not queued.
+    clock_us->fetch_add(20000, std::memory_order_relaxed);
+    recorder.RecordFrame(72, 40000, 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(capture.Count() == 1);
+    CHECK(recorder.suppressed_count() == 1);
+
+    // After the cooldown a pre-submit gap over 20 ms triggers the next snapshot.
+    clock_us->fetch_add(2000000, std::memory_order_relaxed);
+    recorder.RecordFrame(73, 16667, 20001);
+    CHECK(capture.WaitFor(2, std::chrono::seconds(3)));
+    const std::string second = capture.At(1);
+    CHECK(second.find("[Blackwall][cpu-flight] snapshot=2 trigger_frame=73 ") == 0);
+    CHECK(second.find("frame_gap_us=16667 pre_submit_gap_us=20001 ") != std::string::npos);
+    CHECK(second.find("frame_gap_exceeded=0 pre_submit_gap_exceeded=1 armed=0 frames=64") !=
+          std::string::npos);
+    CHECK(second.find("\nframe=10 ") != std::string::npos);
+    CHECK(second.find("\nframe=73 ") != std::string::npos);
+
+    // Exactly at the pre-submit threshold does not trigger either.
+    clock_us->fetch_add(2000000, std::memory_order_relaxed);
+    recorder.RecordFrame(74, 16667, 20000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(capture.Count() == 2);
+
+    // An explicit arm snapshots without a gap and marks the snapshot armed.
+    recorder.TriggerSnapshot(true);
+    CHECK(capture.WaitFor(3, std::chrono::seconds(3)));
+    const std::string armed = capture.At(2);
+    CHECK(armed.find("[Blackwall][cpu-flight] snapshot=3 trigger_frame=74 ") == 0);
+    CHECK(armed.find("armed=1 frames=64") != std::string::npos);
+    CHECK(recorder.snapshot_count() == 3);
+    recorder.Stop();
+}
+
+void TestCpuFlightRecorderMailboxDropsOldest() {
+    using blackwall::CpuFlightRecorder;
+    auto clock_us = std::make_shared<std::atomic<uint64_t>>(0);
+    CpuFlightRecorder recorder;  // not started: the mailbox fills and is bounded
+    recorder.SetClock([clock_us]() { return clock_us->load(std::memory_order_relaxed); });
+    for (uint64_t frame = 0; frame < 8; ++frame) {
+        clock_us->fetch_add(5000000, std::memory_order_relaxed);
+        recorder.RecordFrame(frame, 40000, 1000);
+    }
+    // Two mailbox slots hold the first two snapshots; the third overwrites the
+    // older one and is counted as suppressed. Nothing grows without bound.
+    CHECK(recorder.snapshot_count() == 0);
+    CHECK(recorder.suppressed_count() == 6);
+    recorder.Stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2944,6 +3162,11 @@ int main(int argc, char** argv) {
     }
 
     g_self_exe = argv[0];
+
+    TestCpuFlightRecorderSwitch();
+    TestCpuFlightRecorderZeroAllocationSteadyState();
+    TestCpuFlightRecorderGapTriggerAndCooldown();
+    TestCpuFlightRecorderMailboxDropsOldest();
 
     // Arm the log before anything in this process asks for the writer: its
     // answer is cached on first use.

@@ -796,4 +796,51 @@ prefers the late values, so `blackwall_frame_log_compare` reports a late
 resolution or adapter mismatch with exit 3 while two logs with matching late
 values pass; an older log without the line keeps its session values, including
 `unknown`.
+## Burst flight recorders: CPU frame-gap ring and GPU 4-frame burst (issue #1000)
+
+Two class B switches arm zero-overhead-when-idle burst recorders beside the
+frame log. Both are off by default; with a switch unset its hot-path helper is
+one relaxed atomic load and a return, and no file, thread or allocation is made.
+
+`BLACKWALL_CPU_FLIGHT_RECORDER=1` (exact `1`, read once per process) arms
+`CpuFlightRecorder` (`include/blackwall/runtime/frame_log.h`,
+`src/runtime/frame_log.cpp`). The frame hot path writes one slot of a fixed
+64-frame atomic ring per frame: the frame index, a monotonic timestamp, the gap
+since the previous frame and the pre-submit gap. The write is lock-free and
+allocates nothing. `PresentPacer::EndFrame` feeds the process recorder with the
+frame gap since the previous closed frame and the frame's own post-slot work as
+the pre-submit gap.
+
+A frame gap strictly over 33500 us (33.5 ms) or a pre-submit gap strictly over
+20000 us (20 ms) is an anomaly. While the 1000 ms cooldown has not elapsed the
+anomaly is counted as suppressed and dropped. Otherwise the ring is copied
+oldest-first into a two-slot lock-free mailbox: an empty slot is claimed with a
+compare-exchange, and when both slots are full the older one is overwritten and
+the drop counted. A background formatter thread drains the mailbox into one
+bounded `[Blackwall][cpu-flight]` block (a header line carrying the snapshot
+sequence, triggering frame and gaps, then one line per recorded frame) and sends
+it to stderr, or to the sink an owner installed. `TriggerSnapshot` takes an
+explicit armed snapshot that bypasses the gap thresholds.
+
+`BLACKWALL_GPU_FLIGHT_RECORDER=1` (exact `1`, read once per process) arms
+`GpuBurstFlightRecorder` (`include/blackwall/gpu/live_frame_capture.h`,
+`src/gpu/live_frame_capture.cpp`). It keeps a fixed four-frame seqlock ring of
+the command, barrier and pass nodes a submission records, each frame bounded at
+128 nodes with the overflow counted instead of dropped silently. The shim's
+submission path notes each `ExecuteCommandLists` as a command and closes the
+frame, its barrier path notes each transition barrier and its marker path notes
+a decoded marker as a pass (`src/shims/d3d12_xs_shim.cpp`). Each note call is a
+single relaxed atomic load when the recorder is idle: no allocation, no lock, no
+clock read. A device-removed drop at submission raises the anomaly, which arms
+the following four frames whether or not the switch is on; the fourth frame
+closes the burst, formats it once through `FormatGpuBurstSnapshot` (one
+`[Blackwall][gpu-flight]` header, one line per captured frame and one per node)
+and returns the hot path to idle. `Snapshot()` copies the ring oldest-first
+without a lock.
+
+The bounded formats are deliberately generic: frames, timestamps, gaps, node
+kinds and resource keys, no title, package or capture name. The `BLACKWALL_CPU_FLIGHT_RECORDER`
+and `BLACKWALL_GPU_FLIGHT_RECORDER` rows in `docs/ENV_SWITCHES.md` and
+`src/runtime/settings_catalog.cpp` carry the switches, and both are classified
+runtime-only in `WarmEnvSwitchClassifications`.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->

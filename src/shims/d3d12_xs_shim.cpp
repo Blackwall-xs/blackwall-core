@@ -13263,6 +13263,21 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
             capture.ResourceBarrier(reinterpret_cast<std::uint64_t>(proxy), mirrored);
         }
     }
+    // Issue #1000: each barrier is a node of the GPU burst graph. When idle this
+    // is one relaxed atomic check for the whole batch.
+    if (livecap::GpuFlightRecorderArmed()) {
+        for (uintptr_t i = 0; i < num; ++i) {
+            const D3D12_RESOURCE_BARRIER& burst_barrier = in[i];
+            uint64_t resource = 0;
+            if (burst_barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                burst_barrier.Transition.pResource) {
+                resource = reinterpret_cast<std::uint64_t>(
+                    reinterpret_cast<XboxD3D12ResourceProxy*>(burst_barrier.Transition.pResource));
+            }
+            livecap::GpuBurstNoteBarrier(static_cast<uint32_t>(burst_barrier.Type), resource,
+                                         static_cast<uint64_t>(burst_barrier.Flags));
+        }
+    }
     using blackwall::gpu::barriers::BarrierKey;
     using blackwall::gpu::barriers::CallBarrier;
     using blackwall::gpu::barriers::CallBarrierKind;
@@ -15768,6 +15783,18 @@ intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_
             livecap::LiveFrameCapture::Process().SetMarker(captured.name);
         }
     }
+    // Issue #1000: a decoded marker names a pass in the GPU burst graph. When
+    // idle this is one relaxed atomic check.
+    if (livecap::GpuFlightRecorderArmed()) {
+        blackwall::gpu::pix3::DecodedEvent burst_pass;
+        if (blackwall::gpu::pix3::Decode(static_cast<uint32_t>(metadata),
+                                         reinterpret_cast<const void*>(data),
+                                         static_cast<size_t>(size), kind, &burst_pass) &&
+            !burst_pass.name.empty()) {
+            livecap::GpuBurstNotePass(0, livecap::ShaderDigest(burst_pass.name.data(),
+                                                               burst_pass.name.size()));
+        }
+    }
     // Both switches off is the no-op the slots were before this stage: no
     // decode, no journal, no cost beyond the two cached switch reads.
     const bool events = blackwall::gpu::pix3::EventsEnabled();
@@ -17650,8 +17677,18 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     // Stage CORE-E3: a submission that would reach a removed device is dropped
     // and recorded where the removal is read. The commands it carried stay in the
     // ring, which is the record of what the device was last asked to run.
-    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) {
+        // Issue #1000: a device removed at submission arms a four-frame burst.
+        livecap::GpuBurstNoteAnomaly(livecap::kGpuFlightAnomalyDeviceRemoved);
+        return 0;
+    }
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
+    // Issue #1000: the submission is a command of the GPU burst graph and closes
+    // the burst frame. When idle this is one relaxed atomic check.
+    if (livecap::GpuFlightRecorderArmed()) {
+        livecap::GpuBurstNoteCommand(0, static_cast<uint64_t>(num));
+        livecap::GpuBurstNoteFrameBoundary();
+    }
     // Issue #647: one re-sync of every mirrored heap, once per submission and
     // before any list of it is submitted: the title's writes landed in the
     // write twins, and only the slots whose generation changed are copied into

@@ -16,8 +16,12 @@
 // by a byte cap; once the cap is reached the rest of that frame is dropped and
 // the capture ends with a named comment line the reader accepts and skips.
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -155,5 +159,151 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> pipeline_ids_;
     std::unordered_map<std::uint64_t, std::uint32_t> resource_ids_;
 };
+
+// ---------------------------------------------------------------------------
+// Issue #1000: the 4-frame burst GPU flight recorder.
+//
+// A class B switch (`BLACKWALL_GPU_FLIGHT_RECORDER`, exact "1", off by default)
+// arms a fixed four-frame burst graph of the command, barrier and pass nodes a
+// submission records. While idle (the switch off and no anomaly burst window
+// open) every hot-path note call is a single relaxed atomic load and a return:
+// no allocation, no lock and no clock read. An anomaly trigger
+// (`GpuBurstNoteAnomaly`) arms the following four frames whether or not the
+// switch is on, closes the burst itself after the fourth frame and returns the
+// hot path to idle. Nothing here names a title, a package or a capture.
+inline constexpr char kGpuFlightRecorderSwitchName[] = "BLACKWALL_GPU_FLIGHT_RECORDER";
+inline constexpr std::size_t kGpuFlightBurstFrames = 4;
+inline constexpr std::size_t kGpuFlightBurstMaxNodes = 128;
+
+// The anomaly tags a caller can raise to arm a burst.
+inline constexpr uint64_t kGpuFlightAnomalyDeviceRemoved = 1;
+inline constexpr uint64_t kGpuFlightAnomalyPresentRefused = 2;
+
+enum class GpuFlightOpKind : uint8_t {
+    Command = 0,
+    Barrier = 1,
+    Pass = 2,
+};
+
+const char* GpuFlightOpKindName(GpuFlightOpKind kind) noexcept;
+
+// One node of the burst graph: a command, a barrier or a pass marker, with the
+// pass segment it belongs to and its generic arguments.
+struct GpuFlightNode {
+    GpuFlightOpKind kind = GpuFlightOpKind::Command;
+    uint32_t code = 0;
+    uint32_t pass = 0;
+    uint64_t resource = 0;
+    uint64_t arg0 = 0;
+    uint64_t arg1 = 0;
+};
+
+struct GpuFlightFrame {
+    uint64_t frame = 0;
+    uint32_t node_count = 0;
+    uint32_t pass_count = 0;
+    uint32_t dropped_nodes = 0;
+    uint64_t anomaly = 0;
+    std::array<GpuFlightNode, kGpuFlightBurstMaxNodes> nodes{};
+};
+
+struct GpuBurstSnapshot {
+    uint64_t sequence = 0;
+    bool switch_armed = false;
+    uint64_t anomaly = 0;
+    uint32_t frame_count = 0;
+    std::array<GpuFlightFrame, kGpuFlightBurstFrames> frames{};
+};
+
+// The switch is exact "1"; absent, empty or any other value leaves it off.
+bool GpuFlightRecorderSwitchOn(const char* value) noexcept;
+
+// The bounded burst text: one `[Blackwall][gpu-flight]` header line, one line
+// per captured frame and one line per node, oldest frame first.
+std::string FormatGpuBurstSnapshot(const GpuBurstSnapshot& snapshot);
+
+class GpuBurstFlightRecorder {
+public:
+    // Where a closed anomaly burst is sent when one is formatted.
+    using SinkFn = std::function<void(const std::string&)>;
+
+    GpuBurstFlightRecorder();
+    ~GpuBurstFlightRecorder();
+    GpuBurstFlightRecorder(const GpuBurstFlightRecorder&) = delete;
+    GpuBurstFlightRecorder& operator=(const GpuBurstFlightRecorder&) = delete;
+
+    // The switch armed path: with `armed` the four-frame ring captures
+    // continuously. Setting it back to false drops the hot path to idle.
+    void SetSwitchArmed(bool armed) noexcept;
+    void SetSink(SinkFn sink);
+
+    // Hot path. Each is a single relaxed atomic load when idle.
+    void NoteCommand(uint32_t code, uint64_t resource, uint64_t arg0 = 0,
+                     uint64_t arg1 = 0) noexcept;
+    void NoteBarrier(uint32_t flags, uint64_t resource, uint64_t arg0 = 0,
+                     uint64_t arg1 = 0) noexcept;
+    void NotePass(uint32_t code, uint64_t pass_id) noexcept;
+    // Closes the open frame; the fourth frame of an anomaly window closes the
+    // burst and returns the recorder to idle when the switch is off.
+    void FinishFrame() noexcept;
+    // Arms a four-frame burst from the anomaly, whether or not the switch is on.
+    void NoteAnomaly(uint64_t tag) noexcept;
+
+    // True while the switch is armed or an anomaly burst window is open.
+    bool active() const noexcept;
+    uint64_t burst_count() const noexcept;
+    // A copy of the four-frame ring, oldest frame first.
+    GpuBurstSnapshot Snapshot() const noexcept;
+
+    // The process-wide recorder, or nullptr with the switch off.
+    static GpuBurstFlightRecorder* FromEnvironment();
+    // The process-wide recorder, created even with the switch off so an anomaly
+    // can arm a burst.
+    static GpuBurstFlightRecorder* EnsureProcess();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// The process-wide arming flag, resolved from the environment once. With the
+// switch off and no anomaly burst window open a hot-path call is one relaxed
+// atomic load and a return.
+std::atomic<bool>& GpuFlightRecorderArmedFlag() noexcept;
+inline bool GpuFlightRecorderArmed() noexcept {
+    return GpuFlightRecorderArmedFlag().load(std::memory_order_relaxed);
+}
+
+// The active-path note helpers the process-wide helpers below call once the one
+// relaxed atomic check passed.
+void GpuBurstRecordCommand(uint32_t code, uint64_t resource, uint64_t arg0,
+                           uint64_t arg1) noexcept;
+void GpuBurstRecordBarrier(uint32_t flags, uint64_t resource, uint64_t arg0,
+                           uint64_t arg1) noexcept;
+void GpuBurstRecordPass(uint32_t code, uint64_t pass_id) noexcept;
+void GpuBurstRecordFrameBoundary() noexcept;
+
+// Process-wide hot-path helpers: one relaxed atomic load when idle.
+inline void GpuBurstNoteCommand(uint32_t code, uint64_t resource, uint64_t arg0 = 0,
+                                uint64_t arg1 = 0) noexcept {
+    if (!GpuFlightRecorderArmed()) return;
+    GpuBurstRecordCommand(code, resource, arg0, arg1);
+}
+inline void GpuBurstNoteBarrier(uint32_t flags, uint64_t resource, uint64_t arg0 = 0,
+                                uint64_t arg1 = 0) noexcept {
+    if (!GpuFlightRecorderArmed()) return;
+    GpuBurstRecordBarrier(flags, resource, arg0, arg1);
+}
+inline void GpuBurstNotePass(uint32_t code, uint64_t pass_id) noexcept {
+    if (!GpuFlightRecorderArmed()) return;
+    GpuBurstRecordPass(code, pass_id);
+}
+inline void GpuBurstNoteFrameBoundary() noexcept {
+    if (!GpuFlightRecorderArmed()) return;
+    GpuBurstRecordFrameBoundary();
+}
+// An anomaly arms a four-frame burst whether or not the switch is on; the path
+// is rare, so it resolves the process recorder with no hot-path constraint.
+void GpuBurstNoteAnomaly(uint64_t tag) noexcept;
 
 }  // namespace blackwall::gpu::capture

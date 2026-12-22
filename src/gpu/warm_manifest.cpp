@@ -570,6 +570,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // cache identity.
         {"BLACKWALL_CONSOLE_SAMPLER_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CPU_FLIGHT_RECORDER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12_DEBUG", WarmEnvCacheClass::kRuntimeOnly},
@@ -634,6 +635,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_GPU_BCPACK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_DIFF", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_FLIGHT_RECORDER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_PROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_SKIP_DISPATCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_STATE_SHADOW", WarmEnvCacheClass::kRuntimeOnly},

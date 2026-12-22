@@ -28,9 +28,13 @@
 // index, the frame's own timings, the pacing target and three flags, all from
 // the runner's own schedule.
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -369,6 +373,116 @@ std::string FormatFrameLogSessionSummary(const FramePeriodStatistics& period);
 
 // The switch is exact "1"; absent, empty or any other value leaves the log off.
 bool FrameLogSwitchOn(const char* value) noexcept;
+
+// Issue #1000: the lock-free 64-frame CPU frame-gap flight recorder.
+//
+// A class B switch (`BLACKWALL_CPU_FLIGHT_RECORDER`, exact "1", off by default)
+// arms a fixed 64-frame atomic ring that records per-frame timestamps, frame
+// gaps and pre-submit gaps on the frame hot path without allocating. With the
+// switch off every hot-path call is one relaxed atomic load and a return. When
+// a frame gap exceeds 33.5 ms or a pre-submit gap exceeds 20 ms, and the
+// cooldown window has elapsed, the ring is copied into a two-slot lock-free
+// mailbox and a background formatter thread turns the snapshot into one bounded
+// text block. A snapshot held back by the cooldown or by a full mailbox is
+// counted and dropped, never queued without a bound. Nothing here names a
+// title, a package or a capture.
+inline constexpr char kCpuFlightRecorderSwitchName[] = "BLACKWALL_CPU_FLIGHT_RECORDER";
+inline constexpr std::size_t kCpuFlightRecorderRingFrames = 64;
+inline constexpr uint64_t kCpuFlightRecorderFrameGapThresholdUs = 33500;    // 33.5 ms
+inline constexpr uint64_t kCpuFlightRecorderPreSubmitGapThresholdUs = 20000;  // 20 ms
+inline constexpr uint64_t kCpuFlightRecorderCooldownMs = 1000;
+inline constexpr std::size_t kCpuFlightRecorderMailboxSlots = 2;
+
+struct CpuFlightFrame {
+    uint64_t frame = 0;
+    uint64_t timestamp_us = 0;
+    uint64_t frame_gap_us = 0;
+    uint64_t pre_submit_gap_us = 0;
+};
+
+// One snapshot of the 64-frame ring, oldest frame first.
+struct CpuFlightSnapshot {
+    uint64_t sequence = 0;
+    uint64_t trigger_frame = 0;
+    uint64_t trigger_frame_gap_us = 0;
+    uint64_t trigger_pre_submit_gap_us = 0;
+    bool frame_gap_exceeded = false;
+    bool pre_submit_gap_exceeded = false;
+    bool armed_snapshot = false;  // true for an explicit arm, false for a gap trigger
+    uint32_t count = 0;
+    std::array<CpuFlightFrame, kCpuFlightRecorderRingFrames> frames{};
+};
+
+// The switch is exact "1"; absent, empty or any other value leaves it off.
+bool CpuFlightRecorderSwitchOn(const char* value) noexcept;
+
+// The bounded snapshot text: one `[Blackwall][cpu-flight]` header line and one
+// line per recorded frame, oldest first.
+std::string FormatCpuFlightSnapshot(const CpuFlightSnapshot& snapshot);
+
+class CpuFlightRecorder {
+public:
+    // Microseconds on a monotonic clock.
+    using ClockFn = std::function<uint64_t()>;
+    // Where the background formatter thread sends a formatted snapshot.
+    using SinkFn = std::function<void(const std::string&)>;
+
+    struct Config {
+        uint64_t frame_gap_threshold_us = kCpuFlightRecorderFrameGapThresholdUs;
+        uint64_t pre_submit_gap_threshold_us = kCpuFlightRecorderPreSubmitGapThresholdUs;
+        uint64_t cooldown_us = kCpuFlightRecorderCooldownMs * 1000;
+    };
+
+    explicit CpuFlightRecorder(Config config = Config{});
+    ~CpuFlightRecorder();
+    CpuFlightRecorder(const CpuFlightRecorder&) = delete;
+    CpuFlightRecorder& operator=(const CpuFlightRecorder&) = delete;
+
+    // Starts the background formatter thread. Idempotent.
+    void Start();
+    void Stop();
+
+    void SetClock(ClockFn clock);
+    // The default sink writes one snapshot block to stderr.
+    void SetSink(SinkFn sink);
+
+    // The frame hot path. Zero heap allocations and lock-free: one slot write in
+    // the fixed ring and, only when a gap threshold and the cooldown both allow
+    // it, a fixed-size copy into the two-slot mailbox.
+    void RecordFrame(uint64_t frame, uint64_t frame_gap_us,
+                     uint64_t pre_submit_gap_us) noexcept;
+    // Takes an explicit snapshot now, bypassing the gap thresholds; the cooldown
+    // still applies unless `ignore_cooldown` is true.
+    void TriggerSnapshot(bool ignore_cooldown) noexcept;
+
+    // Snapshots handed to the formatter thread, and gap triggers held back by
+    // the cooldown or a full mailbox.
+    uint64_t snapshot_count() const noexcept;
+    uint64_t suppressed_count() const noexcept;
+
+    // The process-wide recorder, or nullptr with the switch off. Built once and
+    // started from the environment.
+    static CpuFlightRecorder* FromEnvironment();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// The process-wide arming flag, resolved from the environment once. With the
+// switch off a hot-path call is one relaxed atomic load and a return.
+std::atomic<bool>& CpuFlightRecorderArmedFlag() noexcept;
+inline bool CpuFlightRecorderArmed() noexcept {
+    return CpuFlightRecorderArmedFlag().load(std::memory_order_relaxed);
+}
+// Frame hot path: one relaxed atomic load when the switch is off.
+inline void CpuFlightNoteFrame(uint64_t frame, uint64_t frame_gap_us,
+                               uint64_t pre_submit_gap_us) noexcept {
+    if (!CpuFlightRecorderArmed()) return;
+    if (CpuFlightRecorder* recorder = CpuFlightRecorder::FromEnvironment()) {
+        recorder->RecordFrame(frame, frame_gap_us, pre_submit_gap_us);
+    }
+}
 
 // The writer opens the file, writes the header line and appends one line per
 // record. It is a plain std::FILE so the same code writes the log on every host.
