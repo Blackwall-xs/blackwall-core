@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -378,6 +380,651 @@ SlabAllocatorStats PlacedShadowSlabAllocator::Stats() const noexcept {
     stats.live_standalone_bytes = live_standalone_bytes_;
     stats.fallback_count = fallback_count_;
     return stats;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #999: 1536-byte aligned small-buffer GPU_UPLOAD sub-allocator
+// ---------------------------------------------------------------------------
+
+GpuUploadSuballocator::GpuUploadSuballocator(uint64_t slab_bytes, uint64_t alignment)
+    : slab_bytes_(slab_bytes), alignment_(alignment) {
+    if (alignment_ == 0) {
+        alignment_ = kGpuUploadSuballocAlignment;
+    }
+    // A slab has to hold at least two small buffers and at least one aligned
+    // block, or the allocator could not carve or reuse a freed block. A slab
+    // that cannot is normalised to the 4 MiB default.
+    const uint64_t minimum_slab = kGpuUploadSmallBufferMaxBytes * 2;
+    if (slab_bytes_ < minimum_slab || slab_bytes_ < alignment_) {
+        slab_bytes_ = kGpuUploadSuballocSlabBytes;
+    }
+}
+
+uint64_t GpuUploadSuballocator::AlignUp(uint64_t value, uint64_t alignment) const noexcept {
+    if (alignment == 0) {
+        return value;
+    }
+    const uint64_t remainder = value % alignment;
+    if (remainder == 0) {
+        return value;
+    }
+    const uint64_t add = alignment - remainder;
+    if (value > std::numeric_limits<uint64_t>::max() - add) {
+        return 0;  // overflow sentinel: 0 is never a wrapped non-zero value
+    }
+    return value + add;
+}
+
+void GpuUploadSuballocator::SetGpuUploadAvailable(bool available) noexcept {
+    gpu_upload_available_.store(available, std::memory_order_relaxed);
+}
+
+bool GpuUploadSuballocator::gpu_upload_available() const noexcept {
+    return gpu_upload_available_.load(std::memory_order_relaxed);
+}
+
+GpuUploadSuballocator::Slab* GpuUploadSuballocator::FindSlabLocked(uint64_t slab_id) {
+    for (Slab& slab : slabs_) {
+        if (slab.slab_id == slab_id) {
+            return &slab;
+        }
+    }
+    return nullptr;
+}
+
+const GpuUploadSuballocator::Slab* GpuUploadSuballocator::FindSlabLocked(uint64_t slab_id) const {
+    for (const Slab& slab : slabs_) {
+        if (slab.slab_id == slab_id) {
+            return &slab;
+        }
+    }
+    return nullptr;
+}
+
+void GpuUploadSuballocator::CoalesceLocked(Slab& slab) {
+    if (slab.free_blocks.size() < 2) {
+        return;
+    }
+    std::size_t write = 0;
+    for (std::size_t read = 1; read < slab.free_blocks.size(); ++read) {
+        FreeBlock& current = slab.free_blocks[write];
+        const FreeBlock& next = slab.free_blocks[read];
+        if (current.offset + current.size == next.offset) {
+            current.size += next.size;
+            ++stats_.coalesces;
+        } else {
+            ++write;
+            slab.free_blocks[write] = next;
+        }
+    }
+    slab.free_blocks.resize(write + 1);
+}
+
+GpuUploadSuballocation GpuUploadSuballocator::AllocateStandaloneLocked(uint64_t aligned_size,
+                                                                       uint64_t requested) {
+    const uint64_t token = next_standalone_token_;
+    ++next_standalone_token_;
+    standalones_.push_back(StandaloneRecord{token, aligned_size});
+    ++stats_.fallbacks;
+    GpuUploadSuballocation out;
+    out.kind = GpuUploadSuballocKind::StandaloneCommit;
+    out.slab_id = kNullGpuUploadSlabId;
+    out.offset = 0;
+    out.size_bytes = aligned_size;
+    out.requested_bytes = requested;
+    out.standalone_token = token;
+    return out;
+}
+
+Status GpuUploadSuballocator::Allocate(uint64_t bytes, GpuUploadSuballocation& out) {
+    out = GpuUploadSuballocation{};
+    out.requested_bytes = bytes;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bytes == 0) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: zero-byte request");
+    }
+    const uint64_t aligned_size = AlignUp(bytes, alignment_);
+    if (aligned_size == 0) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: size overflows the alignment");
+    }
+
+    // A host without the GPU_UPLOAD heap, or a buffer above the small-buffer
+    // threshold, falls back to a standalone commit.
+    if (!gpu_upload_available() || bytes > kGpuUploadSmallBufferMaxBytes ||
+        aligned_size > slab_bytes_) {
+        out = AllocateStandaloneLocked(aligned_size, bytes);
+        return Status::Ok();
+    }
+
+    // First-fit over the kept slabs' free blocks on the 1536-byte boundary.
+    for (Slab& slab : slabs_) {
+        for (std::size_t i = 0; i < slab.free_blocks.size(); ++i) {
+            const FreeBlock block = slab.free_blocks[i];
+            const uint64_t offset = AlignUp(block.offset, alignment_);
+            if (offset == 0 && block.offset != 0) {
+                continue;  // AlignUp overflowed: this block cannot serve
+            }
+            if (offset < block.offset) {
+                continue;
+            }
+            const uint64_t head = offset - block.offset;
+            if (head > block.size) {
+                continue;
+            }
+            if (block.size - head < aligned_size) {
+                continue;
+            }
+            const uint64_t tail_start = offset + aligned_size;
+            const uint64_t tail = block.offset + block.size - tail_start;
+
+            // Reserve the live record before any mutation, so a vector growth
+            // cannot leave the free list carved with no live record.
+            live_.reserve(live_.size() + 1);
+            slab.free_blocks.erase(slab.free_blocks.begin() +
+                                   static_cast<std::ptrdiff_t>(i));
+            if (tail != 0) {
+                slab.free_blocks.insert(slab.free_blocks.begin() +
+                                            static_cast<std::ptrdiff_t>(i),
+                                        FreeBlock{tail_start, tail});
+            }
+            if (head != 0) {
+                slab.free_blocks.insert(slab.free_blocks.begin() +
+                                            static_cast<std::ptrdiff_t>(i),
+                                        FreeBlock{block.offset, head});
+            }
+
+            const bool reuse = offset < slab.high_water;
+            if (reuse) {
+                ++stats_.reuses;
+                if (slab.had_allocation && offset < slab.last_offset) {
+                    ++stats_.wrap_arounds;
+                }
+            }
+            slab.high_water = std::max(slab.high_water, offset + aligned_size);
+            slab.last_offset = offset;
+            slab.had_allocation = true;
+
+            live_.push_back(LiveRecord{slab.slab_id, offset, aligned_size});
+            ++stats_.allocations;
+            stats_.live_bytes += aligned_size;
+            stats_.peak_live_bytes = std::max(stats_.peak_live_bytes, stats_.live_bytes);
+
+            out.kind = GpuUploadSuballocKind::SlabSuballocation;
+            out.slab_id = slab.slab_id;
+            out.offset = offset;
+            out.size_bytes = aligned_size;
+            out.requested_bytes = bytes;
+            out.standalone_token = 0;
+            return Status::Ok();
+        }
+    }
+
+    // No kept slab has room: commit one more 4 MiB GPU_UPLOAD slab and place
+    // the allocation at offset 0, which is aligned to every alignment.
+    const uint64_t new_id = next_slab_id_;
+    slabs_.reserve(slabs_.size() + 1);
+    live_.reserve(live_.size() + 1);
+    Slab slab;
+    slab.slab_id = new_id;
+    slab.size = slab_bytes_;
+    slab.high_water = aligned_size;
+    slab.last_offset = 0;
+    slab.had_allocation = true;
+    if (slab_bytes_ > aligned_size) {
+        slab.free_blocks.push_back(FreeBlock{aligned_size, slab_bytes_ - aligned_size});
+    }
+    slabs_.push_back(std::move(slab));
+    ++next_slab_id_;
+    live_.push_back(LiveRecord{new_id, 0, aligned_size});
+    ++stats_.allocations;
+    stats_.live_bytes += aligned_size;
+    stats_.peak_live_bytes = std::max(stats_.peak_live_bytes, stats_.live_bytes);
+    stats_.slabs = slabs_.size();
+    stats_.committed_bytes = slabs_.size() * slab_bytes_;
+
+    out.kind = GpuUploadSuballocKind::SlabSuballocation;
+    out.slab_id = new_id;
+    out.offset = 0;
+    out.size_bytes = aligned_size;
+    out.requested_bytes = bytes;
+    out.standalone_token = 0;
+    return Status::Ok();
+}
+
+Status GpuUploadSuballocator::Free(const GpuUploadSuballocation& alloc) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (alloc.kind == GpuUploadSuballocKind::StandaloneCommit) {
+        if (alloc.size_bytes == 0 || alloc.slab_id != kNullGpuUploadSlabId ||
+            alloc.offset != 0) {
+            ++stats_.refusals;
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "GpuUploadSuballocator: malformed standalone fallback");
+        }
+        auto record_it = std::find_if(
+            standalones_.begin(), standalones_.end(),
+            [&](const StandaloneRecord& record) {
+                return record.token == alloc.standalone_token &&
+                       record.size_bytes == alloc.size_bytes;
+            });
+        if (record_it == standalones_.end()) {
+            ++stats_.refusals;
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "GpuUploadSuballocator: no live standalone fallback matches");
+        }
+        standalones_.erase(record_it);
+        return Status::Ok();
+    }
+
+    Slab* slab = FindSlabLocked(alloc.slab_id);
+    if (slab == nullptr) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: unknown slab id");
+    }
+    auto live_it = std::find_if(
+        live_.begin(), live_.end(), [&](const LiveRecord& record) {
+            return record.slab_id == alloc.slab_id && record.offset == alloc.offset &&
+                   record.size_bytes == alloc.size_bytes;
+        });
+    if (live_it == live_.end()) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: no live sub-allocation matches");
+    }
+    if (alloc.offset > slab->size || slab->size - alloc.offset < alloc.size_bytes) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: sub-allocation range outside the slab");
+    }
+    if (stats_.live_bytes < alloc.size_bytes) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "GpuUploadSuballocator: live byte accounting underflow");
+    }
+
+    live_.erase(live_it);
+    slab->free_blocks.push_back(FreeBlock{alloc.offset, alloc.size_bytes});
+    std::sort(slab->free_blocks.begin(), slab->free_blocks.end(),
+              [](const FreeBlock& a, const FreeBlock& b) { return a.offset < b.offset; });
+    CoalesceLocked(*slab);
+    stats_.live_bytes -= alloc.size_bytes;
+    ++stats_.frees;
+    return Status::Ok();
+}
+
+uint64_t GpuUploadSuballocator::Trim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t retired_bytes = 0;
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < slabs_.size(); ++read) {
+        Slab& slab = slabs_[read];
+        const bool wholly_free = slab.free_blocks.size() == 1 &&
+                                 slab.free_blocks.front().offset == 0 &&
+                                 slab.free_blocks.front().size == slab.size;
+        if (wholly_free) {
+            retired_bytes += slab.size;
+            continue;
+        }
+        if (write != read) {
+            slabs_[write] = std::move(slabs_[read]);
+        }
+        ++write;
+    }
+    slabs_.resize(write);
+    stats_.slabs = slabs_.size();
+    stats_.committed_bytes = slabs_.size() * slab_bytes_;
+    return retired_bytes;
+}
+
+GpuUploadSuballocStats GpuUploadSuballocator::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    GpuUploadSuballocStats stats = stats_;
+    stats.slabs = slabs_.size();
+    stats.committed_bytes = slabs_.size() * slab_bytes_;
+    return stats;
+}
+
+void GpuUploadSuballocator::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    slabs_.clear();
+    live_.clear();
+    standalones_.clear();
+    next_slab_id_ = 1;
+    next_standalone_token_ = 1;
+    stats_ = GpuUploadSuballocStats{};
+}
+
+uint64_t GpuUploadSuballocator::slab_bytes() const noexcept { return slab_bytes_; }
+
+uint64_t GpuUploadSuballocator::alignment() const noexcept { return alignment_; }
+
+uint64_t GpuUploadSuballocator::SlabCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slabs_.size();
+}
+
+bool GpuUploadSuballocator::HasSlab(uint64_t slab_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FindSlabLocked(slab_id) != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #999: background standing copy slabs
+// ---------------------------------------------------------------------------
+
+BackgroundStandingCopySlabs::BackgroundStandingCopySlabs(uint64_t slab_bytes,
+                                                         uint32_t standing_count)
+    : slab_bytes_(slab_bytes), standing_count_(standing_count) {
+    if (slab_bytes_ == 0) {
+        slab_bytes_ = kStandingCopySlabBytes;
+    }
+    if (slab_bytes_ > kStandingCopyRequestLimitBytes) {
+        slab_bytes_ = kStandingCopyRequestLimitBytes;
+    }
+}
+
+BackgroundStandingCopySlabs::~BackgroundStandingCopySlabs() {
+    Stop();
+}
+
+Status BackgroundStandingCopySlabs::Start() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (standing_count_ == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "BackgroundStandingCopySlabs: standing count is zero");
+    }
+    if (running_) {
+        return Status::Ok();
+    }
+    stop_ = false;
+    running_ = true;
+    worker_ = std::thread([this]() { WorkerLoop(); });
+    return Status::Ok();
+}
+
+void BackgroundStandingCopySlabs::Stop() {
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_ && !worker_.joinable()) {
+            return;
+        }
+        stop_ = true;
+        running_ = false;
+        to_join = std::move(worker_);
+    }
+    cv_.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+bool BackgroundStandingCopySlabs::running() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_;
+}
+
+BackgroundStandingCopySlabs::Slab* BackgroundStandingCopySlabs::FindSlabLocked(uint64_t slab_id) {
+    for (const std::unique_ptr<Slab>& slab : slabs_) {
+        if (slab->slab_id == slab_id) {
+            return slab.get();
+        }
+    }
+    return nullptr;
+}
+
+const BackgroundStandingCopySlabs::Slab* BackgroundStandingCopySlabs::FindSlabLocked(
+    uint64_t slab_id) const {
+    for (const std::unique_ptr<Slab>& slab : slabs_) {
+        if (slab->slab_id == slab_id) {
+            return slab.get();
+        }
+    }
+    return nullptr;
+}
+
+BackgroundStandingCopySlabs::Preparation
+BackgroundStandingCopySlabs::PickPreparationLocked() {
+    Preparation prep;
+    if (!dirty_.empty()) {
+        // Re-zero a released slab before allocating a new one, so a pool that
+        // stays busy keeps its slab count flat.
+        const uint64_t id = dirty_.front();
+        dirty_.erase(dirty_.begin());
+        Slab* slab = FindSlabLocked(id);
+        if (slab != nullptr && !slab->checked_out) {
+            prep.is_new = false;
+            prep.slab_id = id;
+            prep.reused = slab;
+            return prep;
+        }
+    }
+    prep.is_new = true;
+    prep.slab_id = next_slab_id_;
+    ++next_slab_id_;
+    prep.reused = nullptr;
+    return prep;
+}
+
+void BackgroundStandingCopySlabs::PrepareOneLocked(std::unique_lock<std::mutex>& lock,
+                                                   Preparation prep, bool background) {
+    MakeHook hook = make_hook_;
+    const uint64_t slab_bytes = slab_bytes_;
+    const uint64_t slab_id = prep.slab_id;
+    const bool is_new = prep.is_new;
+    Slab* reused = prep.reused;
+    lock.unlock();
+    try {
+        if (hook) {
+            hook();
+        }
+        if (is_new) {
+            std::vector<uint8_t> fresh(static_cast<std::size_t>(slab_bytes),
+                                       static_cast<uint8_t>(0));
+            lock.lock();
+            auto slab = std::make_unique<Slab>();
+            slab->slab_id = slab_id;
+            slab->bytes = slab_bytes;
+            slab->storage = std::move(fresh);
+            slabs_.push_back(std::move(slab));
+            ready_.push_back(slab_id);
+            ++stats_.slabs_made;
+        } else {
+            std::fill(reused->storage.begin(), reused->storage.end(), static_cast<uint8_t>(0));
+            lock.lock();
+            ready_.push_back(slab_id);
+        }
+    } catch (...) {
+        // The caller clears `making_` once the exception leaves it; relock so
+        // the unique_lock is released the way the caller expects.
+        lock.lock();
+        throw;
+    }
+    ++stats_.slabs_zeroed;
+    stats_.zeroed_bytes += slab_bytes;
+    if (background) {
+        ++stats_.background_makes;
+    } else {
+        ++stats_.foreground_makes;
+    }
+}
+
+uint64_t BackgroundStandingCopySlabs::EnsureStandingInternal(bool background) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (standing_count_ == 0) {
+        return 0;
+    }
+    uint64_t made_before = 0;
+    bool was_maker = false;
+    for (;;) {
+        if (ready_.size() >= standing_count_ && dirty_.empty()) {
+            break;
+        }
+        if (making_) {
+            // Single maker: join the make already in flight instead of
+            // starting a second one, and re-check once it finishes.
+            ++stats_.dedup_waiters;
+            cv_.wait(lock, [this]() { return !making_; });
+            continue;
+        }
+        if (!was_maker) {
+            made_before = stats_.slabs_made;
+            was_maker = true;
+        }
+        making_ = true;
+        try {
+            // Re-zero every released slab and top the ready set back up to the
+            // standing count before the maker role is released.
+            while (ready_.size() < standing_count_ || !dirty_.empty()) {
+                Preparation prep = PickPreparationLocked();
+                PrepareOneLocked(lock, prep, background);
+            }
+        } catch (...) {
+            making_ = false;
+            cv_.notify_all();
+            throw;
+        }
+        making_ = false;
+        cv_.notify_all();
+    }
+    return was_maker ? stats_.slabs_made - made_before : 0;
+}
+
+uint64_t BackgroundStandingCopySlabs::EnsureStanding() {
+    return EnsureStandingInternal(false);
+}
+
+void BackgroundStandingCopySlabs::WorkerLoop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        if (stop_) {
+            break;
+        }
+        if (!making_ && standing_count_ != 0 &&
+            (ready_.size() < standing_count_ || !dirty_.empty())) {
+            lock.unlock();
+            EnsureStandingInternal(true);
+            lock.lock();
+            continue;
+        }
+        cv_.wait(lock, [this]() {
+            return stop_ || (!making_ && standing_count_ != 0 &&
+                             (ready_.size() < standing_count_ || !dirty_.empty()));
+        });
+    }
+}
+
+Status BackgroundStandingCopySlabs::Acquire(uint64_t bytes, StandingCopySlab& out) {
+    out = StandingCopySlab{};
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (bytes == 0 || bytes >= kStandingCopyRequestLimitBytes || bytes > slab_bytes_) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "BackgroundStandingCopySlabs: request is empty or not under 1 MiB");
+    }
+    for (;;) {
+        if (!ready_.empty()) {
+            const uint64_t id = ready_.back();
+            ready_.pop_back();
+            Slab* slab = FindSlabLocked(id);
+            if (slab == nullptr) {
+                continue;
+            }
+            slab->checked_out = true;
+            ++stats_.acquires;
+            out.slab_id = id;
+            out.bytes = slab->bytes;
+            // Wake the background worker to put a zeroed slab back in its place.
+            cv_.notify_all();
+            return Status::Ok();
+        }
+        if (making_) {
+            ++stats_.dedup_waiters;
+            cv_.wait(lock, [this]() { return !making_; });
+            continue;
+        }
+        // No zeroed slab is standing: prepare exactly one on this thread.
+        making_ = true;
+        try {
+            Preparation prep = PickPreparationLocked();
+            PrepareOneLocked(lock, prep, /*background=*/false);
+        } catch (...) {
+            making_ = false;
+            cv_.notify_all();
+            throw;
+        }
+        making_ = false;
+        cv_.notify_all();
+    }
+}
+
+Status BackgroundStandingCopySlabs::Release(const StandingCopySlab& slab) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Slab* record = FindSlabLocked(slab.slab_id);
+    if (record == nullptr || record->bytes != slab.bytes || !record->checked_out) {
+        ++stats_.refusals;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "BackgroundStandingCopySlabs: unknown or already released slab");
+    }
+    record->checked_out = false;
+    dirty_.push_back(slab.slab_id);
+    ++stats_.releases;
+    cv_.notify_all();
+    return Status::Ok();
+}
+
+uint8_t* BackgroundStandingCopySlabs::SlabData(uint64_t slab_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Slab* slab = FindSlabLocked(slab_id);
+    if (slab == nullptr || !slab->checked_out) {
+        return nullptr;
+    }
+    return slab->storage.data();
+}
+
+const uint8_t* BackgroundStandingCopySlabs::SlabData(uint64_t slab_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Slab* slab = FindSlabLocked(slab_id);
+    if (slab == nullptr || !slab->checked_out) {
+        return nullptr;
+    }
+    return slab->storage.data();
+}
+
+uint64_t BackgroundStandingCopySlabs::NonZeroBytes(uint64_t slab_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Slab* slab = FindSlabLocked(slab_id);
+    if (slab == nullptr) {
+        return 0;
+    }
+    uint64_t non_zero = 0;
+    for (const uint8_t byte : slab->storage) {
+        if (byte != 0) {
+            ++non_zero;
+        }
+    }
+    return non_zero;
+}
+
+StandingCopySlabStats BackgroundStandingCopySlabs::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    StandingCopySlabStats stats = stats_;
+    stats.ready = ready_.size();
+    return stats;
+}
+
+uint64_t BackgroundStandingCopySlabs::slab_bytes() const noexcept { return slab_bytes_; }
+
+uint32_t BackgroundStandingCopySlabs::standing_count() const noexcept { return standing_count_; }
+
+void BackgroundStandingCopySlabs::SetMakeHook(MakeHook hook) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    make_hook_ = std::move(hook);
 }
 
 }  // namespace blackwall::gpu
