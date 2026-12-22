@@ -1255,8 +1255,13 @@ struct PipelineWorkerPool::Impl {
                     continue;
                 }
                 it->second.state = State::kRunning;
-                compile = it->second.compile;
-                device_lost = it->second.device_lost;
+                compile = std::move(it->second.compile);
+                // Issue #1016: the job's compile is claimed here, under the
+                // mutex. Clearing it is what tells `CompileNow` this worker owns
+                // the key, so the state is compiled once and `FinishLocked` runs
+                // once for it.
+                it->second.compile = nullptr;
+                device_lost = std::move(it->second.device_lost);
             }
             DoCompile(key, std::move(compile), std::move(device_lost));
             {
@@ -1656,7 +1661,7 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
                                       PipelineDeviceLostQuery device_lost) {
     PipelineDeviceLostQuery query = std::move(device_lost);
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
+        std::unique_lock<std::mutex> lock(impl_->mutex);
         if (impl_->bad.count(key) != 0) {
             return Status::Error(StatusCode::UnsupportedFormat, "pipeline is remembered as bad");
         }
@@ -1668,14 +1673,49 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
             if (existing != impl_->jobs.end()) return existing->second.status;
             return Status::Error(StatusCode::DeviceError, "pipeline excluded by device loss");
         }
+        if (existing != impl_->jobs.end() && existing->second.state == Impl::State::kDone) {
+            // Issue #1016: the state is already built. Compiling it again would
+            // run the driver a second time for a key that has its answer and
+            // record the build twice, so the recorded status is the answer.
+            return existing->second.status;
+        }
+        if (existing != impl_->jobs.end() && existing->second.state == Impl::State::kRunning &&
+            existing->second.compile == nullptr) {
+            // Issue #1016: another compile of this key claimed the job and is
+            // running it - a pool worker, or an earlier `CompileNow` on another
+            // thread. Nothing is compiled here: this call waits for the one
+            // recorded result instead of compiling the state a second time and
+            // calling `FinishLocked` over the first result.
+            impl_->done_cv.wait(lock, [this, key]() {
+                const auto settled = impl_->jobs.find(key);
+                if (settled == impl_->jobs.end()) return true;
+                return settled->second.state == Impl::State::kDone ||
+                       settled->second.state == Impl::State::kFailed;
+            });
+            auto it = impl_->jobs.find(key);
+            if (it == impl_->jobs.end()) {
+                return Status::Error(StatusCode::NotImplemented,
+                                     "pipeline compile was not recorded");
+            }
+            return it->second.status;
+        }
         if (existing == impl_->jobs.end()) {
             Impl::Job job;
             job.device_lost = query;
+            job.state = Impl::State::kRunning;
             impl_->jobs.emplace(key, std::move(job));
-        } else if (!query && existing->second.device_lost) {
-            // A caller that times out a submitted compile and builds the key
-            // itself keeps the query the submission carried.
-            query = existing->second.device_lost;
+        } else {
+            if (!query && existing->second.device_lost) {
+                // A caller that times out a submitted compile and builds the key
+                // itself keeps the query the submission carried.
+                query = existing->second.device_lost;
+            }
+            // Issue #1016: the job is claimed for this thread under the mutex.
+            // Clearing `compile` is what tells `WorkerLoop` the queued job was
+            // built here, so a worker that pops the key later skips it instead
+            // of compiling the state a second time.
+            existing->second.compile = nullptr;
+            existing->second.state = Impl::State::kRunning;
         }
     }
     impl_->DoCompile(key, compile, std::move(query));
@@ -2517,6 +2557,7 @@ void PsoBlobCache::SetDirectory(std::string directory) {
     ++generation_;
     queue_.clear();
     prefetched_.clear();
+    pending_writes_.clear();
     directory_ = std::move(directory);
     scope_ = PsoBlobScope{};
     stats_ = PsoBlobCacheStats{};
@@ -2588,6 +2629,15 @@ void PsoBlobCache::WriterLoop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (job.generation == generation_) {
+                // Issue #1016: the queued bytes leave the pending-write table
+                // once the writer is done with them, whether the file was
+                // written or the write failed and was counted. A later store of
+                // the same key still queued behind this one keeps its entry.
+                const auto pending = pending_writes_.find(PsoBlobKey(job.state_digest, job.scope));
+                if (pending != pending_writes_.end() &&
+                    pending->second.sequence == job.sequence) {
+                    pending_writes_.erase(pending);
+                }
                 if (stats_.pending > 0) --stats_.pending;
                 stats_.pending_bytes =
                     stats_.pending_bytes >= job.bytes ? stats_.pending_bytes - job.bytes : 0;
@@ -2605,67 +2655,111 @@ void PsoBlobCache::WriterLoop() {
 
 bool PsoBlobCache::Store(uint64_t state_digest, const void* blob, size_t size) {
     if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (directory_.empty()) return false;
     const uint64_t cost = sizeof(PsoBlobFileHeader) + static_cast<uint64_t>(size);
-    if (!async_enabled_) {
-        // The inline path, unchanged: the write happens here under the lock.
-        if (!WritePsoBlobBytes(directory_, scope_, state_digest, blob, size)) {
-            ++stats_.store_failures;
-            return false;
+    std::string inline_directory;
+    PsoBlobScope inline_scope;
+    uint64_t inline_generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (directory_.empty()) return false;
+        if (!async_enabled_) {
+            // Issue #1016: the inline write runs with the cache's lock released,
+            // so a blocking temporary write and its ReplaceFileWithRetry stalls
+            // no other Load or Store on this cache. What the write needs from the
+            // directory is captured here.
+            inline_directory = directory_;
+            inline_scope = scope_;
+            inline_generation = generation_;
+        } else {
+            // Issue #577: the bounded queue. A store the pending-bytes cap cannot
+            // hold is dropped and counted, and the caller gets false, so no run
+            // ever waits on the writer's disk I/O to make room.
+            if (cost > pending_cap_bytes_ || stats_.pending_bytes + cost > pending_cap_bytes_) {
+                ++stats_.dropped;
+                return false;
+            }
+            QueuedStore job;
+            job.generation = generation_;
+            job.sequence = ++next_store_sequence_;
+            job.directory = directory_;
+            job.scope = scope_;
+            job.state_digest = state_digest;
+            job.bytes = cost;
+            job.blob.assign(static_cast<const uint8_t*>(blob),
+                            static_cast<const uint8_t*>(blob) + size);
+            const uint64_t key = PsoBlobKey(state_digest, scope_);
+            // A buffered read-ahead copy of this key is stale once a new store is queued.
+            prefetched_.erase(key);
+            // Issue #1016: the queued bytes are kept here until the writer has
+            // flushed them, so a Load that arrives before the file exists answers
+            // from memory with the bytes the writer will write instead of missing
+            // on disk.
+            pending_writes_[key] = PendingWrite{job.sequence, job.blob};
+            ++stats_.pending;
+            stats_.pending_bytes += cost;
+            queue_.push_back(std::move(job));
+            if (!writer_.joinable()) {
+                writer_ = std::thread(&PsoBlobCache::WriterLoop, this);
+            }
+            writer_cv_.notify_one();
+            return true;
         }
-        ++stats_.stores;
-        stats_.bytes_written += cost;
-        return true;
     }
-    // Issue #577: the bounded queue. A store the pending-bytes cap cannot hold is
-    // dropped and counted, and the caller gets false, so no run ever waits on the
-    // writer's disk I/O to make room.
-    if (cost > pending_cap_bytes_ || stats_.pending_bytes + cost > pending_cap_bytes_) {
-        ++stats_.dropped;
+    const bool ok =
+        WritePsoBlobBytes(inline_directory, inline_scope, state_digest, blob, size);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (inline_generation != generation_) return ok;
+    if (!ok) {
+        ++stats_.store_failures;
         return false;
     }
-    QueuedStore job;
-    job.generation = generation_;
-    job.directory = directory_;
-    job.scope = scope_;
-    job.state_digest = state_digest;
-    job.bytes = cost;
-    job.blob.assign(static_cast<const uint8_t*>(blob),
-                    static_cast<const uint8_t*>(blob) + size);
-    const uint64_t key = PsoBlobKey(state_digest, scope_);
-    // A buffered read-ahead copy of this key is stale once a new store is queued.
-    prefetched_.erase(key);
-    ++stats_.pending;
-    stats_.pending_bytes += cost;
-    queue_.push_back(std::move(job));
-    if (!writer_.joinable()) {
-        writer_ = std::thread(&PsoBlobCache::WriterLoop, this);
-    }
-    writer_cv_.notify_one();
+    ++stats_.stores;
+    stats_.bytes_written += cost;
     return true;
 }
 
 bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
     out.clear();
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (directory_.empty()) return false;
-    const uint64_t key = PsoBlobKey(state_digest, scope_);
-    if (prefetch_enabled_) {
-        const auto buffered = prefetched_.find(key);
-        if (buffered != prefetched_.end()) {
-            ++stats_.prefetch_hits;
+    std::string path;
+    PsoBlobScope scope;
+    uint64_t key = 0;
+    uint64_t read_generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (directory_.empty()) return false;
+        key = PsoBlobKey(state_digest, scope_);
+        // Issue #1016: a store still queued for the asynchronous writer is
+        // answered from the pending-write table, with the bytes the writer will
+        // write, rather than from a file that does not exist yet.
+        const auto pending = pending_writes_.find(key);
+        if (pending != pending_writes_.end()) {
             ++stats_.loads;
-            stats_.bytes_read += sizeof(PsoBlobFileHeader) + buffered->second.size();
-            out = buffered->second;
+            stats_.bytes_read += sizeof(PsoBlobFileHeader) + pending->second.bytes.size();
+            out = pending->second.bytes;
             return true;
         }
-        ++stats_.prefetch_misses;
+        if (prefetch_enabled_) {
+            const auto buffered = prefetched_.find(key);
+            if (buffered != prefetched_.end()) {
+                ++stats_.prefetch_hits;
+                ++stats_.loads;
+                stats_.bytes_read += sizeof(PsoBlobFileHeader) + buffered->second.size();
+                out = buffered->second;
+                return true;
+            }
+            ++stats_.prefetch_misses;
+        }
+        path = PathOf(key);
+        scope = scope_;
+        read_generation = generation_;
     }
-    const std::string path = PathOf(key);
+    // Issue #1016: the file is read and validated with the cache's lock
+    // released, so one caller's blocking read stalls only itself and not every
+    // other Load or Store on the cache.
     std::error_code exists_ec;
     if (!std::filesystem::exists(path, exists_ec)) {
-        ++stats_.misses;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (read_generation == generation_) ++stats_.misses;
         return false;
     }
     PsoBlobFileHeader header{};
@@ -2686,8 +2780,8 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
         ok = ok && header.header_checksum == HeaderChecksum(header);
         ok = ok && header.key == key;
         ok = ok && header.state_digest == state_digest;
-        ok = ok && header.adapter_luid == scope_.adapter_luid;
-        ok = ok && header.driver_version == scope_.driver_version;
+        ok = ok && header.adapter_luid == scope.adapter_luid;
+        ok = ok && header.driver_version == scope.driver_version;
         ok = ok && header.blob_bytes != 0 && header.blob_bytes <= kPsoBlobMaxBytes;
         if (ok) {
             bytes.resize(static_cast<size_t>(header.blob_bytes));
@@ -2702,11 +2796,17 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
         // that would refuse it, so the next run starts from a clean directory.
         std::error_code remove_ec;
         std::filesystem::remove(path, remove_ec);
-        ++stats_.rejected;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (read_generation == generation_) ++stats_.rejected;
         return false;
     }
-    ++stats_.loads;
-    stats_.bytes_read += sizeof(header) + bytes.size();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (read_generation == generation_) {
+            ++stats_.loads;
+            stats_.bytes_read += sizeof(header) + bytes.size();
+        }
+    }
     out = std::move(bytes);
     return true;
 }

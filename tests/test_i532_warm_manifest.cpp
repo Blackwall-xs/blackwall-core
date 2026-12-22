@@ -467,6 +467,58 @@ void TheBlobWriterQueuesOrdersAndFlushes() {
     }
 }
 
+// Issue #1016: an asynchronous store keeps its bytes in memory until the writer
+// flushes them, so a load that arrives before the file exists answers with the
+// bytes the writer will write instead of missing on disk after the read-ahead
+// copy of that key was erased.
+void TheBlobStoreAnswersAnImmediateLoad() {
+    TempDirectory temp("bw-pso-blob-pending");
+    const std::string directory = temp.path();
+    const PsoBlobScope scope{0x0A0B0C0D0E0F1011ull, 0x1110F0E0D0C0B0A0ull};
+    const uint64_t first_digest = 0x2100ull;
+    const uint64_t last_digest = 0x2100ull + 31u;
+    {
+        PsoBlobCache cache(directory);
+        cache.SetScope(scope);
+        cache.EnableAsyncWriter(1ull << 20);
+        // A batch of stores queued at once: the writer is FIFO, so the last
+        // key's file is not on disk when the load below asks for it.
+        for (uint64_t i = 0; i < 32; ++i) {
+            const std::vector<uint8_t> queued = PsoBlobBytes(1024, static_cast<uint8_t>(i));
+            SX_REQUIRE(cache.Store(first_digest + i, queued.data(), queued.size()));
+        }
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(cache.Load(last_digest, loaded));
+        SX_REQUIRE(loaded == PsoBlobBytes(1024, 31));
+        // A second store of the same digest replaces the pending bytes: an
+        // immediate load answers with the newer blob, and the writer finishing
+        // the earlier queued store does not retire the newer pending entry.
+        const std::vector<uint8_t> newer = PsoBlobBytes(512, 99);
+        SX_REQUIRE(cache.Store(last_digest, newer.data(), newer.size()));
+        std::vector<uint8_t> updated;
+        SX_REQUIRE(cache.Load(last_digest, updated));
+        SX_REQUIRE(updated == newer);
+        // The flush writes the same bytes, and a later load still agrees.
+        SX_REQUIRE(cache.FlushPending(5000).complete);
+        std::vector<uint8_t> reread;
+        SX_REQUIRE(cache.Load(last_digest, reread));
+        SX_REQUIRE(reread == newer);
+        const PsoBlobCacheStats stats = cache.Stats();
+        SX_REQUIRE(stats.loads == 3u);
+        SX_REQUIRE(stats.misses == 0u);
+        SX_REQUIRE(stats.store_failures == 0u);
+        SX_REQUIRE(stats.pending == 0u);
+    }
+    // A fresh inline cache reads the flushed file back byte for byte.
+    {
+        PsoBlobCache reader(directory);
+        reader.SetScope(scope);
+        std::vector<uint8_t> loaded;
+        SX_REQUIRE(reader.Load(last_digest, loaded));
+        SX_REQUIRE(loaded == PsoBlobBytes(512, 99));
+    }
+}
+
 void TheBlobWriterCapDropsWithoutStalling() {
     TempDirectory temp("bw-pso-blob-cap");
     const std::string directory = temp.path();
@@ -874,6 +926,7 @@ int main() {
     TheEnvClassificationStaysInSyncWithTheSwitchList();
     TheBlobSwitchesRequireTheExactOneSpelling();
     TheBlobWriterQueuesOrdersAndFlushes();
+    TheBlobStoreAnswersAnImmediateLoad();
     TheBlobWriterCapDropsWithoutStalling();
     TheBlobPrefetchReadsAheadAndCounts();
     TheBlobPrefetchRespectsItsByteBudget();

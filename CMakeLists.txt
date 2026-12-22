@@ -1859,6 +1859,13 @@ set_tests_properties(test_d3d12x_vtable_slot_map PROPERTIES LABELS "win32;cpu")
 # the state again and left the pooled one unreleased.
 blackwall_add_test(test_d3d12_pso_pool_once tests/test_d3d12_pso_pool_once.cpp)
 target_link_libraries(test_d3d12_pso_pool_once PRIVATE d3d12_xs)
+# Issue #1016: a deferred graphics state is built from the shim's own copies of
+# its geometry, hull, domain and cached-PSO payloads after the creation body's
+# frame and the caller's stack storage are gone. Geometry and tessellation
+# states, each with a real driver cached blob, defer with E_PENDING and adopt
+# the worker's result on retry, with the debug layer silent.
+blackwall_add_test(test_i1016_deferred_pso_payloads tests/test_i1016_deferred_pso_payloads.cpp)
+target_link_libraries(test_i1016_deferred_pso_payloads PRIVATE d3d12_xs)
 # The allocation-hook binding is read out of a mapped title image and bound
 # through the xgameruntime shim, both of which this run builds first. The
 # synthetic package the table is read out of is Windows-only, so the test is.

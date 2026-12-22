@@ -1273,6 +1273,11 @@ struct D3D12XsDeviceState {
     std::unordered_map<uint64_t, uint64_t> pso_cache_key_of_digest;
     // F29: the digests this device has already written a blob for, so a sweep that
     // runs after the compile does not write the same file a second time.
+    // Issue #1016: the one-time blob-cache setup and the written set are reached
+    // from the COM creation paths with `g_mutex` released, so a device-level lock
+    // guards them, and the blob counters are atomic so a stats read needs no
+    // lock.
+    std::mutex pso_blob_mutex;
     std::unordered_set<uint64_t> pso_blob_written;
     // C3: the library the device looks in before it compiles a pipeline, and the
     // directory its cache files live in. The library is held by one reference of
@@ -1298,10 +1303,10 @@ struct D3D12XsDeviceState {
     blackwall::gpu::PsoResidencyTracker pso_residency{ShimPsoResidentCeiling(),
                                                       blackwall::gpu::kDefaultPsoColdSweeps};
     bool pso_blob_scope_set = false;
-    uint64_t pso_blob_stores = 0;
-    uint64_t pso_blob_loads = 0;
-    uint64_t pso_blob_misses = 0;
-    uint64_t pso_blob_persist_failures = 0;
+    std::atomic<uint64_t> pso_blob_stores{0};
+    std::atomic<uint64_t> pso_blob_loads{0};
+    std::atomic<uint64_t> pso_blob_misses{0};
+    std::atomic<uint64_t> pso_blob_persist_failures{0};
     uint64_t pso_cold_evictions = 0;
     // F57: how many hashes the hot drawn-PSO record drained into the hot set,
     // and how many states a hot-set release or a headroom shed released.
@@ -1371,8 +1376,23 @@ struct D3D12XsDeviceState {
 
 std::mutex g_mutex;
 uint64_t g_next_handle = 0x12000001ull;
-std::unordered_map<uint64_t, std::unique_ptr<D3D12XsDeviceState>> g_devices;
+// Issue #1016: a device state is held by reference count, so a caller that
+// looks the state up can drop `g_mutex` before doing disk I/O on its blob cache
+// while the state stays alive. The map's own lock guards the lookup only.
+std::unordered_map<uint64_t, std::shared_ptr<D3D12XsDeviceState>> g_devices;
 std::atomic<uint32_t> g_process_debug_flags{0};
+
+// Issue #1016: one reference on the device state behind a handle, or an empty
+// pointer when the device is gone. The device map's lock is held for the lookup
+// and nothing else, so nothing this returns is used under `g_mutex` unless the
+// caller takes it itself.
+std::shared_ptr<D3D12XsDeviceState> DeviceStateRef(uint64_t device_handle) {
+    if (device_handle == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return nullptr;
+    return it->second;
+}
 
 // Issue #754: the process-wide shared-memory spill guard consulted by the VRAM
 // slab pool and reported on the memory [STATS] line while the switch is on.
@@ -6451,8 +6471,22 @@ struct DeferredGraphicsPipeline {
     // worker's copy of the description outlives the caller's own storage.
     std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
     std::vector<std::string> input_names;
+    // Issue #1016: every shader stage and the description's cached blob are
+    // owned here, not just the vertex and pixel stages. The description the
+    // worker reads is pointed at these vectors, so a compile that outlives the
+    // caller's stack never dereferences the stack's freed bytecode or blob.
     std::vector<uint8_t> vs;
     std::vector<uint8_t> ps;
+    std::vector<uint8_t> gs;
+    std::vector<uint8_t> hs;
+    std::vector<uint8_t> ds;
+    std::vector<uint8_t> cached_pso;
+    // Issue #1016: the bytes this build reserved against the N7 shader-heap
+    // ceiling, or 0 when nothing was reserved. The reservation travels with the
+    // holder: the state handed to the caller carries it on its proxy, an inline
+    // compile under the same reservation takes it over, and a holder that goes
+    // away without a state gives it back.
+    std::uint64_t shader_heap_bytes = 0;
     ID3D12PipelineState* result = nullptr;
     HRESULT hr = E_FAIL;
     ~DeferredGraphicsPipeline() {
@@ -6460,6 +6494,7 @@ struct DeferredGraphicsPipeline {
             result->Release();
             result = nullptr;
         }
+        if (shader_heap_bytes != 0) ShimShaderHeap().Release(shader_heap_bytes);
     }
 };
 
@@ -6524,6 +6559,23 @@ HRESULT CompileGraphicsPipelineWithPool(
         }
     }
     if (!deferred_retry) {
+        // Issue #1016: the N7 shader-heap ceiling now stands in front of the
+        // pool's compile instead of turning the pool off. The admission runs
+        // once per state here, where a fresh compile starts: a refusal answers
+        // E_OUTOFMEMORY with the ceiling's own line and submits nothing, and an
+        // adopted deferred retry compiles nothing, so it neither admits nor
+        // charges the state's bytes a second time. The reservation is carried on
+        // the holder and released when the build never becomes a state.
+        std::uint64_t ceiling_bytes = 0;
+        if (ShaderHeapCeilingArmed()) {
+            ceiling_bytes = GraphicsShaderBytecodeBytes(desc);
+            const blackwall::gpu::ShaderHeapAdmission admission =
+                ShimShaderHeap().Admit(ceiling_bytes);
+            if (admission.refused()) {
+                std::cerr << "[Blackwall][d3d12_xs] " << admission.log_line << "\n";
+                return E_OUTOFMEMORY;
+            }
+        }
         const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
             if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
                 return std::vector<uint8_t>();
@@ -6532,11 +6584,30 @@ HRESULT CompileGraphicsPipelineWithPool(
             return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
         };
         deferred = std::make_shared<DeferredGraphicsPipeline>();
+        deferred->shader_heap_bytes = ceiling_bytes;
         deferred->desc = desc;
         deferred->vs = stage(desc.VS);
         deferred->ps = stage(desc.PS);
+        deferred->gs = stage(desc.GS);
+        deferred->hs = stage(desc.HS);
+        deferred->ds = stage(desc.DS);
         deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
         deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
+        deferred->desc.GS = {deferred->gs.data(), deferred->gs.size()};
+        deferred->desc.HS = {deferred->hs.data(), deferred->hs.size()};
+        deferred->desc.DS = {deferred->ds.data(), deferred->ds.size()};
+        // Issue #1016: the description's cached blob points at the caller's own
+        // storage too (a disk-loaded vector in the creation body), so the
+        // deferred description owns the bytes it names.
+        if (desc.CachedPSO.pCachedBlob != nullptr && desc.CachedPSO.CachedBlobSizeInBytes != 0) {
+            const auto* blob = static_cast<const uint8_t*>(desc.CachedPSO.pCachedBlob);
+            deferred->cached_pso.assign(blob, blob + desc.CachedPSO.CachedBlobSizeInBytes);
+            deferred->desc.CachedPSO.pCachedBlob = deferred->cached_pso.data();
+            deferred->desc.CachedPSO.CachedBlobSizeInBytes = deferred->cached_pso.size();
+        } else {
+            deferred->desc.CachedPSO.pCachedBlob = nullptr;
+            deferred->desc.CachedPSO.CachedBlobSizeInBytes = 0;
+        }
         // The worker may run after the caller's own element storage is gone, so
         // the deferred description owns what its input layout names.
         CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
@@ -6616,6 +6687,9 @@ HRESULT CompileGraphicsPipelineWithPool(
             }
             *out = deferred->result;
             deferred->result = nullptr;
+            // Issue #1016: the state now carries the ceiling reservation on its
+            // proxy, so the holder must not give the bytes back when it goes.
+            deferred->shader_heap_bytes = 0;
             ShimDeferredGraphicsBuilds().Take(key);
             return deferred->hr;
         }
@@ -6665,7 +6739,15 @@ HRESULT CompileGraphicsPipelineWithPool(
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
-    return GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0);
+    const HRESULT inline_hr = GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0);
+    // Issue #1016: a fresh holder's ceiling reservation pays for this inline
+    // build too. When a state was built it moves to the state (the proxy carries
+    // it); when nothing was built the holder gives it back when it goes.
+    if (deferred && SUCCEEDED(inline_hr) && *out != nullptr) {
+        std::lock_guard<std::mutex> lock(deferred->mutex);
+        deferred->shader_heap_bytes = 0;
+    }
+    return inline_hr;
 }
 #endif
 
@@ -6909,13 +6991,30 @@ blackwall::gpu::PsoBlobScope PsoScopeOf(ID3D12Device* device) {
 // scope is refreshed every call, because the adapter is answered by the device and
 // the driver identity by the module on disk. Called with the device lock held.
 void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
-    if (!PsoBlobCacheArmed() || dev.pipeline_cache_directory.empty()) return;
+    if (!PsoBlobCacheArmed()) return;
+    // Issue #1016: the setup flag and the directory are guarded by the device's
+    // own lock, because the COM creation paths reach this with `g_mutex`
+    // released. The scope is queried outside that lock, since it asks the device.
+    bool scope_set = false;
+    std::string directory;
+    {
+        std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
+        directory = dev.pipeline_cache_directory;
+        scope_set = dev.pso_blob_scope_set;
+    }
+    if (directory.empty()) return;
     const blackwall::gpu::PsoBlobScope scope = PsoScopeOf(device);
+    if (scope_set) {
+        dev.pso_blobs.SetScope(scope);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
+    // Another thread may have set the cache up while the scope was queried.
     if (dev.pso_blob_scope_set) {
         dev.pso_blobs.SetScope(scope);
         return;
     }
-    dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
+    dev.pso_blobs.SetDirectory(directory);
     dev.pso_blobs.SetScope(scope);
     // Issue #577: both options are off unless their switch is armed, so with
     // them unset the cache reads and writes as it did. The prefetch reads the
@@ -6960,14 +7059,18 @@ bool StoreBlobThroughLibrary(D3D12XsDeviceState& dev, ID3D12Device* device, uint
     return stored;
 }
 
-// Writes the blob of one state, keyed by the state's stable digest. Called with the
-// device lock held.
+// Writes the blob of one state, keyed by the state's stable digest. Issue #1016:
+// the device state's bookkeeping takes the device's blob lock itself and the
+// write runs with `g_mutex` released, so callers need not hold the device lock.
 bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
                     ID3D12PipelineState* pso) {
     if (pso == nullptr || !PsoBlobCacheArmed()) return false;
     // The file this device already wrote for this state is the one a later run
     // reads; writing it again would only cost a write per sweep.
-    if (dev.pso_blob_written.find(state_digest) != dev.pso_blob_written.end()) return true;
+    {
+        std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
+        if (dev.pso_blob_written.find(state_digest) != dev.pso_blob_written.end()) return true;
+    }
     EnsurePsoBlobCache(dev, device);
     if (dev.pso_blobs.directory().empty()) return false;
     bool stored = false;
@@ -6979,6 +7082,7 @@ bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t stat
     }
     if (!stored) stored = StoreBlobThroughLibrary(dev, device, state_digest, pso);
     if (stored) {
+        std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
         dev.pso_blob_written.insert(state_digest);
         ++dev.pso_blob_stores;
     } else {
@@ -6989,7 +7093,8 @@ bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t stat
 
 // The blob an earlier run stored for this state, if this scope has one. The bytes
 // become the description's `CachedPSO`, which is the driver's own stated way to hand
-// a compiled state back to it. Called with the device lock held.
+// a compiled state back to it. Issue #1016: the cache's read runs with `g_mutex`
+// released; the caller holds the device state by reference instead.
 bool LoadPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
                  std::vector<uint8_t>& out) {
     if (!PsoBlobCacheArmed()) return false;
@@ -21526,10 +21631,12 @@ intptr_t CreateGraphicsPipelineStateBody(
     // call below that reads them.
     std::vector<uint8_t> cached_blob;
     if (!answered_by_library && obj->owner_device_handle != 0) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(obj->owner_device_handle);
-        if (it != g_devices.end()) {
-            LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob);
+        // Issue #1016: the blob cache's read is disk I/O, so the device state is
+        // held by reference and `g_mutex` is not held across it: a slow read
+        // stalls no other device lookup.
+        if (std::shared_ptr<D3D12XsDeviceState> device_state =
+                DeviceStateRef(obj->owner_device_handle)) {
+            LoadPsoBlob(*device_state, obj->pc_device, state_digest, cached_blob);
         }
     }
     if (!cached_blob.empty()) {
@@ -21543,11 +21650,11 @@ intptr_t CreateGraphicsPipelineStateBody(
         // the file on disk is the one it was read from, so rewriting it would only
         // cost a write on every boot.
         if (answered_by_library || pc_pso == nullptr || !cached_blob.empty()) return;
-        if (obj->owner_device_handle == 0) return;
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(obj->owner_device_handle);
-        if (it != g_devices.end()) {
-            PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
+        // Issue #1016: the write is disk I/O too, so it runs with the device
+        // state held by reference and `g_mutex` released.
+        if (std::shared_ptr<D3D12XsDeviceState> device_state =
+                DeviceStateRef(obj->owner_device_handle)) {
+            PersistPsoBlob(*device_state, obj->pc_device, state_digest, pc_pso);
         }
     };
     // i311: one retry under the runtime-coverage twin, shared by every compile
@@ -21577,10 +21684,18 @@ intptr_t CreateGraphicsPipelineStateBody(
     // pooled path: the pool already built the state (or its failure is the one
     // the tail hands back), and a second compile here would build it again and
     // leave the first one behind unreleased.
+    // Issue #1016: the N7 ceiling no longer turns the pool off, so the two work
+    // together instead of being alternatives. The ceiling's bytes are the
+    // state's own shader bytecode size, counted for either compile route so the
+    // proxy records what the ceiling reserved when the state is released.
+    std::uint64_t shader_bytes = 0;
+    if (!answered_by_library && ShaderHeapCeilingArmed()) {
+        shader_bytes = GraphicsShaderBytecodeBytes(desc);
+    }
     bool compiled_by_pool = false;
     if (answered_by_library) {
         // The library answered the state: nothing was compiled.
-    } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
+    } else if (PipelinePoolArmed()) {
         compiled_by_pool = true;
         // Issue #642: the pool key is the manifest pipeline key both creation
         // paths and the book share, and the state joins its shader family so a
@@ -21589,25 +21704,41 @@ intptr_t CreateGraphicsPipelineStateBody(
             ShimPipelinePool().RecordFamily(
                 blackwall::gpu::PipelineFamilyKey{manifest_key, family_shader_identity});
         }
+        // Issue #1016: with the ceiling armed the admission runs inside this
+        // pooled compile, once per state and in front of the pool's driver
+        // call, so the pool still builds the state and a refusal answers
+        // E_OUTOFMEMORY without submitting anything.
         hr = CompileGraphicsPipelineWithPool(
             obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
             ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
+            // Issue #1016: the pool's compile gave its own ceiling reservation
+            // back when it failed, so a state the twin retry built behind it is
+            // admitted here, once, and refused like any other compile the
+            // ceiling cannot hold.
+            if (pc_pso != nullptr && ShaderHeapCeilingArmed()) {
+                const blackwall::gpu::ShaderHeapAdmission admission =
+                    ShimShaderHeap().Admit(shader_bytes);
+                if (admission.refused()) {
+                    std::cerr << "[Blackwall][d3d12_xs] " << admission.log_line << "\n";
+                    pc_pso->Release();
+                    pc_pso = nullptr;
+                    return static_cast<intptr_t>(E_OUTOFMEMORY);
+                }
+            }
         }
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
-    // as before. With it on, the ceiling is checked first: the shared decision
-    // helper refuses before the driver is reached, and the refusal is reported to
-    // the title as E_OUTOFMEMORY with the ceiling's line on stderr, rather than
-    // as a device that stopped answering.
-    std::uint64_t shader_bytes = 0;
+    // as before. With it on and the pool off, the ceiling is checked first: the
+    // shared decision helper refuses before the driver is reached, and the
+    // refusal is reported to the title as E_OUTOFMEMORY with the ceiling's line
+    // on stderr, rather than as a device that stopped answering.
     if (answered_by_library || compiled_by_pool) {
         // Nothing to compile and nothing to hold against the ceiling: the
         // library answered it, or the pool's compile above already produced the
         // state, or produced the failure the tail below returns.
     } else if (ShaderHeapCeilingArmed()) {
-        shader_bytes = GraphicsShaderBytecodeBytes(desc);
         const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
             shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
@@ -34262,12 +34393,16 @@ int32_t D3D12XboxSetPipelineCacheDirectory(
         return -2;
     }
     auto& dev = *it->second;
-    dev.pipeline_cache_directory = directory ? directory : "";
+    const std::string cache_directory = directory ? directory : "";
     // F29: the per-state blobs live in the directory the title named, so a device
     // that is pointed somewhere else starts a new cache rather than counting the
     // files of the directory it left behind.
-    dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
-    dev.pso_blob_scope_set = false;
+    {
+        std::lock_guard<std::mutex> blob_lock(dev.pso_blob_mutex);
+        dev.pipeline_cache_directory = cache_directory;
+        dev.pso_blob_scope_set = false;
+    }
+    dev.pso_blobs.SetDirectory(cache_directory);
     return 0;
 }
 

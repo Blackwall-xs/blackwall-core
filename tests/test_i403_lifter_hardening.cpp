@@ -453,9 +453,10 @@ int main() {
         std::filesystem::remove_all(locked_dir, ec);
     }
 
-    // 5. Validator teardown: repeated load, validate and unload cycles with
-    //    and without a rejection, and a module rejected cleanly with its error
-    //    text read out before dxil.dll unloads.
+    // 5. Validator reuse and teardown: repeated validations reuse the one
+    //    cached dxil.dll module and validator with and without a rejection, a
+    //    module is rejected cleanly with its error text read out, and the
+    //    explicit unload hook drops the module again.
     {
         LiftOptions options{};
         options.optimize = false;
@@ -472,6 +473,11 @@ int main() {
         SX_REQUIRE(rejected.available);
         SX_REQUIRE(!rejected.error.empty());
 #ifdef _WIN32
+        // Issue #1016: the loaded dxil.dll is kept across calls instead of
+        // being loaded and unloaded per shader, and the unload hook releases it
+        // once nothing else in the process holds it.
+        SX_REQUIRE(GetModuleHandleA("dxil.dll") != nullptr);
+        blackwall::dxil::UnloadDxilValidator();
         SX_REQUIRE(GetModuleHandleA("dxil.dll") == nullptr);
 #endif
     }

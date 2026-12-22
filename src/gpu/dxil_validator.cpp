@@ -137,6 +137,7 @@ bool RuntimeDxilValidationEnabled() noexcept {
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -294,6 +295,70 @@ static std::string FindNewestKitsDll() {
     return best;
 }
 
+// Issue #1016: the loaded dxil.dll and its validator are kept for the process
+// instead of being resolved, loaded and unloaded once per shader. Every
+// ValidateDxbcContainer call used to scan Windows Kits for the newest dxil.dll,
+// load the module with LoadLibraryW, create a validator and free the module
+// again, which paid a directory walk and a load/unload pair per module. The pair
+// now lives in one cache, built on first use, and the validation call itself is
+// serialised on one mutex because the cached IDxcValidator is one COM object.
+// UnloadDxilValidator releases the validator and the module on demand and drops
+// the cached verdict so the next call resolves the dll again.
+struct DxilValidatorState {
+    // Declared before the validator on purpose: the COM interface is released
+    // before the module its vtable lives in is unloaded, both on the explicit
+    // hook and when the process lets the cache go.
+    ModuleHandle module;
+    ComObject validator;
+    std::string dll_path;
+    std::string error;
+    bool resolved = false;  // the load was tried once (success or failure)
+    bool callable = false;  // module and validator are held
+};
+
+std::mutex g_validator_mutex;
+
+DxilValidatorState& ValidatorState() {
+    static DxilValidatorState state;
+    return state;
+}
+
+// Loads dxil.dll and creates the validator once. Called with g_validator_mutex
+// held. A failure is kept too, so a machine without dxil.dll does not pay the
+// Kits scan and the load attempt on every shader.
+bool EnsureValidatorLocked(DxilValidatorState& state) {
+    if (state.resolved) return state.callable;
+    state.resolved = true;
+    state.dll_path = FindDxilDllPath();
+    std::wstring wpath;
+    if (!state.dll_path.empty()) {
+        wpath.assign(state.dll_path.begin(), state.dll_path.end());
+    }
+    state.module.mod = wpath.empty() ? LoadLibraryW(L"dxil.dll") : LoadLibraryW(wpath.c_str());
+    if (!state.module.mod) {
+        state.error = state.dll_path.empty() ? "dxil.dll not found in search path"
+                                             : "cannot load " + state.dll_path;
+        return false;
+    }
+    auto create_fn =
+        reinterpret_cast<Hresult(__stdcall*)(const Guid*, const Guid*, void**)>(
+            GetProcAddress(state.module.mod, "DxcCreateInstance"));
+    if (!create_fn) {
+        state.error = "dxil.dll lacks DxcCreateInstance";
+        state.module.Unload();
+        return false;
+    }
+    Hresult hr = create_fn(&kClsidDxcValidator, &kIidIdxcValidator, state.validator.OutVoid());
+    if (hr < 0 || !state.validator.Valid()) {
+        state.validator.Reset();
+        state.error = "DxcCreateInstance(validator) failed: " + std::to_string(hr);
+        state.module.Unload();
+        return false;
+    }
+    state.callable = true;
+    return true;
+}
+
 }  // namespace
 
 std::string FindDxilDllPath() {
@@ -301,6 +366,19 @@ std::string FindDxilDllPath() {
     const char* env = std::getenv("BLACKWALL_DXIL");
     if (env && env[0] != '\0') return std::string(env);
     return FindNewestKitsDll();
+}
+
+void UnloadDxilValidator() noexcept {
+    std::lock_guard<std::mutex> lock(g_validator_mutex);
+    DxilValidatorState& state = ValidatorState();
+    // The interface goes before the module it came from, so the call that drops
+    // the last reference runs inside the still-loaded dxil.dll.
+    state.validator.Reset();
+    state.module.Unload();
+    state.dll_path.clear();
+    state.error.clear();
+    state.resolved = false;
+    state.callable = false;
 }
 
 DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container) {
@@ -317,40 +395,20 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
     // state is restored whatever the tool does - including on the failure paths.
     const gpu::FpStateGuard fp_guard;
 
-    const std::string dll_path = FindDxilDllPath();
-    result.dll_path = dll_path;
-
-    // Load dxil.dll.  The module is declared before every COM guard so it is
-    // unloaded only after all of them have been released, including on the
-    // early-return paths.
-    std::wstring wpath;
-    if (!dll_path.empty()) {
-        wpath.assign(dll_path.begin(), dll_path.end());
-    }
-    ModuleHandle module;
-    module.mod = wpath.empty() ? LoadLibraryW(L"dxil.dll") : LoadLibraryW(wpath.c_str());
-    if (!module.mod) {
-        result.error = dll_path.empty() ? "dxil.dll not found in search path"
-                                         : "cannot load " + dll_path;
-        return result;
-    }
-
-    auto create_fn = reinterpret_cast<Hresult(__stdcall*)(const Guid*, const Guid*, void**)>(
-        GetProcAddress(module.mod, "DxcCreateInstance"));
-    if (!create_fn) {
-        result.error = "dxil.dll lacks DxcCreateInstance";
-        return result;
-    }
-
-    // Create IDxcValidator
-    ComObject validator;
-    Hresult hr = create_fn(&kClsidDxcValidator, &kIidIdxcValidator, validator.OutVoid());
-    if (hr < 0 || !validator.Valid()) {
-        validator.Reset();
-        result.error = "DxcCreateInstance(validator) failed: " + std::to_string(hr);
+    // Issue #1016: the module and the validator are the cached pair, shared by
+    // every call; the lock serialises the calls because one COM validator is
+    // used by all of them.
+    std::lock_guard<std::mutex> lock(g_validator_mutex);
+    DxilValidatorState& state = ValidatorState();
+    const bool ready = EnsureValidatorLocked(state);
+    result.dll_path = state.dll_path;
+    if (!ready) {
+        result.error = state.error;
         return result;
     }
     result.available = true;
+    ComObject& validator = state.validator;
+    Hresult hr = 0;
 
     // Prepare blob with a mutable copy of the container (InPlaceEdit may modify it)
     std::vector<uint8_t> buf(container);
@@ -367,9 +425,8 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
         // about the container.  The caller gets `call_failed` so it can pass
         // the module through with its own accounting instead of treating the
         // call's failure as the container's verdict.  Release any result it
-        // still returned, then the validator, before the module unloads.
+        // still returned; the cached validator stays loaded for the next module.
         op_result.Reset();
-        validator.Reset();
         result.call_failed = true;
         result.call_hr = static_cast<uint32_t>(hr);
         char call_buf[32];
@@ -412,11 +469,9 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
         }
     }
 
-    // Explicit teardown order: error result first (already reset above), then
-    // the operation result, then the validator, then dxil.dll itself.
+    // Only the per-call operation result goes: the module and the validator are
+    // the cached pair and stay loaded for the next module.
     op_result.Reset();
-    validator.Reset();
-    module.Unload();
     return result;
 }
 
@@ -433,6 +488,8 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>&) {
     r.error = "dxil validation requires Windows";
     return r;
 }
+
+void UnloadDxilValidator() noexcept {}
 
 }  // namespace blackwall::dxil
 

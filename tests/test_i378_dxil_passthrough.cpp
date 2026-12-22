@@ -18,13 +18,17 @@
 //  * the outcome classification the shim's counters split on: a validated
 //    module, a judged refusal, and a failed call split into the pass-through
 //    and the refused bucket by the policy alone, with the unavailable answer
-//    untouched by it.
+//    untouched by it;
+//  * issue #1016: the loaded dxil.dll and its validator are cached across calls
+//    and UnloadDxilValidator releases the pair, with the answers agreeing.
 
 #include "sx_check.h"
 
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "blackwall/gpu/dxil_validator.h"
 
@@ -179,12 +183,36 @@ void CheckOutcomeClassification() {
                            "refuse") == 0);
 }
 
+// Issue #1016: the loaded dxil.dll module and its validator are cached across
+// calls, so the same verdict and the same resolved path come back every time,
+// and UnloadDxilValidator drops the pair so the next call resolves it again.
+// The test holds with and without a dxil.dll on the machine: what is asserted
+// is that the answers agree.
+void CheckValidatorCacheAndUnload() {
+    const std::vector<uint8_t> garbage(64, 0xAB);
+    const DxilValidationResult first = blackwall::dxil::ValidateDxbcContainer(garbage);
+    SX_REQUIRE(first.dll_path == blackwall::dxil::FindDxilDllPath());
+    SX_REQUIRE(!first.passed);
+    SX_REQUIRE(!first.error.empty());
+    const DxilValidationResult second = blackwall::dxil::ValidateDxbcContainer(garbage);
+    SX_REQUIRE(second.available == first.available);
+    SX_REQUIRE(second.passed == first.passed);
+    SX_REQUIRE(second.dll_path == first.dll_path);
+    blackwall::dxil::UnloadDxilValidator();
+    const DxilValidationResult third = blackwall::dxil::ValidateDxbcContainer(garbage);
+    SX_REQUIRE(third.available == first.available);
+    SX_REQUIRE(third.passed == first.passed);
+    SX_REQUIRE(third.dll_path == first.dll_path);
+    blackwall::dxil::UnloadDxilValidator();
+}
+
 }  // namespace
 
 int main() {
     CheckPolicyTable();
     CheckParserHasNoSideEffects();
     CheckOutcomeClassification();
+    CheckValidatorCacheAndUnload();
     std::cout << "[test_i378_dxil_passthrough] the policy answers\n";
     return 0;
 }

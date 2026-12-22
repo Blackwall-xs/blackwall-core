@@ -1404,11 +1404,20 @@ public:
 private:
     struct QueuedStore {
         uint64_t generation = 0;
+        // Issue #1016: the order this store was queued in, so the writer only
+        // retires the pending-write entry it flushed and not a later store of
+        // the same key that is still waiting in the queue.
+        uint64_t sequence = 0;
         std::string directory;
         PsoBlobScope scope{};
         uint64_t state_digest = 0;
         uint64_t bytes = 0;
         std::vector<uint8_t> blob;
+    };
+
+    struct PendingWrite {
+        uint64_t sequence = 0;
+        std::vector<uint8_t> bytes;
     };
 
     std::string PathOf(uint64_t key) const;
@@ -1435,6 +1444,13 @@ private:
     bool prefetch_enabled_ = false;
     uint64_t prefetch_max_bytes_ = kDefaultPsoBlobPrefetchBytes;
     std::unordered_map<uint64_t, std::vector<uint8_t>> prefetched_;
+    // Issue #1016: the blobs queued for the asynchronous writer, keyed by the
+    // blob key, kept until the writer has flushed or dropped them. A Load of a
+    // key the writer has not written yet answers from here with the bytes the
+    // writer will write, so a Store followed immediately by a Load never misses
+    // on a key whose file is not on disk yet.
+    std::unordered_map<uint64_t, PendingWrite> pending_writes_;
+    uint64_t next_store_sequence_ = 0;
 };
 
 // ---------------------------------------------------------------------------
