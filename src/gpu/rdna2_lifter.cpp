@@ -1812,10 +1812,36 @@ Status LiftRdna2ToDxil(
     // Stage F5 adds the paired mapping to the same wave size: one host wave per
     // guest wave, each thread executing the two guest lanes 32 apart, so a
     // cross-half read has both halves' values in the thread it runs in.
+    IrProgram ir;
+    Status st = BuildSsaIr(
+        program.code.data(),
+        program.code.size(),
+        program.wave64,
+        program.vgprs,
+        ir,
+        program.sgprs);
+    if (!st.ok()) return st;
+
+    // Issue #1008: with the class B switch armed, a 64-lane compute program
+    // whose halves are independent (no cross-half operation, no LDS use and no
+    // scalar write) runs as two native 32-lane waves instead of the paired
+    // mapping.  A program that uses any of the three keeps the pairing the
+    // caller selected so the cascade can fall back to paired Wave64.
+    blackwall::gpu::ComputeWavePlan compute_wave_plan{};
+    bool compute_wave_plan_selected = false;
+    if (program.wave64 && options.host_wave_size == 32u &&
+        program.stage == HwStage::Cs &&
+        blackwall::gpu::ComputeWavePlanSplitEnabled()) {
+        compute_wave_plan = blackwall::gpu::AnalyzeComputeWavePlan(ir, true);
+        compute_wave_plan_selected = compute_wave_plan.UniformSplit();
+    }
+
     const uint8_t guest_wave = program.wave64 ? 64u : 32u;
     uint8_t host_wave = guest_wave;
     bool emulate_wave64 = false;
     bool paired_wave64 = false;
+    const Wave64Pairing effective_pairing =
+        compute_wave_plan_selected ? Wave64Pairing::kSplit : options.wave64_pairing;
     if (options.host_wave_size != 0 && options.host_wave_size != guest_wave) {
         if (options.host_wave_size != 32u || !program.wave64) {
             return Status::Error(
@@ -1835,7 +1861,7 @@ Status LiftRdna2ToDxil(
                 StatusCode::UnsupportedFormat,
                 "a thread group that does not hold whole 64-lane waves cannot place both halves");
         }
-        if (options.wave64_pairing == Wave64Pairing::kPaired) {
+        if (effective_pairing == Wave64Pairing::kPaired) {
             // A paired thread runs two guest lanes of the same guest wave, so
             // the group has to be one row of whole 32-thread host waves: the
             // flat thread index is what pairs the lanes, and a second or third
@@ -1879,16 +1905,6 @@ Status LiftRdna2ToDxil(
                                  "an amplification payload past 4096 bytes has no lowering");
         }
     }
-
-    IrProgram ir;
-    Status st = BuildSsaIr(
-        program.code.data(),
-        program.code.size(),
-        program.wave64,
-        program.vgprs,
-        ir,
-        program.sgprs);
-    if (!st.ok()) return st;
 
     // Issue #840: a join tail inside a natural loop that a branch enters from
     // the side is copied once per entry arm before the structuring runs, so
@@ -1985,6 +2001,13 @@ Status LiftRdna2ToDxil(
     uint32_t wave_lane_reads_masked = 0;
     // Issue #993: the opt-in DXIL register-pressure and wave-uniform pass counters.
     dxil::RegisterPressureReport reg_pressure{};
+    // Issue #1008: software-lowered BVH traversal count and whether the host
+    // path is unavailable or disabled for this lift.  Read once per lift.
+    uint32_t ray_nodes_lowered = 0;
+    const bool software_ray_nodes =
+        blackwall::gpu::RayNodes::UsesSoftwareLowering(
+            options.host_ray_query_available,
+            blackwall::gpu::BvhSoftwareRayNodesEnabled());
 
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
@@ -8713,6 +8736,229 @@ Status LiftRdna2ToDxil(
                     // these instructions the program iterated is counted in
                     // `LiftReport::ray_query_console_loops`, so a caller can see
                     // the console shape the lift replaced.
+                    auto f32_const = [&](float f) -> dxil::V {
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &f, 4);
+                        return mod.F32Bits(bits);
+                    };
+                    auto addr_f32 = [&](size_t idx, float fallback) -> dxil::V {
+                        if (idx < img->addr.size()) {
+                            return mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                read_op(cur, inst, img->addr[idx]), f32_t);
+                        }
+                        return f32_const(fallback);
+                    };
+                    const dxil::V ox = addr_f32(1, 0.0f);
+                    const dxil::V oy = addr_f32(2, 0.0f);
+                    const dxil::V oz = addr_f32(3, 0.0f);
+                    const dxil::V tmax = addr_f32(4, 1e6f);
+                    const dxil::V dx = addr_f32(5, 0.0f);
+                    const dxil::V dy = addr_f32(6, 0.0f);
+                    const dxil::V dz = addr_f32(7, 1.0f);
+                    if (software_ray_nodes) {
+                        // Issue #1008: software-lowered RayNodes fallback.  The
+                        // TLAS descriptor is read as a raw buffer: a 32-byte
+                        // header whose first dword is the node count, then
+                        // fixed 96-byte box/triangle nodes.  A null or empty
+                        // TLAS reads a zero count and the walk sanitizes to no
+                        // iterations, reporting COMMITTED_NOTHING.  Every node
+                        // read is a pure rawBufferLoad.i32 with box and
+                        // triangle intersection arithmetic; no ray query
+                        // intrinsic is emitted.
+                        const ResolvedBinding resolved =
+                            resolve_binding(0u, img->rsrc.code);
+                        record_binding(4u, 11u, bound_slot(resolved, img->rsrc.code),
+                                       resolved.meta);
+                        const dxil::V tlas_h =
+                            make_descriptor_handle(cur, 0u, img->rsrc.code);
+                        auto raw_word = [&](size_t blk, dxil::V off) -> dxil::V {
+                            const std::vector<dxil::V> words =
+                                load_raw_dwords(blk, tlas_h, off, 1u, 0u);
+                            return words[0];
+                        };
+                        const dxil::V header_count = raw_word(cur, mod.I32(0));
+                        const dxil::V past_max = mod.EmitCmp(
+                            cur, dxil::pred::kUgtI, header_count,
+                            mod.I32(blackwall::gpu::RayNodes::kMaxNodes));
+                        const dxil::V node_count =
+                            mod.EmitSelect(cur, past_max, mod.I32(0), header_count);
+                        const dxil::V zero_f = f32_const(0.0f);
+                        const dxil::V one_f = f32_const(1.0f);
+                        const dxil::V eps_f = f32_const(1e-8f);
+                        const dxil::V tiny_f = f32_const(1e-20f);
+                        const dxil::V t_min_f = f32_const(0.001f);
+                        const size_t pre = cur;
+                        const size_t loop_b = mod.NewBlock();
+                        const size_t exit_b = mod.NewBlock();
+                        mod.Terminate(pre, dxil::Term::Br(loop_b));
+                        const dxil::V index_phi = mod.EmitPhi(loop_b, i32_t);
+                        const dxil::V best_phi = mod.EmitPhi(loop_b, f32_t);
+                        const dxil::V status_phi = mod.EmitPhi(loop_b, i32_t);
+                        const dxil::V bary_u_phi = mod.EmitPhi(loop_b, f32_t);
+                        const dxil::V bary_v_phi = mod.EmitPhi(loop_b, f32_t);
+                        auto f32_of = [&](dxil::V bits) -> dxil::V {
+                            return mod.EmitCast(loop_b, dxil::Cast::Bitcast, bits, f32_t);
+                        };
+                        auto bit_of = [&](dxil::V value) -> dxil::V {
+                            return mod.EmitCast(loop_b, dxil::Cast::Bitcast, value, i32_t);
+                        };
+                        auto fmin = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitSelect(
+                                loop_b,
+                                mod.EmitCmp(loop_b, dxil::pred::kOlt, a, b), a, b);
+                        };
+                        auto fmax = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitSelect(
+                                loop_b,
+                                mod.EmitCmp(loop_b, dxil::pred::kOgt, a, b), a, b);
+                        };
+                        auto fsub = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitBin(loop_b, dxil::Bin::Sub, a, b);
+                        };
+                        auto fadd = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitBin(loop_b, dxil::Bin::Add, a, b);
+                        };
+                        auto fmul = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitBin(loop_b, dxil::Bin::Mul, a, b);
+                        };
+                        auto fdiv = [&](dxil::V a, dxil::V b) -> dxil::V {
+                            return mod.EmitBin(loop_b, dxil::Bin::SDiv, a, b);
+                        };
+                        auto abs_f = [&](dxil::V a) -> dxil::V {
+                            const dxil::V bits = mod.EmitBin(
+                                loop_b, dxil::Bin::And, bit_of(a), mod.I32(0x7FFFFFFFu));
+                            return f32_of(bits);
+                        };
+                        const dxil::V base = mod.EmitBin(
+                            loop_b, dxil::Bin::Add, mod.I32(blackwall::gpu::RayNodes::kHeaderBytes),
+                            mod.EmitBin(loop_b, dxil::Bin::Mul, index_phi,
+                                        mod.I32(blackwall::gpu::RayNodes::kNodeStrideBytes)));
+                        auto node_word = [&](uint32_t byte_off) -> dxil::V {
+                            const dxil::V at = mod.EmitBin(loop_b, dxil::Bin::Add, base,
+                                                           mod.I32(byte_off));
+                            return raw_word(loop_b, at);
+                        };
+                        dxil::V tmin = t_min_f;
+                        dxil::V tmax_local = best_phi;
+                        const std::array<dxil::V, 3> origin = {ox, oy, oz};
+                        const std::array<dxil::V, 3> dir = {dx, dy, dz};
+                        for (uint32_t axis = 0; axis < 3u; ++axis) {
+                            const dxil::V bmin = f32_of(node_word(4u * axis));
+                            const dxil::V bmax = f32_of(node_word(12u + 4u * axis));
+                            dxil::V d = dir[axis];
+                            const dxil::V near_zero =
+                                mod.EmitCmp(loop_b, dxil::pred::kOlt, abs_f(d), eps_f);
+                            const dxil::V negative = mod.EmitCmp(
+                                loop_b, dxil::pred::kOlt, d, zero_f);
+                            const dxil::V signed_tiny = mod.EmitSelect(
+                                loop_b, negative,
+                                mod.EmitBin(loop_b, dxil::Bin::Sub, zero_f, tiny_f), tiny_f);
+                            d = mod.EmitSelect(loop_b, near_zero, signed_tiny, d);
+                            const dxil::V t0 = fdiv(fsub(bmin, origin[axis]), d);
+                            const dxil::V t1 = fdiv(fsub(bmax, origin[axis]), d);
+                            const dxil::V swap =
+                                mod.EmitCmp(loop_b, dxil::pred::kOgt, t0, t1);
+                            const dxil::V lo = mod.EmitSelect(loop_b, swap, t1, t0);
+                            const dxil::V hi = mod.EmitSelect(loop_b, swap, t0, t1);
+                            tmin = fmax(tmin, lo);
+                            tmax_local = fmin(tmax_local, hi);
+                        }
+                        const dxil::V box_hit = mod.EmitBin(
+                            loop_b, dxil::Bin::And,
+                            mod.EmitCmp(loop_b, dxil::pred::kOge, tmax_local, tmin),
+                            mod.EmitCmp(loop_b, dxil::pred::kOge, tmax_local, zero_f));
+                        const dxil::V kind = node_word(blackwall::gpu::RayNodes::kKindWordOffset);
+                        const dxil::V is_triangle = mod.EmitCmp(
+                            loop_b, dxil::pred::kEq, kind, mod.I32(1));
+                        auto tri_word = [&](uint32_t k) -> dxil::V {
+                            return f32_of(node_word(blackwall::gpu::RayNodes::kTriangleWordOffset +
+                                                    4u * k));
+                        };
+                        const std::array<dxil::V, 3> v0 = {tri_word(0u), tri_word(1u),
+                                                          tri_word(2u)};
+                        const std::array<dxil::V, 3> v1 = {tri_word(3u), tri_word(4u),
+                                                          tri_word(5u)};
+                        const std::array<dxil::V, 3> v2 = {tri_word(6u), tri_word(7u),
+                                                          tri_word(8u)};
+                        auto cross = [&](const std::array<dxil::V, 3>& a,
+                                         const std::array<dxil::V, 3>& b) {
+                            return std::array<dxil::V, 3>{
+                                fsub(fmul(a[1], b[2]), fmul(a[2], b[1])),
+                                fsub(fmul(a[2], b[0]), fmul(a[0], b[2])),
+                                fsub(fmul(a[0], b[1]), fmul(a[1], b[0])),
+                            };
+                        };
+                        auto dot = [&](const std::array<dxil::V, 3>& a,
+                                       const std::array<dxil::V, 3>& b) {
+                            return fadd(fadd(fmul(a[0], b[0]), fmul(a[1], b[1])),
+                                        fmul(a[2], b[2]));
+                        };
+                        const std::array<dxil::V, 3> e1 = {
+                            fsub(v1[0], v0[0]), fsub(v1[1], v0[1]), fsub(v1[2], v0[2])};
+                        const std::array<dxil::V, 3> e2 = {
+                            fsub(v2[0], v0[0]), fsub(v2[1], v0[1]), fsub(v2[2], v0[2])};
+                        const std::array<dxil::V, 3> pvec = cross(dir, e2);
+                        const dxil::V det = dot(e1, pvec);
+                        const dxil::V nonparallel = mod.EmitCmp(
+                            loop_b, dxil::pred::kOgt, abs_f(det), eps_f);
+                        const dxil::V det_safe =
+                            mod.EmitSelect(loop_b, nonparallel, det, one_f);
+                        const dxil::V inv_det = fdiv(one_f, det_safe);
+                        const std::array<dxil::V, 3> tvec = {
+                            fsub(origin[0], v0[0]), fsub(origin[1], v0[1]),
+                            fsub(origin[2], v0[2])};
+                        const dxil::V u = fmul(dot(tvec, pvec), inv_det);
+                        const dxil::V u_ok = mod.EmitBin(
+                            loop_b, dxil::Bin::And,
+                            mod.EmitCmp(loop_b, dxil::pred::kOge, u, zero_f),
+                            mod.EmitCmp(loop_b, dxil::pred::kOle, u, one_f));
+                        const std::array<dxil::V, 3> qvec = cross(tvec, e1);
+                        const dxil::V v = fmul(dot(dir, qvec), inv_det);
+                        const dxil::V uv_ok = mod.EmitBin(
+                            loop_b, dxil::Bin::And,
+                            mod.EmitCmp(loop_b, dxil::pred::kOge, v, zero_f),
+                            mod.EmitCmp(loop_b, dxil::pred::kOle, fadd(u, v), one_f));
+                        const dxil::V t = fmul(dot(e2, qvec), inv_det);
+                        const dxil::V t_ok = mod.EmitBin(
+                            loop_b, dxil::Bin::And,
+                            mod.EmitCmp(loop_b, dxil::pred::kOge, t, t_min_f),
+                            mod.EmitCmp(loop_b, dxil::pred::kOlt, t, best_phi));
+                        dxil::V hit = mod.EmitBin(loop_b, dxil::Bin::And, box_hit,
+                                                  is_triangle);
+                        hit = mod.EmitBin(loop_b, dxil::Bin::And, hit, nonparallel);
+                        hit = mod.EmitBin(loop_b, dxil::Bin::And, hit, u_ok);
+                        hit = mod.EmitBin(loop_b, dxil::Bin::And, hit, uv_ok);
+                        hit = mod.EmitBin(loop_b, dxil::Bin::And, hit, t_ok);
+                        const dxil::V next_status = mod.EmitSelect(
+                            loop_b, hit, mod.I32(1), status_phi);
+                        const dxil::V next_best =
+                            mod.EmitSelect(loop_b, hit, t, best_phi);
+                        const dxil::V next_u =
+                            mod.EmitSelect(loop_b, hit, u, bary_u_phi);
+                        const dxil::V next_v =
+                            mod.EmitSelect(loop_b, hit, v, bary_v_phi);
+                        const dxil::V next_index =
+                            mod.EmitBin(loop_b, dxil::Bin::Add, index_phi, mod.I32(1));
+                        const dxil::V done = mod.EmitCmp(
+                            loop_b, dxil::pred::kUgeI, next_index, node_count);
+                        mod.SetPhi(index_phi, {{mod.I32(0), pre}, {next_index, loop_b}});
+                        mod.SetPhi(best_phi, {{tmax, pre}, {next_best, loop_b}});
+                        mod.SetPhi(status_phi, {{mod.I32(0), pre}, {next_status, loop_b}});
+                        mod.SetPhi(bary_u_phi, {{zero_f, pre}, {next_u, loop_b}});
+                        mod.SetPhi(bary_v_phi, {{zero_f, pre}, {next_v, loop_b}});
+                        mod.Terminate(loop_b, dxil::Term::CondBr(done, exit_b, loop_b));
+                        cur = exit_b;
+                        const std::array<dxil::V, 4> results = {
+                            status_phi,
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, best_phi, i32_t),
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, bary_u_phi, i32_t),
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, bary_v_phi, i32_t),
+                        };
+                        for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                            val_map[inst.writes[d].second] = results[d];
+                        }
+                        ++ray_nodes_lowered;
+                    } else {
                     ensure_ray_query();
                     record_descriptor_binding(4u, 16u, 0u, img->rsrc.code);
                     // The handle is already annotated with the view's
@@ -8732,24 +8978,6 @@ Status LiftRdna2ToDxil(
                             {mod.I32(178), mod.I32(is_library ? program.dxr_ray_flags : 0u)});
                     }
                     const dxil::V rq = *ray_query_handle;
-                    auto f32_const = [&](float f) -> dxil::V {
-                        uint32_t bits = 0;
-                        std::memcpy(&bits, &f, 4);
-                        return mod.F32Bits(bits);
-                    };
-                    auto addr_f32 = [&](size_t idx, float fallback) -> dxil::V {
-                        if (idx < img->addr.size()) {
-                            return mod.EmitCast(cur, dxil::Cast::Bitcast, read_op(cur, inst, img->addr[idx]), f32_t);
-                        }
-                        return f32_const(fallback);
-                    };
-                    const dxil::V ox = addr_f32(1, 0.0f);
-                    const dxil::V oy = addr_f32(2, 0.0f);
-                    const dxil::V oz = addr_f32(3, 0.0f);
-                    const dxil::V tmax = addr_f32(4, 1e6f);
-                    const dxil::V dx = addr_f32(5, 0.0f);
-                    const dxil::V dy = addr_f32(6, 0.0f);
-                    const dxil::V dz = addr_f32(7, 1.0f);
                     mod.EmitCall(cur, rq_trace_fn,
                                  {mod.I32(179), rq, tlas_h, mod.I32(0), mod.I32(0xFFu),
                                   ox, oy, oz, f32_const(0.001f), dx, dy, dz, tmax});
@@ -8792,6 +9020,7 @@ Status LiftRdna2ToDxil(
                     ++ray_query_traversals;
                     if (b < block_in_loop.size() && block_in_loop[b] != 0u) {
                         ++ray_query_console_loops;
+                    }
                     }
                     }
                 } else {
@@ -13561,6 +13790,13 @@ Status LiftRdna2ToDxil(
         report->dxil_cbv_rows_fused = reg_pressure.cbv_rows_fused;
         report->dxil_integers_rematerialized = reg_pressure.integers_rematerialized;
         report->dxil_wave_uniform_promoted = reg_pressure.wave_uniform_promoted;
+        // Issue #1008: wave-plan split selection and software RayNodes count.
+        report->compute_wave_plan_uniform_split =
+            compute_wave_plan_selected;
+        report->compute_wave_plan_cross_half_ops = compute_wave_plan.cross_half_ops;
+        report->compute_wave_plan_lds_ops = compute_wave_plan.lds_ops;
+        report->compute_wave_plan_scalar_writes = compute_wave_plan.scalar_writes;
+        report->ray_nodes_lowered = ray_nodes_lowered;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -13800,6 +14036,12 @@ uint64_t LiftOptionsDigest(
     // Issue #995: the opt-in RT traversal site gate changes what a lift emits
     // and what it refuses, so it is folded into the lift key.
     h = Fold(h, options.ray_query_site_gate ? 1u : 0u);
+    // Issue #1008: the host RayQuery availability, the compute wave-plan
+    // uniform split and the software RayNodes fallback each change the emitted
+    // module, so their switches and option are part of the lift key.
+    h = Fold(h, options.host_ray_query_available ? 1u : 0u);
+    h = Fold(h, blackwall::gpu::ComputeWavePlanSplitEnabled() ? 1u : 0u);
+    h = Fold(h, blackwall::gpu::BvhSoftwareRayNodesEnabled() ? 1u : 0u);
     // Issue #530: the device class the translation is for. The gated choices
     // above are folded on their own; the class tag makes forcing the class
     // move the key even where two classes currently resolve to the same

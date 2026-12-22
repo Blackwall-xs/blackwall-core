@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_native.h"
 
 namespace blackwall::dxil {
 
@@ -155,5 +157,82 @@ size_t ParallelizeSerialLdsClears(dxil::BitcodeModule& mod, DxilBarrierLdsReport
 
 // Runs every pass in a fixed order and sweeps unused declarations.
 size_t RunDxilBarrierLdsPasses(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+
+// Issue #1008: opt-in compute wave-plan uniform split.  A 64-lane compute
+// program that touches neither the other half of its wave, group-shared
+// memory, nor a scalar register is independent across the two 32-lane halves
+// and can run as two native 32-lane waves instead of the paired mapping that
+// executes both halves in one thread.  The class B switch
+// BLACKWALL_COMPUTE_WAVE_PLAN_SPLIT (exact "1", off by default) arms the
+// selection; with it off the caller's pairing and the emitted bytes are
+// unchanged.
+inline constexpr const char* kComputeWavePlanSplitEnv = "BLACKWALL_COMPUTE_WAVE_PLAN_SPLIT";
+
+bool ComputeWavePlanSplitEnabled(const char* env_value) noexcept;
+bool ComputeWavePlanSplitEnabled() noexcept;
+
+struct ComputeWavePlan {
+    enum class Choice : uint8_t {
+        kKeepPaired = 0,
+        kUniformSplit = 1,
+    };
+
+    Choice choice = Choice::kKeepPaired;
+    bool eligible = false;
+    bool decode_ok = false;
+    uint32_t cross_half_ops = 0;
+    uint32_t lds_ops = 0;
+    uint32_t scalar_writes = 0;
+
+    bool UniformSplit() const noexcept { return eligible && choice == Choice::kUniformSplit; }
+};
+
+// Analyses a decoded RDNA2 program's SSA IR for the three independence facts:
+// operations that cross the 32-lane halves, group-shared LDS usage and scalar
+// register writes.  A 64-lane compute program with none of them qualifies.
+ComputeWavePlan AnalyzeComputeWavePlan(const rdna2::IrProgram& ir, bool is_compute_wave64) noexcept;
+ComputeWavePlan AnalyzeComputeWavePlan(const rdna2::NativeProgram& program);
+
+// Issue #1008: opt-in software-lowered BVH RayNodes fallback.  When the host
+// ray query is unavailable or disabled, a BVH traversal lowers to a bounded
+// walk over box and triangle nodes read with raw buffer loads instead of
+// dx.op.allocateRayQuery/rayQuery_*.  The class B switch
+// BLACKWALL_BVH_SOFTWARE_RAYNODES (exact "1", off by default) disables the
+// hardware path; LiftOptions::host_ray_query_available=false selects the same
+// fallback for a host without RayQuery.  Null or empty TLAS input sanitizes to
+// a zero node count and a miss.
+inline constexpr const char* kBvhSoftwareRayNodesEnv = "BLACKWALL_BVH_SOFTWARE_RAYNODES";
+
+bool BvhSoftwareRayNodesEnabled(const char* env_value) noexcept;
+bool BvhSoftwareRayNodesEnabled() noexcept;
+
+struct RayNodes {
+    enum class Mode : uint8_t {
+        kHardwareRayQuery = 0,
+        kLowered = 1,
+    };
+
+    // The named software-lowered mode, `RayNodes::Lowered`.
+    static constexpr Mode Lowered = Mode::kLowered;
+
+    // The software node layout, in bytes: a 32-byte header whose first dword
+    // is the node count, then fixed 96-byte nodes (six bounds floats, a kind,
+    // a payload word and nine inline triangle vertex floats).
+    static constexpr uint32_t kHeaderBytes = 32;
+    static constexpr uint32_t kNodeStrideBytes = 96;
+    static constexpr uint32_t kKindWordOffset = 24;
+    static constexpr uint32_t kTriangleWordOffset = 32;
+    static constexpr uint32_t kMaxNodes = 256;
+
+    static Mode Resolve(bool host_ray_query_available, bool disabled_by_switch) noexcept;
+    static Mode ResolveForHost(bool host_ray_query_available) noexcept;
+    static bool UsesSoftwareLowering(bool host_ray_query_available, bool disabled_by_switch) noexcept;
+    static const char* ModeName(Mode mode) noexcept;
+
+    // Null-TLAS sanitization: an absent address, an empty node table and a
+    // table past kMaxNodes all answer zero nodes, which the lowered walk reads
+    // as a miss without touching node memory.
+    static uint32_t SanitizeNodeCount(uint64_t tlas_address, uint32_t declared_nodes) noexcept;
+};
 
 }  // namespace blackwall::gpu

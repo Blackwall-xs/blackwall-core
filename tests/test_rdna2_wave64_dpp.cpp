@@ -22,6 +22,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_dxil_opt.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -93,6 +94,14 @@ std::optional<Psv0Wave> Psv0WaveSize(const std::vector<uint8_t>& dxbc) {
     return wave;
 }
 
+uint32_t Psv0ThreadX(const std::vector<uint8_t>& dxbc) {
+    const std::vector<uint8_t> psv = FindChunk(dxbc, "PSV0");
+    if (psv.size() < 4u + 36u + 4u) return 0u;
+    uint32_t x = 0;
+    std::memcpy(&x, psv.data() + 4u + 36u, sizeof(uint32_t));
+    return x;
+}
+
 void PushWord(std::vector<uint8_t>& buf, uint32_t v) {
     for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
 }
@@ -112,6 +121,22 @@ void MakeWave64Compute(const std::vector<uint8_t>& code, blackwall::rdna2::Nativ
     prog.sgprs = 8;
     prog.code = code;
     PushEndpgm(prog.code);
+}
+
+// Issue #1008: scalar and LDS encodings for the wave-plan analysis cases.
+void PushScalarMov(std::vector<uint8_t>& code, uint8_t sdst, uint32_t literal) {
+    PushWord(code, (0x17Du << 23) | (static_cast<uint32_t>(sdst) << 16) |
+                       (0x003u << 8) | (literal & 0xFFu));
+}
+
+void PushDsWrite(std::vector<uint8_t>& code, uint8_t addr, uint8_t data0) {
+    PushWord(code, (0x36u << 26) | (0x0Du << 18));
+    PushWord(code, (static_cast<uint32_t>(data0) << 8) | addr);
+}
+
+void PushReadLane(std::vector<uint8_t>& code, uint8_t sdst, uint8_t vsrc, uint8_t ssrc) {
+    PushWord(code, (0x35u << 26) | (0x360u << 16) | sdst);
+    PushWord(code, (static_cast<uint32_t>(ssrc) << 9) | (0x100u | vsrc));
 }
 
 // `v_mov_b32 vdst, vsrc` as VOP1.
@@ -220,6 +245,18 @@ blackwall::rdna2::LiftOptions UnoptimizedStream() {
     blackwall::rdna2::LiftOptions options{};
     options.optimize = false;
     return options;
+}
+
+void SetSwitch(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
 }
 
 }  // namespace
@@ -675,6 +712,99 @@ int main() {
             SX_CHECK(!st.ok());
             SX_CHECK(st.message.find("DPP control") != std::string::npos);
         }
+    }
+
+    // 17. Issue #1008: compute wave-plan uniform split.  A pure 64-lane compute
+    //     shader qualifies for the uniform split into two native 32-lane waves;
+    //     a cross-half operation, LDS usage or scalar write disqualifies it and
+    //     leaves the requested paired Wave64 mapping in place.
+    {
+        SX_CHECK(!blackwall::gpu::ComputeWavePlanSplitEnabled(nullptr));
+        SX_CHECK(!blackwall::gpu::ComputeWavePlanSplitEnabled(""));
+        SX_CHECK(!blackwall::gpu::ComputeWavePlanSplitEnabled("0"));
+        SX_CHECK(!blackwall::gpu::ComputeWavePlanSplitEnabled("true"));
+        SX_CHECK(blackwall::gpu::ComputeWavePlanSplitEnabled("1"));
+
+        std::vector<uint8_t> pure_code;
+        PushMov(pure_code, 1u, 0u);
+        PushMov(pure_code, 2u, 1u);
+        NativeProgram pure{};
+        MakeWave64Compute(pure_code, pure);
+        const blackwall::gpu::ComputeWavePlan pure_plan =
+            blackwall::gpu::AnalyzeComputeWavePlan(pure);
+        SX_CHECK(pure_plan.decode_ok);
+        SX_CHECK(pure_plan.UniformSplit());
+        SX_CHECK(pure_plan.cross_half_ops == 0u);
+        SX_CHECK(pure_plan.lds_ops == 0u);
+        SX_CHECK(pure_plan.scalar_writes == 0u);
+
+        std::vector<uint8_t> cross_code;
+        PushReadLane(cross_code, 2u, 0u, 4u);
+        NativeProgram cross{};
+        MakeWave64Compute(cross_code, cross);
+        const blackwall::gpu::ComputeWavePlan cross_plan =
+            blackwall::gpu::AnalyzeComputeWavePlan(cross);
+        SX_CHECK(!cross_plan.UniformSplit());
+        SX_CHECK(cross_plan.cross_half_ops > 0u);
+
+        std::vector<uint8_t> lds_code;
+        PushMov(lds_code, 1u, 0u);
+        PushDsWrite(lds_code, 1u, 0u);
+        NativeProgram lds{};
+        MakeWave64Compute(lds_code, lds);
+        const blackwall::gpu::ComputeWavePlan lds_plan =
+            blackwall::gpu::AnalyzeComputeWavePlan(lds);
+        SX_CHECK(!lds_plan.UniformSplit());
+        SX_CHECK(lds_plan.lds_ops > 0u);
+
+        std::vector<uint8_t> scalar_code;
+        PushScalarMov(scalar_code, 0u, 7u);
+        PushMov(scalar_code, 1u, 0u);
+        NativeProgram scalar{};
+        MakeWave64Compute(scalar_code, scalar);
+        const blackwall::gpu::ComputeWavePlan scalar_plan =
+            blackwall::gpu::AnalyzeComputeWavePlan(scalar);
+        SX_CHECK(!scalar_plan.UniformSplit());
+        SX_CHECK(scalar_plan.scalar_writes > 0u);
+
+        LiftOptions paired = UnoptimizedStream();
+        paired.host_wave_size = 32;
+        paired.wave64_pairing = Wave64Pairing::kPaired;
+
+        SetSwitch(blackwall::gpu::kComputeWavePlanSplitEnv, nullptr);
+        std::vector<uint8_t> off_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(pure, off_dxbc, paired).ok());
+        SX_CHECK(Validates(off_dxbc, "a pure wave64 compute shader paired off"));
+        SX_CHECK(Psv0ThreadX(off_dxbc) == 32u);
+
+        SetSwitch(blackwall::gpu::kComputeWavePlanSplitEnv, "1");
+        std::vector<uint8_t> split_dxbc;
+        LiftReport split_report{};
+        SX_CHECK(LiftRdna2ToDxil(pure, split_dxbc, paired, &split_report).ok());
+        SX_CHECK(Validates(split_dxbc, "a pure wave64 compute shader uniform split"));
+        SX_CHECK(split_report.compute_wave_plan_uniform_split);
+        SX_CHECK(Psv0ThreadX(split_dxbc) == 64u);
+        SX_CHECK(split_dxbc != off_dxbc);
+
+        // Cross-half and LDS programs stay on the paired mapping when the
+        // switch is armed, so the paired-lane exchange path is preserved.
+        std::vector<uint8_t> cross_dxbc;
+        LiftReport cross_report{};
+        SX_CHECK(LiftRdna2ToDxil(cross, cross_dxbc, paired, &cross_report).ok());
+        SX_CHECK(Validates(cross_dxbc, "a cross-half wave64 compute shader paired"));
+        SX_CHECK(!cross_report.compute_wave_plan_uniform_split);
+        SX_CHECK(cross_report.compute_wave_plan_cross_half_ops > 0u);
+        SX_CHECK(Psv0ThreadX(cross_dxbc) == 32u);
+
+        std::vector<uint8_t> lds_dxbc;
+        LiftReport lds_report{};
+        SX_CHECK(LiftRdna2ToDxil(lds, lds_dxbc, paired, &lds_report).ok());
+        SX_CHECK(Validates(lds_dxbc, "an LDS wave64 compute shader paired"));
+        SX_CHECK(!lds_report.compute_wave_plan_uniform_split);
+        SX_CHECK(lds_report.compute_wave_plan_lds_ops > 0u);
+        SX_CHECK(Psv0ThreadX(lds_dxbc) == 32u);
+
+        SetSwitch(blackwall::gpu::kComputeWavePlanSplitEnv, nullptr);
     }
 
     std::cout << "[test_rdna2_wave64_dpp] all checks passed\n";

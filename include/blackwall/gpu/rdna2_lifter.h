@@ -163,6 +163,11 @@ struct LiftOptions {
     // refusal recorded in `LiftReport::ray_query_site_refusal_reason`.
     bool ray_query_site_gate = false;
 
+    // Issue #1008: whether the host can execute DXIL inline RayQuery.  When
+    // false (or when BLACKWALL_BVH_SOFTWARE_RAYNODES=1 disables it) an inline
+    // BVH traversal lowers to the software RayNodes buffer walk instead.
+    bool host_ray_query_available = true;
+
     // Issue #644: the RDNA 2 driver hazard gates this lift applies, as the bits
     // `blackwall::HazardGate` (`shader_ir.h`) names. Zero (every gate off, the
     // default) emits the module bytes the tree emitted before the gates
@@ -313,6 +318,15 @@ struct LiftReport {
     uint32_t dxil_cbv_rows_fused = 0;
     uint32_t dxil_integers_rematerialized = 0;
     uint32_t dxil_wave_uniform_promoted = 0;
+    // Issue #1008: whether the compute wave-plan analysis selected the uniform
+    // 32-lane split and what it found when it kept the paired mapping.
+    bool compute_wave_plan_uniform_split = false;
+    uint32_t compute_wave_plan_cross_half_ops = 0;
+    uint32_t compute_wave_plan_lds_ops = 0;
+    uint32_t compute_wave_plan_scalar_writes = 0;
+    // Issue #1008: how many inline BVH traversals were lowered to software
+    // RayNodes box/triangle buffer reads instead of DXIL RayQuery.
+    uint32_t ray_nodes_lowered = 0;
     // How many `s_barrier` instructions sat in a loop whose lanes are independent
     // of each other and were therefore not emitted: a wave64 program emulated as
     // two 32-lane host waves orders nothing with them, and a loop that touches
