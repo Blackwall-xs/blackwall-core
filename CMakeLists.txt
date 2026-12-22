@@ -1410,6 +1410,9 @@ if(NOT WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
+    # Issue #999: the standing copy slab pool runs a background worker thread,
+    # so the standalone host build links the thread runtime.
+    target_link_libraries(test_placed_shadow_slab_allocator_host PRIVATE Threads::Threads)
     blackwall_enable_warnings(test_placed_shadow_slab_allocator_host)
     add_test(NAME test_placed_shadow_slab_allocator_host
              COMMAND test_placed_shadow_slab_allocator_host)

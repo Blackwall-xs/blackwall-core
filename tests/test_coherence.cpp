@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -192,6 +193,76 @@ void TestWriteWatchScratchReuse() {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Issue #999: the small-buffer GPU_UPLOAD sub-allocator and standing copy
+// slabs switches and the small-buffer route plan.
+// ---------------------------------------------------------------------------
+void SetSwitch(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void TestGpuUploadSmallBufferRoute() {
+    using blackwall::gpu::GpuUploadSmallBufferRoute;
+
+    // Both class B switches are exact "1": absent, empty or any other value
+    // leaves them off.
+    SetSwitch(blackwall::gpu::kGpuUploadSuballocSlabsEnvVar, "");
+    SetSwitch(blackwall::gpu::kStandingCopySlabsEnvVar, "");
+    SX_REQUIRE(!blackwall::gpu::GpuUploadSuballocSlabsEnabled());
+    SX_REQUIRE(!blackwall::gpu::StandingCopySlabsEnabled());
+    for (const char* spelling : {"0", "true", "11", " 1", "1 "}) {
+        SetSwitch(blackwall::gpu::kGpuUploadSuballocSlabsEnvVar, spelling);
+        SetSwitch(blackwall::gpu::kStandingCopySlabsEnvVar, spelling);
+        SX_REQUIRE(!blackwall::gpu::GpuUploadSuballocSlabsEnabled());
+        SX_REQUIRE(!blackwall::gpu::StandingCopySlabsEnabled());
+    }
+    SetSwitch(blackwall::gpu::kGpuUploadSuballocSlabsEnvVar, "1");
+    SetSwitch(blackwall::gpu::kStandingCopySlabsEnvVar, "1");
+    SX_REQUIRE(blackwall::gpu::GpuUploadSuballocSlabsEnabled());
+    SX_REQUIRE(blackwall::gpu::StandingCopySlabsEnabled());
+    SetSwitch(blackwall::gpu::kGpuUploadSuballocSlabsEnvVar, "");
+    SetSwitch(blackwall::gpu::kStandingCopySlabsEnvVar, "");
+    SX_REQUIRE(!blackwall::gpu::GpuUploadSuballocSlabsEnabled());
+    SX_REQUIRE(!blackwall::gpu::StandingCopySlabsEnabled());
+
+    // Switch off: the caller keeps its existing path whatever the host says.
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(true, true, true, false, 4096) ==
+               GpuUploadSmallBufferRoute::kSwitchOff);
+    SX_REQUIRE(std::strcmp(blackwall::gpu::GpuUploadSmallBufferRouteName(
+                               GpuUploadSmallBufferRoute::kSwitchOff),
+                           "switch-off") == 0);
+
+    // Switch on and a supported host: small buffers take a slab, a zero-size
+    // or over-threshold buffer and an unsupported or opted-out host fall back.
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(true, true, true, true, 256) ==
+               GpuUploadSmallBufferRoute::kSuballocSlab);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(
+                   true, true, true, true, blackwall::gpu::kGpuUploadSmallBufferMaxBytes) ==
+               GpuUploadSmallBufferRoute::kSuballocSlab);
+    SX_REQUIRE(std::strcmp(blackwall::gpu::GpuUploadSmallBufferRouteName(
+                               GpuUploadSmallBufferRoute::kSuballocSlab),
+                           "suballoc-slab") == 0);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(
+                   true, true, true, true,
+                   blackwall::gpu::kGpuUploadSmallBufferMaxBytes + 1) ==
+               GpuUploadSmallBufferRoute::kStandaloneCommit);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(true, true, true, true, 0) ==
+               GpuUploadSmallBufferRoute::kStandaloneCommit);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(false, true, true, true, 4096) ==
+               GpuUploadSmallBufferRoute::kStandaloneCommit);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(true, false, true, true, 4096) ==
+               GpuUploadSmallBufferRoute::kStandaloneCommit);
+    SX_REQUIRE(blackwall::gpu::PlanGpuUploadSmallBuffer(true, true, false, true, 4096) ==
+               GpuUploadSmallBufferRoute::kStandaloneCommit);
+    SX_REQUIRE(std::strcmp(blackwall::gpu::GpuUploadSmallBufferRouteName(
+                               GpuUploadSmallBufferRoute::kStandaloneCommit),
+                           "standalone-commit") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -200,6 +271,7 @@ int main() {
     TestTexturePoolTrimKeepsBlockHandles();
     TestDrainAllDrainsCascades();
     TestWriteWatchScratchReuse();
+    TestGpuUploadSmallBufferRoute();
     std::printf("[test_coherence] descriptor, SRV, pool, drain and write-watch checks passed\n");
     return 0;
 }

@@ -640,6 +640,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_GPU_SKIP_DISPATCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_STATE_SHADOW", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_UPLOAD", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #999: the small-buffer GPU_UPLOAD sub-allocator and the
+        // background standing copy slabs are memory-policy choices over host
+        // staging bytes; they change no cached shader bytes or cache identity.
+        {"BLACKWALL_GPU_UPLOAD_SUBALLOC_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPUVA_FAULTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GUEST_BP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GUEST_CPU_TOPOLOGY", WarmEnvCacheClass::kRuntimeOnly},
@@ -792,6 +796,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SPILL_ARENA", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPILL_ARENA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPLIT_SUBMISSIONS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_STANDING_COPY_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STRUCTURAL_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},

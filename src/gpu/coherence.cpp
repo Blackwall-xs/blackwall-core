@@ -3121,6 +3121,45 @@ GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, boo
     return GpuUploadBackingDecision::kUse;
 }
 
+bool GpuUploadSuballocSlabsEnabled() noexcept {
+    const char* value = std::getenv(kGpuUploadSuballocSlabsEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool StandingCopySlabsEnabled() noexcept {
+    const char* value = std::getenv(kStandingCopySlabsEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+const char* GpuUploadSmallBufferRouteName(GpuUploadSmallBufferRoute route) noexcept {
+    switch (route) {
+        case GpuUploadSmallBufferRoute::kSuballocSlab:
+            return "suballoc-slab";
+        case GpuUploadSmallBufferRoute::kStandaloneCommit:
+            return "standalone-commit";
+        case GpuUploadSmallBufferRoute::kSwitchOff:
+            return "switch-off";
+    }
+    return "unknown";
+}
+
+GpuUploadSmallBufferRoute PlanGpuUploadSmallBuffer(bool probed, bool supported, bool enabled,
+                                                   bool suballoc_enabled, uint64_t bytes) {
+    // The class B switch comes first: with it off the caller keeps its existing
+    // path whatever the host answers.
+    if (!suballoc_enabled) {
+        return GpuUploadSmallBufferRoute::kSwitchOff;
+    }
+    if (bytes == 0 || bytes > kGpuUploadSmallBufferMaxBytes) {
+        return GpuUploadSmallBufferRoute::kStandaloneCommit;
+    }
+    if (DecideGpuUploadBacking(probed, supported, enabled, bytes) !=
+        GpuUploadBackingDecision::kUse) {
+        return GpuUploadSmallBufferRoute::kStandaloneCommit;
+    }
+    return GpuUploadSmallBufferRoute::kSuballocSlab;
+}
+
 // ---------------------------------------------------------------------------
 // The hierarchical two-level write watch (stage F80)
 // ---------------------------------------------------------------------------

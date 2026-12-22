@@ -9,8 +9,11 @@
 // compaction self-move, standalone allocation validation with two live records,
 // a forged smaller slab sub-range, and the 64 KiB slab normalized to 1 MiB.
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/placed_shadow_slab_allocator.h"
@@ -581,6 +584,395 @@ void TestOneMibBoundary() {
     CHECK_EQ(over.kind, blackwall::gpu::AllocationKind::StandaloneCommit);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #999: 1536-byte aligned small-buffer GPU_UPLOAD sub-allocator
+// ---------------------------------------------------------------------------
+void TestGpuUploadSuballocAlignment() {
+    using namespace blackwall::gpu;
+
+    // The sub-allocation boundary is the LCM of the small buffer alignments.
+    CHECK_EQ(kGpuUploadSuballocAlignment, 1536ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 512, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 256, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 16, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 12, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 8, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 4, 0ull);
+    CHECK_EQ(kGpuUploadSuballocAlignment % 2, 0ull);
+    CHECK_EQ(kGpuUploadSuballocSlabBytes, 4ull * 1024ull * 1024ull);
+    CHECK_EQ(kGpuUploadSmallBufferMaxBytes, 48ull * 1024ull);
+
+    GpuUploadSuballocator alloc;
+    CHECK_EQ(alloc.slab_bytes(), kGpuUploadSuballocSlabBytes);
+    CHECK_EQ(alloc.alignment(), kGpuUploadSuballocAlignment);
+
+    // Every small buffer lands on the 1536-byte boundary in one 4 MiB slab.
+    GpuUploadSuballocation first;
+    CHECK_OK(alloc.Allocate(256, first));
+    CHECK_EQ(first.kind, GpuUploadSuballocKind::SlabSuballocation);
+    CHECK_EQ(first.offset % kGpuUploadSuballocAlignment, 0ull);
+    CHECK_EQ(first.size_bytes, 1536ull);
+    CHECK_EQ(first.slab_id == kNullGpuUploadSlabId, false);
+
+    GpuUploadSuballocation second;
+    CHECK_OK(alloc.Allocate(1537, second));
+    CHECK_EQ(second.kind, GpuUploadSuballocKind::SlabSuballocation);
+    CHECK_EQ(second.offset, 1536ull);
+    CHECK_EQ(second.offset % kGpuUploadSuballocAlignment, 0ull);
+    CHECK_EQ(second.size_bytes, 3072ull);  // 1537 rounded up to the next 1536
+    CHECK_EQ(second.slab_id, first.slab_id);
+
+    GpuUploadSuballocation third;
+    CHECK_OK(alloc.Allocate(48ull * 1024ull, third));
+    CHECK_EQ(third.kind, GpuUploadSuballocKind::SlabSuballocation);
+    CHECK_EQ(third.offset, 1536ull + 3072ull);
+    CHECK_EQ(third.offset % kGpuUploadSuballocAlignment, 0ull);
+    CHECK_EQ(third.size_bytes, 48ull * 1024ull);  // 48 KiB is exactly 32 * 1536
+    CHECK_EQ(third.slab_id, first.slab_id);
+
+    const GpuUploadSuballocStats stats = alloc.GetStats();
+    CHECK_EQ(stats.slabs, 1ull);
+    CHECK_EQ(stats.committed_bytes, kGpuUploadSuballocSlabBytes);
+    CHECK_EQ(stats.allocations, 3ull);
+    CHECK_EQ(stats.live_bytes, 1536ull + 3072ull + 48ull * 1024ull);
+    CHECK_EQ(stats.fallbacks, 0ull);
+
+    // Frees validate exactly and return the bytes to the free list.
+    CHECK_OK(alloc.Free(first));
+    CHECK_FAIL(alloc.Free(first));  // double free rejected
+    CHECK_EQ(alloc.GetStats().live_bytes, 3072ull + 48ull * 1024ull);
+    CHECK_OK(alloc.Free(second));
+    CHECK_OK(alloc.Free(third));
+    CHECK_EQ(alloc.GetStats().live_bytes, 0ull);
+    CHECK_EQ(alloc.GetStats().frees, 3ull);
+    // Wholly free slab trims back to nothing.
+    CHECK_EQ(alloc.Trim(), kGpuUploadSuballocSlabBytes);
+    CHECK_EQ(alloc.SlabCount(), 0ull);
+    CHECK_EQ(alloc.GetStats().committed_bytes, 0ull);
+}
+
+// Wrap-around: after freeing an early block, the next allocation first-fits
+// back into the freed hole instead of the fresh tail, and adjacent free blocks
+// coalesce.
+void TestGpuUploadSuballocWrapAround() {
+    using namespace blackwall::gpu;
+    GpuUploadSuballocator alloc;
+
+    GpuUploadSuballocation a;
+    GpuUploadSuballocation b;
+    GpuUploadSuballocation c;
+    CHECK_OK(alloc.Allocate(1536, a));   // offset 0
+    CHECK_OK(alloc.Allocate(1536, b));   // offset 1536
+    CHECK_OK(alloc.Allocate(1536, c));   // offset 3072
+    CHECK_EQ(a.offset, 0ull);
+    CHECK_EQ(b.offset, 1536ull);
+    CHECK_EQ(c.offset, 3072ull);
+
+    // Free the early block and the one beside it; they coalesce into one hole.
+    CHECK_OK(alloc.Free(a));
+    CHECK_OK(alloc.Free(b));
+    CHECK_EQ(alloc.GetStats().coalesces, 1ull);
+
+    // The next allocation wraps back to offset 0, below the last offset handed
+    // out (3072), and is counted as a reuse and a wrap-around.
+    GpuUploadSuballocation d;
+    CHECK_OK(alloc.Allocate(3072, d));
+    CHECK_EQ(d.offset, 0ull);
+    CHECK_EQ(d.size_bytes, 3072ull);
+    CHECK_EQ(d.slab_id, a.slab_id);
+    CHECK_EQ(alloc.GetStats().reuses, 1ull);
+    CHECK_EQ(alloc.GetStats().wrap_arounds, 1ull);
+
+    // A fresh allocation past the high-water mark is not a reuse.
+    GpuUploadSuballocation e;
+    CHECK_OK(alloc.Allocate(1536, e));
+    CHECK_EQ(e.offset, 3072ull + 1536ull);
+    CHECK_EQ(alloc.GetStats().reuses, 1ull);
+    CHECK_EQ(alloc.GetStats().wrap_arounds, 1ull);
+}
+
+// The 48 KiB threshold: exactly 48 KiB is slab-served, 48 KiB + 1 falls back to
+// a standalone commit, and a zero request is refused.
+void TestGpuUploadSuballocThreshold() {
+    using namespace blackwall::gpu;
+    GpuUploadSuballocator alloc;
+
+    GpuUploadSuballocation zero;
+    CHECK_FAIL(alloc.Allocate(0, zero));
+    CHECK_EQ(alloc.GetStats().refusals, 1ull);
+
+    GpuUploadSuballocation at_limit;
+    CHECK_OK(alloc.Allocate(kGpuUploadSmallBufferMaxBytes, at_limit));
+    CHECK_EQ(at_limit.kind, GpuUploadSuballocKind::SlabSuballocation);
+
+    GpuUploadSuballocation over;
+    CHECK_OK(alloc.Allocate(kGpuUploadSmallBufferMaxBytes + 1, over));
+    CHECK_EQ(over.kind, GpuUploadSuballocKind::StandaloneCommit);
+    CHECK_EQ(over.slab_id, kNullGpuUploadSlabId);
+    CHECK_EQ(over.offset, 0ull);
+    CHECK_EQ(over.standalone_token == 0, false);
+    CHECK_EQ(alloc.GetStats().fallbacks, 1ull);
+
+    // The standalone token validates its own free and refuses a double free.
+    CHECK_OK(alloc.Free(over));
+    CHECK_FAIL(alloc.Free(over));
+
+    // A forged slab range is refused and leaves the accounting alone.
+    GpuUploadSuballocation forged = at_limit;
+    forged.offset = at_limit.offset + kGpuUploadSuballocAlignment;
+    CHECK_FAIL(alloc.Free(forged));
+    CHECK_EQ(alloc.GetStats().live_bytes, at_limit.size_bytes);
+    CHECK_OK(alloc.Free(at_limit));
+}
+
+// A host without GPU_UPLOAD falls back cleanly: every request answers a
+// standalone commit with its own token, and nothing is sub-allocated.
+void TestGpuUploadSuballocUnavailableFallback() {
+    using namespace blackwall::gpu;
+    GpuUploadSuballocator alloc;
+    alloc.SetGpuUploadAvailable(false);
+    CHECK_EQ(alloc.gpu_upload_available(), false);
+
+    GpuUploadSuballocation a;
+    GpuUploadSuballocation b;
+    CHECK_OK(alloc.Allocate(4096, a));
+    CHECK_OK(alloc.Allocate(4096, b));
+    CHECK_EQ(a.kind, GpuUploadSuballocKind::StandaloneCommit);
+    CHECK_EQ(b.kind, GpuUploadSuballocKind::StandaloneCommit);
+    CHECK_EQ(a.slab_id, kNullGpuUploadSlabId);
+    CHECK(a.standalone_token != b.standalone_token);
+    CHECK_EQ(a.size_bytes, 4608ull);  // 4096 rounded up to 1536-alignment
+    CHECK_EQ(alloc.SlabCount(), 0ull);
+    CHECK_EQ(alloc.GetStats().fallbacks, 2ull);
+
+    CHECK_OK(alloc.Free(a));
+    CHECK_OK(alloc.Free(b));
+    CHECK_FAIL(alloc.Free(a));
+
+    // Turning GPU_UPLOAD back on resumes slab sub-allocation.
+    alloc.SetGpuUploadAvailable(true);
+    GpuUploadSuballocation c;
+    CHECK_OK(alloc.Allocate(4096, c));
+    CHECK_EQ(c.kind, GpuUploadSuballocKind::SlabSuballocation);
+    CHECK_EQ(alloc.SlabCount(), 1ull);
+    CHECK_OK(alloc.Free(c));
+}
+
+// A slab that cannot hold another 48 KiB buffer makes room by committing a
+// second 4 MiB slab, with its own stable slab id.
+void TestGpuUploadSuballocNewSlab() {
+    using namespace blackwall::gpu;
+    GpuUploadSuballocator alloc;
+
+    const uint64_t block = kGpuUploadSmallBufferMaxBytes;
+    std::vector<GpuUploadSuballocation> held;
+    // 4 MiB holds 85 whole 48 KiB blocks; the 86th needs a second slab.
+    for (int i = 0; i < 86; ++i) {
+        GpuUploadSuballocation block_alloc;
+        CHECK_OK(alloc.Allocate(block, block_alloc));
+        CHECK_EQ(block_alloc.kind, GpuUploadSuballocKind::SlabSuballocation);
+        CHECK_EQ(block_alloc.offset % kGpuUploadSuballocAlignment, 0ull);
+        held.push_back(block_alloc);
+    }
+    CHECK_EQ(alloc.SlabCount(), 2ull);
+    CHECK(alloc.HasSlab(held.front().slab_id));
+    CHECK(alloc.HasSlab(held.back().slab_id));
+    CHECK(held.front().slab_id != held.back().slab_id);
+    CHECK_EQ(alloc.GetStats().committed_bytes, 2ull * kGpuUploadSuballocSlabBytes);
+    CHECK_EQ(alloc.GetStats().allocations, 86ull);
+
+    for (const GpuUploadSuballocation& block_alloc : held) {
+        CHECK_OK(alloc.Free(block_alloc));
+    }
+    CHECK_EQ(alloc.Trim(), 2ull * kGpuUploadSuballocSlabBytes);
+    CHECK_EQ(alloc.SlabCount(), 0ull);
+    CHECK_EQ(alloc.GetStats().live_bytes, 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #999: background standing copy slabs
+// ---------------------------------------------------------------------------
+
+template <typename Predicate>
+bool WaitFor(Predicate predicate, int max_milliseconds = 5000) {
+    for (int waited = 0; waited < max_milliseconds; ++waited) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return predicate();
+}
+
+void TestStandingCopySlabAcquireReleaseAndRezero() {
+    using namespace blackwall::gpu;
+    BackgroundStandingCopySlabs pool(kStandingCopySlabBytes, 1);
+    CHECK_EQ(pool.standing_count(), 1u);
+
+    // Requests are refused when empty or not strictly under 1 MiB.
+    StandingCopySlab refused;
+    CHECK_FAIL(pool.Acquire(0, refused));
+    CHECK_FAIL(pool.Acquire(kStandingCopyRequestLimitBytes, refused));
+    CHECK_FAIL(pool.Acquire(kStandingCopyRequestLimitBytes + 1024, refused));
+    CHECK_EQ(pool.GetStats().refusals, 3ull);
+    CHECK_EQ(refused.valid(), false);
+
+    // With no standing slab ready the caller prepares one through the single
+    // maker and receives it zeroed.
+    StandingCopySlab slab;
+    CHECK_OK(pool.Acquire(kStandingCopyRequestLimitBytes - 1, slab));
+    CHECK(slab.valid());
+    CHECK_EQ(slab.bytes, kStandingCopySlabBytes);
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 0ull);
+    CHECK_EQ(pool.GetStats().slabs_made, 1ull);
+    CHECK_EQ(pool.GetStats().foreground_makes, 1ull);
+    CHECK_EQ(pool.GetStats().acquires, 1ull);
+
+    // Only a checked-out slab exposes its mirrored bytes.
+    uint8_t* bytes = pool.SlabData(slab.slab_id);
+    CHECK(bytes != nullptr);
+    if (bytes != nullptr) {
+        bytes[0] = 0xAB;
+        bytes[17] = 0xCD;
+    }
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 2ull);
+
+    // A second acquire with nothing ready prepares another slab (single maker).
+    StandingCopySlab second;
+    CHECK_OK(pool.Acquire(1024, second));
+    CHECK(second.slab_id != slab.slab_id);
+
+    // Releasing the first slab hands it to the re-zero path; checking it out
+    // again gives the same id, zeroed.
+    CHECK_OK(pool.Release(slab));
+    CHECK_EQ(pool.GetStats().releases, 1ull);
+    CHECK_FAIL(pool.Release(slab));  // double release rejected
+    CHECK(pool.SlabData(slab.slab_id) == nullptr);
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 2ull);  // still dirty until re-zeroed
+
+    // Releasing the second slab as well leaves both dirty and Ready empty; a
+    // top-up re-zeroes both rather than allocating new slabs.
+    CHECK_OK(pool.Release(second));
+    const uint64_t made_before = pool.GetStats().slabs_made;
+    pool.EnsureStanding();
+    CHECK_EQ(pool.GetStats().slabs_made, made_before);
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 0ull);
+
+    StandingCopySlab again;
+    CHECK_OK(pool.Acquire(2048, again));
+    CHECK_EQ(pool.NonZeroBytes(again.slab_id), 0ull);
+    CHECK(again.slab_id == slab.slab_id || again.slab_id == second.slab_id);
+    CHECK_OK(pool.Release(again));
+
+    // Unknown slabs are refused cleanly.
+    StandingCopySlab unknown;
+    unknown.slab_id = 9999;
+    unknown.bytes = kStandingCopySlabBytes;
+    CHECK_FAIL(pool.Release(unknown));
+    CHECK(pool.SlabData(9999) == nullptr);
+}
+
+// Single-maker deduplication: concurrent callers that need the standing set
+// filled while one make is in flight join that make rather than each starting
+// their own.
+void TestStandingCopySlabSingleMakerDedup() {
+    using namespace blackwall::gpu;
+    BackgroundStandingCopySlabs pool(kStandingCopySlabBytes, 1);
+
+    std::atomic<bool> hook_entered{false};
+    std::atomic<bool> release_hook{false};
+    pool.SetMakeHook([&]() {
+        hook_entered.store(true);
+        while (!release_hook.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    std::thread maker([&]() { pool.EnsureStanding(); });
+    CHECK(WaitFor([&]() { return hook_entered.load(); }));
+
+    constexpr int kJoiners = 7;
+    std::vector<std::thread> joiners;
+    joiners.reserve(kJoiners);
+    for (int i = 0; i < kJoiners; ++i) {
+        joiners.emplace_back([&]() { pool.EnsureStanding(); });
+    }
+
+    // Every joiner finds the make in flight and joins it instead of starting a
+    // make of its own.
+    CHECK(WaitFor([&]() { return pool.GetStats().dedup_waiters == kJoiners; }));
+    release_hook.store(true);
+    maker.join();
+    for (std::thread& joiner : joiners) {
+        joiner.join();
+    }
+    pool.SetMakeHook(nullptr);
+
+    const StandingCopySlabStats stats = pool.GetStats();
+    CHECK_EQ(stats.slabs_made, 1ull);
+    CHECK_EQ(stats.slabs_zeroed, 1ull);
+    CHECK_EQ(stats.background_makes, 0ull);
+    CHECK_EQ(stats.foreground_makes, 1ull);
+    CHECK_EQ(stats.dedup_waiters, static_cast<uint64_t>(kJoiners));
+    CHECK_EQ(stats.ready, 1ull);
+}
+
+// The background worker pre-allocates and zeroes the standing set, tops it back
+// up after an acquire and re-zeroes a released slab before it is handed out.
+void TestStandingCopySlabBackgroundWorker() {
+    using namespace blackwall::gpu;
+    BackgroundStandingCopySlabs pool(kStandingCopySlabBytes, 3);
+    CHECK_EQ(pool.running(), false);
+    CHECK_OK(pool.Start());
+    CHECK_EQ(pool.running(), true);
+    CHECK_OK(pool.Start());  // idempotent
+
+    // The worker fills the standing set with zeroed slabs.
+    CHECK(WaitFor([&]() { return pool.GetStats().ready == 3u; }));
+    StandingCopySlabStats stats = pool.GetStats();
+    CHECK_EQ(stats.slabs_made, 3ull);
+    CHECK_EQ(stats.background_makes, 3ull);
+    CHECK_EQ(stats.foreground_makes, 0ull);
+    CHECK_EQ(stats.zeroed_bytes, 3ull * kStandingCopySlabBytes);
+
+    // Acquiring a slab takes a ready one (the worker made it) and the worker
+    // tops the standing set back up with a new zeroed slab.
+    StandingCopySlab slab;
+    CHECK_OK(pool.Acquire(64ull * 1024ull, slab));
+    CHECK(slab.valid());
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 0ull);
+    CHECK(WaitFor([&]() { return pool.GetStats().ready == 3u; }));
+    stats = pool.GetStats();
+    CHECK_EQ(stats.slabs_made, 4ull);
+    CHECK_EQ(stats.background_makes >= 4ull, true);
+
+    // Writing into the slab and releasing it makes the worker re-zero it; the
+    // slab count does not grow while a released slab can be re-zeroed.
+    uint8_t* bytes = pool.SlabData(slab.slab_id);
+    CHECK(bytes != nullptr);
+    if (bytes != nullptr) {
+        bytes[0] = 0x5A;
+        bytes[64ull * 1024ull - 1] = 0x5A;
+    }
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 2ull);
+    CHECK_OK(pool.Release(slab));
+    // The worker re-zeroes the released slab back into the standing set; the
+    // released slab comes back clean and no new slab is allocated for it.
+    CHECK(WaitFor([&]() {
+        return pool.GetStats().ready >= 3u && pool.NonZeroBytes(slab.slab_id) == 0ull;
+    }));
+    CHECK_EQ(pool.NonZeroBytes(slab.slab_id), 0ull);
+    CHECK_EQ(pool.GetStats().slabs_made, 4ull);
+
+    // Stopping joins the worker and leaves the ready slabs acquireable.
+    pool.Stop();
+    CHECK_EQ(pool.running(), false);
+    StandingCopySlab after_stop;
+    CHECK_OK(pool.Acquire(4096, after_stop));
+    CHECK_EQ(pool.NonZeroBytes(after_stop.slab_id), 0ull);
+    CHECK_OK(pool.Release(after_stop));
+}
+
 }  // namespace
 
 int main() {
@@ -602,6 +994,14 @@ int main() {
     TestInvalidArguments();
     TestRetireKeepsLiveSlabs();
     TestOneMibBoundary();
+    TestGpuUploadSuballocAlignment();
+    TestGpuUploadSuballocWrapAround();
+    TestGpuUploadSuballocThreshold();
+    TestGpuUploadSuballocUnavailableFallback();
+    TestGpuUploadSuballocNewSlab();
+    TestStandingCopySlabAcquireReleaseAndRezero();
+    TestStandingCopySlabSingleMakerDedup();
+    TestStandingCopySlabBackgroundWorker();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "[shadow-slab] %d check(s) failed\n", g_failures);

@@ -39,10 +39,16 @@
 // RetireUnusedSlabs (hence the stable-id lookup below), and exposes
 // Allocate/Free/RetireUnusedSlabs/Stats.
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -261,6 +267,298 @@ private:
     std::size_t fallback_count_ = 0;
     std::int64_t next_slab_id_ = 0;
     std::size_t next_standalone_token_ = 1;
+};
+
+// ---------------------------------------------------------------------------
+// Issue #999: 1536-byte aligned small-buffer GPU_UPLOAD sub-allocator
+// ---------------------------------------------------------------------------
+//
+// A title issues thousands of small transient and upload buffers a frame, and
+// one committed GPU_UPLOAD resource per buffer pays the host's per-allocation
+// cost for every one of them. `GpuUploadSuballocator` packs the small buffers
+// (at or under 48 KiB) into 4 MiB GPU_UPLOAD (CPU-visible VRAM) slabs carved on
+// 1536-byte boundaries, the least common multiple of the small alignments the
+// usual buffer kinds ask for (LCM(512, 256, 16, 12, 8, 4, 2, 1) = 1536), so a
+// small buffer lands without a per-buffer pad. The allocator is device-free
+// bookkeeping: a slab is an abstract record and the caller maps a slab id to
+// the host GPU_UPLOAD resource it commits.
+//
+// A host without the GPU_UPLOAD heap (or a run that opted out) reports
+// unavailable and every request answers a standalone commit instead, so the
+// caller falls back to the committed path it had with nothing to undo. A
+// buffer above the 48 KiB threshold is served standalone for the same reason.
+// All public methods are thread-safe so concurrent recording threads can share
+// one allocator. With the class B switch off the caller keeps its existing
+// path and never calls this allocator.
+
+inline constexpr uint64_t kGpuUploadSmallBufferMaxBytes = 48ull * 1024ull;         // 48 KiB
+inline constexpr uint64_t kGpuUploadSuballocSlabBytes = 4ull * 1024ull * 1024ull;  // 4 MiB
+// LCM(512, 256, 16, 12, 8, 4, 2, 1): every offset this allocator hands out is a
+// multiple of it.
+inline constexpr uint64_t kGpuUploadSuballocAlignment = 1536ull;
+
+enum class GpuUploadSuballocKind : int {
+    // Carved from a GPU_UPLOAD slab; `slab_id` and `offset` are meaningful.
+    SlabSuballocation = 0,
+    // Fallback: its own commit. `slab_id` is `kNullGpuUploadSlabId`.
+    StandaloneCommit = 1,
+};
+
+inline constexpr uint64_t kNullGpuUploadSlabId = 0;
+
+// The result of one `GpuUploadSuballocator::Allocate` call.
+struct GpuUploadSuballocation {
+    GpuUploadSuballocKind kind = GpuUploadSuballocKind::StandaloneCommit;
+    uint64_t slab_id = kNullGpuUploadSlabId;  // stable slab handle, never reused
+    uint64_t offset = 0;                      // multiple of alignment(), slab kind only
+    uint64_t size_bytes = 0;                  // aligned size handed out
+    uint64_t requested_bytes = 0;             // size the caller asked for
+    uint64_t standalone_token = 0;            // matched by Free on the fallback kind
+};
+
+// What the sub-allocator has done, for a statistics call or a test.
+struct GpuUploadSuballocStats {
+    uint64_t slabs = 0;            // slabs kept right now
+    uint64_t committed_bytes = 0;  // slabs * slab_bytes
+    uint64_t allocations = 0;      // slab sub-allocations served
+    uint64_t reuses = 0;           // served from a block a free had given back
+    // First-fit wrapped back to an offset above which a slab had already handed
+    // bytes out (a freed early block was reused before fresh tail bytes).
+    uint64_t wrap_arounds = 0;
+    uint64_t frees = 0;        // slab sub-allocations freed
+    uint64_t coalesces = 0;    // adjacent free blocks merged on free
+    uint64_t fallbacks = 0;    // served standalone (GPU_UPLOAD unavailable or too big)
+    uint64_t refusals = 0;     // invalid requests refused
+    uint64_t live_bytes = 0;   // bytes handed out in slabs and not freed
+    uint64_t peak_live_bytes = 0;
+};
+
+class GpuUploadSuballocator {
+public:
+    // `slab_bytes` is the size of every GPU_UPLOAD slab the allocator carves;
+    // `alignment` is the sub-allocation alignment (1536 bytes by default).
+    // Both are normalised to a usable state: a zero or undersized slab becomes
+    // `kGpuUploadSuballocSlabBytes`, a zero alignment becomes
+    // `kGpuUploadSuballocAlignment`.
+    explicit GpuUploadSuballocator(uint64_t slab_bytes = kGpuUploadSuballocSlabBytes,
+                                   uint64_t alignment = kGpuUploadSuballocAlignment);
+
+    GpuUploadSuballocator(const GpuUploadSuballocator&) = delete;
+    GpuUploadSuballocator& operator=(const GpuUploadSuballocator&) = delete;
+
+    // Whether the GPU_UPLOAD heap is available on this host. When false every
+    // request answers `GpuUploadSuballocKind::StandaloneCommit`, so the caller
+    // falls back cleanly to the committed path.
+    void SetGpuUploadAvailable(bool available) noexcept;
+    bool gpu_upload_available() const noexcept;
+
+    // Sub-allocates `bytes` on the alignment. A zero request is refused and
+    // counted. A request at or under `kGpuUploadSmallBufferMaxBytes` while
+    // GPU_UPLOAD is available is carved from a 1536-byte-aligned free block of a
+    // 4 MiB slab (first-fit, creating a slab when none fits); anything larger or
+    // a host without GPU_UPLOAD falls back to `StandaloneCommit` with a unique
+    // `standalone_token` that `Free` validates.
+    Status Allocate(uint64_t bytes, GpuUploadSuballocation& out);
+
+    // Frees a previous allocation. A slab sub-allocation validates the exact
+    // live (slab_id, offset, size_bytes) before mutating free lists, so a
+    // double free or forged range is refused and counted. A standalone fallback
+    // validates its (standalone_token, size_bytes).
+    Status Free(const GpuUploadSuballocation& alloc);
+
+    // Retires every wholly free slab and answers the bytes given back.
+    uint64_t Trim();
+
+    GpuUploadSuballocStats GetStats() const;
+
+    // Drops every slab, live record and counter; slab ids restart after it.
+    void Clear();
+
+    uint64_t slab_bytes() const noexcept;
+    uint64_t alignment() const noexcept;
+    uint64_t SlabCount() const;
+    bool HasSlab(uint64_t slab_id) const;
+
+private:
+    struct FreeBlock {
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+
+    struct Slab {
+        uint64_t slab_id = kNullGpuUploadSlabId;
+        uint64_t size = 0;
+        uint64_t high_water = 0;  // highest end offset handed out so far
+        uint64_t last_offset = 0; // offset of the most recent allocation
+        bool had_allocation = false;
+        std::vector<FreeBlock> free_blocks;  // sorted, coalesced
+    };
+
+    struct LiveRecord {
+        uint64_t slab_id = kNullGpuUploadSlabId;
+        uint64_t offset = 0;
+        uint64_t size_bytes = 0;
+    };
+
+    struct StandaloneRecord {
+        uint64_t token = 0;
+        uint64_t size_bytes = 0;
+    };
+
+    Slab* FindSlabLocked(uint64_t slab_id);
+    const Slab* FindSlabLocked(uint64_t slab_id) const;
+    void CoalesceLocked(Slab& slab);
+    GpuUploadSuballocation AllocateStandaloneLocked(uint64_t aligned_size, uint64_t requested);
+    uint64_t AlignUp(uint64_t value, uint64_t alignment) const noexcept;
+
+    mutable std::mutex mutex_;
+    uint64_t slab_bytes_;
+    uint64_t alignment_;
+    std::atomic<bool> gpu_upload_available_{true};
+    std::vector<Slab> slabs_;
+    std::vector<LiveRecord> live_;
+    std::vector<StandaloneRecord> standalones_;
+    uint64_t next_slab_id_ = 1;
+    uint64_t next_standalone_token_ = 1;
+    GpuUploadSuballocStats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// Issue #999: background standing copy slabs
+// ---------------------------------------------------------------------------
+//
+// A mirrored staging copy of a small resource (under 1 MiB) had its bytes
+// allocated and zeroed on the recording thread, so the first copy of each
+// frame paid for the allocation and the zero fill on the caller's thread. A
+// standing set of pre-allocated, pre-zeroed slabs kept by a background worker
+// hands a ready slab to the recording thread instead, and a released slab goes
+// back to the worker to be zeroed again before it is handed out.
+//
+// Concurrent recording threads that need a slab while the standing set is being
+// filled share a single maker: the first thread becomes the maker of the refill
+// and the others join the in-flight make (counted as dedup waiters) instead of
+// each starting a make of their own, so one make runs no matter how many
+// threads ask at once. With the class B switch off the caller keeps its
+// on-thread allocation and zero-fill path.
+
+inline constexpr uint64_t kStandingCopySlabBytes = 1ull << 20;             // 1 MiB
+inline constexpr uint64_t kStandingCopyRequestLimitBytes = 1ull << 20;     // requests are < 1 MiB
+inline constexpr uint32_t kStandingCopyDefaultCount = 4;
+
+// A handed-out standing copy slab: its stable id and capacity in bytes.
+struct StandingCopySlab {
+    uint64_t slab_id = 0;
+    uint64_t bytes = 0;
+    bool valid() const noexcept { return slab_id != 0; }
+};
+
+struct StandingCopySlabStats {
+    uint64_t slabs_made = 0;        // slabs allocated so far
+    uint64_t slabs_zeroed = 0;      // slabs prepared (allocated or re-zeroed)
+    uint64_t zeroed_bytes = 0;      // bytes zero-filled across every preparation
+    uint64_t background_makes = 0;  // slabs prepared by the background worker
+    uint64_t foreground_makes = 0;  // slabs prepared on a requesting thread
+    uint64_t dedup_waiters = 0;     // concurrent requests that joined a make in flight
+    uint64_t acquires = 0;          // slabs handed out
+    uint64_t releases = 0;          // slabs returned
+    uint64_t refusals = 0;          // invalid requests or releases refused
+    uint64_t ready = 0;             // zeroed slabs standing ready right now
+};
+
+class BackgroundStandingCopySlabs {
+public:
+    explicit BackgroundStandingCopySlabs(uint64_t slab_bytes = kStandingCopySlabBytes,
+                                         uint32_t standing_count = kStandingCopyDefaultCount);
+    ~BackgroundStandingCopySlabs();
+    BackgroundStandingCopySlabs(const BackgroundStandingCopySlabs&) = delete;
+    BackgroundStandingCopySlabs& operator=(const BackgroundStandingCopySlabs&) = delete;
+
+    // Starts the background worker that keeps `standing_count()` zeroed slabs
+    // ready. Idempotent; refuses a pool configured with no standing slabs.
+    Status Start();
+    void Stop();
+    bool running() const noexcept;
+
+    // Tops the standing set back up to `standing_count()` zeroed slabs. Single
+    // maker: the first caller makes and any concurrent caller joins the make in
+    // flight (counted in `dedup_waiters`) instead of starting another. A
+    // released slab is re-zeroed before a new one is allocated. Answers the new
+    // slabs this call allocated.
+    uint64_t EnsureStanding();
+
+    // Hands out a zeroed slab able to hold `bytes`. The request must be positive
+    // and smaller than `kStandingCopyRequestLimitBytes` (1 MiB) and fit in one
+    // slab; anything else is refused and counted. When no zeroed slab is
+    // standing, the caller prepares one through the single-maker path.
+    Status Acquire(uint64_t bytes, StandingCopySlab& out);
+
+    // Returns a slab to the pool, which marks it for re-zeroing before it is
+    // handed out again. A slab this pool did not hand out, or one already
+    // returned, is refused and counted.
+    Status Release(const StandingCopySlab& slab);
+
+    // The mirrored staging bytes of a checked-out slab, zeroed when the slab
+    // was handed out. Null when the id is unknown or the slab is not checked
+    // out.
+    uint8_t* SlabData(uint64_t slab_id);
+    const uint8_t* SlabData(uint64_t slab_id) const;
+
+    // How many bytes of a slab are non-zero: 0 right after a zeroed slab was
+    // handed out, non-zero once the caller wrote into it.
+    uint64_t NonZeroBytes(uint64_t slab_id) const;
+
+    StandingCopySlabStats GetStats() const;
+    uint64_t slab_bytes() const noexcept;
+    uint32_t standing_count() const noexcept;
+
+    // Optional hook run on the maker's thread after a slab is chosen for
+    // preparation and before it is zeroed, so a test can hold one make in
+    // flight and observe the concurrent callers that join it. Null (the
+    // default) changes nothing.
+    using MakeHook = std::function<void()>;
+    void SetMakeHook(MakeHook hook);
+
+private:
+    struct Slab {
+        uint64_t slab_id = 0;
+        uint64_t bytes = 0;
+        bool checked_out = false;
+        std::vector<uint8_t> storage;
+    };
+
+    struct Preparation {
+        bool is_new = true;
+        uint64_t slab_id = 0;
+        Slab* reused = nullptr;
+    };
+
+    // Picks the next slab to prepare: the oldest released slab needing a
+    // re-zero, or a new slab id. Called with the lock held and `making_` set by
+    // the caller.
+    Preparation PickPreparationLocked();
+    // Prepares one slab into the standing set. Called with the lock held and
+    // `making_` set; releases the lock while the bytes are allocated and
+    // zeroed, then re-acquires it.
+    void PrepareOneLocked(std::unique_lock<std::mutex>& lock, Preparation prep, bool background);
+    uint64_t EnsureStandingInternal(bool background);
+    Slab* FindSlabLocked(uint64_t slab_id);
+    const Slab* FindSlabLocked(uint64_t slab_id) const;
+    void WorkerLoop();
+
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    uint64_t slab_bytes_;
+    uint32_t standing_count_;
+    bool making_ = false;
+    bool running_ = false;
+    bool stop_ = false;
+    std::thread worker_;
+    std::vector<std::unique_ptr<Slab>> slabs_;  // stable addresses for SlabData
+    std::vector<uint64_t> ready_;               // zeroed slabs ready to hand out
+    std::vector<uint64_t> dirty_;               // released slabs needing a re-zero
+    MakeHook make_hook_;
+    uint64_t next_slab_id_ = 1;
+    StandingCopySlabStats stats_;
 };
 
 }  // namespace blackwall::gpu

@@ -395,6 +395,66 @@ GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, boo
 bool GpuUploadBackingEnabled();
 
 // ---------------------------------------------------------------------------
+// Issue #999: small-buffer GPU_UPLOAD sub-allocator and standing copy slabs
+// ---------------------------------------------------------------------------
+//
+// Two fine-grained slab allocators sit behind class B switches, both off by
+// default, so a run with the switches unset keeps the existing `VramSlabPool`
+// and `PlacedShadowSlabAllocator` paths unchanged.
+//
+//  * `BLACKWALL_GPU_UPLOAD_SUBALLOC_SLABS` arms the 1536-byte aligned
+//    small-buffer GPU_UPLOAD sub-allocator (`GpuUploadSuballocator`, beside the
+//    placed shadow slab allocator): small buffers at or under 48 KiB are packed
+//    into 4 MiB GPU_UPLOAD (CPU-visible VRAM) slabs and fall back cleanly to a
+//    standalone commit when GPU_UPLOAD is unavailable (`DecideGpuUploadBacking`
+//    says `kUnsupported`, `kDisabledByEnv` or `kRefused`).
+//  * `BLACKWALL_STANDING_COPY_SLABS` arms the background standing copy slabs
+//    (`BackgroundStandingCopySlabs`): a background worker pre-allocates and
+//    zeroes the mirrored staging slabs that serve copies smaller than 1 MiB,
+//    and concurrent recording threads share a single maker rather than each
+//    starting a make of their own.
+//
+// Both switches are exact `1`: an absent, empty or other value leaves the
+// mechanism off.
+
+inline constexpr const char* kGpuUploadSuballocSlabsEnvVar =
+    "BLACKWALL_GPU_UPLOAD_SUBALLOC_SLABS";
+inline constexpr const char* kStandingCopySlabsEnvVar =
+    "BLACKWALL_STANDING_COPY_SLABS";
+
+// Exact "1" arms the small-buffer GPU_UPLOAD sub-allocator; any other value or
+// unset leaves it off.
+bool GpuUploadSuballocSlabsEnabled() noexcept;
+
+// Exact "1" arms the background standing copy slabs; any other value or unset
+// leaves it off.
+bool StandingCopySlabsEnabled() noexcept;
+
+// Where a small buffer the runner is about to place goes, once the class B
+// switch and the host's GPU_UPLOAD answer are both known.
+enum class GpuUploadSmallBufferRoute {
+    // Packed into a 1536-byte-aligned 4 MiB GPU_UPLOAD slab.
+    kSuballocSlab = 0,
+    // A standalone commit: GPU_UPLOAD is unavailable, opted out or refused, or
+    // the buffer is above the 48 KiB small-buffer threshold.
+    kStandaloneCommit = 1,
+    // The class B switch is off: the caller keeps its existing path.
+    kSwitchOff = 2,
+};
+
+const char* GpuUploadSmallBufferRouteName(GpuUploadSmallBufferRoute route) noexcept;
+
+// Decides the small-buffer route. `probed` and `supported` are the device's
+// answer to `D3D12_OPTIONS16::GPUUploadHeapSupported` and whether that answer
+// was read at all; `enabled` is the GPU_UPLOAD opt-out switch (`true` when the
+// run did not opt out); `suballoc_enabled` is the class B switch. With the
+// switch off the answer is `kSwitchOff` whatever the host says; with it on, a
+// request the GPU_UPLOAD backing refuses or a buffer past the small-buffer
+// threshold answers `kStandaloneCommit`, so the caller falls back cleanly.
+GpuUploadSmallBufferRoute PlanGpuUploadSmallBuffer(bool probed, bool supported, bool enabled,
+                                                   bool suballoc_enabled, uint64_t bytes);
+
+// ---------------------------------------------------------------------------
 // The opt-in shared-memory spill guard (issue #754)
 // ---------------------------------------------------------------------------
 //
