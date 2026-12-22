@@ -61,6 +61,10 @@ struct WatchedPage {
     uint32_t index = 0;
     DWORD original_protection = PAGE_READWRITE;
     bool dirty = false;
+    // Issue #1013: how many live Watch calls cover this page. Overlapping
+    // watches share one entry and one read-only protection, and the page stays
+    // watched until the last of them unwatches it.
+    uint32_t watch_count = 1;
 };
 
 // One address shard: the lock, the journal of the watched pages whose first
@@ -120,6 +124,58 @@ uintptr_t PageBase(uintptr_t address) {
     return address & ~(static_cast<uintptr_t>(kWatchPageBytes) - 1);
 }
 
+// Issue #1013: the protection a handled write fault gives the page it answers.
+// The watch took the page to PAGE_READONLY from `original`, so the page goes
+// back to what `original` allowed, with write access: a page whose original
+// protection already carried a write class keeps that class exactly, so an
+// execute-write or write-copy page is not flattened to PAGE_READWRITE, and a
+// page that was read-only or execute-read keeps its execute class. A guard bit
+// on the original protection was consumed by the access that armed it, so it
+// is not put back.
+DWORD WritableProtectionFor(DWORD original) {
+    const DWORD base = original & 0xFFu;
+    switch (base) {
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return original & ~static_cast<DWORD>(PAGE_GUARD);
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE:
+            return PAGE_EXECUTE_READWRITE;
+        default:
+            return PAGE_READWRITE;
+    }
+}
+
+// Issue #1013: a handled write fault takes one page from the watch's read-only
+// to writable, so a cached region answer that still says read-only is stale
+// and the permission epoch has to move. The epoch is an atomic on a page every
+// module shares, and a title that writes a region faults once per 4 KiB page of
+// it, so the handler batches the bump: the first fault after the last bump
+// moves the epoch and the rest of that burst ride on it. Every other site that
+// protects or releases watched pages - Watch, Unwatch, Forget and TakeDirty -
+// bumps the epoch itself and clears the pending flag, so a burst that follows
+// one of them bumps the epoch once more.
+std::atomic<bool>& WritableEpochPending() {
+    static std::atomic<bool> pending{false};
+    return pending;
+}
+
+// The batched bump the fault handler uses: one bump per write burst.
+void InvalidatePermissionCacheOnce() {
+    if (!WritableEpochPending().exchange(true, std::memory_order_acq_rel)) {
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
+}
+
+// The unbatched bump for a protection change the caller just made: the epoch
+// moves now and the next write burst bumps once more of its own.
+void InvalidatePermissionCacheNow() {
+    WritableEpochPending().store(false, std::memory_order_release);
+    blackwall::console_insn::InvalidatePermissionCache();
+}
+
 // The handler answers a write to a page the watch holds: the page is marked,
 // made writable for the thread that faulted, and the instruction retried.
 // Every other fault is passed on untouched, so the runner's own crash paths
@@ -140,23 +196,32 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
     }
     const uintptr_t page = PageBase(static_cast<uintptr_t>(record->ExceptionInformation[1]));
     WatchShard& shard = WatchShards()[ShardIndexOf(page)];
-    DWORD previous = 0;
     {
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto it = shard.pages.find(page);
         if (it == shard.pages.end()) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        it->second.dirty = true;
-        shard.dirty.Set(static_cast<uint64_t>(page));
-        if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READWRITE,
-                            &previous)) {
-            // A page that cannot be made writable cannot be written: the fault
-            // is not the watch's any more and passes on as it would have.
+        // Issue #1013: the page is made writable first and recorded only once
+        // the host accepted the protection. A VirtualProtect that fails leaves
+        // the page as it was - the guest could not write it - so the fault is
+        // not the watch's, it passes on as it would have, and the journal is
+        // not told about a write that never landed. The protection the page
+        // gets is the one its original protection allowed plus write access,
+        // not a flat PAGE_READWRITE.
+        DWORD previous = 0;
+        const DWORD writable = WritableProtectionFor(it->second.original_protection);
+        if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, writable, &previous)) {
             RejectedFaults().fetch_add(1, std::memory_order_relaxed);
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        blackwall::console_insn::InvalidatePermissionCache();
+        it->second.dirty = true;
+        shard.dirty.Set(static_cast<uint64_t>(page));
+        // A page that was already writable was not transitioned by this fault,
+        // so no cached answer went stale and the epoch is left alone.
+        if (previous != writable) {
+            InvalidatePermissionCacheOnce();
+        }
         Faults().fetch_add(1, std::memory_order_relaxed);
     }
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -238,14 +303,18 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     // An already-watched page keeps the entry it had: Watch does not replace
     // its token, index, original_protection or dirty flag, so a successful
     // Watch over a page watched earlier leaves that earlier watch intact and
-    // owns only the pages that had no entry yet. Rollback therefore erases
-    // only the entries this call inserted (DonePage::inserted); a pre-existing
-    // entry keeps its metadata and the page goes back to the protection it
-    // already had (read-only), so its earlier watch keeps working.
+    // owns only the pages that had no entry yet. Issue #1013: an overlapping
+    // Watch counts one more holder on that entry instead, so the page stays
+    // watched read-only until the last holder unwatches it. Rollback therefore
+    // erases only the entries this call inserted (DonePage::inserted) and drops
+    // one holder from the entries it found; a pre-existing entry keeps its
+    // metadata and goes back to the watch's own read-only protection, so its
+    // earlier watch keeps working even if a handled write had left the page
+    // writable.
     struct DonePage {
         uint32_t shard_index;
         uintptr_t page;
-        DWORD previous_protection;
+        DWORD restore_protection;
         bool inserted;
     };
     std::vector<DonePage> done;
@@ -284,7 +353,7 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                     WatchShard& done_shard = WatchShards()[done_page.shard_index];
                     DWORD ignored = 0;
                     if (!VirtualProtect(reinterpret_cast<void*>(done_page.page), kWatchPageBytes,
-                                        done_page.previous_protection, &ignored)) {
+                                        done_page.restore_protection, &ignored)) {
                         // A rollback that cannot restore a page is as visible as
                         // the protection failure that started it.
                         PageFailures().fetch_add(1, std::memory_order_relaxed);
@@ -292,6 +361,14 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                     if (done_page.inserted) {
                         done_shard.pages.erase(done_page.page);
                         done_shard.dirty.Clear(static_cast<uint64_t>(done_page.page));
+                    } else {
+                        // Issue #1013: this call counted one holder on an entry
+                        // an earlier watch made. The rollback gives that holder
+                        // back and leaves the earlier watch armed.
+                        auto kept = done_shard.pages.find(done_page.page);
+                        if (kept != done_shard.pages.end() && kept->second.watch_count > 1) {
+                            --kept->second.watch_count;
+                        }
                     }
                 }
                 if (locked_shard != kWatchShardCount && locked_shard != shard_index) {
@@ -301,21 +378,32 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                 // Issue #697: this call changed page protections and rolled them
                 // back (or failed to), so a cached region answer is stale either
                 // way and the permission epoch moves before the error returns.
-                blackwall::console_insn::InvalidatePermissionCache();
+                InvalidatePermissionCacheNow();
                 return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
             }
             bool inserted = false;
-            if (shard.pages.find(page) == shard.pages.end()) {
+            auto existing = shard.pages.find(page);
+            if (existing == shard.pages.end()) {
                 WatchedPage entry;
                 entry.token = token;
                 entry.index = index;
                 entry.original_protection = previous;
                 entry.dirty = false;
+                entry.watch_count = 1;
                 shard.pages.emplace(page, entry);
                 shard.dirty.Clear(static_cast<uint64_t>(page));
                 inserted = true;
+            } else {
+                // Issue #1013: an overlapping watch shares the entry the first
+                // watch made - its token, index, original protection and dirty
+                // flag stay as they were - and only counts one more holder.
+                ++existing->second.watch_count;
             }
-            done.emplace_back(DonePage{shard_index, page, previous, inserted});
+            // A page this call inserted goes back to the protection it had
+            // before; a page an earlier watch already held goes back to the
+            // watch's own read-only protection, whatever this call saw.
+            const DWORD restore = inserted ? previous : PAGE_READONLY;
+            done.emplace_back(DonePage{shard_index, page, restore, inserted});
         }
     }
     // Issue #942: the range took the watch; count it beside the bytes the
@@ -324,7 +412,7 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     ProtectedRanges().fetch_add(1, std::memory_order_relaxed);
     WatchedBytes().fetch_add(bytes, std::memory_order_relaxed);
     // The watched pages just went read-only under every thread's feet.
-    blackwall::console_insn::InvalidatePermissionCache();
+    InvalidatePermissionCacheNow();
     return Status::Ok();
 #else
     (void)address;
@@ -369,6 +457,14 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
             if (it == shard.pages.end()) {
                 continue;
             }
+            // Issue #1013: an overlapping watch still holds this page, so only
+            // the last holder takes it out of the watch and puts its original
+            // protection back. A page another watch still holds stays
+            // read-only and keeps its entry and dirty bit.
+            if (it->second.watch_count > 1) {
+                --it->second.watch_count;
+                continue;
+            }
             DWORD ignored = 0;
             VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes,
                            it->second.original_protection, &ignored);
@@ -376,7 +472,7 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
             shard.pages.erase(it);
         }
     }
-    blackwall::console_insn::InvalidatePermissionCache();
+    InvalidatePermissionCacheNow();
 #else
     (void)address;
     (void)bytes;
@@ -437,7 +533,7 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
             token, dirty_pages, dirty_pages * static_cast<uint64_t>(kWatchPageBytes));
     }
     // The re-armed pages just went read-only under every thread's feet.
-    blackwall::console_insn::InvalidatePermissionCache();
+    InvalidatePermissionCacheNow();
     std::sort(out_indices.begin(), out_indices.end());
     out_indices.erase(std::unique(out_indices.begin(), out_indices.end()), out_indices.end());
     return Status::Ok();
@@ -465,7 +561,7 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
         }
     }
     // Every page the token held went back to its own protection.
-    blackwall::console_insn::InvalidatePermissionCache();
+    InvalidatePermissionCacheNow();
 #else
     (void)token;
 #endif

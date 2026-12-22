@@ -1303,6 +1303,131 @@ void TestTwoMiBClusterView() {
     }
 }
 
+// Issue #1013: a span committed at 2 MiB page size is one whole 2 MiB cluster
+// view, and the section promotion reads the span one 64 KiB page at a time.
+// DescribeSpan expands the cluster view into its 32 individual views and
+// describes every page, so a 2 MiB commit is promotable instead of NotFound.
+void TestTwoMiBClusterDescribeSpan() {
+    if (!XMemVirtualAllocator::TwoMiBViewSupported()) {
+        // The copy fallback binds 64 KiB pages rather than a cluster view, so
+        // there is no cluster view to expand.
+        return;
+    }
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                                 XMemPageSize::Page2MB, &base)
+                   .ok());
+    SX_REQUIRE(allocator.Commit(base, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+    XMemMetricsSnapshot snapshot =
+        metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.views_2mb == 1);
+
+    std::vector<XMemVirtualAllocator::XMemSpanPage> pages;
+    SX_REQUIRE(allocator
+                   .DescribeSpan(reinterpret_cast<uintptr_t>(base), kXMemClusterBytes, pages)
+                   .ok());
+    SX_REQUIRE(pages.size() == kXMemClusterPages);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        SX_REQUIRE(pages[i].va == reinterpret_cast<uintptr_t>(base) + i * kXMemPageBytes);
+        SX_REQUIRE(pages[i].pfn != kXMemInvalidPfn);
+        if (i > 0) {
+            SX_REQUIRE(pages[i].pfn == pages[i - 1].pfn + 1);
+        }
+    }
+
+    // Every page still maps the frame it describes, at the same address, and
+    // the 2 MiB view is gone: the span is 32 individual 64 KiB views now.
+    auto* bytes = static_cast<uint8_t*>(base);
+    bytes[0] = 0x5A;
+    bytes[kXMemPageBytes * 31 + 7] = 0xE1;
+    SX_REQUIRE(bytes[0] == 0x5A);
+    SX_REQUIRE(bytes[kXMemPageBytes * 31 + 7] == 0xE1);
+    SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.views_2mb == 0);
+    SX_REQUIRE(snapshot.views_2mb_total == 1);
+
+    // The frame behind the last described page holds the byte written to it.
+    std::vector<uint8_t> readback(kXMemPageBytes, 0);
+    SX_REQUIRE(store.CopyPageFromStore(pages[31].pfn, readback.data(), readback.size()).ok());
+    SX_REQUIRE(readback[7] == 0xE1);
+
+    // The expanded cluster still unmaps by page and releases whole.
+    SX_REQUIRE(allocator.Unmap(bytes + kXMemPageBytes, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages - 1);
+    SX_REQUIRE(allocator.Release(base, kXMemClusterBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #1013: an allocator torn down with a demoted 2 MiB cluster releases all
+// 32 split 64 KiB placeholders, not only the base one, so the whole 2 MiB range
+// is free for the next reservation at the same hint.
+void TestDestructorReleasesSplitClusterPlaceholders() {
+    if (!XMemVirtualAllocator::TwoMiBViewSupported()) {
+        return;
+    }
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* base = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                                     XMemPageSize::Page2MB, &base)
+                       .ok());
+        SX_REQUIRE(allocator.Commit(base, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+        // Unmapping one page splits the cluster into 32 64 KiB placeholders.
+        SX_REQUIRE(allocator
+                       .Unmap(static_cast<uint8_t*>(base) + kXMemPageBytes, kXMemPageBytes)
+                       .ok());
+    }
+    // Every placeholder of the split cluster is gone, so a fresh allocator can
+    // reserve the same 2 MiB at the same hint.
+    XMemVirtualAllocator second(store, metrics);
+    void* again = nullptr;
+    SX_REQUIRE(second
+                   .Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                            XMemPageSize::Page2MB, &again)
+                   .ok());
+    SX_REQUIRE(again == reinterpret_cast<void*>(kHint2MB));
+    SX_REQUIRE(second.Release(again, kXMemClusterBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #1013: a small range registered inside a larger one answers its own
+// frame for its own addresses, and an address past the small range still finds
+// the enclosing range instead of stopping at the smaller range that ends first.
+void TestNestedPageRegistryRanges() {
+    XMemPageRegistry registry;
+    const uint64_t outer_base = 0x20000000ull;
+    const std::vector<XMemPfn> outer_frames = {11, 12, 13, 14};
+    SX_REQUIRE(registry
+                   .RegisterPages(outer_base, outer_frames.size() * kXMemPageBytes, outer_frames,
+                                  kXMemPageBytes, kXMemPageRegistryKindHostPages, true)
+                   .ok());
+    const uint64_t inner_base = outer_base + kXMemPageBytes;
+    const std::vector<XMemPfn> inner_frames = {99};
+    SX_REQUIRE(registry
+                   .RegisterPages(inner_base, kXMemPageBytes, inner_frames, kXMemPageBytes,
+                                  kXMemPageRegistryKindHostPages, true)
+                   .ok());
+
+    // The inner range shadows the outer one for its own page only.
+    SX_REQUIRE(registry.PageFrame(inner_base) == 99);
+    SX_REQUIRE(registry.PageFrame(inner_base + 0x4321) == 99);
+    // Past the inner range, the enclosing outer range answers.
+    SX_REQUIRE(registry.PageFrame(outer_base) == 11);
+    SX_REQUIRE(registry.PageFrame(outer_base + 2 * kXMemPageBytes) == 13);
+    SX_REQUIRE(registry.PageFrame(outer_base + 3 * kXMemPageBytes + 0x40) == 14);
+    // Past the outer range nothing answers.
+    SX_REQUIRE(registry.PageFrame(outer_base + outer_frames.size() * kXMemPageBytes) ==
+               kXMemInvalidPfn);
+}
+
 // The reservation and copy-fallback path has to work where it is the only
 // mode, which is every non-Windows host: reserve without a hint, reserve at a
 // hint, and round-trip page contents through the copy fallback.
@@ -2878,6 +3003,9 @@ int main(int argc, char** argv) {
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
         {"twomib-cluster-view", TestTwoMiBClusterView},
+        {"twomib-cluster-describe-span", TestTwoMiBClusterDescribeSpan},
+        {"destructor-split-cluster-placeholders", TestDestructorReleasesSplitClusterPlaceholders},
+        {"nested-page-registry-ranges", TestNestedPageRegistryRanges},
 #if defined(__linux__)
         {"hintless-arena-blocked", TestHintlessReservationEscapesBlockedArena},
 #endif

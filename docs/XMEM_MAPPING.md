@@ -175,15 +175,26 @@ default: a run that asks for nothing gets the pagefile section and no watch.
   `BLACKWALL_XMEM_VEH_WATCH=1` (or `XMemSectionOptions::dirty_page_tracking`)
   maps those views read-only and installs one vectored exception handler for
   the process. A write faults on the host's 4 KiB protection page, the handler
-  records the caller's own index for that page - the PFN for the page store,
-  the frame's offset in the region for the unified manager - makes the page
-  writable for the faulting thread and lets the instruction run again. Asking
+  makes the page writable for the faulting thread, records the caller's own
+  index for that page - the PFN for the page store, the frame's offset in the
+  region for the unified manager - and lets the instruction run again. The
+  protection the page gets is the one it had before the watch with write
+  access, so an execute or write-copy page keeps its class instead of being
+  flattened to read-write, and a page the host refuses to make writable is not
+  recorded at all: the fault passes on and the page stays clean. Asking
   for the pages re-arms exactly the pages it reports, so each write is reported
   once and no write is lost. The watch is keyed by address and carries the
   caller's token, so two views of the same physical frame (`MapViewOfFile` over
   one section) are two watched pages with the same token and index: a write
-  through either one names that frame once. The granularity reported is the
+  through either one names that frame once. Overlapping watches on the same
+  address share one entry and count their holders: the entry keeps the first
+  watch's token and index, and the page stays watched read-only until the last
+  holder unwatches it. The granularity reported is the
   console's 64 KiB frame, whatever number of host pages inside it was written.
+  A handled write fault moves the process-wide permission epoch once for the
+  whole burst of faults rather than once per 4 KiB page; `Watch`, `Unwatch`,
+  `Forget` and `TakeDirty` still move it on every call that protects or
+  re-arms pages.
 
 The memory layer then tells the GPU side about it. `UnifiedMemoryManager` reports
 every allocation, free, mapping, unmapping and dirty answer to a
@@ -460,9 +471,13 @@ set, print their stderr line, and leave the test working directory empty.
   and one 2 MiB view (counted in `views_2mb`); on a host that does not support
   it, the same cluster keeps the 64 KiB placeholder or fallback path. A partial
   `Unmap` or `Decommit` of a 2 MiB view demotes the cluster to 64 KiB views,
-  which is counted as the 2 MiB view being released. A 2 MiB cluster view is
-  not a 64 KiB exact span, so `DescribeSpan` refuses it and the F71 section
-  promotion falls through to the direct opened-heap path unchanged.
+  which is counted as the 2 MiB view being released. `DescribeSpan` expands a
+  2 MiB cluster view the span touches into its 32 individual 64 KiB views
+  before describing the span, because the F71 section promotion swaps each
+  64 KiB page's view with its own placeholder, so a `Page2MB` commit is
+  promotable instead of refused. A split the store refuses part-way is rolled
+  back to the whole cluster view, and an allocator torn down with a demoted
+  cluster releases all 32 split 64 KiB placeholders.
 - One frame can be bound at several addresses through the alias count, but
   `Commit` still allocates fresh frames: a second view of a committed frame is
   added by `Map` or `MapScatter` naming its PFN, and there is no separate
@@ -499,7 +514,13 @@ set, print their stderr line, and leave the test working directory empty.
   second process writing the memory is not reported. A page that cannot be
   protected, or a reported page that cannot be re-armed, is counted
   (`PageFailureCount`) rather than throwing, so an unwatchable view degrades to
-  the unwatched behaviour.
+  the unwatched behaviour. A write fault the host refuses to make writable is
+  counted as a rejected fault (`RejectedFaultCount`), passes on unchanged and
+  records nothing, so the dirty journal never names a page the guest could not
+  write. The permission epoch a handled fault moves is batched to one bump per
+  burst, so a cached region answer that still says read-only can outlive the
+  first fault of the burst until the next explicit protection change or take;
+  the stale answer is the conservative one.
 - `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
   and the unified manager when they are constructed, and by the guest XMem
   allocator per guest allocation (issues #847 and #942). The switches are

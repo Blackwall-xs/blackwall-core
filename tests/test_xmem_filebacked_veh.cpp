@@ -26,6 +26,7 @@
 #else
 #  include "blackwall/gdk/xgameruntime_abi.h"
 #endif
+#include "blackwall/kernel/guest_virtual_query.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
@@ -335,6 +336,225 @@ void TestDirtyPageWatch() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1013: the watch's overlapping refcounts, the protection a handled
+// fault restores, a refused protection, and the batched permission epoch
+// ---------------------------------------------------------------------------
+
+constexpr size_t kWatchPage = 4096;
+
+DWORD ProtectionOf(const void* page) {
+    MEMORY_BASIC_INFORMATION info{};
+    const SIZE_T queried = VirtualQuery(page, &info, sizeof(info));
+    SX_REQUIRE(queried == sizeof(info));
+    return info.Protect;
+}
+
+// Writes one byte to `address` and reports whether the host raised an access
+// violation. Kept in a function of its own: a function that holds __try may
+// not also hold an object that needs unwinding.
+bool WriteRaisesFault(void* address, uint8_t value) {
+    __try {
+        *static_cast<volatile uint8_t*>(address) = value;
+        return false;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+}
+
+void TestWatchOverlapRefcounting() {
+    SX_REQUIRE(XMemDirtyPageWatch::Supported());
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const size_t pages_before = watch.WatchedPageCount();
+    const uint64_t faults_before = watch.HandledFaultCount();
+    const uint64_t token_first = 0x0000000010130001ull;
+    const uint64_t token_second = 0x0000000010130002ull;
+
+    auto* block = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 2 * kWatchPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    SX_REQUIRE(block != nullptr);
+
+    // The first watch covers both pages; the second overlaps the page the
+    // first already holds.
+    SX_REQUIRE(watch.Watch(block, 2 * kWatchPage, token_first, 4).ok());
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before + 2);
+    SX_REQUIRE(watch.Watch(block + kWatchPage, kWatchPage, token_second, 9).ok());
+    // One entry per host page, not one per watch: the overlap shares the entry
+    // and keeps the first watch's token and index.
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before + 2);
+    SX_REQUIRE(watch.WatchedPageCountFor(token_first) == 2);
+    SX_REQUIRE(watch.WatchedPageCountFor(token_second) == 0);
+
+    // Dropping the overlapping watch leaves the page armed under the first.
+    watch.Unwatch(block + kWatchPage, kWatchPage);
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before + 2);
+    SX_REQUIRE(ProtectionOf(block + kWatchPage) == PAGE_READONLY);
+
+    // A write still faults, is handled, and reports the first watch's index.
+    block[kWatchPage] = 0x5A;
+    SX_REQUIRE(block[kWatchPage] == 0x5A);
+    SX_REQUIRE(watch.HandledFaultCount() == faults_before + 1);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token_first, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1 && dirty[0] == 4);
+
+    // The final unwatch releases both pages and puts their own protection back.
+    watch.Unwatch(block, 2 * kWatchPage);
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before);
+    SX_REQUIRE(ProtectionOf(block) == PAGE_READWRITE);
+    SX_REQUIRE(ProtectionOf(block + kWatchPage) == PAGE_READWRITE);
+
+    // A failed overlapping watch leaves no holder behind: the page it covered
+    // is still held exactly once, so one unwatch releases it.
+    void* pair = VirtualAlloc(nullptr, 2 * kWatchPage, MEM_RESERVE, PAGE_NOACCESS);
+    SX_REQUIRE(pair != nullptr);
+    SX_REQUIRE(VirtualAlloc(pair, kWatchPage, MEM_COMMIT, PAGE_READWRITE) == pair);
+    const uint64_t token_roll = 0x0000000010130003ull;
+    SX_REQUIRE(watch.Watch(pair, kWatchPage, token_roll, 2).ok());
+    // The second page of `pair` is only reserved, so this call protects the
+    // first page, fails on the second and rolls back the holder it added.
+    const Status rolled = watch.Watch(pair, 2 * kWatchPage, token_first, 4);
+    SX_REQUIRE(!rolled.ok());
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before + 1);
+    SX_REQUIRE(ProtectionOf(pair) == PAGE_READONLY);
+    watch.Unwatch(pair, kWatchPage);
+    SX_REQUIRE(watch.WatchedPageCount() == pages_before);
+    SX_REQUIRE(ProtectionOf(pair) == PAGE_READWRITE);
+
+    VirtualFree(pair, 0, MEM_RELEASE);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
+
+void TestWatchHandlerProtectionPreserved() {
+    SX_REQUIRE(XMemDirtyPageWatch::Supported());
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t token = 0x0000000010130010ull;
+
+    // An execute-read-write page and an execute-read page: a flat PAGE_READWRITE
+    // restore would strip the execute class off either one.
+    auto* exec_rw = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 2 * kWatchPage, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    SX_REQUIRE(exec_rw != nullptr);
+    auto* exec_r = exec_rw + kWatchPage;
+    DWORD previous = 0;
+    SX_REQUIRE(VirtualProtect(exec_r, kWatchPage, PAGE_EXECUTE_READ, &previous) != 0);
+    SX_REQUIRE(ProtectionOf(exec_rw) == PAGE_EXECUTE_READWRITE);
+    SX_REQUIRE(ProtectionOf(exec_r) == PAGE_EXECUTE_READ);
+
+    SX_REQUIRE(watch.Watch(exec_rw, 2 * kWatchPage, token, 1).ok());
+    SX_REQUIRE(ProtectionOf(exec_rw) == PAGE_READONLY);
+    SX_REQUIRE(ProtectionOf(exec_r) == PAGE_READONLY);
+    exec_rw[0] = 0x11;
+    exec_r[0] = 0x33;
+    SX_REQUIRE(exec_rw[0] == 0x11);
+    SX_REQUIRE(exec_r[0] == 0x33);
+    // Each page got its own class back with write access added, not a flat
+    // read-write protection.
+    SX_REQUIRE(ProtectionOf(exec_rw) == PAGE_EXECUTE_READWRITE);
+    SX_REQUIRE(ProtectionOf(exec_r) == PAGE_EXECUTE_READWRITE);
+    watch.Unwatch(exec_rw, 2 * kWatchPage);
+    VirtualFree(exec_rw, 0, MEM_RELEASE);
+
+    // A write-copy view of a section page: the fault has to give the write-copy
+    // class back, not a shared read-write mapping. A shared read-write mapping
+    // would write the section page itself, which the second view of the same
+    // page would then see; a write-copy fault lands in the view's own copy.
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(kWatchPage), nullptr);
+    SX_REQUIRE(section != nullptr);
+    auto* copy_a = static_cast<uint8_t*>(
+        MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, kWatchPage));
+    auto* copy_b = static_cast<uint8_t*>(
+        MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, kWatchPage));
+    SX_REQUIRE(copy_a != nullptr && copy_b != nullptr);
+    SX_REQUIRE(copy_a[0] == 0x00);
+    SX_REQUIRE(VirtualProtect(copy_a, kWatchPage, PAGE_WRITECOPY, &previous) != 0);
+    SX_REQUIRE(VirtualProtect(copy_b, kWatchPage, PAGE_WRITECOPY, &previous) != 0);
+    SX_REQUIRE(ProtectionOf(copy_a) == PAGE_WRITECOPY);
+    SX_REQUIRE(watch.Watch(copy_a, kWatchPage, token, 2).ok());
+    SX_REQUIRE(ProtectionOf(copy_a) == PAGE_READONLY);
+    copy_a[0] = 0x22;
+    SX_REQUIRE(copy_a[0] == 0x22);
+    // The write is private to the watched view: the write-copy class survived
+    // the fault and the second view still reads the shared section bytes.
+    SX_REQUIRE(copy_b[0] == 0x00);
+
+    watch.Forget(token);
+    UnmapViewOfFile(copy_b);
+    UnmapViewOfFile(copy_a);
+    CloseHandle(section);
+}
+
+void TestWatchHandlerProtectionFailureIsClean() {
+    SX_REQUIRE(XMemDirtyPageWatch::Supported());
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t token = 0x0000000010130020ull;
+
+    auto* page = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, kWatchPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    SX_REQUIRE(page != nullptr);
+    SX_REQUIRE(watch.Watch(page, kWatchPage, token, 5).ok());
+    SX_REQUIRE(ProtectionOf(page) == PAGE_READONLY);
+
+    // The page leaves the committed set while its watch entry stays, so the
+    // protection the handler asks for fails.
+    SX_REQUIRE(VirtualFree(page, kWatchPage, MEM_DECOMMIT) != 0);
+    const uint64_t rejected_before = watch.RejectedFaultCount();
+    const uint64_t handled_before = watch.HandledFaultCount();
+    SX_REQUIRE(WriteRaisesFault(page, 0x5A));
+
+    // The fault passed on, the fault was rejected, nothing was counted as
+    // handled, and the page is not reported dirty: the write never landed.
+    SX_REQUIRE(watch.RejectedFaultCount() == rejected_before + 1);
+    SX_REQUIRE(watch.HandledFaultCount() == handled_before);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+
+    watch.Unwatch(page, kWatchPage);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
+void TestWatchEpochBatchedPerBurst() {
+    SX_REQUIRE(XMemDirtyPageWatch::Supported());
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t token = 0x0000000010130030ull;
+
+    auto* block = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 4 * kWatchPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    SX_REQUIRE(block != nullptr);
+
+    const uint64_t epoch_before = blackwall::GuestPermissionEpoch();
+    SX_REQUIRE(watch.Watch(block, 4 * kWatchPage, token, 0).ok());
+    const uint64_t epoch_watched = blackwall::GuestPermissionEpoch();
+    SX_REQUIRE(epoch_watched > epoch_before);
+
+    // Four watched host pages are written and each one faults once: the burst
+    // moves the epoch once, not once per page.
+    *static_cast<volatile uint8_t*>(block) = 0x01;
+    *static_cast<volatile uint8_t*>(block + kWatchPage) = 0x02;
+    *static_cast<volatile uint8_t*>(block + 2 * kWatchPage) = 0x03;
+    *static_cast<volatile uint8_t*>(block + 3 * kWatchPage) = 0x04;
+    const uint64_t epoch_written = blackwall::GuestPermissionEpoch();
+    SX_REQUIRE(epoch_written == epoch_watched + 1);
+
+    // The take re-arms the pages read-only and moves the epoch once more.
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(!dirty.empty());
+    const uint64_t epoch_taken = blackwall::GuestPermissionEpoch();
+    SX_REQUIRE(epoch_taken > epoch_written);
+
+    // The next burst bumps once again instead of riding on the take's bump.
+    *static_cast<volatile uint8_t*>(block) = 0x05;
+    SX_REQUIRE(blackwall::GuestPermissionEpoch() == epoch_taken + 1);
+
+    watch.Unwatch(block, 4 * kWatchPage);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #942: the guest XMem allocation route protects mapped section views
 // and uses the file-backed directory for the guest physical-page section.
 // ---------------------------------------------------------------------------
@@ -532,6 +752,10 @@ int main() {
     TestFileBackedSections();
     TestWatchIsOptIn();
     TestDirtyPageWatch();
+    TestWatchOverlapRefcounting();
+    TestWatchHandlerProtectionPreserved();
+    TestWatchHandlerProtectionFailureIsClean();
+    TestWatchEpochBatchedPerBurst();
     TestShimGuestSwitchesOff();
     TestShimGuestWatchRoute();
     TestShimGuestFileBackedSection();

@@ -536,7 +536,14 @@ public:
     // Every 64 KiB page of the span must be bound, exact-view and hold a valid
     // frame; anything else is refused with the reason, and `out` is left empty.
     // This is the page list a section promotion is planned from.
-    Status DescribeSpan(uintptr_t base, size_t bytes, std::vector<XMemSpanPage>& out) const;
+    //
+    // Issue #1013: a span committed at a 2 MiB page size is backed by whole
+    // 2 MiB cluster views, and a promotion swaps each 64 KiB page's view with
+    // its own placeholder. A cluster view the span touches is therefore
+    // expanded into its 32 individual 64 KiB views before the span is
+    // described, which is why the call is not const: it reshapes the cluster
+    // view it expands, once, and keeps the span mapped exactly where it was.
+    Status DescribeSpan(uintptr_t base, size_t bytes, std::vector<XMemSpanPage>& out);
 
     size_t MappedPageCount() const;
     bool IsMapped(void* va) const;
@@ -596,7 +603,10 @@ private:
     // Drops one bound page of a 2 MiB cluster view by splitting the cluster
     // back into 64 KiB placeholder views for the other 31 pages, then removing
     // this page. Used when an Unmap or Decommit covers less than a whole
-    // cluster.
+    // cluster. `skip_page` is the page that stays unmapped for the caller to
+    // drop; kXMemClusterPages skips none, which expands every page of the
+    // cluster onto its own 64 KiB view (DescribeSpan). A split the store
+    // refuses part-way is rolled back to the whole cluster view.
     Status DemoteClusterView(uintptr_t cluster_base, uint32_t skip_page);
     // Drops a whole 2 MiB cluster view, filling outcomes for all 32 frames.
     // force_drop keeps going when the platform unmap fails, retaining the
