@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/runtime/diag_mcp.h"
 
 #include "blackwall/core/memory_hotspots.h"
@@ -8,17 +10,41 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_symbolizer.h"
+#include "blackwall/runtime/settings_catalog.h"
+#include "blackwall/runtime/thread_sampler.h"
 #include "blackwall/version.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <sstream>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace blackwall::diag {
 namespace {
@@ -931,6 +957,641 @@ int RunDiagMcpStdio() {
         std::cout.flush();
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1010: the live IPC control endpoint
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The class B switch and the endpoint name, resolved once per process.
+std::atomic<bool> g_control_armed{false};
+std::atomic<bool> g_control_resolved{false};
+
+// The endpoint's serving state.
+std::atomic<bool> g_control_running{false};
+std::atomic<bool> g_control_stop{false};
+std::mutex g_control_ready_mutex;
+std::condition_variable g_control_ready_cv;
+bool g_control_ready = false;
+bool g_control_started_ok = false;
+std::thread g_control_thread;
+
+bool ReadControlSwitchFromEnv() {
+    const char* text = std::getenv("BLACKWALL_DIAG_IPC_CONTROL");
+    return text != nullptr && std::strcmp(text, "1") == 0;
+}
+
+uint32_t ControlProcessId() {
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint32_t>(getpid());
+#endif
+}
+
+uint64_t SteadyMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+void SignalServerReady(bool ok) {
+    {
+        std::lock_guard<std::mutex> lock(g_control_ready_mutex);
+        g_control_ready = true;
+        g_control_started_ok = ok;
+    }
+    g_control_ready_cv.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// The bounded measurement window
+// ---------------------------------------------------------------------------
+
+// A `measure` window stamps the wait-holder edge count and the memory hotspot
+// totals when it opens and reports the deltas when it closes. The window is
+// bounded in milliseconds: a plain `measure` reports it expired once the bound
+// has passed, and opening another window closes an expired one first.
+constexpr uint64_t kMaxMeasureWindowMs = 60000;
+
+struct MeasureWindow {
+    bool active = false;
+    uint64_t window_ms = 0;
+    uint64_t started_ms = 0;  // steady clock stamp when the window opened
+    uint64_t elapsed_ms = 0;  // filled when the window closes
+    uint64_t edges = 0;
+    uint64_t dirty_pages = 0;
+    uint64_t copy_bytes = 0;
+    uint64_t stall_total_ns = 0;
+};
+
+std::mutex g_measure_mutex;
+MeasureWindow g_measure;
+
+uint64_t HotspotCopyBytes(const MemoryHotspotSnapshot& snapshot) {
+    return snapshot.copy.upload_bytes_total + snapshot.copy.readback_bytes_total;
+}
+
+uint64_t HotspotStallTotalNs(const MemoryHotspotSnapshot& snapshot) {
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(MemoryStallKind::Count); ++i) {
+        total += snapshot.stalls[i].total_ns;
+    }
+    return total;
+}
+
+void StampMeasureField(MeasureWindow* window) {
+    const MemoryHotspotSnapshot snapshot = MemoryHotspotProfiler::Instance().Snapshot();
+    window->started_ms = SteadyMs();
+    window->edges = blackwall::runtime::SharedWaitHolderRing().Recorded();
+    window->dirty_pages = snapshot.dirty_pages_total;
+    window->copy_bytes = HotspotCopyBytes(snapshot);
+    window->stall_total_ns = HotspotStallTotalNs(snapshot);
+}
+
+// Closes the open window and fills `out` with the bounded summary.
+void CloseMeasureWindow(MeasureWindow* out) {
+    const MemoryHotspotSnapshot snapshot = MemoryHotspotProfiler::Instance().Snapshot();
+    const uint64_t now = SteadyMs();
+    const uint64_t recorded = blackwall::runtime::SharedWaitHolderRing().Recorded();
+    out->active = false;
+    out->window_ms = g_measure.window_ms;
+    out->elapsed_ms = now >= g_measure.started_ms ? now - g_measure.started_ms : 0;
+    out->edges = recorded >= g_measure.edges ? recorded - g_measure.edges : 0;
+    out->dirty_pages = snapshot.dirty_pages_total >= g_measure.dirty_pages
+                           ? snapshot.dirty_pages_total - g_measure.dirty_pages
+                           : 0;
+    out->copy_bytes = HotspotCopyBytes(snapshot) >= g_measure.copy_bytes
+                          ? HotspotCopyBytes(snapshot) - g_measure.copy_bytes
+                          : 0;
+    out->stall_total_ns = HotspotStallTotalNs(snapshot) >= g_measure.stall_total_ns
+                              ? HotspotStallTotalNs(snapshot) - g_measure.stall_total_ns
+                              : 0;
+    g_measure = MeasureWindow{};
+}
+
+// ---------------------------------------------------------------------------
+// The control commands
+// ---------------------------------------------------------------------------
+
+Json ControlError(const std::string& cmd, const std::string& message) {
+    Json reply = Json::MakeObject();
+    reply.Set("ok", Json::MakeBool(false));
+    if (!cmd.empty()) reply.Set("cmd", Json::MakeString(cmd));
+    reply.Set("error", Json::MakeString(message));
+    return reply;
+}
+
+Json ControlOk(const std::string& cmd) {
+    Json reply = Json::MakeObject();
+    reply.Set("ok", Json::MakeBool(true));
+    reply.Set("cmd", Json::MakeString(cmd));
+    return reply;
+}
+
+// The runner switches the endpoint reads and writes: the settings catalog is
+// the list of names, so `get` and `set` refuse a name no switch row carries.
+bool FindCatalogSwitch(const std::string& name, SettingsCatalogRow* row) {
+    if (name.rfind("BLACKWALL_", 0) != 0) return false;
+    for (const SettingsCatalogRow& candidate : SettingsCatalog::Rows()) {
+        if (candidate.name == name) {
+            if (row != nullptr) *row = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ReadSwitchEnv(const std::string& name) {
+    const char* text = std::getenv(name.c_str());
+    return text != nullptr ? std::string(text) : std::string();
+}
+
+bool WriteSwitchEnv(const std::string& name, const std::string& value) {
+#if defined(_WIN32)
+    return _putenv_s(name.c_str(), value.c_str()) == 0;
+#else
+    return setenv(name.c_str(), value.c_str(), 1) == 0;
+#endif
+}
+
+bool JsonScalarToText(const Json& value, std::string* out) {
+    switch (value.type) {
+        case Json::Type::kString:
+            *out = value.text;
+            return true;
+        case Json::Type::kBool:
+            *out = value.boolean ? "1" : "0";
+            return true;
+        case Json::Type::kNumber: {
+            char buffer[40];
+            if (value.number == static_cast<double>(static_cast<long long>(value.number)) &&
+                std::fabs(value.number) < 9.0e15) {
+                std::snprintf(buffer, sizeof(buffer), "%lld",
+                              static_cast<long long>(value.number));
+            } else {
+                std::snprintf(buffer, sizeof(buffer), "%.17g", value.number);
+            }
+            *out = buffer;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+Json HandleControlGet(const Json& request) {
+    const Json* name = request.Find("name");
+    if (name == nullptr || name->type != Json::Type::kString || name->text.empty()) {
+        return ControlError("get", "missing 'name'");
+    }
+    SettingsCatalogRow row;
+    if (!FindCatalogSwitch(name->text, &row)) {
+        return ControlError("get", "unknown switch '" + name->text + "'");
+    }
+    const std::string value = ReadSwitchEnv(name->text);
+    Json reply = ControlOk("get");
+    reply.Set("name", Json::MakeString(name->text));
+    reply.Set("value", Json::MakeString(value));
+    reply.Set("set", Json::MakeBool(!value.empty()));
+    reply.Set("type", Json::MakeString(row.type));
+    reply.Set("default", Json::MakeString(row.default_value));
+    return reply;
+}
+
+Json HandleControlSet(const Json& request) {
+    const Json* name = request.Find("name");
+    if (name == nullptr || name->type != Json::Type::kString || name->text.empty()) {
+        return ControlError("set", "missing 'name'");
+    }
+    if (!FindCatalogSwitch(name->text, nullptr)) {
+        return ControlError("set", "unknown switch '" + name->text + "'");
+    }
+    const Json* value = request.Find("value");
+    std::string text;
+    if (value == nullptr || !JsonScalarToText(*value, &text)) {
+        return ControlError("set", "missing or malformed 'value'");
+    }
+    const std::string previous = ReadSwitchEnv(name->text);
+    if (!WriteSwitchEnv(name->text, text)) {
+        return ControlError("set", "cannot set '" + name->text + "'");
+    }
+    Json reply = ControlOk("set");
+    reply.Set("name", Json::MakeString(name->text));
+    reply.Set("value", Json::MakeString(text));
+    reply.Set("previous", Json::MakeString(previous));
+    reply.Set("changed", Json::MakeBool(previous != text));
+    return reply;
+}
+
+Json HandleControlMeasure(const Json& request) {
+    const Json* window_field = request.Find("window_ms");
+    std::lock_guard<std::mutex> lock(g_measure_mutex);
+    if (window_field != nullptr) {
+        if (window_field->type != Json::Type::kNumber || !(window_field->number > 0.0)) {
+            return ControlError("measure", "'window_ms' must be a positive number");
+        }
+        const bool clamped = window_field->number > static_cast<double>(kMaxMeasureWindowMs);
+        const uint64_t window_ms = clamped ? kMaxMeasureWindowMs
+                                           : static_cast<uint64_t>(window_field->number);
+        if (g_measure.active) {
+            const uint64_t elapsed = SteadyMs() - g_measure.started_ms;
+            if (elapsed < g_measure.window_ms) {
+                return ControlError("measure", "a measurement window is already open");
+            }
+            MeasureWindow closed;
+            CloseMeasureWindow(&closed);
+        }
+        g_measure = MeasureWindow{};
+        g_measure.active = true;
+        g_measure.window_ms = window_ms;
+        StampMeasureField(&g_measure);
+        Json reply = ControlOk("measure");
+        reply.Set("state", Json::MakeString("open"));
+        reply.Set("window_ms", Json::MakeNumber(static_cast<double>(window_ms)));
+        reply.Set("clamped", Json::MakeBool(clamped));
+        reply.Set("elapsed_ms", Json::MakeNumber(0.0));
+        return reply;
+    }
+    if (!g_measure.active) {
+        Json reply = ControlOk("measure");
+        reply.Set("state", Json::MakeString("idle"));
+        reply.Set("elapsed_ms", Json::MakeNumber(0.0));
+        return reply;
+    }
+    MeasureWindow closed;
+    CloseMeasureWindow(&closed);
+    const bool expired = closed.elapsed_ms >= closed.window_ms;
+    Json reply = ControlOk("measure");
+    reply.Set("state", Json::MakeString("closed"));
+    reply.Set("window_ms", Json::MakeNumber(static_cast<double>(closed.window_ms)));
+    reply.Set("elapsed_ms", Json::MakeNumber(static_cast<double>(closed.elapsed_ms)));
+    reply.Set("expired", Json::MakeBool(expired));
+    reply.Set("wait_edges", Json::MakeNumber(static_cast<double>(closed.edges)));
+    reply.Set("dirty_pages", Json::MakeNumber(static_cast<double>(closed.dirty_pages)));
+    reply.Set("copy_bytes", Json::MakeNumber(static_cast<double>(closed.copy_bytes)));
+    reply.Set("stall_total_ns", Json::MakeNumber(static_cast<double>(closed.stall_total_ns)));
+    return reply;
+}
+
+Json HandleControlMemory() {
+    const MemoryHotspotSnapshot snapshot = MemoryHotspotProfiler::Instance().Snapshot();
+    Json parsed;
+    std::string error;
+    if (!Json::Parse(MemoryHotspotsJson(snapshot), &parsed, &error)) {
+        return ControlError("memory", "memory hotspot summary did not serialize");
+    }
+    Json reply = ControlOk("memory");
+    reply.Set("snapshot", std::move(parsed));
+    return reply;
+}
+
+}  // namespace
+
+bool ControlIpcArmed() {
+    if (!g_control_resolved.load(std::memory_order_acquire)) {
+        g_control_armed.store(ReadControlSwitchFromEnv(), std::memory_order_relaxed);
+        g_control_resolved.store(true, std::memory_order_release);
+    }
+    return g_control_armed.load(std::memory_order_relaxed);
+}
+
+void SetControlIpcArmed(bool armed) {
+    g_control_armed.store(armed, std::memory_order_relaxed);
+    g_control_resolved.store(true, std::memory_order_release);
+}
+
+std::string ControlEndpointName() {
+    const char* name = std::getenv("BLACKWALL_DIAG_IPC_ENDPOINT");
+    if (name != nullptr && name[0] != '\0') return name;
+    return "blackwall-diag-" + std::to_string(ControlProcessId());
+}
+
+ControlAnswer HandleControlRequest(const std::string& line) {
+    ControlAnswer answer;
+    // Blank lines and comments get no reply, the same as the stdio protocol.
+    const size_t start = line.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return answer;
+    if (line[start] == '#') return answer;
+
+    Json request;
+    std::string error;
+    if (!Json::Parse(line, &request, &error)) {
+        answer.body = ControlError("", "parse error: " + error).Dump();
+        return answer;
+    }
+    if (request.type != Json::Type::kObject) {
+        answer.body = ControlError("", "a control request must be a JSON object").Dump();
+        return answer;
+    }
+    const Json* cmd = request.Find("cmd");
+    if (cmd == nullptr || cmd->type != Json::Type::kString || cmd->text.empty()) {
+        answer.body = ControlError("", "missing 'cmd'").Dump();
+        return answer;
+    }
+    if (cmd->text == "get") {
+        answer.body = HandleControlGet(request).Dump();
+    } else if (cmd->text == "set") {
+        answer.body = HandleControlSet(request).Dump();
+    } else if (cmd->text == "measure") {
+        answer.body = HandleControlMeasure(request).Dump();
+    } else if (cmd->text == "memory") {
+        answer.body = HandleControlMemory().Dump();
+    } else if (cmd->text == "quit") {
+        Json reply = ControlOk("quit");
+        reply.Set("quitting", Json::MakeBool(true));
+        answer.body = reply.Dump();
+        answer.quit = true;
+    } else {
+        answer.body = ControlError(cmd->text, "unknown command '" + cmd->text + "'").Dump();
+    }
+    return answer;
+}
+
+namespace {
+
+#if defined(_WIN32)
+
+constexpr const char* kPipePrefix = "\\\\.\\pipe\\";
+
+std::string PipePathFor(const std::string& endpoint) {
+    const std::string prefix = kPipePrefix;
+    if (endpoint.rfind(prefix, 0) == 0) return endpoint;
+    return prefix + endpoint;
+}
+
+bool ServeControlEndpoint() {
+    const std::string pipe_path = PipePathFor(ControlEndpointName());
+    HANDLE pipe = CreateNamedPipeA(pipe_path.c_str(), PIPE_ACCESS_DUPLEX,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536,
+                                   65536, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        SignalServerReady(false);
+        return false;
+    }
+    g_control_running.store(true, std::memory_order_relaxed);
+    SignalServerReady(true);
+    bool quit = false;
+    while (!quit && !g_control_stop.load(std::memory_order_relaxed)) {
+        const BOOL connected = ConnectNamedPipe(pipe, nullptr)
+                                   ? TRUE
+                                   : (GetLastError() == ERROR_PIPE_CONNECTED);
+        if (!connected) break;
+        std::string pending;
+        char buffer[4096];
+        bool client_gone = false;
+        while (!quit && !client_gone) {
+            DWORD read = 0;
+            if (!ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) || read == 0) {
+                client_gone = true;
+                break;
+            }
+            pending.append(buffer, read);
+            size_t newline = 0;
+            while (!quit && (newline = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const ControlAnswer answer = HandleControlRequest(line);
+                if (!answer.body.empty()) {
+                    std::string out = answer.body;
+                    out.push_back('\n');
+                    DWORD written = 0;
+                    if (!WriteFile(pipe, out.data(), static_cast<DWORD>(out.size()), &written,
+                                   nullptr)) {
+                        client_gone = true;
+                        break;
+                    }
+                }
+                if (answer.quit) quit = true;
+            }
+        }
+        FlushFileBuffers(pipe);
+        DisconnectNamedPipe(pipe);
+    }
+    CloseHandle(pipe);
+    g_control_running.store(false, std::memory_order_relaxed);
+    return true;
+}
+
+bool RoundTripControlEndpoint(const std::string& endpoint, const std::string& request,
+                              std::string* answer) {
+    const std::string pipe_path = PipePathFor(endpoint);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        pipe = CreateFileA(pipe_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        const DWORD error = GetLastError();
+        if (error == ERROR_PIPE_BUSY) {
+            WaitNamedPipeA(pipe_path.c_str(), 50);
+            continue;
+        }
+        if (error == ERROR_FILE_NOT_FOUND) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        return false;
+    }
+    if (pipe == INVALID_HANDLE_VALUE) return false;
+    std::string send = request;
+    send.push_back('\n');
+    DWORD written = 0;
+    const bool sent = WriteFile(pipe, send.data(), static_cast<DWORD>(send.size()), &written,
+                                nullptr) != 0 &&
+                      written == static_cast<DWORD>(send.size());
+    std::string received;
+    bool got_line = false;
+    while (sent && !got_line) {
+        char buffer[4096];
+        DWORD read = 0;
+        if (!ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) || read == 0) break;
+        received.append(buffer, read);
+        got_line = received.find('\n') != std::string::npos;
+    }
+    CloseHandle(pipe);
+    if (!sent || !got_line) return false;
+    std::string line = received.substr(0, received.find('\n'));
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (answer != nullptr) *answer = line;
+    return true;
+}
+
+#else  // !_WIN32
+
+std::string SocketPathFor(const std::string& endpoint) {
+    if (!endpoint.empty() && endpoint.front() == '/') return endpoint;
+    return "/tmp/" + endpoint + ".sock";
+}
+
+bool ServeControlEndpoint() {
+    const std::string path = SocketPathFor(ControlEndpointName());
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(address.sun_path)) {
+        SignalServerReady(false);
+        return false;
+    }
+    std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
+    const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0) {
+        SignalServerReady(false);
+        return false;
+    }
+    unlink(path.c_str());
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+        listen(listener, 4) != 0) {
+        close(listener);
+        SignalServerReady(false);
+        return false;
+    }
+    g_control_running.store(true, std::memory_order_relaxed);
+    SignalServerReady(true);
+    bool quit = false;
+    while (!quit && !g_control_stop.load(std::memory_order_relaxed)) {
+        const int client = accept(listener, nullptr, nullptr);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        std::string pending;
+        char buffer[4096];
+        bool client_gone = false;
+        while (!quit && !client_gone) {
+            const ssize_t received = recv(client, buffer, sizeof(buffer), 0);
+            if (received <= 0) break;
+            pending.append(buffer, static_cast<size_t>(received));
+            size_t newline = 0;
+            while (!quit && (newline = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const ControlAnswer answer = HandleControlRequest(line);
+                if (!answer.body.empty()) {
+                    std::string out = answer.body;
+                    out.push_back('\n');
+                    size_t sent = 0;
+                    while (sent < out.size()) {
+                        const ssize_t n = send(client, out.data() + sent, out.size() - sent, 0);
+                        if (n <= 0) {
+                            client_gone = true;
+                            break;
+                        }
+                        sent += static_cast<size_t>(n);
+                    }
+                }
+                if (answer.quit) quit = true;
+            }
+        }
+        close(client);
+    }
+    close(listener);
+    unlink(path.c_str());
+    g_control_running.store(false, std::memory_order_relaxed);
+    return true;
+}
+
+bool RoundTripControlEndpoint(const std::string& endpoint, const std::string& request,
+                              std::string* answer) {
+    const std::string path = SocketPathFor(endpoint);
+    int fd = -1;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        if (path.size() >= sizeof(address.sun_path)) return false;
+        std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) break;
+        close(fd);
+        fd = -1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (fd < 0) return false;
+    std::string send = request;
+    send.push_back('\n');
+    size_t sent = 0;
+    bool ok = true;
+    while (sent < send.size()) {
+        const ssize_t n = send(fd, send.data() + sent, send.size() - sent, 0);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    std::string received;
+    bool got_line = false;
+    while (ok && !got_line) {
+        char buffer[4096];
+        const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+        if (n <= 0) break;
+        received.append(buffer, static_cast<size_t>(n));
+        got_line = received.find('\n') != std::string::npos;
+    }
+    close(fd);
+    if (!ok || !got_line) return false;
+    std::string line = received.substr(0, received.find('\n'));
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (answer != nullptr) *answer = line;
+    return true;
+}
+
+#endif
+
+}  // namespace
+
+bool RunDiagControlIpcServer() {
+    if (!ControlIpcArmed()) return false;
+    return ServeControlEndpoint();
+}
+
+bool StartDiagControlIpc() {
+    if (!ControlIpcArmed()) return false;
+    if (DiagControlIpcRunning()) return true;
+    if (g_control_thread.joinable()) g_control_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(g_control_ready_mutex);
+        g_control_ready = false;
+        g_control_started_ok = false;
+    }
+    g_control_stop.store(false, std::memory_order_relaxed);
+    g_control_thread = std::thread([] { ServeControlEndpoint(); });
+    std::unique_lock<std::mutex> lock(g_control_ready_mutex);
+    g_control_ready_cv.wait(lock, [] { return g_control_ready; });
+    if (!g_control_started_ok) {
+        lock.unlock();
+        if (g_control_thread.joinable()) g_control_thread.join();
+        return false;
+    }
+    return true;
+}
+
+void StopDiagControlIpc() {
+    if (!g_control_thread.joinable()) {
+        g_control_running.store(false, std::memory_order_relaxed);
+        return;
+    }
+    g_control_stop.store(true, std::memory_order_relaxed);
+    // Wake a server blocked on its accept or connect with a quit request.
+    if (g_control_running.load(std::memory_order_relaxed)) {
+        std::string ignored;
+        RoundTripControlEndpoint(ControlEndpointName(), "{\"cmd\":\"quit\"}", &ignored);
+    }
+    if (g_control_thread.joinable()) g_control_thread.join();
+    g_control_running.store(false, std::memory_order_relaxed);
+}
+
+bool DiagControlIpcRunning() {
+    return g_control_running.load(std::memory_order_relaxed);
+}
+
+bool ControlIpcRoundTrip(const std::string& endpoint, const std::string& request,
+                         std::string* answer) {
+    return RoundTripControlEndpoint(endpoint, request, answer);
 }
 
 }  // namespace blackwall::diag
