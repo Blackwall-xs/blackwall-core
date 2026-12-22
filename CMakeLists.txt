@@ -151,6 +151,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/rdna2_cfg.cpp
+    src/gpu/rdna2_spirv.cpp
     src/gpu/rdna2_bdd.cpp
     src/gpu/rdna2_wave.cpp
     src/gpu/rdna2_waterfall.cpp
@@ -1357,6 +1358,9 @@ blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 blackwall_enable_warnings_for_source(src/kernel/virtual_query_cache.cpp)
 blackwall_enable_warnings_for_source(src/kernel/guest_virtual_query.cpp)
+# Issue #1007: the RDNA2 IR-to-SPIR-V emitter is portable and warning-clean at
+# the policy levels.
+blackwall_enable_warnings_for_source(src/gpu/rdna2_spirv.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
 # no device and no host API behind it - and warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
@@ -1479,6 +1483,23 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_rdna2_cfg_host)
     add_test(NAME test_rdna2_cfg_host COMMAND test_rdna2_cfg_host)
     set_tests_properties(test_rdna2_cfg_host PROPERTIES LABELS "linux-safe;cpu")
+    # Issue #1007: the RDNA2 IR-to-SPIR-V emitter is portable host code. The
+    # Linux host target builds the device-free emitter and structural tests.
+    add_executable(test_rdna2_spirv_host EXCLUDE_FROM_ALL
+        tests/test_rdna2_spirv.cpp
+        src/gpu/rdna2_spirv.cpp
+        src/gpu/rdna2_isa.cpp
+        src/gpu/rdna2_ir.cpp
+        src/gpu/rdna2_cfg.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_rdna2_spirv_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_rdna2_spirv_host)
+    add_test(NAME test_rdna2_spirv_host COMMAND test_rdna2_spirv_host)
+    set_tests_properties(test_rdna2_spirv_host PROPERTIES LABELS "linux-safe;cpu")
     add_executable(test_rdna2_isa_coverage_host EXCLUDE_FROM_ALL
         tests/test_rdna2_isa_coverage.cpp
     )
@@ -2223,6 +2244,11 @@ blackwall_enable_warnings(test_i408_hardening)
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
+# Issue #1007: RDNA2 structured IR to SPIR-V 1.5 emitter tests. Device-free
+# structural checks plus a live VulkanBackend compute dispatch and readback.
+blackwall_add_test(test_rdna2_spirv tests/test_rdna2_spirv.cpp)
+blackwall_enable_warnings(test_rdna2_spirv)
+set_tests_properties(test_rdna2_spirv PROPERTIES LABELS "win32;gpu;vulkan")
 blackwall_add_test(test_rdna2_cpu_smoke tests/test_rdna2_cpu_smoke.cpp)
 blackwall_enable_warnings(test_rdna2_cpu_smoke)
 blackwall_add_test(test_rdna2_waterfall tests/test_rdna2_waterfall.cpp)
