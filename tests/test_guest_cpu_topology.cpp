@@ -11,11 +11,13 @@
 // checks the masks and record layouts a title reads.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -771,6 +773,44 @@ void TestHleHooks() {
     TestHleDisabledPassesThrough();
 }
 
+void TestI1014AffinityPreviousMaskAcrossThreads() {
+    using blackwall::ThreadPlacementService;
+    using blackwall::hle::TestSetThreadAffinityMask;
+    blackwall::hle::SetGuestCpuTopologyForTest(7, 2, true);
+    blackwall::hle::SetThreadPlacementEnabled(true, "");
+    ThreadPlacementService::Instance().Configure(true, "");
+
+    std::atomic<bool> done{false};
+    std::thread worker([&done] {
+        while (!done.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    void* worker_handle = worker.native_handle();
+    // The guest topology is 7 cores with 2 threads, so the default console
+    // mask is 0x3FFF. Both 0x1 and 0x3 map onto at least the first host
+    // processor, so the remap applies even on a one-processor runner.
+    const uint64_t default_mask = 0x3FFFull;
+    CHECK_EQ(TestSetThreadAffinityMask(worker_handle, 0x1ull), default_mask);
+
+    // A different calling thread sets the same target thread. The prior mask
+    // returned has to be the target thread's 0x1, not the caller's own state.
+    uint64_t caller_previous = 0;
+    std::thread caller([&] {
+        caller_previous = TestSetThreadAffinityMask(worker_handle, 0x3ull);
+    });
+    caller.join();
+    CHECK_EQ(caller_previous, 0x1ull);
+
+    // Back on the first calling thread, the target's prior mask is now 0x3.
+    CHECK_EQ(TestSetThreadAffinityMask(worker_handle, 0x1ull), 0x3ull);
+
+    done.store(true, std::memory_order_release);
+    worker.join();
+    blackwall::hle::SetThreadPlacementEnabled(false, "");
+    CHECK(!ThreadPlacementService::Instance().enabled());
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -785,6 +825,7 @@ int main() {
     TestRemapWithReserved();
 #if defined(_WIN32)
     TestHleHooks();
+    TestI1014AffinityPreviousMaskAcrossThreads();
 #endif
 
     if (g_failures == 0) {

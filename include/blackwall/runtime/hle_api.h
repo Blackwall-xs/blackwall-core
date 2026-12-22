@@ -79,6 +79,9 @@ uint32_t TestGetMaximumProcessorGroupCount();
 uint8_t TestGetProcessAffinityMask(uint64_t* process_mask, uint64_t* system_mask);
 uint32_t TestGetCurrentProcessorNumber();
 uint8_t TestGetCurrentProcessorNumberEx(void* processor_number);
+// Issue #1014: the affinity hook body, so a test can call it for a target
+// thread handle from another thread. Returns the previous console mask.
+uint64_t TestSetThreadAffinityMask(void* thread_handle, uint64_t console_mask);
 
 // The sync-object trace hooks' pass-through, for the tests: each calls the
 // same body the guest IAT slot binds to, with the trace's own gate left as the

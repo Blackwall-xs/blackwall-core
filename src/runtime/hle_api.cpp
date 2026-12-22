@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "blackwall/runtime/crash_report.h"
@@ -2308,11 +2309,11 @@ extern "C" int WINAPI HleRpcStringFreeW(wchar_t** string) {
 
 // A console title sets an affinity mask over the console's own cores and
 // hardware threads. The host numbers its processors differently and may mix
-// performance and efficiency cores, so the mask is counted and re-planned onto
-// the host's performance cores rather than used as written. The switch and the
-// core selection arrive through the environment when the title runs out of
-// process: the shim is a separate DLL with its own copy of the library, so a
-// process variable is the only shared state.
+// performance and efficiency cores, so each set guest bit is mapped onto its
+// own host slot in the guest-visible topology rather than used as written. The
+// switch and the core selection arrive through the environment when the title
+// runs out of process: the shim is a separate DLL with its own copy of the
+// library, and the placement service bridges its control block per process.
 void ConfigurePlacementFromEnvironment() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -2333,12 +2334,43 @@ void ConfigurePlacementFromEnvironment() {
 // the CPU topology section below.
 uint64_t GuestDefaultConsoleMask();
 
-// The console mask the calling thread last asked for. A title that sets a mask,
-// reads it back through its own bookkeeping and sets it again sees the mask it
-// set, not a host mask that would mean nothing to it. Until the first set, the
-// mask is every logical processor of the configured guest topology.
-thread_local uint64_t t_console_mask = 0;
-thread_local bool t_console_mask_set = false;
+// Issue #1014: the console mask last set for a thread belongs to the target
+// thread, not to the caller. A launcher or job thread that configures worker
+// threads must see each target thread's own previous mask, so the map is keyed
+// by the target thread id (or handle when no id is available). The map lives
+// for the process and survives module unload order.
+std::mutex& ConsoleAffinityMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<uint64_t, uint64_t>& ConsoleAffinityMasks() {
+    static std::unordered_map<uint64_t, uint64_t>* masks =
+        new std::unordered_map<uint64_t, uint64_t>();
+    return *masks;
+}
+
+uint64_t TargetThreadAffinityKey(HANDLE thread) {
+    DWORD thread_id = 0;
+    if (thread == nullptr || thread == INVALID_HANDLE_VALUE || thread == GetCurrentThread()) {
+        thread_id = GetCurrentThreadId();
+    } else {
+        thread_id = GetThreadId(thread);
+    }
+    if (thread_id != 0) {
+        return static_cast<uint64_t>(thread_id);
+    }
+    return 0x100000000ull | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(thread));
+}
+
+uint64_t SwapConsoleAffinityMask(uint64_t key, uint64_t next_mask, uint64_t default_mask) {
+    std::lock_guard<std::mutex> lock(ConsoleAffinityMutex());
+    std::unordered_map<uint64_t, uint64_t>& masks = ConsoleAffinityMasks();
+    auto found = masks.find(key);
+    const uint64_t previous = found != masks.end() ? found->second : default_mask;
+    masks[key] = next_mask;
+    return previous;
+}
 
 extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR console_mask) {
     ConfigurePlacementFromEnvironment();
@@ -2348,21 +2380,26 @@ extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR co
     if (!service.enabled()) {
         return real != nullptr ? real(thread, console_mask) : 0;
     }
-    const uint64_t previous = t_console_mask_set ? t_console_mask : GuestDefaultConsoleMask();
-    t_console_mask = static_cast<uint64_t>(console_mask);
-    t_console_mask_set = true;
-    const AffinityRemap remap = service.Remap(t_console_mask);
+    const uint64_t tracking_key = TargetThreadAffinityKey(thread);
+    const uint64_t previous =
+        SwapConsoleAffinityMask(tracking_key, static_cast<uint64_t>(console_mask),
+                                GuestDefaultConsoleMask());
+    const AffinityRemap remap = service.Remap(static_cast<uint64_t>(console_mask));
     if (!remap.applied()) {
         // A mask that names nothing, or a topology that cannot take it: the
         // host's own scheduling is better than stranding the thread, and the
         // failure is counted so a report can say the remap did not happen.
         service.RecordRemap(false);
-        return real != nullptr ? real(thread, console_mask) : 0;
+        const DWORD_PTR fallback = real != nullptr ? real(thread, console_mask) : 0;
+        // The target's console mask was recorded before the remap, so a
+        // successful pass-through still answers in the console's own terms.
+        return fallback != 0 ? static_cast<DWORD_PTR>(previous) : 0;
     }
     const bool applied = ApplyAffinityMask(remap.group, remap.mask, thread);
     service.RecordRemap(applied);
-    // The function answers with the thread's previous affinity. That is the
-    // console mask this hook remembers, in the console's own terms.
+    // The function answers with the target thread's previous affinity. That is
+    // the console mask this hook remembers for that thread, in the console's
+    // own terms.
     return applied ? static_cast<DWORD_PTR>(previous) : 0;
 }
 
@@ -2379,10 +2416,11 @@ extern "C" BOOL WINAPI HleSetThreadGroupAffinity(
     }
     // The group a console title names is the console's single group; only the
     // mask carries meaning, and it is counted like SetThreadAffinityMask's.
-    const uint64_t previous = t_console_mask_set ? t_console_mask : GuestDefaultConsoleMask();
-    t_console_mask = static_cast<uint64_t>(group_affinity->Mask);
-    t_console_mask_set = true;
-    const AffinityRemap remap = service.Remap(t_console_mask);
+    const uint64_t tracking_key = TargetThreadAffinityKey(thread);
+    const uint64_t next_mask = static_cast<uint64_t>(group_affinity->Mask);
+    const uint64_t previous = SwapConsoleAffinityMask(tracking_key, next_mask,
+                                                      GuestDefaultConsoleMask());
+    const AffinityRemap remap = service.Remap(next_mask);
     if (!remap.applied()) {
         service.RecordRemap(false);
         return real != nullptr ? real(thread, group_affinity, previous_group_affinity) : FALSE;
@@ -3191,10 +3229,16 @@ uint8_t TestGetCurrentProcessorNumberEx(void* processor_number) {
     HleGetCurrentProcessorNumberEx(static_cast<PPROCESSOR_NUMBER>(processor_number));
     return 1;
 }
+
+uint64_t TestSetThreadAffinityMask(void* thread_handle, uint64_t console_mask) {
+    return static_cast<uint64_t>(HleSetThreadAffinityMask(
+        static_cast<HANDLE>(thread_handle), static_cast<DWORD_PTR>(console_mask)));
+}
 #endif  // _WIN32
 
 #if !defined(_WIN32)
 void SetGuestCpuTopologyForTest(uint32_t, uint32_t, bool) {}
+uint64_t TestSetThreadAffinityMask(void*, uint64_t) { return 0; }
 #endif
 
 void* LookupOverride(

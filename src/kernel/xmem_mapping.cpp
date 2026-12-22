@@ -3384,6 +3384,174 @@ std::vector<uint32_t> RegistryShardsForRange(uint64_t base, uint64_t size) {
     return shards;
 }
 
+#if defined(_WIN32)
+
+// Issue #1014: blackwall_core is a static library linked into blackwall.exe,
+// xgameruntime.dll and d3d12_xs.dll. Each module gets its own copy of this
+// translation unit, so the registry's ranges and frames live in a named
+// pagefile mapping keyed by the process id. Every module maps the same page,
+// matching the guest_virtual_query control block, and the spin lock in the
+// page is the only lock across modules.
+constexpr uint32_t kSharedRegistryMaxRanges = 4096;
+constexpr uint32_t kSharedRegistryMaxFrames = 1u << 20;
+constexpr uint32_t kSharedRegistryNoFrames = 0xFFFFFFFFu;
+
+struct SharedRegistryRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint64_t pages = 0;
+    uint64_t frame_bytes = kXMemPageBytes;
+    uint32_t kind = 0;
+    uint32_t gpu_visible = 0;
+    uint32_t frame_count = 0;
+    uint32_t frames_offset = kSharedRegistryNoFrames;
+    uint32_t occupied = 0;
+    uint32_t reserved = 0;
+};
+
+struct SharedRegistryBlock {
+    volatile LONG lock;
+    SharedRegistryRange ranges[kSharedRegistryMaxRanges];
+    uint32_t frames[kSharedRegistryMaxFrames];
+    uint8_t used[(kSharedRegistryMaxFrames + 7) / 8];
+};
+
+SharedRegistryBlock* SharedRegistryBlockForProcess() {
+    static SharedRegistryBlock* block = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallXMemPageRegistry-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedRegistryBlock), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedRegistryBlock));
+            if (view != nullptr) {
+                block = static_cast<SharedRegistryBlock*>(view);
+            }
+            // The mapping handle stays open for the life of the process so the
+            // page outlives every module that maps it.
+        }
+    });
+    return block;
+}
+
+void LockSharedRegistry(SharedRegistryBlock& block) {
+    while (InterlockedCompareExchange(&block.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockSharedRegistry(SharedRegistryBlock& block) { InterlockedExchange(&block.lock, 0); }
+
+bool SharedRegistryFrameUsed(const SharedRegistryBlock& block, uint32_t index) {
+    return (block.used[index >> 3] & (1u << (index & 7u))) != 0;
+}
+
+void SharedRegistryMarkFrame(SharedRegistryBlock& block, uint32_t index, bool used) {
+    const uint8_t bit = static_cast<uint8_t>(1u << (index & 7u));
+    if (used) {
+        block.used[index >> 3] = static_cast<uint8_t>(block.used[index >> 3] | bit);
+    } else {
+        block.used[index >> 3] = static_cast<uint8_t>(block.used[index >> 3] & ~bit);
+    }
+}
+
+bool SharedRegistryAllocateFramesLocked(SharedRegistryBlock& block, uint32_t count,
+                                        uint32_t* out_offset) {
+    if (count == 0) {
+        *out_offset = kSharedRegistryNoFrames;
+        return true;
+    }
+    if (count > kSharedRegistryMaxFrames) {
+        return false;
+    }
+    uint32_t index = 0;
+    while (index + count <= kSharedRegistryMaxFrames) {
+        bool free_run = true;
+        uint32_t offset = 0;
+        for (; offset < count; ++offset) {
+            if (SharedRegistryFrameUsed(block, index + offset)) {
+                free_run = false;
+                break;
+            }
+        }
+        if (free_run) {
+            for (uint32_t i = 0; i < count; ++i) {
+                SharedRegistryMarkFrame(block, index + i, true);
+            }
+            *out_offset = index;
+            return true;
+        }
+        index += offset + 1;
+    }
+    return false;
+}
+
+void SharedRegistryFreeFramesLocked(SharedRegistryBlock& block, uint32_t offset, uint32_t count) {
+    if (offset == kSharedRegistryNoFrames) {
+        return;
+    }
+    for (uint32_t i = 0; i < count && offset + i < kSharedRegistryMaxFrames; ++i) {
+        SharedRegistryMarkFrame(block, offset + i, false);
+    }
+}
+
+void SharedRegistryFreeRangeLocked(SharedRegistryBlock& block, SharedRegistryRange& range) {
+    SharedRegistryFreeFramesLocked(block, range.frames_offset, range.frame_count);
+    range = SharedRegistryRange{};
+}
+
+Status SharedRegistryStoreLocked(SharedRegistryBlock& block, uint64_t base, uint64_t size,
+                                 uint32_t kind, bool gpu_visible, const std::vector<XMemPfn>* frames,
+                                 uint64_t frame_bytes) {
+    const uint32_t frame_count = frames != nullptr ? static_cast<uint32_t>(frames->size()) : 0u;
+    uint32_t frames_offset = kSharedRegistryNoFrames;
+    if (frame_count != 0 && !SharedRegistryAllocateFramesLocked(block, frame_count, &frames_offset)) {
+        return Status::Error(StatusCode::OutOfMemory,
+                             "The shared page registry has no room for those frames");
+    }
+    SharedRegistryRange* slot = nullptr;
+    for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+        if (block.ranges[i].occupied != 0 && block.ranges[i].base == base) {
+            slot = &block.ranges[i];
+            SharedRegistryFreeFramesLocked(block, slot->frames_offset, slot->frame_count);
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            if (block.ranges[i].occupied == 0) {
+                slot = &block.ranges[i];
+                break;
+            }
+        }
+    }
+    if (slot == nullptr) {
+        SharedRegistryFreeFramesLocked(block, frames_offset, frame_count);
+        return Status::Error(StatusCode::OutOfMemory,
+                             "The shared page registry has no room for that range");
+    }
+    *slot = SharedRegistryRange{};
+    slot->base = base;
+    slot->size = size;
+    slot->pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
+    slot->frame_bytes = frames != nullptr ? frame_bytes : kXMemPageBytes;
+    slot->kind = kind;
+    slot->gpu_visible = gpu_visible ? 1u : 0u;
+    slot->frame_count = frame_count;
+    slot->frames_offset = frames_offset;
+    slot->occupied = 1;
+    if (frame_count != 0) {
+        std::memcpy(block.frames + frames_offset, frames->data(),
+                    static_cast<size_t>(frame_count) * sizeof(XMemPfn));
+    }
+    return Status::Ok();
+}
+
+#endif
+
 }  // namespace
 
 XMemPageRegistry::XMemPageRegistry() = default;
@@ -3392,6 +3560,15 @@ Status XMemPageRegistry::Register(uint64_t base, uint64_t size, uint32_t kind, b
     if (size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "A registered range names its bytes");
     }
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        const Status stored =
+            SharedRegistryStoreLocked(*block, base, size, kind, gpu_visible, nullptr, kXMemPageBytes);
+        UnlockSharedRegistry(*block);
+        return stored;
+    }
+#endif
     auto record = std::make_shared<XMemRegisteredRange>();
     record->base = base;
     record->size = size;
@@ -3434,6 +3611,15 @@ Status XMemPageRegistry::RegisterPages(uint64_t base,
         return Status::Error(StatusCode::InvalidArgument,
                              "A frame table covers exactly the pages of its range");
     }
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        const Status stored = SharedRegistryStoreLocked(*block, base, size, kind, gpu_visible,
+                                                        &frames, frame_bytes);
+        UnlockSharedRegistry(*block);
+        return stored;
+    }
+#endif
     auto record = std::make_shared<XMemRegisteredRange>();
     record->base = base;
     record->size = size;
@@ -3459,6 +3645,38 @@ Status XMemPageRegistry::RegisterPages(uint64_t base,
 }
 
 XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        uint64_t best_base = 0;
+        bool found = false;
+        XMemPfn frame = kXMemInvalidPfn;
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            const SharedRegistryRange& range = block->ranges[i];
+            if (range.occupied == 0 || range.frame_count == 0 || range.frame_bytes == 0) {
+                continue;
+            }
+            if (va < range.base || va - range.base >= range.size) {
+                continue;
+            }
+            if (found && range.base < best_base) {
+                continue;
+            }
+            const uint64_t index = (va - range.base) / range.frame_bytes;
+            if (index >= range.frame_count || range.frames_offset == kSharedRegistryNoFrames) {
+                continue;
+            }
+            best_base = range.base;
+            found = true;
+            frame = block->frames[range.frames_offset + static_cast<uint32_t>(index)];
+        }
+        UnlockSharedRegistry(*block);
+        if (found) {
+            return frame;
+        }
+        return kXMemInvalidPfn;
+    }
+#endif
     // The range covering `va` was placed in `va`'s own shard because it touches
     // that 1 GiB bucket, so the hot read takes one shard's lock and no other.
     const Shard& shard = shards_[ShardIndexFor(va)];
@@ -3490,6 +3708,24 @@ XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
 }
 
 Status XMemPageRegistry::Unregister(uint64_t base) {
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        bool erased = false;
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            SharedRegistryRange& range = block->ranges[i];
+            if (range.occupied != 0 && range.base == base) {
+                SharedRegistryFreeRangeLocked(*block, range);
+                erased = true;
+            }
+        }
+        UnlockSharedRegistry(*block);
+        if (!erased) {
+            return Status::Error(StatusCode::NotFound, "No range is registered at that base");
+        }
+        return Status::Ok();
+    }
+#endif
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(kShardCount);
     for (uint32_t i = 0; i < kShardCount; ++i) {
@@ -3506,6 +3742,19 @@ Status XMemPageRegistry::Unregister(uint64_t base) {
 }
 
 void XMemPageRegistry::Clear() {
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            SharedRegistryRange& range = block->ranges[i];
+            if (range.occupied != 0) {
+                SharedRegistryFreeRangeLocked(*block, range);
+            }
+        }
+        UnlockSharedRegistry(*block);
+        return;
+    }
+#endif
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(kShardCount);
     for (uint32_t i = 0; i < kShardCount; ++i) {
@@ -3517,6 +3766,19 @@ void XMemPageRegistry::Clear() {
 }
 
 size_t XMemPageRegistry::Count() const {
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        size_t count = 0;
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            if (block->ranges[i].occupied != 0) {
+                ++count;
+            }
+        }
+        UnlockSharedRegistry(*block);
+        return count;
+    }
+#endif
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(kShardCount);
     for (uint32_t i = 0; i < kShardCount; ++i) {
@@ -3533,6 +3795,32 @@ size_t XMemPageRegistry::Count() const {
 }
 
 XMemPageRegistrySnapshot XMemPageRegistry::Snapshot() const {
+#if defined(_WIN32)
+    if (SharedRegistryBlock* block = SharedRegistryBlockForProcess()) {
+        LockSharedRegistry(*block);
+        XMemPageRegistrySnapshot snapshot;
+        for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+            const SharedRegistryRange& range = block->ranges[i];
+            if (range.occupied == 0) {
+                continue;
+            }
+            ++snapshot.ranges;
+            snapshot.bytes += range.size;
+            snapshot.pages += range.pages;
+            if (range.gpu_visible != 0) {
+                ++snapshot.gpu_ranges;
+                snapshot.gpu_bytes += range.size;
+            }
+            if (range.kind == kXMemPageRegistryKindGpuHeap) {
+                ++snapshot.heap_ranges;
+            } else {
+                ++snapshot.host_ranges;
+            }
+        }
+        UnlockSharedRegistry(*block);
+        return snapshot;
+    }
+#endif
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(kShardCount);
     for (uint32_t i = 0; i < kShardCount; ++i) {
@@ -3733,6 +4021,41 @@ XMemPageRegistry& SharedXMemPageRegistry() {
     // been destroyed.
     static XMemPageRegistry* registry = new XMemPageRegistry();
     return *registry;
+}
+
+bool SharedXMemPageRegistryHasRangeFromFreshViewForTest(uint64_t base, uint64_t size) {
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallXMemPageRegistry-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedRegistryBlock), name.c_str());
+    if (mapping == nullptr) {
+        return false;
+    }
+    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedRegistryBlock));
+    if (view == nullptr) {
+        CloseHandle(mapping);
+        return false;
+    }
+    SharedRegistryBlock& block = *static_cast<SharedRegistryBlock*>(view);
+    bool found = false;
+    LockSharedRegistry(block);
+    for (uint32_t i = 0; i < kSharedRegistryMaxRanges; ++i) {
+        const SharedRegistryRange& range = block.ranges[i];
+        if (range.occupied != 0 && range.base == base && range.size == size) {
+            found = true;
+            break;
+        }
+    }
+    UnlockSharedRegistry(block);
+    UnmapViewOfFile(view);
+    CloseHandle(mapping);
+    return found;
+#else
+    (void)base;
+    (void)size;
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------

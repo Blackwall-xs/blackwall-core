@@ -87,37 +87,116 @@ uint32_t ShardIndexOf(uintptr_t page) {
     return static_cast<uint32_t>((page / kWatchShardBytes) % kWatchShardCount);
 }
 
+// Issue #1014: the watch is linked into every module of the process, so its
+// registered ranges and its telemetry counters live in one named mapping keyed
+// by the process id. The watched page tables stay near their own module's
+// exception handler; the control and counters are what every module reads.
+constexpr uint32_t kSharedWatchMaxRanges = 4096;
+
+struct SharedWatchRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint32_t occupied = 0;
+    uint32_t reserved = 0;
+};
+
+struct SharedWatchBlock {
+    volatile LONG lock;
+    uint32_t registered_count;
+    uint32_t reserved;
+    SharedWatchRange ranges[kSharedWatchMaxRanges];
+    volatile LONG64 faults;
+    volatile LONG64 rejected_faults;
+    volatile LONG64 page_failures;
+    volatile LONG64 protected_ranges;
+    volatile LONG64 watched_bytes;
+    volatile LONG64 watched_pages;
+    uint32_t shard_pages[kWatchShardCount];
+};
+
+SharedWatchBlock* SharedWatchBlockForProcess() {
+    static SharedWatchBlock* block = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallXMemDirtyWatch-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedWatchBlock), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWatchBlock));
+            if (view != nullptr) {
+                block = static_cast<SharedWatchBlock*>(view);
+            }
+        }
+    });
+    static SharedWatchBlock local{};
+    return block != nullptr ? block : &local;
+}
+
+void LockSharedWatch(SharedWatchBlock& block) {
+    while (InterlockedCompareExchange(&block.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockSharedWatch(SharedWatchBlock& block) { InterlockedExchange(&block.lock, 0); }
+
+void AddWatchCounter(volatile LONG64* field, uint64_t delta) {
+    InterlockedExchangeAdd64(field, static_cast<LONG64>(delta));
+}
+
+uint64_t LoadWatchCounter(volatile LONG64* field) {
+    return static_cast<uint64_t>(InterlockedCompareExchange64(field, 0, 0));
+}
+
+void NoteWatchedPageAdded(uint32_t shard_index) {
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    InterlockedIncrement64(&block.watched_pages);
+    if (shard_index < kWatchShardCount) {
+        ++block.shard_pages[shard_index];
+    }
+    UnlockSharedWatch(block);
+}
+
+void NoteWatchedPageRemoved(uint32_t shard_index) {
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    if (InterlockedCompareExchange64(&block.watched_pages, 0, 0) > 0) {
+        InterlockedDecrement64(&block.watched_pages);
+    }
+    if (shard_index < kWatchShardCount && block.shard_pages[shard_index] > 0) {
+        --block.shard_pages[shard_index];
+    }
+    UnlockSharedWatch(block);
+}
+
+void AddFaultCount() {
+    AddWatchCounter(&SharedWatchBlockForProcess()->faults, 1);
+}
+
+void AddRejectedFaultCount() {
+    AddWatchCounter(&SharedWatchBlockForProcess()->rejected_faults, 1);
+}
+
+void AddPageFailureCount() {
+    AddWatchCounter(&SharedWatchBlockForProcess()->page_failures, 1);
+}
+
+void AddProtectedRangeCount() {
+    AddWatchCounter(&SharedWatchBlockForProcess()->protected_ranges, 1);
+}
+
+void AddWatchedBytes(uint64_t bytes) {
+    AddWatchCounter(&SharedWatchBlockForProcess()->watched_bytes, bytes);
+}
+
 // The installation of the exception handler is once for the process, and it
 // is guarded by its own lock so a `Watch` inside one shard does not hold
 // every shard's lock while it installs.
 std::mutex& HandlerMutex() {
     static std::mutex mutex;
     return mutex;
-}
-
-std::atomic<uint64_t>& Faults() {
-    static std::atomic<uint64_t> faults{0};
-    return faults;
-}
-
-std::atomic<uint64_t>& RejectedFaults() {
-    static std::atomic<uint64_t> rejected{0};
-    return rejected;
-}
-
-std::atomic<uint64_t>& PageFailures() {
-    static std::atomic<uint64_t> failures{0};
-    return failures;
-}
-
-std::atomic<uint64_t>& ProtectedRanges() {
-    static std::atomic<uint64_t> ranges{0};
-    return ranges;
-}
-
-std::atomic<uint64_t>& WatchedBytes() {
-    static std::atomic<uint64_t> bytes{0};
-    return bytes;
 }
 
 uintptr_t PageBase(uintptr_t address) {
@@ -212,7 +291,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
         DWORD previous = 0;
         const DWORD writable = WritableProtectionFor(it->second.original_protection);
         if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, writable, &previous)) {
-            RejectedFaults().fetch_add(1, std::memory_order_relaxed);
+            AddRejectedFaultCount();
             return EXCEPTION_CONTINUE_SEARCH;
         }
         it->second.dirty = true;
@@ -222,7 +301,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
         if (previous != writable) {
             InvalidatePermissionCacheOnce();
         }
-        Faults().fetch_add(1, std::memory_order_relaxed);
+        AddFaultCount();
     }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -356,11 +435,12 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                                         done_page.restore_protection, &ignored)) {
                         // A rollback that cannot restore a page is as visible as
                         // the protection failure that started it.
-                        PageFailures().fetch_add(1, std::memory_order_relaxed);
+                        AddPageFailureCount();
                     }
                     if (done_page.inserted) {
                         done_shard.pages.erase(done_page.page);
                         done_shard.dirty.Clear(static_cast<uint64_t>(done_page.page));
+                        NoteWatchedPageRemoved(done_page.shard_index);
                     } else {
                         // Issue #1013: this call counted one holder on an entry
                         // an earlier watch made. The rollback gives that holder
@@ -374,7 +454,7 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                 if (locked_shard != kWatchShardCount && locked_shard != shard_index) {
                     WatchShards()[locked_shard].mutex.unlock();
                 }
-                PageFailures().fetch_add(1, std::memory_order_relaxed);
+                AddPageFailureCount();
                 // Issue #697: this call changed page protections and rolled them
                 // back (or failed to), so a cached region answer is stale either
                 // way and the permission epoch moves before the error returns.
@@ -392,6 +472,7 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                 entry.watch_count = 1;
                 shard.pages.emplace(page, entry);
                 shard.dirty.Clear(static_cast<uint64_t>(page));
+                NoteWatchedPageAdded(shard_index);
                 inserted = true;
             } else {
                 // Issue #1013: an overlapping watch shares the entry the first
@@ -409,8 +490,8 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     // Issue #942: the range took the watch; count it beside the bytes the
     // protected host pages cover. A refused range returns above and leaves
     // these two counters untouched while PageFailureCount records the miss.
-    ProtectedRanges().fetch_add(1, std::memory_order_relaxed);
-    WatchedBytes().fetch_add(bytes, std::memory_order_relaxed);
+    AddProtectedRangeCount();
+    AddWatchedBytes(bytes);
     // The watched pages just went read-only under every thread's feet.
     InvalidatePermissionCacheNow();
     return Status::Ok();
@@ -470,6 +551,7 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
                            it->second.original_protection, &ignored);
             shard.dirty.Clear(static_cast<uint64_t>(page));
             shard.pages.erase(it);
+            NoteWatchedPageRemoved(shard_index);
         }
     }
     InvalidatePermissionCacheNow();
@@ -517,7 +599,7 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
             DWORD previous = 0;
             const uint64_t protect_start = MemoryHotspotNowNs();
             if (!VirtualProtect(reinterpret_cast<void*>(page_base), kWatchPageBytes, PAGE_READONLY, &previous)) {
-                PageFailures().fetch_add(1, std::memory_order_relaxed);
+                AddPageFailureCount();
             }
             protect_ns += MemoryHotspotNowNs() - protect_start;
             ++dirty_pages;
@@ -555,6 +637,7 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
                                it->second.original_protection, &ignored);
                 shard.dirty.Clear(static_cast<uint64_t>(it->first));
                 it = shard.pages.erase(it);
+                NoteWatchedPageRemoved(shard_index);
                 continue;
             }
             ++it;
@@ -572,38 +655,105 @@ Status XMemDirtyPageWatch::RegisterRange(uint64_t base, uint64_t size) {
         return Status::Error(StatusCode::InvalidArgument,
                              "A registered watch range needs a base and a size");
     }
+#if defined(_WIN32)
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    for (uint32_t i = 0; i < kSharedWatchMaxRanges; ++i) {
+        if (block.ranges[i].occupied != 0 && block.ranges[i].base == base &&
+            block.ranges[i].size == size) {
+            UnlockSharedWatch(block);
+            return Status::Ok();
+        }
+    }
+    bool stored = false;
+    for (uint32_t i = 0; i < kSharedWatchMaxRanges; ++i) {
+        if (block.ranges[i].occupied == 0) {
+            block.ranges[i].base = base;
+            block.ranges[i].size = size;
+            block.ranges[i].occupied = 1;
+            ++block.registered_count;
+            stored = true;
+            break;
+        }
+    }
+    UnlockSharedWatch(block);
+    if (!stored) {
+        return Status::Error(StatusCode::OutOfMemory,
+                             "The shared dirty watch has no room for that range");
+    }
+    return Status::Ok();
+#else
     RegisteredRangeTable& table = RegisteredRanges();
     std::lock_guard<std::mutex> lock(table.mutex);
     table.ranges.emplace(base, size);
     return Status::Ok();
+#endif
 }
 
 void XMemDirtyPageWatch::UnregisterRange(uint64_t base, uint64_t size) noexcept {
+#if defined(_WIN32)
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    for (uint32_t i = 0; i < kSharedWatchMaxRanges; ++i) {
+        if (block.ranges[i].occupied != 0 && block.ranges[i].base == base &&
+            block.ranges[i].size == size) {
+            block.ranges[i] = SharedWatchRange{};
+            if (block.registered_count > 0) {
+                --block.registered_count;
+            }
+            break;
+        }
+    }
+    UnlockSharedWatch(block);
+#else
     RegisteredRangeTable& table = RegisteredRanges();
     std::lock_guard<std::mutex> lock(table.mutex);
     table.ranges.erase(std::make_pair(base, size));
+#endif
 }
 
 bool XMemDirtyPageWatch::IsRangeRegistered(uint64_t base, uint64_t size) const {
+#if defined(_WIN32)
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    bool found = false;
+    for (uint32_t i = 0; i < kSharedWatchMaxRanges; ++i) {
+        if (block.ranges[i].occupied != 0 && block.ranges[i].base == base &&
+            block.ranges[i].size == size) {
+            found = true;
+            break;
+        }
+    }
+    UnlockSharedWatch(block);
+    return found;
+#else
     RegisteredRangeTable& table = RegisteredRanges();
     std::lock_guard<std::mutex> lock(table.mutex);
     return table.ranges.find(std::make_pair(base, size)) != table.ranges.end();
+#endif
 }
 
 size_t XMemDirtyPageWatch::RegisteredRangeCount() const {
+#if defined(_WIN32)
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    const size_t count = block.registered_count;
+    UnlockSharedWatch(block);
+    return count;
+#else
     RegisteredRangeTable& table = RegisteredRanges();
     std::lock_guard<std::mutex> lock(table.mutex);
     return table.ranges.size();
+#endif
 }
 
 size_t XMemDirtyPageWatch::WatchedPageCount() const {
 #if defined(_WIN32)
-    size_t count = 0;
-    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
-        WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        count += shard.pages.size();
-    }
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
+    const size_t count = static_cast<size_t>(
+        InterlockedCompareExchange64(&block.watched_pages, 0, 0));
+    UnlockSharedWatch(block);
     return count;
 #else
     return 0;
@@ -631,14 +781,15 @@ size_t XMemDirtyPageWatch::WatchedPageCountFor(uint64_t token) const {
 
 uint32_t XMemDirtyPageWatch::WatchedShardCount() const {
 #if defined(_WIN32)
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    LockSharedWatch(block);
     uint32_t count = 0;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
-        WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        if (!shard.pages.empty()) {
+        if (block.shard_pages[shard_index] != 0) {
             ++count;
         }
     }
+    UnlockSharedWatch(block);
     return count;
 #else
     return 0;
@@ -647,7 +798,7 @@ uint32_t XMemDirtyPageWatch::WatchedShardCount() const {
 
 uint64_t XMemDirtyPageWatch::HandledFaultCount() const {
 #if defined(_WIN32)
-    return Faults().load(std::memory_order_relaxed);
+    return LoadWatchCounter(&SharedWatchBlockForProcess()->faults);
 #else
     return 0;
 #endif
@@ -655,7 +806,7 @@ uint64_t XMemDirtyPageWatch::HandledFaultCount() const {
 
 uint64_t XMemDirtyPageWatch::RejectedFaultCount() const {
 #if defined(_WIN32)
-    return RejectedFaults().load(std::memory_order_relaxed);
+    return LoadWatchCounter(&SharedWatchBlockForProcess()->rejected_faults);
 #else
     return 0;
 #endif
@@ -663,7 +814,7 @@ uint64_t XMemDirtyPageWatch::RejectedFaultCount() const {
 
 uint64_t XMemDirtyPageWatch::PageFailureCount() const {
 #if defined(_WIN32)
-    return PageFailures().load(std::memory_order_relaxed);
+    return LoadWatchCounter(&SharedWatchBlockForProcess()->page_failures);
 #else
     return 0;
 #endif
@@ -671,7 +822,7 @@ uint64_t XMemDirtyPageWatch::PageFailureCount() const {
 
 uint64_t XMemDirtyPageWatch::ProtectedRangeCount() const {
 #if defined(_WIN32)
-    return ProtectedRanges().load(std::memory_order_relaxed);
+    return LoadWatchCounter(&SharedWatchBlockForProcess()->protected_ranges);
 #else
     return 0;
 #endif
@@ -679,10 +830,39 @@ uint64_t XMemDirtyPageWatch::ProtectedRangeCount() const {
 
 uint64_t XMemDirtyPageWatch::WatchedByteCount() const {
 #if defined(_WIN32)
-    return WatchedBytes().load(std::memory_order_relaxed);
+    return LoadWatchCounter(&SharedWatchBlockForProcess()->watched_bytes);
 #else
     return 0;
 #endif
+}
+
+XMemDirtyWatchSharedView ReadXMemDirtyWatchSharedViewForTest() {
+    XMemDirtyWatchSharedView view;
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallXMemDirtyWatch-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedWatchBlock), name.c_str());
+    if (mapping == nullptr) {
+        return view;
+    }
+    void* mapped = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWatchBlock));
+    if (mapped == nullptr) {
+        CloseHandle(mapping);
+        return view;
+    }
+    SharedWatchBlock& block = *static_cast<SharedWatchBlock*>(mapped);
+    LockSharedWatch(block);
+    view.registered_ranges = block.registered_count;
+    view.watched_pages = static_cast<size_t>(InterlockedCompareExchange64(&block.watched_pages, 0, 0));
+    UnlockSharedWatch(block);
+    view.protected_ranges = LoadWatchCounter(&block.protected_ranges);
+    view.watched_bytes = LoadWatchCounter(&block.watched_bytes);
+    view.handled_faults = LoadWatchCounter(&block.faults);
+    UnmapViewOfFile(mapped);
+    CloseHandle(mapping);
+#endif
+    return view;
 }
 
 }  // namespace blackwall

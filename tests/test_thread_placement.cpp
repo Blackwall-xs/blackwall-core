@@ -517,6 +517,27 @@ void TestRemapConsoleAffinity() {
     CHECK_EQ(hybrid.primary_threads, 2u);
     CHECK_EQ(hybrid.smt_siblings, 0u);
 
+    // Issue #1014: distinct single-bit guest masks keep their guest core
+    // identity and land on distinct host logical processors.
+    const blackwall::AffinityRemap single0 = blackwall::RemapConsoleAffinity(dual, 0x1ull);
+    const blackwall::AffinityRemap single1 = blackwall::RemapConsoleAffinity(dual, 0x2ull);
+    const blackwall::AffinityRemap single2 = blackwall::RemapConsoleAffinity(dual, 0x4ull);
+    CHECK_EQ(single0.remapped, 1u);
+    CHECK_EQ(single1.remapped, 1u);
+    CHECK_EQ(single2.remapped, 1u);
+    CHECK_EQ(PopCount(single0.mask), 1u);
+    CHECK_EQ(PopCount(single1.mask), 1u);
+    CHECK_EQ(PopCount(single2.mask), 1u);
+    CHECK(single0.mask != single1.mask);
+    CHECK(single0.mask != single2.mask);
+    CHECK(single1.mask != single2.mask);
+    CHECK(single0.placements.front().logical_processor !=
+          single1.placements.front().logical_processor);
+    CHECK(single0.placements.front().logical_processor !=
+          single2.placements.front().logical_processor);
+    CHECK(single1.placements.front().logical_processor !=
+          single2.placements.front().logical_processor);
+
     // A mask of zero asks for nothing and is not applied.
     const blackwall::AffinityRemap empty = blackwall::RemapConsoleAffinity(dual, 0);
     CHECK_EQ(empty.requested, 0u);
@@ -604,6 +625,33 @@ void TestPlacementService() {
     CHECK(!service.enabled());
 }
 
+#if defined(_WIN32)
+void TestI1014SharedPlacementFreshView() {
+    auto& service = blackwall::ThreadPlacementService::Instance();
+    service.Configure(true, "4", "1");
+    service.SetTopologyForTest(HybridHost());
+    const uint32_t remaps_before = service.remaps();
+    const uint32_t failures_before = service.remap_failures();
+    service.RecordRemap(true);
+    service.RecordRemap(false);
+    CHECK_EQ(service.remaps(), remaps_before + 1u);
+    CHECK_EQ(service.remap_failures(), failures_before + 1u);
+
+    blackwall::ThreadPlacementSharedView view{};
+    CHECK(blackwall::ReadThreadPlacementSharedViewForTest(&view));
+    CHECK(view.initialized);
+    CHECK(view.enabled);
+    CHECK_EQ(view.selection_mode, static_cast<uint32_t>(blackwall::CoreSelectionMode::Count));
+    CHECK_EQ(view.selection_count, 4u);
+    CHECK_EQ(view.reserved_cores, 1u);
+    CHECK_EQ(view.remaps, remaps_before + 1u);
+    CHECK_EQ(view.remap_failures, failures_before + 1u);
+
+    service.Configure(false, "");
+    CHECK(!service.enabled());
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -620,6 +668,9 @@ int main() {
     TestExplicitThreadSlots();
     TestRemapConsoleAffinity();
     TestPlacementService();
+#if defined(_WIN32)
+    TestI1014SharedPlacementFreshView();
+#endif
 
     if (g_failures == 0) {
         std::cout << "[test_thread_placement] all checks passed\n";

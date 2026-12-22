@@ -51,7 +51,7 @@ public:
     // The N4 mapping engine is only built when EmulatorConfig::enable_xmem_mapping
     // is set (--xmem-mapping). Without it this is null and nothing of the engine
     // exists in the process.
-    const XMemRuntime* XMem() const noexcept { return xmem_.get(); }
+    const XMemRuntime* XMem() const noexcept { return xmem_; }
 
     // N6: the pipeline readiness gate, only built when
     // EmulatorConfig::enable_readiness_gate is set (--readiness-gate). V4 reads
@@ -89,7 +89,10 @@ public:
 private:
     EmulatorConfig config_;
     DllRedirectionTable redirects_;
-    std::unique_ptr<XMemRuntime> xmem_;
+    // Issue #1014: the N4 mapping engine is the process-wide SharedXMemRuntime,
+    // so the runner and the shims that link the same static library observe one
+    // mapping plan, router and metrics block. Null while the switch is off.
+    XMemRuntime* xmem_ = nullptr;
     std::unique_ptr<ReadinessGate> readiness_;
     BootModeSettings last_boot_mode_{};
     size_t last_boot_tls_slot0_sites_ = 0;

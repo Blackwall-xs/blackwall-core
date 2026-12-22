@@ -154,6 +154,165 @@ const PromotionApi& Api() {
     return api;
 }
 
+// Issue #1014: every module keeps its own promoter object, so the telemetry
+// counters and the promoted span table live in one named process-scoped
+// mapping keyed by the process id. The lock in the page is the only lock
+// across modules.
+constexpr uint32_t kSharedPromoterMaxSpans = 256;
+
+struct SharedPromoterSpan {
+    uint64_t span_base = 0;
+    uint64_t section = 0;
+    uint32_t occupied = 0;
+    uint32_t reserved = 0;
+};
+
+struct SharedPromoterBlock {
+    volatile LONG lock;
+    SharedPromoterSpan spans[kSharedPromoterMaxSpans];
+    volatile LONG64 promotions;
+    volatile LONG64 promotion_failures;
+    volatile LONG64 releases;
+    volatile LONG64 promoted_bytes;
+    volatile LONG64 stalled_writes;
+};
+
+SharedPromoterBlock* SharedPromoterBlockForProcess() {
+    static SharedPromoterBlock* block = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallXMemSectionPromoter-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedPromoterBlock), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedPromoterBlock));
+            if (view != nullptr) {
+                block = static_cast<SharedPromoterBlock*>(view);
+            }
+        }
+    });
+    static SharedPromoterBlock local{};
+    return block != nullptr ? block : &local;
+}
+
+void LockSharedPromoter(SharedPromoterBlock& block) {
+    while (InterlockedCompareExchange(&block.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockSharedPromoter(SharedPromoterBlock& block) { InterlockedExchange(&block.lock, 0); }
+
+void AddPromoterCounter(volatile LONG64* field, uint64_t delta) {
+    InterlockedExchangeAdd64(field, static_cast<LONG64>(delta));
+}
+
+uint64_t LoadPromoterCounter(volatile LONG64* field) {
+    return static_cast<uint64_t>(InterlockedCompareExchange64(field, 0, 0));
+}
+
+void AddPromoterPromotion(uint64_t bytes) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    AddPromoterCounter(&block.promotions, 1);
+    AddPromoterCounter(&block.promoted_bytes, bytes);
+}
+
+void AddPromoterFailure() {
+    AddPromoterCounter(&SharedPromoterBlockForProcess()->promotion_failures, 1);
+}
+
+void AddPromoterRelease() {
+    AddPromoterCounter(&SharedPromoterBlockForProcess()->releases, 1);
+}
+
+void AddPromoterStalledWrite() {
+    AddPromoterCounter(&SharedPromoterBlockForProcess()->stalled_writes, 1);
+}
+
+void SharedPromoterAddSpan(uint64_t span_base, uint64_t section) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    LockSharedPromoter(block);
+    SharedPromoterSpan* slot = nullptr;
+    for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+        if (block.spans[i].occupied != 0 && block.spans[i].span_base == span_base) {
+            slot = &block.spans[i];
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+            if (block.spans[i].occupied == 0) {
+                slot = &block.spans[i];
+                break;
+            }
+        }
+    }
+    if (slot != nullptr) {
+        slot->span_base = span_base;
+        slot->section = section;
+        slot->occupied = 1;
+        slot->reserved = 0;
+    }
+    UnlockSharedPromoter(block);
+}
+
+void SharedPromoterRemoveSpan(uint64_t span_base) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    LockSharedPromoter(block);
+    for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+        if (block.spans[i].occupied != 0 && block.spans[i].span_base == span_base) {
+            block.spans[i] = SharedPromoterSpan{};
+            break;
+        }
+    }
+    UnlockSharedPromoter(block);
+}
+
+bool SharedPromoterHasSpan(uint64_t span_base) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    LockSharedPromoter(block);
+    bool found = false;
+    for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+        if (block.spans[i].occupied != 0 && block.spans[i].span_base == span_base) {
+            found = true;
+            break;
+        }
+    }
+    UnlockSharedPromoter(block);
+    return found;
+}
+
+bool SharedPromoterTakeSpan(uint64_t span_base, uint64_t* out_section) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    LockSharedPromoter(block);
+    bool found = false;
+    uint64_t section = 0;
+    for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+        if (block.spans[i].occupied != 0 && block.spans[i].span_base == span_base) {
+            section = block.spans[i].section;
+            block.spans[i] = SharedPromoterSpan{};
+            found = true;
+            break;
+        }
+    }
+    UnlockSharedPromoter(block);
+    if (out_section != nullptr) {
+        *out_section = section;
+    }
+    return found;
+}
+
+void ReadPromoterSharedStats(XMemPromotionStats* out) {
+    SharedPromoterBlock& block = *SharedPromoterBlockForProcess();
+    out->promotions = LoadPromoterCounter(&block.promotions);
+    out->promotion_failures = LoadPromoterCounter(&block.promotion_failures);
+    out->releases = LoadPromoterCounter(&block.releases);
+    out->promoted_bytes = LoadPromoterCounter(&block.promoted_bytes);
+    out->stalled_writes = LoadPromoterCounter(&block.stalled_writes);
+}
+
 // The protection granularity the OS pages out at. A console frame is sixteen
 // of these, and the stall protects and releases at this granularity.
 constexpr SIZE_T kStallPageBytes = 4096;
@@ -183,11 +342,6 @@ std::mutex& SessionMutex() {
 std::vector<std::shared_ptr<PromotionSession>>& Sessions() {
     static std::vector<std::shared_ptr<PromotionSession>> sessions;
     return sessions;
-}
-
-std::atomic<uint64_t>& StalledWrites() {
-    static std::atomic<uint64_t> stalled{0};
-    return stalled;
 }
 
 std::atomic<bool>& HandlerInstalled() {
@@ -255,7 +409,7 @@ LONG CALLBACK PromotionStallHandler(PEXCEPTION_POINTERS info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     PromotionSession* session = held.get();
-    StalledWrites().fetch_add(1, std::memory_order_relaxed);
+    AddPromoterStalledWrite();
     // The promoting thread always sets the flag - on the success path after
     // the swap, on a failure after the rollback - so this wait is bounded by
     // one 64 KiB copy, not by anything the writer does.
@@ -481,12 +635,12 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
     const XMemPromotionPlan plan = PlanXMemSectionPromotion(request);
     if (!plan.ok) {
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::InvalidArgument, plan.reason);
     }
     if (!Api().ok()) {
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::NotImplemented,
                              "The placeholder APIs this promotion swaps views with are missing");
     }
@@ -509,7 +663,7 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
 
     if (!EnsureStallHandler()) {
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::DeviceError,
                              "The promotion stall handler could not be installed");
     }
@@ -517,7 +671,7 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
     HANDLE section = CreateSection(plan.section_bytes);
     if (!section) {
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::OutOfMemory, "The promotion section could not be made");
     }
 
@@ -550,7 +704,7 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
         SetSessionPublished(session, false);
         CloseHandle(section);
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::DeviceError,
                              "A page of the span could not be protected for the copy");
     }
@@ -597,7 +751,7 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
         SetSessionPublished(session, false);
         CloseHandle(section);
         std::lock_guard<std::mutex> lock(impl.mutex);
-        impl.stats.promotion_failures += 1;
+        AddPromoterFailure();
         return Status::Error(StatusCode::DeviceError, failure_reason);
     }
 
@@ -617,9 +771,10 @@ Status XMemSectionPromoter::Promote(const XMemPromotionRequest& request,
         record.pages[i].aliases = pages[i].aliases;
     }
     std::lock_guard<std::mutex> lock(impl.mutex);
-    impl.promoted[request.pages.front().va] = std::move(record);
-    impl.stats.promotions += 1;
-    impl.stats.promoted_bytes += plan.section_bytes;
+    const uint64_t span_base = request.pages.front().va;
+    impl.promoted[span_base] = std::move(record);
+    SharedPromoterAddSpan(span_base, reinterpret_cast<uint64_t>(section));
+    AddPromoterPromotion(plan.section_bytes);
     return Status::Ok();
 }
 
@@ -628,13 +783,22 @@ Status XMemSectionPromoter::Release(uint64_t span_base) {
     std::lock_guard<std::mutex> lock(impl.mutex);
     auto it = impl.promoted.find(span_base);
     if (it == impl.promoted.end()) {
+        uint64_t shared_section = 0;
+        if (SharedPromoterTakeSpan(span_base, &shared_section)) {
+            if (shared_section != 0) {
+                CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_section)));
+            }
+            AddPromoterRelease();
+            return Status::Ok();
+        }
         return Status::Error(StatusCode::NotFound, "The span is not promoted");
     }
     if (it->second.section) {
         CloseHandle(static_cast<HANDLE>(it->second.section));
     }
     impl.promoted.erase(it);
-    impl.stats.releases += 1;
+    SharedPromoterRemoveSpan(span_base);
+    AddPromoterRelease();
     return Status::Ok();
 }
 
@@ -649,7 +813,8 @@ Status XMemSectionPromoter::Unpromote(uint64_t span_base, const XMemPromotionHos
         }
         record = std::move(it->second);
         impl.promoted.erase(it);
-        impl.stats.releases += 1;
+        SharedPromoterRemoveSpan(span_base);
+        AddPromoterRelease();
     }
     HANDLE section = static_cast<HANDLE>(record.section);
     if (!section) {
@@ -710,14 +875,16 @@ Status XMemSectionPromoter::Unpromote(uint64_t span_base, const XMemPromotionHos
 }
 
 bool XMemSectionPromoter::IsPromoted(uint64_t span_base) const {
+    if (SharedPromoterHasSpan(span_base)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(this->impl().mutex);
     return this->impl().promoted.count(span_base) != 0;
 }
 
 XMemPromotionStats XMemSectionPromoter::Stats() const {
-    std::lock_guard<std::mutex> lock(this->impl().mutex);
-    XMemPromotionStats stats = this->impl().stats;
-    stats.stalled_writes = StalledWrites().load(std::memory_order_relaxed);
+    XMemPromotionStats stats;
+    ReadPromoterSharedStats(&stats);
     return stats;
 }
 
@@ -752,5 +919,65 @@ bool XMemSectionPromoter::IsPromoted(uint64_t) const { return false; }
 XMemPromotionStats XMemSectionPromoter::Stats() const { return {}; }
 
 #endif
+
+XMemPromotionStats ReadXMemSectionPromoterStatsFromFreshViewForTest() {
+    XMemPromotionStats stats;
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallXMemSectionPromoter-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedPromoterBlock), name.c_str());
+    if (mapping == nullptr) {
+        return stats;
+    }
+    void* mapped = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedPromoterBlock));
+    if (mapped == nullptr) {
+        CloseHandle(mapping);
+        return stats;
+    }
+    SharedPromoterBlock& block = *static_cast<SharedPromoterBlock*>(mapped);
+    stats.promotions = LoadPromoterCounter(&block.promotions);
+    stats.promotion_failures = LoadPromoterCounter(&block.promotion_failures);
+    stats.releases = LoadPromoterCounter(&block.releases);
+    stats.promoted_bytes = LoadPromoterCounter(&block.promoted_bytes);
+    stats.stalled_writes = LoadPromoterCounter(&block.stalled_writes);
+    UnmapViewOfFile(mapped);
+    CloseHandle(mapping);
+#endif
+    return stats;
+}
+
+bool ReadXMemSectionPromoterIsPromotedFromFreshViewForTest(uint64_t span_base) {
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallXMemSectionPromoter-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedPromoterBlock), name.c_str());
+    if (mapping == nullptr) {
+        return false;
+    }
+    void* mapped = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedPromoterBlock));
+    if (mapped == nullptr) {
+        CloseHandle(mapping);
+        return false;
+    }
+    SharedPromoterBlock& block = *static_cast<SharedPromoterBlock*>(mapped);
+    bool found = false;
+    LockSharedPromoter(block);
+    for (uint32_t i = 0; i < kSharedPromoterMaxSpans; ++i) {
+        if (block.spans[i].occupied != 0 && block.spans[i].span_base == span_base) {
+            found = true;
+            break;
+        }
+    }
+    UnlockSharedPromoter(block);
+    UnmapViewOfFile(mapped);
+    CloseHandle(mapping);
+    return found;
+#else
+    (void)span_base;
+    return false;
+#endif
+}
 
 }  // namespace blackwall
