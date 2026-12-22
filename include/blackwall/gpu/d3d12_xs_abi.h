@@ -1551,6 +1551,17 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoConstTwinCompileFailures;
     uint64_t PsoConstTwinHits;
     uint64_t PsoConstTwinFallbacks;
+    // Issue #997: cull-chain protection and the multi-frame compile grace.
+    // `PsoCullChainRetained` is the cull-chain states a sweep, a hot-set release
+    // or a shed refused to drop while protection was armed; `PsoCompileGraceHeld`,
+    // `PsoCompileGracePromoted` and `PsoCompileGraceExpired` are the non-lasting
+    // draws the grace held, the held draws a finished compile promoted and the
+    // held draws whose window ran out and fell back. All zero while the switches
+    // are off.
+    uint64_t PsoCullChainRetained;
+    uint64_t PsoCompileGraceHeld;
+    uint64_t PsoCompileGracePromoted;
+    uint64_t PsoCompileGraceExpired;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

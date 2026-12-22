@@ -689,6 +689,11 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PACKAGE_DRIVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #997: cull-chain protection and the compile grace decide when a
+        // state is dropped, skipped or held; they change no cached bytes and no
+        // cache identity.
+        {"BLACKWALL_PIPELINE_COMPILE_GRACE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_COMPILE_GRACE_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
         // manifest; arming it changes no cached bytes and no cache identity.
@@ -728,6 +733,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PSO_BLOB_CACHE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_BLOB_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_COMPILER_GUARD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_CULL_CHAIN_PROTECT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_HOTSET_DIR", WarmEnvCacheClass::kRuntimeOnly},

@@ -901,6 +901,218 @@ uint64_t PipelineLargeCompileBytesFromValue(const char* value) {
     return parsed * 1024ull;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #997: cull-chain PSO protection and multi-frame compile grace
+// ---------------------------------------------------------------------------
+
+const char* PsoChainRoleName(PsoChainRole role) noexcept {
+    switch (role) {
+        case PsoChainRole::kDepthPyramid: return "depth-pyramid";
+        case PsoChainRole::kOcclusionCull: return "occlusion-cull";
+        case PsoChainRole::kNone: break;
+    }
+    return "none";
+}
+
+bool IsCullChainRole(PsoChainRole role) noexcept {
+    return role == PsoChainRole::kDepthPyramid || role == PsoChainRole::kOcclusionCull;
+}
+
+bool PsoCullChainProtectFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool PsoDropAllowed(PsoChainRole role, bool protection_armed) noexcept {
+    // With protection off every state keeps the drop policy it had; with it armed
+    // a cull-chain state may never be dropped or skipped.
+    if (!protection_armed) return true;
+    return !IsCullChainRole(role);
+}
+
+uint32_t PipelineCompileGraceFramesFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineCompileGraceFrames));
+}
+
+uint32_t PipelineCompileGraceMsFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineCompileGraceMs));
+}
+
+const char* CompileGraceOutcomeName(CompileGraceOutcome outcome) noexcept {
+    switch (outcome) {
+        case CompileGraceOutcome::kProtected: return "protected";
+        case CompileGraceOutcome::kHeld: return "held";
+        case CompileGraceOutcome::kPromoted: return "promoted";
+        case CompileGraceOutcome::kExpired: return "expired";
+        case CompileGraceOutcome::kOff: break;
+    }
+    return "off";
+}
+
+PipelineCompileGrace::PipelineCompileGrace(CompileGraceLimits limits,
+                                           bool cull_chain_protection_armed,
+                                           uint64_t max_holds)
+    : limits_(limits),
+      cull_chain_protection_armed_(cull_chain_protection_armed),
+      max_holds_(max_holds == 0 ? kDefaultCompileGraceHolds : max_holds) {
+    // A limit past its switch ceiling is capped, so a caller that hands the raw
+    // values over gets the published bound.
+    if (limits_.max_frames > kMaxPipelineCompileGraceFrames) {
+        limits_.max_frames = kMaxPipelineCompileGraceFrames;
+    }
+    if (limits_.grace_ms > kMaxPipelineCompileGraceMs) {
+        limits_.grace_ms = kMaxPipelineCompileGraceMs;
+    }
+}
+
+bool PipelineCompileGrace::WindowExpired(const HeldDraw& hold, uint64_t frame,
+                                         uint64_t now_ms) const noexcept {
+    if (limits_.max_frames != 0 && frame >= hold.frame &&
+        frame - hold.frame >= limits_.max_frames) {
+        return true;
+    }
+    if (limits_.grace_ms != 0 && now_ms >= hold.since_ms &&
+        now_ms - hold.since_ms >= limits_.grace_ms) {
+        return true;
+    }
+    return false;
+}
+
+void PipelineCompileGrace::EraseLocked(uint64_t key) {
+    if (holds_.erase(key) == 0) return;
+    for (auto it = order_.begin(); it != order_.end(); ++it) {
+        if (*it == key) {
+            order_.erase(it);
+            break;
+        }
+    }
+    if (stats_.active > 0) --stats_.active;
+}
+
+std::vector<uint64_t> PipelineCompileGrace::BeginFrame(uint64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++frame_;
+    std::vector<uint64_t> expired;
+    // Walk the hold order so expiry is reported in the order the draws were
+    // held, and every hold whose frame or millisecond bound has run out goes.
+    for (auto it = order_.begin(); it != order_.end();) {
+        const auto hold = holds_.find(*it);
+        if (hold == holds_.end()) {
+            it = order_.erase(it);
+            continue;
+        }
+        if (!WindowExpired(hold->second, frame_, now_ms)) {
+            ++it;
+            continue;
+        }
+        expired.push_back(*it);
+        holds_.erase(hold);
+        it = order_.erase(it);
+        if (stats_.active > 0) --stats_.active;
+        ++stats_.expired;
+    }
+    return expired;
+}
+
+CompileGraceOutcome PipelineCompileGrace::Hold(uint64_t key, PsoChainRole role,
+                                               uint64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // A cull-chain draw under armed protection is never dropped, with or without
+    // the grace window: it is counted as a protected hold and answered at once.
+    if (!PsoDropAllowed(role, cull_chain_protection_armed_)) {
+        ++stats_.protected_holds;
+        return CompileGraceOutcome::kProtected;
+    }
+    if (!armed()) return CompileGraceOutcome::kOff;
+    const auto held = holds_.find(key);
+    if (held != holds_.end()) {
+        if (WindowExpired(held->second, frame_, now_ms)) {
+            EraseLocked(key);
+            ++stats_.expired;
+            return CompileGraceOutcome::kExpired;
+        }
+        return CompileGraceOutcome::kHeld;
+    }
+    // A new draw past the hold cap drops the oldest hold first, counted expired,
+    // so the grace never grows without bound.
+    while (holds_.size() >= max_holds_ && !order_.empty()) {
+        const uint64_t oldest = order_.front();
+        EraseLocked(oldest);
+        ++stats_.evicted;
+        ++stats_.expired;
+    }
+    HeldDraw hold;
+    hold.frame = frame_;
+    hold.since_ms = now_ms;
+    holds_.emplace(key, hold);
+    order_.push_back(key);
+    ++stats_.held;
+    ++stats_.active;
+    return CompileGraceOutcome::kHeld;
+}
+
+CompileGraceOutcome PipelineCompileGrace::Promote(uint64_t key, PsoChainRole role) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto held = holds_.find(key);
+    if (held == holds_.end()) {
+        if (!PsoDropAllowed(role, cull_chain_protection_armed_)) {
+            return CompileGraceOutcome::kProtected;
+        }
+        return CompileGraceOutcome::kOff;
+    }
+    // The compile finished: a hold whose frame window already ran out expires
+    // rather than promoting, so the window is the bound it states. The
+    // millisecond bound is read by BeginFrame and Poll, which carry the clock.
+    if (limits_.max_frames != 0 && frame_ >= held->second.frame &&
+        frame_ - held->second.frame >= limits_.max_frames) {
+        EraseLocked(key);
+        ++stats_.expired;
+        return CompileGraceOutcome::kExpired;
+    }
+    EraseLocked(key);
+    ++stats_.promoted;
+    return CompileGraceOutcome::kPromoted;
+}
+
+CompileGraceOutcome PipelineCompileGrace::Poll(uint64_t key, uint64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto held = holds_.find(key);
+    if (held == holds_.end()) return CompileGraceOutcome::kOff;
+    if (WindowExpired(held->second, frame_, now_ms)) {
+        EraseLocked(key);
+        ++stats_.expired;
+        return CompileGraceOutcome::kExpired;
+    }
+    return CompileGraceOutcome::kHeld;
+}
+
+bool PipelineCompileGrace::IsHeld(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return holds_.count(key) != 0;
+}
+
+std::vector<uint64_t> PipelineCompileGrace::HeldKeys() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::vector<uint64_t>(order_.begin(), order_.end());
+}
+
+uint64_t PipelineCompileGrace::frame() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return frame_;
+}
+
+CompileGraceStats PipelineCompileGrace::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void PipelineCompileGrace::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    holds_.clear();
+    order_.clear();
+    frame_ = 0;
+    stats_ = {};
+}
+
 CompileGateReason EvaluateCompileMemoryGate(uint64_t compile_bytes,
                                             uint64_t free_memory_bytes,
                                             uint64_t large_compile_bytes,
@@ -1181,6 +1393,14 @@ struct PipelineWorkerPool::Impl {
         }
     }
 
+    // Issue #997: callback with `mutex` held: whether `key` is a cull-chain state
+    // under armed protection, which the drop and skip policies never drop.
+    bool ProtectedLocked(uint64_t key) const {
+        if (!cull_chain_protection_armed) return false;
+        const auto it = cull_chain_roles.find(key);
+        return it != cull_chain_roles.end() && IsCullChainRole(it->second);
+    }
+
     void NoteFailureLocked(uint64_t key) {
         uint32_t& count = strikes[key];
         ++count;
@@ -1263,7 +1483,7 @@ struct PipelineWorkerPool::Impl {
                     --active;
                     continue;
                 }
-                if (bad.count(key) != 0) {
+                if (bad.count(key) != 0 && !ProtectedLocked(key)) {
                     skipped_bad.fetch_add(1, std::memory_order_relaxed);
                     it->second.state = State::kFailed;
                     it->second.status = Status::Error(StatusCode::UnsupportedFormat,
@@ -1313,6 +1533,10 @@ struct PipelineWorkerPool::Impl {
     // Issue #838: keys excluded for this run because their compile failed by
     // device loss. Never loaded from or written to the faulted store.
     std::set<uint64_t> device_lost_excluded_keys;
+    // Issue #997: the cull-chain roles tagged on pipeline keys and the class B
+    // protection switch. A tagged key is never dropped or skipped while armed.
+    std::unordered_map<uint64_t, PsoChainRole> cull_chain_roles;
+    bool cull_chain_protection_armed = false;
     std::vector<std::thread> threads;
     uint64_t active = 0;
     bool stopping = false;
@@ -1385,7 +1609,7 @@ PipelineWorkerPool::~PipelineWorkerPool() = default;
 bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
                                 PipelineDeviceLostQuery device_lost) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->bad.count(key) != 0) {
+    if (impl_->bad.count(key) != 0 && !impl_->ProtectedLocked(key)) {
         impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -1691,11 +1915,11 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
     PipelineDeviceLostQuery query = std::move(device_lost);
     {
         std::unique_lock<std::mutex> lock(impl_->mutex);
-        if (impl_->bad.count(key) != 0) {
+        if (impl_->bad.count(key) != 0 && !impl_->ProtectedLocked(key)) {
             return Status::Error(StatusCode::UnsupportedFormat, "pipeline is remembered as bad");
         }
         auto existing = impl_->jobs.find(key);
-        if (impl_->device_lost_excluded_keys.count(key) != 0) {
+        if (impl_->device_lost_excluded_keys.count(key) != 0 && !impl_->ProtectedLocked(key)) {
             // Issue #838: the key is excluded for this run by device loss only;
             // answer the failed compile's own status without running again.
             impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
@@ -1759,6 +1983,34 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
 bool PipelineWorkerPool::IsBad(uint64_t key) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->bad.count(key) != 0;
+}
+
+void PipelineWorkerPool::SetCullChainProtectionArmed(bool armed) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->cull_chain_protection_armed = armed;
+}
+
+bool PipelineWorkerPool::cull_chain_protection_armed() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->cull_chain_protection_armed;
+}
+
+bool PipelineWorkerPool::TagCullChainRole(uint64_t key, PsoChainRole role) {
+    if (key == 0 || !IsCullChainRole(role)) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->cull_chain_roles[key] = role;
+    return true;
+}
+
+PsoChainRole PipelineWorkerPool::CullChainRoleOf(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto it = impl_->cull_chain_roles.find(key);
+    return it == impl_->cull_chain_roles.end() ? PsoChainRole::kNone : it->second;
+}
+
+bool PipelineWorkerPool::IsCullChainProtected(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->ProtectedLocked(key);
 }
 
 bool PipelineWorkerPool::IsDeviceLostExcluded(uint64_t key) const {
@@ -2425,9 +2677,13 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     for (const PipelineBookEntry& entry : shard) {
         if (!seen.insert(entry.key).second) continue;
         ++report.unique;
+        // Issue #997: a cull-chain state under armed protection is never skipped
+        // or dropped by the warm-up policies; every other state keeps the
+        // policy it had.
+        const bool cull_chain_protected = pool.IsCullChainProtected(entry.key);
         // A bad state is skipped before the compile is ever called, which is
         // what keeps a state that cannot build from stalling every warm-up.
-        if (pool.IsBad(entry.key)) {
+        if (!cull_chain_protected && pool.IsBad(entry.key)) {
             ++report.skipped_bad;
             continue;
         }
@@ -2440,14 +2696,15 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
         // the ceiling charges the state, so a state the gate refuses leaves the
         // ceiling's room for the states that follow. With the reserve switch off
         // the gate is never asked and this is the warm-up it was.
-        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+        if (!cull_chain_protected && frame_gate != nullptr && frame_gate->memory_gate_armed() &&
             frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
             ++report.refused_by_memory_gate;
             continue;
         }
         // Issue #525: the preload ceiling. The first state the ceiling refuses
-        // stops the preload; the rest stays for on-demand loading.
-        if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
+        // stops the preload; the rest stays for on-demand loading. Issue #997: a
+        // protected cull-chain state is admitted past the ceiling too.
+        if (!cull_chain_protected && ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
             ++report.deferred_by_ceiling;
             report.deferred_bytes += entry.shader_bytes;
             continue;
@@ -2462,7 +2719,7 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
             if (status.ok()) warmed.fetch_add(1, std::memory_order_relaxed);
             return status;
         });
-        if (!started && pool.IsBad(entry.key)) ++report.skipped_bad;
+        if (!started && pool.IsBad(entry.key) && !cull_chain_protected) ++report.skipped_bad;
     }
     pool.Drain();
     report.warmed = warmed.load(std::memory_order_relaxed);
@@ -2514,10 +2771,15 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             ++plan.stats.cancelled;
             continue;
         }
+        // Issue #997: a cull-chain state under armed protection is never skipped
+        // or dropped by the preload policies, including the bad-key refusal, the
+        // memory gate and the ceiling deferral. Every other state keeps the
+        // policy it had.
+        const bool cull_chain_protected = known_bad.IsCullChainProtected(entry.key);
         // A state the frame pool already remembers as bad is refused before the
         // compile is ever reached, which is what keeps a state that cannot
         // build from stalling every boot. The pool is read and never written.
-        if (known_bad.IsBad(entry.key)) {
+        if (!cull_chain_protected && known_bad.IsBad(entry.key)) {
             ++plan.stats.refused;
             continue;
         }
@@ -2533,14 +2795,14 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
         // reserve) is refused under the named stop reason and loads on demand
         // without spending the preload ceiling's room. With the reserve switch
         // off the gate is never asked and the plan is the one it was.
-        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+        if (!cull_chain_protected && frame_gate != nullptr && frame_gate->memory_gate_armed() &&
             frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
             ++plan.stats.refused;
             ++plan.stats.refused_by_memory_gate;
             refused_by_memory = true;
             continue;
         }
-        if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
+        if (!cull_chain_protected && ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
             stopped_by_ceiling = true;
             ++plan.stats.deferred;
             continue;
@@ -3241,8 +3503,55 @@ PsoResidencyTracker::PsoResidencyTracker(uint64_t max_resident_graphics,
       cold_after_sweeps_(cold_after_sweeps),
       max_idle_graphics_(max_idle_graphics) {}
 
-void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
+bool PsoResidencyTracker::ProtectedLocked(uint64_t key) const {
+    if (!cull_chain_protection_armed_) return false;
+    const auto it = entries_.find(key);
+    if (it != entries_.end()) return IsCullChainRole(it->second.chain_role);
+    const auto pending = pending_roles_.find(key);
+    return pending != pending_roles_.end() && IsCullChainRole(pending->second);
+}
+
+void PsoResidencyTracker::SetCullChainProtectionArmed(bool armed) {
     std::lock_guard<std::mutex> lock(mutex_);
+    cull_chain_protection_armed_ = armed;
+}
+
+bool PsoResidencyTracker::cull_chain_protection_armed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cull_chain_protection_armed_;
+}
+
+bool PsoResidencyTracker::SetChainRole(uint64_t key, PsoChainRole role) {
+    if (key == 0 || !IsCullChainRole(role)) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        it->second.chain_role = role;
+    } else {
+        pending_roles_[key] = role;
+    }
+    return true;
+}
+
+PsoChainRole PsoResidencyTracker::ChainRoleOf(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = entries_.find(key);
+    if (it != entries_.end()) return it->second.chain_role;
+    const auto pending = pending_roles_.find(key);
+    return pending == pending_roles_.end() ? PsoChainRole::kNone : pending->second;
+}
+
+bool PsoResidencyTracker::IsCullChainProtected(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ProtectedLocked(key);
+}
+
+void PsoResidencyTracker::Track(uint64_t key, PsoKind kind, PsoChainRole role) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsCullChainRole(role)) {
+        const auto pending = pending_roles_.find(key);
+        if (pending != pending_roles_.end()) role = pending->second;
+    }
     auto it = entries_.find(key);
     if (it != entries_.end()) {
         if (it->second.resident) return;
@@ -3250,6 +3559,7 @@ void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
         it->second.resident = true;
         it->second.kind = kind;
         it->second.last_drawn_sweep = sweep_;
+        if (IsCullChainRole(role)) it->second.chain_role = role;
         // F57: a state just made has drawn with nothing yet, even if the draw
         // that made it is on its way - the draw marks the window when it lands.
         it->second.drawn_since_flush = false;
@@ -3263,7 +3573,9 @@ void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
     Entry entry;
     entry.kind = kind;
     entry.last_drawn_sweep = sweep_;
+    entry.chain_role = role;
     entries_.emplace(key, entry);
+    pending_roles_.erase(key);
     ++stats_.tracked;
     if (kind == PsoKind::kCompute) {
         ++resident_compute_;
@@ -3307,6 +3619,11 @@ std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
             ++stats_.retained_compute;
             continue;
         }
+        // Issue #997: a cull-chain state under armed protection is never named.
+        if (cull_chain_protection_armed_ && IsCullChainRole(kv.second.chain_role)) {
+            ++stats_.retained_cull_chain;
+            continue;
+        }
         if (sweep_ - kv.second.last_drawn_sweep <= cold_after_sweeps_) {
             ++stats_.retained_hot;
             continue;
@@ -3336,6 +3653,12 @@ void PsoResidencyTracker::MarkEvicted(uint64_t key) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(key);
     if (it == entries_.end() || !it->second.resident) return;
+    // Issue #997: a cull-chain state under armed protection is not released, so
+    // a caller that names one anyway cannot drop it.
+    if (cull_chain_protection_armed_ && IsCullChainRole(it->second.chain_role)) {
+        ++stats_.retained_cull_chain;
+        return;
+    }
     it->second.resident = false;
     // F57: the release is remembered past the release, so a state that is made
     // again carries its mark with it.
@@ -3374,6 +3697,11 @@ std::vector<uint64_t> PsoResidencyTracker::TakeUndrawnGraphics() {
     for (const auto& kv : entries_) {
         if (!kv.second.resident) continue;
         if (kv.second.kind == PsoKind::kCompute) continue;
+        // Issue #997: a cull-chain state under armed protection is never named.
+        if (cull_chain_protection_armed_ && IsCullChainRole(kv.second.chain_role)) {
+            ++stats_.retained_cull_chain;
+            continue;
+        }
         if (kv.second.drawn_since_flush) continue;
         if (dropped_once_.count(kv.first) != 0) continue;
         undrawn.push_back(kv.first);
@@ -3405,6 +3733,11 @@ std::vector<uint64_t> PsoResidencyTracker::GraphicsToShed(size_t max_keys) {
         for (const auto& kv : entries_) {
             if (!kv.second.resident) continue;
             if (kv.second.kind == PsoKind::kCompute) continue;
+            // Issue #997: a cull-chain state under armed protection is never shed.
+            if (cull_chain_protection_armed_ && IsCullChainRole(kv.second.chain_role)) {
+                ++stats_.retained_cull_chain;
+                continue;
+            }
             Candidate c;
             c.key = kv.first;
             c.last_drawn_sweep = kv.second.last_drawn_sweep;

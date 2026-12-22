@@ -4,7 +4,9 @@
 // Issue #593: the per-frame compile wait budget and the free-memory gate for
 // large compiles. Issue #932: the same gate on the offline warm-up and in-run
 // preload paths, the named memory-reserve preload stop, and the deferred retry
-// answering from the key's worker build instead of compiling inline.
+// answering from the key's worker build instead of compiling inline. Issue
+// #997: cull-chain PSO protection from residency, warm-up and preload drops,
+// and the bounded multi-frame compile grace for non-lasting draws.
 //
 // Device-free: a fake compile sink stands in for the driver compile and every
 // wait runs through the real pipeline worker pool, so the budget expiry, the
@@ -882,6 +884,505 @@ void TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile() {
     SX_REQUIRE(pool.Stats().compiled == 1u);
 }
 
+
+// Issue #997: the cull-chain role names, the exact-1 protection switch and the
+// pure drop policy. With protection off every state may be dropped; with it
+// armed a depth-pyramid or occlusion-cull state may not.
+void TheCullChainRolesAndDropPolicyArePure() {
+    SX_REQUIRE(std::string(PsoChainRoleName(PsoChainRole::kNone)) == "none");
+    SX_REQUIRE(std::string(PsoChainRoleName(PsoChainRole::kDepthPyramid)) == "depth-pyramid");
+    SX_REQUIRE(std::string(PsoChainRoleName(PsoChainRole::kOcclusionCull)) == "occlusion-cull");
+    SX_REQUIRE(!IsCullChainRole(PsoChainRole::kNone));
+    SX_REQUIRE(IsCullChainRole(PsoChainRole::kDepthPyramid));
+    SX_REQUIRE(IsCullChainRole(PsoChainRole::kOcclusionCull));
+
+    SX_REQUIRE(!PsoCullChainProtectFromValue(nullptr));
+    SX_REQUIRE(!PsoCullChainProtectFromValue(""));
+    SX_REQUIRE(!PsoCullChainProtectFromValue("0"));
+    SX_REQUIRE(!PsoCullChainProtectFromValue("true"));
+    SX_REQUIRE(!PsoCullChainProtectFromValue("11"));
+    SX_REQUIRE(PsoCullChainProtectFromValue("1"));
+
+    // Protection off: every state keeps the drop policy it had.
+    SX_REQUIRE(PsoDropAllowed(PsoChainRole::kNone, false));
+    SX_REQUIRE(PsoDropAllowed(PsoChainRole::kDepthPyramid, false));
+    SX_REQUIRE(PsoDropAllowed(PsoChainRole::kOcclusionCull, false));
+    // Protection armed: only an untagged state may still be dropped.
+    SX_REQUIRE(PsoDropAllowed(PsoChainRole::kNone, true));
+    SX_REQUIRE(!PsoDropAllowed(PsoChainRole::kDepthPyramid, true));
+    SX_REQUIRE(!PsoDropAllowed(PsoChainRole::kOcclusionCull, true));
+}
+
+// Issue #997: residency never names a cull-chain state for a sweep, a hot-set
+// release or a shed while protection is armed, and MarkEvicted refuses it. With
+// protection off the same tracker names and drops it as it did before.
+void CullChainPsosAreNeverDroppedByResidency() {
+    // Protection off: the tracker names and releases a cull-chain state as any
+    // other graphics state, so the default drop behaviour is unchanged.
+    {
+        PsoResidencyTracker tracker(1, 0, 0);
+        tracker.Track(0x9971ull, PsoKind::kGraphics, PsoChainRole::kDepthPyramid);
+        tracker.Track(0x9972ull, PsoKind::kGraphics, PsoChainRole::kOcclusionCull);
+        tracker.Track(0x9973ull, PsoKind::kGraphics);
+        SX_REQUIRE(!tracker.cull_chain_protection_armed());
+        SX_REQUIRE(tracker.ChainRoleOf(0x9971ull) == PsoChainRole::kDepthPyramid);
+        SX_REQUIRE(tracker.ChainRoleOf(0x9972ull) == PsoChainRole::kOcclusionCull);
+        SX_REQUIRE(tracker.ChainRoleOf(0x9973ull) == PsoChainRole::kNone);
+        SX_REQUIRE(!tracker.IsCullChainProtected(0x9971ull));
+        const std::vector<uint64_t> cold = tracker.ColdGraphics();
+        SX_REQUIRE(cold.size() == 2u);
+        SX_REQUIRE(tracker.Stats().retained_cull_chain == 0u);
+        const std::vector<uint64_t> undrawn = tracker.TakeUndrawnGraphics();
+        SX_REQUIRE(undrawn.size() == 3u);
+        const std::vector<uint64_t> shed = tracker.GraphicsToShed(8);
+        SX_REQUIRE(shed.size() == 3u);
+        tracker.MarkEvicted(0x9971ull);
+        SX_REQUIRE(!tracker.IsResident(0x9971ull));
+    }
+
+    // Protection armed: the two cull-chain states are never named and never
+    // evicted, and the tracker counts what it refused to drop.
+    {
+        PsoResidencyTracker tracker(1, 0, 0);
+        tracker.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(tracker.cull_chain_protection_armed());
+        tracker.Track(0x9971ull, PsoKind::kGraphics, PsoChainRole::kDepthPyramid);
+        tracker.Track(0x9972ull, PsoKind::kGraphics, PsoChainRole::kOcclusionCull);
+        tracker.Track(0x9973ull, PsoKind::kGraphics);
+        SX_REQUIRE(tracker.IsCullChainProtected(0x9971ull));
+        SX_REQUIRE(tracker.IsCullChainProtected(0x9972ull));
+        SX_REQUIRE(!tracker.IsCullChainProtected(0x9973ull));
+
+        const std::vector<uint64_t> cold = tracker.ColdGraphics();
+        SX_REQUIRE(cold.size() == 1u);
+        SX_REQUIRE(cold[0] == 0x9973ull);
+        const uint64_t retained_after_sweep = tracker.Stats().retained_cull_chain;
+        SX_REQUIRE(retained_after_sweep >= 2u);
+
+        const std::vector<uint64_t> undrawn = tracker.TakeUndrawnGraphics();
+        SX_REQUIRE(undrawn.size() == 1u);
+        SX_REQUIRE(undrawn[0] == 0x9973ull);
+        SX_REQUIRE(tracker.Stats().retained_cull_chain >= retained_after_sweep + 2u);
+
+        const std::vector<uint64_t> shed = tracker.GraphicsToShed(8);
+        SX_REQUIRE(shed.size() == 1u);
+        SX_REQUIRE(shed[0] == 0x9973ull);
+        SX_REQUIRE(tracker.IsResident(0x9971ull));
+        SX_REQUIRE(tracker.IsResident(0x9972ull));
+
+        const uint64_t retained_before_evict = tracker.Stats().retained_cull_chain;
+        tracker.MarkEvicted(0x9971ull);
+        SX_REQUIRE(tracker.IsResident(0x9971ull));
+        SX_REQUIRE(tracker.Stats().retained_cull_chain == retained_before_evict + 1u);
+        SX_REQUIRE(tracker.Stats().evicted == 0u);
+        tracker.MarkEvicted(0x9973ull);
+        SX_REQUIRE(!tracker.IsResident(0x9973ull));
+        SX_REQUIRE(tracker.Stats().evicted == 1u);
+
+        // A role set before Track is consumed by Track, and a non-culling role
+        // is refused.
+        PsoResidencyTracker late(1, 0, 0);
+        late.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(late.SetChainRole(0x9974ull, PsoChainRole::kOcclusionCull));
+        SX_REQUIRE(!late.SetChainRole(0x9975ull, PsoChainRole::kNone));
+        SX_REQUIRE(late.IsCullChainProtected(0x9974ull));
+        late.Track(0x9974ull, PsoKind::kGraphics);
+        SX_REQUIRE(late.ChainRoleOf(0x9974ull) == PsoChainRole::kOcclusionCull);
+    }
+}
+
+// Issue #997: the warm-up and in-run preload policies never skip or defer a
+// cull-chain state while protection is armed, including past the bad-key
+// refusal, the free-memory gate and the warm-start ceiling. With protection off
+// or for an untagged state the same inputs skip and defer as before.
+void CullChainPsosAreNeverSkippedByWarmupAndPreload() {
+    constexpr uint64_t mib = 1024ull * 1024ull;
+    auto make_entry = [](uint64_t key, uint64_t bytes) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = bytes;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x997ull);
+        return entry;
+    };
+    const std::vector<PipelineBookEntry> book = {
+        make_entry(0x9971ull, 4096ull),
+        make_entry(0x9972ull, 4096ull),
+        make_entry(0x9973ull, 4096ull),
+    };
+
+    // The protection set on the pool: tagging, role lookup and the armed flag.
+    {
+        PipelineWorkerPool pool(1, 100);
+        SX_REQUIRE(!pool.TagCullChainRole(0, PsoChainRole::kDepthPyramid));
+        SX_REQUIRE(!pool.TagCullChainRole(0x9971ull, PsoChainRole::kNone));
+        SX_REQUIRE(pool.TagCullChainRole(0x9971ull, PsoChainRole::kDepthPyramid));
+        SX_REQUIRE(pool.TagCullChainRole(0x9972ull, PsoChainRole::kOcclusionCull));
+        SX_REQUIRE(pool.CullChainRoleOf(0x9971ull) == PsoChainRole::kDepthPyramid);
+        SX_REQUIRE(pool.CullChainRoleOf(0x9972ull) == PsoChainRole::kOcclusionCull);
+        SX_REQUIRE(pool.CullChainRoleOf(0x9973ull) == PsoChainRole::kNone);
+        // Protection off: nothing is protected yet.
+        SX_REQUIRE(!pool.IsCullChainProtected(0x9971ull));
+        pool.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(pool.cull_chain_protection_armed());
+        SX_REQUIRE(pool.IsCullChainProtected(0x9971ull));
+        SX_REQUIRE(pool.IsCullChainProtected(0x9972ull));
+        SX_REQUIRE(!pool.IsCullChainProtected(0x9973ull));
+    }
+
+    // Warm-up over a book with bad keys. With protection armed the two
+    // cull-chain states are compiled, not skipped; the untagged bad state is
+    // still skipped.
+    {
+        PipelineWorkerPool pool(1, 100);
+        pool.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(pool.TagCullChainRole(0x9971ull, PsoChainRole::kDepthPyramid));
+        SX_REQUIRE(pool.TagCullChainRole(0x9972ull, PsoChainRole::kOcclusionCull));
+        pool.MarkBad(0x9971ull);
+        pool.MarkBad(0x9973ull);
+        SX_REQUIRE(pool.IsBad(0x9971ull));
+        SX_REQUIRE(pool.IsBad(0x9973ull));
+        std::atomic<uint32_t> compiled{0};
+        const WarmupReport report = WarmPipelineShard(
+            book, pool, [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            });
+        SX_REQUIRE(report.unique == 3u);
+        SX_REQUIRE(report.skipped_bad == 1u);
+        SX_REQUIRE(report.warmed == 2u);
+        SX_REQUIRE(report.failed == 0u);
+        SX_REQUIRE(compiled.load() == 2u);
+    }
+    // The same book and bad keys with protection off: both bad states are
+    // skipped, the default policy unchanged.
+    {
+        PipelineWorkerPool pool(1, 100);
+        SX_REQUIRE(pool.TagCullChainRole(0x9971ull, PsoChainRole::kDepthPyramid));
+        SX_REQUIRE(pool.TagCullChainRole(0x9972ull, PsoChainRole::kOcclusionCull));
+        pool.MarkBad(0x9971ull);
+        pool.MarkBad(0x9973ull);
+        std::atomic<uint32_t> compiled{0};
+        const WarmupReport report = WarmPipelineShard(
+            book, pool, [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            });
+        SX_REQUIRE(report.skipped_bad == 2u);
+        SX_REQUIRE(report.warmed == 1u);
+        SX_REQUIRE(compiled.load() == 1u);
+    }
+
+    // The free-memory gate and the warm-start ceiling: a protected large state
+    // is admitted past both while the untagged large state is refused and
+    // deferred as before.
+    {
+        const std::vector<PipelineBookEntry> large = {
+            make_entry(0x9981ull, 2ull * mib),
+            make_entry(0x9982ull, 2ull * mib),
+        };
+        PipelineFrameGateLimits limits;
+        limits.memory_reserve_bytes = 2ull * mib * 1024ull;
+        limits.large_compile_bytes = mib;
+        PreloadMemoryFacts facts;
+        facts.free_physical_ram_bytes = 1024ull;  // below the RAM floor
+
+        // Armed: the protected state bypasses the gate and the ceiling, and the
+        // untagged state is refused by the gate.
+        PipelineWorkerPool armed_pool(1, 100);
+        armed_pool.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(armed_pool.TagCullChainRole(0x9981ull, PsoChainRole::kDepthPyramid));
+        PipelineFrameGate gate(limits, []() { return 1ull; });
+        WarmStartPreloadCeiling armed_ceiling(PreloadCeilingLimits{}, facts);
+        std::atomic<uint32_t> armed_compiled{0};
+        const WarmupReport armed_report = WarmPipelineShard(
+            large, armed_pool,
+            [&armed_compiled](const PipelineBookEntry&) {
+                armed_compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            &armed_ceiling, &gate);
+        SX_REQUIRE(armed_report.warmed == 1u);
+        SX_REQUIRE(armed_report.refused_by_memory_gate == 1u);
+        SX_REQUIRE(armed_report.deferred_by_ceiling == 0u);
+        SX_REQUIRE(armed_compiled.load() == 1u);
+        SX_REQUIRE(gate.Stats().gate_checks == 1u);
+        SX_REQUIRE(armed_ceiling.admitted_bytes() == 0u);
+
+        // Protection off, same gate: both large states are refused by the
+        // free-memory gate, so nothing warms.
+        PipelineWorkerPool plain_pool(1, 100);
+        SX_REQUIRE(plain_pool.TagCullChainRole(0x9981ull, PsoChainRole::kDepthPyramid));
+        PipelineFrameGate plain_gate(limits, []() { return 1ull; });
+        WarmStartPreloadCeiling plain_ceiling(PreloadCeilingLimits{}, facts);
+        const WarmupReport plain_report = WarmPipelineShard(
+            large, plain_pool, [](const PipelineBookEntry&) { return Status::Ok(); },
+            &plain_ceiling, &plain_gate);
+        SX_REQUIRE(plain_report.warmed == 0u);
+        SX_REQUIRE(plain_report.refused_by_memory_gate == 2u);
+        SX_REQUIRE(plain_report.deferred_by_ceiling == 0u);
+        SX_REQUIRE(plain_gate.Stats().gate_checks == 2u);
+
+        // Protection off, no gate: the ceiling refuses the first state and
+        // defers both, so neither warms. With protection armed the cull-chain
+        // state bypasses the ceiling and warms while the untagged state is
+        // still deferred.
+        PipelineWorkerPool ceiling_plain(1, 100);
+        WarmStartPreloadCeiling ceiling_plain_limit(PreloadCeilingLimits{}, facts);
+        const WarmupReport ceiling_plain_report = WarmPipelineShard(
+            large, ceiling_plain, [](const PipelineBookEntry&) { return Status::Ok(); },
+            &ceiling_plain_limit);
+        SX_REQUIRE(ceiling_plain_report.warmed == 0u);
+        SX_REQUIRE(ceiling_plain_report.deferred_by_ceiling == 2u);
+        SX_REQUIRE(ceiling_plain_report.refused_by_memory_gate == 0u);
+
+        PipelineWorkerPool ceiling_armed(1, 100);
+        ceiling_armed.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(ceiling_armed.TagCullChainRole(0x9981ull, PsoChainRole::kDepthPyramid));
+        WarmStartPreloadCeiling ceiling_armed_limit(PreloadCeilingLimits{}, facts);
+        const WarmupReport ceiling_armed_report = WarmPipelineShard(
+            large, ceiling_armed, [](const PipelineBookEntry&) { return Status::Ok(); },
+            &ceiling_armed_limit);
+        SX_REQUIRE(ceiling_armed_report.warmed == 1u);
+        SX_REQUIRE(ceiling_armed_report.deferred_by_ceiling == 1u);
+        SX_REQUIRE(ceiling_armed_report.refused_by_memory_gate == 0u);
+        SX_REQUIRE(ceiling_armed_limit.admitted_bytes() == 0u);
+    }
+
+    // In-run preload: a protected cull-chain state is admitted even when the
+    // frame pool remembers it bad, while the untagged bad state is refused and
+    // the clean state is admitted.
+    {
+        PipelineWorkerPool pool(1, 100);
+        pool.SetCullChainProtectionArmed(true);
+        SX_REQUIRE(pool.TagCullChainRole(0x9971ull, PsoChainRole::kDepthPyramid));
+        SX_REQUIRE(pool.TagCullChainRole(0x9972ull, PsoChainRole::kOcclusionCull));
+        pool.MarkBad(0x9971ull);
+        pool.MarkBad(0x9973ull);
+        const PipelinePreloadPlan plan = PlanPipelinePreload(book, pool, nullptr);
+        SX_REQUIRE(plan.stats.unique == 3u);
+        SX_REQUIRE(plan.stats.admitted == 2u);
+        SX_REQUIRE(plan.stats.refused == 1u);
+        // With protection off the same bad states are both refused.
+        pool.SetCullChainProtectionArmed(false);
+        const PipelinePreloadPlan plain = PlanPipelinePreload(book, pool, nullptr);
+        SX_REQUIRE(plain.stats.admitted == 1u);
+        SX_REQUIRE(plain.stats.refused == 2u);
+    }
+}
+
+// Issue #997: the two grace switches, the outcome names and the bounded hold
+// semantics of the multi-frame compile grace.
+void TheCompileGraceParsersAndNames() {
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue(nullptr) == 0u);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("") == 0u);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("0") == 0u);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("abc") == 0u);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("2") == 2u);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("120") == kMaxPipelineCompileGraceFrames);
+    SX_REQUIRE(PipelineCompileGraceFramesFromValue("121") == kMaxPipelineCompileGraceFrames);
+
+    SX_REQUIRE(PipelineCompileGraceMsFromValue(nullptr) == 0u);
+    SX_REQUIRE(PipelineCompileGraceMsFromValue("") == 0u);
+    SX_REQUIRE(PipelineCompileGraceMsFromValue("0") == 0u);
+    SX_REQUIRE(PipelineCompileGraceMsFromValue("12x") == 0u);
+    SX_REQUIRE(PipelineCompileGraceMsFromValue("250") == 250u);
+    SX_REQUIRE(PipelineCompileGraceMsFromValue("99999") == kMaxPipelineCompileGraceMs);
+
+    SX_REQUIRE(std::string(CompileGraceOutcomeName(CompileGraceOutcome::kOff)) == "off");
+    SX_REQUIRE(std::string(CompileGraceOutcomeName(CompileGraceOutcome::kProtected)) ==
+               "protected");
+    SX_REQUIRE(std::string(CompileGraceOutcomeName(CompileGraceOutcome::kHeld)) == "held");
+    SX_REQUIRE(std::string(CompileGraceOutcomeName(CompileGraceOutcome::kPromoted)) ==
+               "promoted");
+    SX_REQUIRE(std::string(CompileGraceOutcomeName(CompileGraceOutcome::kExpired)) == "expired");
+}
+
+// Issue #997: the disabled default drops on first sight; a held draw is
+// promoted when its compile finishes inside the window; a hold past the frame
+// or millisecond bound expires and falls back; a cull-chain draw under armed
+// protection is answered protected and never held or dropped; and the hold cap
+// evicts the oldest hold and counts it expired.
+void TheCompileGraceHoldsPromotesAndExpires() {
+    // Grace off: an untagged draw answers off and moves no counter, and a
+    // cull-chain draw under armed protection answers protected and is counted.
+    {
+        PipelineCompileGrace off;
+        SX_REQUIRE(!off.armed());
+        SX_REQUIRE(off.Hold(0x9971ull, PsoChainRole::kNone, 1000) == CompileGraceOutcome::kOff);
+        SX_REQUIRE(off.Promote(0x9971ull, PsoChainRole::kNone) == CompileGraceOutcome::kOff);
+        SX_REQUIRE(off.Poll(0x9971ull, 1000) == CompileGraceOutcome::kOff);
+        SX_REQUIRE(!off.IsHeld(0x9971ull));
+        SX_REQUIRE(off.Stats().held == 0u);
+        SX_REQUIRE(off.Stats().protected_holds == 0u);
+
+        PipelineCompileGrace protected_off({}, /*cull_chain_protection_armed=*/true);
+        SX_REQUIRE(protected_off.Hold(0x9971ull, PsoChainRole::kDepthPyramid, 1000) ==
+                   CompileGraceOutcome::kProtected);
+        SX_REQUIRE(protected_off.Hold(0x9972ull, PsoChainRole::kOcclusionCull, 1000) ==
+                   CompileGraceOutcome::kProtected);
+        SX_REQUIRE(protected_off.Hold(0x9973ull, PsoChainRole::kNone, 1000) ==
+                   CompileGraceOutcome::kOff);
+        SX_REQUIRE(protected_off.Stats().protected_holds == 2u);
+        SX_REQUIRE(protected_off.Stats().held == 0u);
+        SX_REQUIRE(protected_off.Stats().active == 0u);
+        SX_REQUIRE(protected_off.Stats().expired == 0u);
+    }
+
+    // Frame bound of two frames: the hold survives one BeginFrame and expires on
+    // the second, and a draw promoted inside the window counts one promotion.
+    {
+        PipelineCompileGrace grace({2, 0}, false);
+        SX_REQUIRE(grace.armed());
+        SX_REQUIRE(grace.limits().max_frames == 2u);
+        SX_REQUIRE(grace.Hold(0x9971ull, PsoChainRole::kNone, 1000) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.Hold(0x9971ull, PsoChainRole::kNone, 1001) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.IsHeld(0x9971ull));
+        const std::vector<uint64_t> keys = grace.HeldKeys();
+        SX_REQUIRE(keys.size() == 1u && keys[0] == 0x9971ull);
+        SX_REQUIRE(grace.Stats().held == 1u);
+        SX_REQUIRE(grace.Stats().active == 1u);
+
+        SX_REQUIRE(grace.BeginFrame(1010).empty());
+        SX_REQUIRE(grace.frame() == 1u);
+        SX_REQUIRE(grace.Poll(0x9971ull, 1010) == CompileGraceOutcome::kHeld);
+        const std::vector<uint64_t> expired = grace.BeginFrame(1020);
+        SX_REQUIRE(expired.size() == 1u && expired[0] == 0x9971ull);
+        SX_REQUIRE(grace.frame() == 2u);
+        SX_REQUIRE(!grace.IsHeld(0x9971ull));
+        SX_REQUIRE(grace.Stats().expired == 1u);
+        SX_REQUIRE(grace.Stats().active == 0u);
+        SX_REQUIRE(grace.Poll(0x9971ull, 1020) == CompileGraceOutcome::kOff);
+
+        SX_REQUIRE(grace.Hold(0x9972ull, PsoChainRole::kNone, 2000) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.BeginFrame(2010).empty());
+        SX_REQUIRE(grace.Promote(0x9972ull, PsoChainRole::kNone) == CompileGraceOutcome::kPromoted);
+        SX_REQUIRE(!grace.IsHeld(0x9972ull));
+        SX_REQUIRE(grace.Stats().held == 2u);
+        SX_REQUIRE(grace.Stats().promoted == 1u);
+        SX_REQUIRE(grace.Stats().expired == 1u);
+        SX_REQUIRE(grace.Stats().active == 0u);
+        // Promoting a key that is not held moves no counter.
+        SX_REQUIRE(grace.Promote(0x9972ull, PsoChainRole::kNone) == CompileGraceOutcome::kOff);
+        SX_REQUIRE(grace.Stats().promoted == 1u);
+    }
+
+    // Millisecond bound with no frame bound: the clock decides at Poll and at
+    // BeginFrame, and a hold that reaches the bound expires.
+    {
+        PipelineCompileGrace grace({0, 100}, false);
+        SX_REQUIRE(grace.armed());
+        SX_REQUIRE(grace.Hold(0x9971ull, PsoChainRole::kNone, 5000) ==
+                   CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.Poll(0x9971ull, 5050) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.Poll(0x9971ull, 5100) == CompileGraceOutcome::kExpired);
+        SX_REQUIRE(grace.Stats().expired == 1u);
+
+        SX_REQUIRE(grace.Hold(0x9972ull, PsoChainRole::kNone, 5000) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.BeginFrame(5099).empty());
+        const std::vector<uint64_t> expired = grace.BeginFrame(5100);
+        SX_REQUIRE(expired.size() == 1u && expired[0] == 0x9972ull);
+        SX_REQUIRE(grace.Stats().expired == 2u);
+    }
+
+    // A cull-chain draw under armed protection is never held and never expires,
+    // even with both windows armed, so it is never dropped.
+    {
+        PipelineCompileGrace grace({1, 10}, true);
+        SX_REQUIRE(grace.Hold(0x9971ull, PsoChainRole::kDepthPyramid, 100) ==
+                   CompileGraceOutcome::kProtected);
+        SX_REQUIRE(grace.Hold(0x9972ull, PsoChainRole::kOcclusionCull, 100) ==
+                   CompileGraceOutcome::kProtected);
+        SX_REQUIRE(!grace.IsHeld(0x9971ull));
+        SX_REQUIRE(grace.Promote(0x9971ull, PsoChainRole::kDepthPyramid) ==
+                   CompileGraceOutcome::kProtected);
+        SX_REQUIRE(grace.BeginFrame(1000).empty());
+        SX_REQUIRE(grace.Stats().held == 0u);
+        SX_REQUIRE(grace.Stats().expired == 0u);
+        SX_REQUIRE(grace.Stats().protected_holds == 2u);
+    }
+
+    // The hold cap: a new hold past the cap drops the oldest hold and counts it
+    // expired, so the store never grows without bound.
+    {
+        PipelineCompileGrace grace({4, 0}, false, 2);
+        SX_REQUIRE(grace.max_holds() == 2u);
+        SX_REQUIRE(grace.Hold(0xa1ull, PsoChainRole::kNone, 100) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.Hold(0xa2ull, PsoChainRole::kNone, 100) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(grace.Hold(0xa3ull, PsoChainRole::kNone, 100) == CompileGraceOutcome::kHeld);
+        SX_REQUIRE(!grace.IsHeld(0xa1ull));
+        SX_REQUIRE(grace.IsHeld(0xa2ull));
+        SX_REQUIRE(grace.IsHeld(0xa3ull));
+        SX_REQUIRE(grace.Stats().evicted == 1u);
+        SX_REQUIRE(grace.Stats().expired == 1u);
+        SX_REQUIRE(grace.Stats().active == 2u);
+        const std::vector<uint64_t> held = grace.HeldKeys();
+        SX_REQUIRE(held.size() == 2u && held[0] == 0xa2ull && held[1] == 0xa3ull);
+        grace.Clear();
+        SX_REQUIRE(grace.Stats().held == 0u);
+        SX_REQUIRE(grace.frame() == 0u);
+        SX_REQUIRE(grace.HeldKeys().empty());
+    }
+}
+
+// Issue #997: over the real worker pool, frame gate and grace together: a
+// non-lasting draw the frame budget defers is held across the frame boundary,
+// the worker finishing inside the window promotes it on the ready answer, and a
+// second draw whose window runs out expires and falls back.
+void ADeferredDrawIsHeldAcrossFramesAndPromotedOrExpired() {
+    BlockingSink sink;
+    PipelineWorkerPool pool(1, 5000, kDefaultSlowPipelineMicros);
+    PipelineFrameGateLimits limits;
+    limits.frame_budget_ms = 25;
+    PipelineFrameGate gate(limits);
+    gate.BeginFrame();
+    PipelineCompileGrace grace({3, 0}, false);
+    SX_REQUIRE(grace.armed());
+
+    const uint64_t held_key = 0x9971ull;
+    SX_REQUIRE(pool.SubmitInFrame(held_key, 4096ull, [&sink]() { return sink.Run(); }, gate));
+    SX_REQUIRE(pool.AwaitInFrame(held_key, gate).outcome == PipelineWait::kDeferred);
+    SX_REQUIRE(grace.Hold(held_key, PsoChainRole::kNone, 1000) == CompileGraceOutcome::kHeld);
+    SX_REQUIRE(grace.Stats().held == 1u);
+
+    // Frame 2: the draw is still held while its compile runs and defers again.
+    gate.BeginFrame();
+    SX_REQUIRE(grace.BeginFrame(1010).empty());
+    SX_REQUIRE(pool.AwaitInFrame(held_key, gate).outcome == PipelineWait::kDeferred);
+    SX_REQUIRE(grace.Hold(held_key, PsoChainRole::kNone, 1010) == CompileGraceOutcome::kHeld);
+    SX_REQUIRE(grace.Stats().held == 1u);
+
+    // The worker finishes inside the frame window: the ready answer promotes.
+    sink.Release();
+    pool.Drain();
+    gate.BeginFrame();
+    SX_REQUIRE(grace.BeginFrame(1020).empty());
+    SX_REQUIRE(pool.AwaitInFrame(held_key, gate).outcome == PipelineWait::kReady);
+    SX_REQUIRE(grace.Promote(held_key, PsoChainRole::kNone) == CompileGraceOutcome::kPromoted);
+    SX_REQUIRE(grace.Stats().promoted == 1u);
+    SX_REQUIRE(grace.Stats().expired == 0u);
+    SX_REQUIRE(grace.Stats().active == 0u);
+
+    // A second deferred draw whose window runs out expires and leaves no hold.
+    BlockingSink slow_sink;
+    const uint64_t expired_key = 0x9972ull;
+    SX_REQUIRE(pool.SubmitInFrame(expired_key, 4096ull, [&slow_sink]() { return slow_sink.Run(); },
+                                  gate));
+    SX_REQUIRE(grace.Hold(expired_key, PsoChainRole::kNone, 2000) == CompileGraceOutcome::kHeld);
+    gate.BeginFrame();
+    SX_REQUIRE(grace.BeginFrame(2010).empty());
+    gate.BeginFrame();
+    SX_REQUIRE(grace.BeginFrame(2020).empty());
+    gate.BeginFrame();
+    const std::vector<uint64_t> expired = grace.BeginFrame(2030);
+    SX_REQUIRE(expired.size() == 1u && expired[0] == expired_key);
+    SX_REQUIRE(!grace.IsHeld(expired_key));
+    SX_REQUIRE(grace.Stats().expired == 1u);
+    SX_REQUIRE(grace.Promote(expired_key, PsoChainRole::kNone) == CompileGraceOutcome::kOff);
+    slow_sink.Release();
+    pool.Drain();
+}
+
 }  // namespace
 
 int main() {
@@ -897,6 +1398,12 @@ int main() {
     TheDeferredBuildStoreIsBounded();
     TheDeferredRetryAnswersFromTheKeyOnTheWorker();
     TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile();
+    TheCullChainRolesAndDropPolicyArePure();
+    CullChainPsosAreNeverDroppedByResidency();
+    CullChainPsosAreNeverSkippedByWarmupAndPreload();
+    TheCompileGraceParsersAndNames();
+    TheCompileGraceHoldsPromotesAndExpires();
+    ADeferredDrawIsHeldAcrossFramesAndPromotedOrExpired();
     std::cout << "[test_i593_pipeline_frame_gate] all checks passed\n";
     return 0;
 }
