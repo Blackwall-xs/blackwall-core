@@ -651,6 +651,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HUD_IMAGE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #998: immutable range tracking and list-close constant fills
+        // move run-time copy work only; they change no cached bytes or identity.
+        {"BLACKWALL_IMMUTABLE_RANGE_TRACKING", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #845: the device-slot answers change no cached bytes or cache
         // identity.
         {"BLACKWALL_INPUT_DEVICE_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
@@ -668,6 +671,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // copies only and reads them back from the unchanged disk entry; it
         // changes no cached bytes and no cache identity.
         {"BLACKWALL_LIFT_CACHE_MAX_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_LIST_CLOSE_TRANSIENT_CONST", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOCALE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOOP_COUNTER_CAP", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LOOP_PHI_WIRING", WarmEnvCacheClass::kCacheAffecting},

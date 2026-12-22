@@ -1907,6 +1907,183 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Issue #998: generation-tagged immutable range tracking
+// ---------------------------------------------------------------------------
+//
+// A streamed or write-combined buffer is finalized once the bytes the title
+// wrote have reached the host resource. From that point until a write or an
+// unmap invalidates it, the finalized range is immutable at its generation:
+// the submission path can skip the write-watch query and the host re-copy for
+// it. An invalidation bumps the generation and clears only the touched bytes,
+// so syncing resumes exactly where the title wrote again. With the class B
+// switch off the caller keeps the existing write-watch and copy path.
+
+inline constexpr const char* kImmutableRangeTrackingEnvVar =
+    "BLACKWALL_IMMUTABLE_RANGE_TRACKING";
+
+// Exact "1" arms generation-tagged immutable range tracking; any other value
+// or unset leaves it off.
+bool ImmutableRangeTrackingEnabled() noexcept;
+
+// One finalized immutable span and the generation it was finalized at.
+struct ImmutableRangeSpan {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint64_t generation = 0;
+};
+
+// Tracks finalized immutable byte ranges over a region and tags each with the
+// generation at which it became immutable. All public methods are thread-safe.
+class ImmutableRangeTracker {
+public:
+    explicit ImmutableRangeTracker(uint64_t region_bytes = 0);
+
+    // Sets the region size and drops every tracked span and counter.
+    void Configure(uint64_t region_bytes);
+
+    uint64_t region_bytes() const noexcept;
+    // The current generation tag. Invalidation bumps it.
+    uint64_t generation() const noexcept;
+
+    // Marks [offset, offset + size) immutable at the current generation,
+    // merging touching or overlapping spans. A span past the region is clipped.
+    // Answers the generation tag in `out_generation` when asked.
+    Status Finalize(uint64_t offset, uint64_t size, uint64_t* out_generation = nullptr);
+
+    // Removes the immutable marking from [offset, offset + size), splitting a
+    // spanning range into its untouched head and tail, and bumps the generation.
+    // Returns true when it invalidated at least one tracked byte.
+    bool Invalidate(uint64_t offset, uint64_t size);
+
+    // Drops every tracked range and bumps the generation. Returns true when
+    // there was a tracked range to drop.
+    bool InvalidateAll();
+
+    // True when every byte of [offset, offset + size) is finalized immutable.
+    bool IsImmutable(uint64_t offset, uint64_t size) const;
+
+    // The generation tag of the immutable span that covers the whole requested
+    // range, or false when it is not immutably covered (or spans generations).
+    bool RangeGeneration(uint64_t offset, uint64_t size, uint64_t* out_generation) const;
+
+    // False when the whole requested range is immutable, which lets the caller
+    // bypass its write-watch query. Counts the skipped query.
+    bool ShouldQueryWriteWatch(uint64_t offset, uint64_t size);
+
+    // Drops the immutable portions of each dirty range. A range fully covered
+    // by finalized immutable bytes is removed and counted; a partially covered
+    // range yields only its non-immutable fragments.
+    Status FilterDirtyRanges(const std::vector<DirtyRange>& dirty,
+                             std::vector<DirtyRange>& out);
+
+    // The live immutable spans in ascending offset order.
+    std::vector<ImmutableRangeSpan> Ranges() const;
+
+    struct Stats {
+        uint64_t finalize_calls = 0;
+        uint64_t finalized_bytes = 0;
+        uint64_t invalidations = 0;
+        uint64_t skipped_queries = 0;
+        uint64_t filtered_ranges = 0;
+        uint64_t filtered_bytes = 0;
+    };
+    Stats GetStats() const;
+
+    // Clears the spans and counters; the region size stays configured.
+    void Reset();
+
+private:
+    bool IsImmutableLocked(uint64_t offset, uint64_t size) const;
+
+    mutable std::mutex mutex_;
+    uint64_t region_bytes_ = 0;
+    uint64_t generation_ = 1;
+    std::vector<ImmutableRangeSpan> ranges_;
+    Stats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// Issue #998: list-close transient constant fills
+// ---------------------------------------------------------------------------
+//
+// A title records a root-constant table that lives in the transient pool in
+// execute-read memory. Copying those bytes on the queue submission thread
+// stalls submission behind the pool; copying them on the recording thread when
+// the command list closes moves the work off the submission path. The batch
+// stores only the fill descriptors while the list records, then copies the
+// bytes once into its stable staging buffer at Commit. With the class B switch
+// off the list path does not enqueue any fill.
+
+inline constexpr const char* kListCloseTransientConstEnvVar =
+    "BLACKWALL_LIST_CLOSE_TRANSIENT_CONST";
+
+// Exact "1" arms list-close transient constant fills; any other value or unset
+// leaves it off.
+bool ListCloseTransientConstEnabled() noexcept;
+
+// One constant table fill recorded during list recording: where the data sits
+// in the transient pool and which root constant destination it fills.
+struct TransientConstantFillRequest {
+    uint32_t slot = 0;
+    uint32_t dest_dword_offset = 0;
+    uint64_t destination = 0;
+    const void* source = nullptr;
+    uint64_t bytes = 0;
+};
+
+// One fill after Commit copied its bytes into the batch's staging buffer.
+struct StagedTransientConstantFill {
+    uint32_t slot = 0;
+    uint32_t dest_dword_offset = 0;
+    uint64_t destination = 0;
+    uint64_t staging_offset = 0;
+    uint64_t bytes = 0;
+};
+
+// Queues transient constant table fills while a list records and copies their
+// bytes at list close. All public methods are thread-safe.
+class ListCloseTransientConstantFills {
+public:
+    ListCloseTransientConstantFills() = default;
+    ListCloseTransientConstantFills(const ListCloseTransientConstantFills&) = delete;
+    ListCloseTransientConstantFills& operator=(const ListCloseTransientConstantFills&) = delete;
+
+    // Records one fill. The bytes are not copied here; Commit copies them on
+    // the thread that closes the list.
+    Status Enqueue(uint32_t slot, uint32_t dest_dword_offset, uint64_t destination,
+                   const void* source, uint64_t bytes);
+
+    // Copies every pending fill into the stable staging buffer, in enqueue
+    // order, and answers the staged copies in `out`. The pending queue is
+    // drained. A batch with no pending fill answers an empty copy list.
+    Status Commit(std::vector<StagedTransientConstantFill>& out);
+
+    const void* staged_data() const;
+    uint64_t staged_bytes() const;
+    size_t pending_count() const;
+    bool empty() const;
+
+    // Drops pending fills and the staged buffer. Counters stay cumulative.
+    void Reset();
+
+    struct Stats {
+        uint64_t enqueued = 0;
+        uint64_t closes = 0;
+        uint64_t committed_fills = 0;
+        uint64_t committed_bytes = 0;
+        uint64_t refused = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<TransientConstantFillRequest> pending_;
+    std::vector<StagedTransientConstantFill> copies_;
+    std::vector<uint8_t> staging_;
+    Stats stats_;
+};
+
+// ---------------------------------------------------------------------------
 // Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 //

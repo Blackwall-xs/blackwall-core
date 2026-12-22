@@ -9723,6 +9723,14 @@ std::atomic<uint64_t> g_streamed_range_slab_bytes{0};
 std::atomic<uint64_t> g_streamed_range_slabs{0};
 std::atomic<uint64_t> g_streamed_range_slab_creates{0};
 std::atomic<uint64_t> g_streamed_range_slab_releases{0};
+// Issue #998: generation-tagged immutable range tracking and list-close
+// transient constant fills, both behind class B switches off by default.
+std::atomic<uint64_t> g_immutable_range_finalized{0};
+std::atomic<uint64_t> g_immutable_range_invalidations{0};
+std::atomic<uint64_t> g_immutable_range_skips{0};
+std::atomic<uint64_t> g_transient_const_fills{0};
+std::atomic<uint64_t> g_transient_const_fill_bytes{0};
+std::atomic<uint64_t> g_transient_const_closes{0};
 std::mutex g_buffer_shadows_mutex;
 std::unordered_map<uint64_t, XboxD3D12ResourceProxy*> g_buffer_shadows;
 
@@ -10113,6 +10121,10 @@ struct PooledStaging {
 struct GuestBufferShadow {
     // The CPU's copy of the resource's bytes, watched page by page.
     blackwall::gpu::WriteWatch watch;
+    // Issue #998: finalized immutable byte ranges of this shadow's CPU copy,
+    // tagged by generation. A write or map/unmap invalidates them.
+    blackwall::gpu::ImmutableRangeTracker immutable_ranges;
+    bool cpu_mapped = false;
     XboxD3D12ResourceProxy* owner = nullptr;
     // The device the resource lives on; the resource holds it, so it outlives
     // this record and needs no reference of its own.
@@ -10657,6 +10669,7 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->device = device;
     shadow->guest_va = va;
     shadow->size = size;
+    shadow->immutable_ranges.Configure(size);
     shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
@@ -11220,11 +11233,13 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
         return;
     }
+    const bool immutable_tracking = blackwall::gpu::ImmutableRangeTrackingEnabled();
     struct Job {
         GuestBufferShadow* shadow = nullptr;
         // The copies this submission records, split into the passes the shadow's
         // bounded staging buffer can carry (F30).
         std::vector<blackwall::gpu::ShadowStageCopy> copies;
+        std::vector<blackwall::gpu::ShadowUploadRange> planned;
         uint32_t batches = 0;
     };
     std::vector<Job> jobs;
@@ -11238,9 +11253,26 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
         if (!shadow || shadow->device != device) {
             continue;
         }
+        if (immutable_tracking && !shadow->cpu_mapped &&
+            !shadow->immutable_ranges.ShouldQueryWriteWatch(0, shadow->size)) {
+            g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
+            g_immutable_range_skips.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         if (!shadow->watch.TakeDirtyRanges(dirty).ok() || dirty.empty()) {
             g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
             continue;
+        }
+        if (immutable_tracking) {
+            std::vector<blackwall::gpu::DirtyRange> mutable_dirty;
+            if (shadow->immutable_ranges.FilterDirtyRanges(dirty, mutable_dirty).ok()) {
+                dirty.swap(mutable_dirty);
+            }
+            if (dirty.empty()) {
+                g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
+                g_immutable_range_skips.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
         }
         if (!blackwall::gpu::PlanShadowUpload(shadow->size, dirty, kShadowCoalesceBytes,
                                               kMaxShadowRangesPerSubmit, plan)
@@ -11266,6 +11298,13 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
             g_gpu_upload_flushes.fetch_add(1, std::memory_order_relaxed);
             g_gpu_upload_flush_bytes.fetch_add(written, std::memory_order_relaxed);
             g_gpu_upload_flush_ranges.fetch_add(plan.size(), std::memory_order_relaxed);
+            if (immutable_tracking && !shadow->cpu_mapped) {
+                for (const auto& range : plan) {
+                    if (shadow->immutable_ranges.Finalize(range.offset, range.size).ok()) {
+                        g_immutable_range_finalized.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
             if (TraceEnabled()) {
                 std::ostringstream os;
                 os << "[Blackwall][d3d12_xs] gpu_upload flush va=0x" << std::hex
@@ -11286,6 +11325,7 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
         Job job;
         job.shadow = shadow;
         job.copies = std::move(copies);
+        job.planned = plan;
         for (const auto& copy : job.copies) {
             job.batches = std::max(job.batches, copy.batch + 1);
         }
@@ -11440,6 +11480,16 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
         g_shadow_uploads.fetch_add(1, std::memory_order_relaxed);
         g_shadow_upload_bytes.fetch_add(recorded_bytes, std::memory_order_relaxed);
         g_shadow_ranges.fetch_add(recorded_ranges, std::memory_order_relaxed);
+        if (immutable_tracking) {
+            for (Job& job : jobs) {
+                if (!job.shadow || job.shadow->cpu_mapped) continue;
+                for (const auto& range : job.planned) {
+                    if (job.shadow->immutable_ranges.Finalize(range.offset, range.size).ok()) {
+                        g_immutable_range_finalized.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] buffer shadows: " << jobs.size()
                       << " buffer(s) copied before submit in " << total_batches << " pass(es)\n";
@@ -11727,6 +11777,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintpt
         if (!out) return static_cast<intptr_t>(E_INVALIDARG);
         obj->buffer_shadow->last_used =
             g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (blackwall::gpu::ImmutableRangeTrackingEnabled()) {
+            if (obj->buffer_shadow->immutable_ranges.InvalidateAll()) {
+                g_immutable_range_invalidations.fetch_add(1, std::memory_order_relaxed);
+            }
+            obj->buffer_shadow->cpu_mapped = true;
+        }
         *out = obj->buffer_shadow->watch.base();
         return 0;
     }
@@ -11743,6 +11799,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintpt
         }
         auto** out = reinterpret_cast<void**>(ppData);
         if (!out) return static_cast<intptr_t>(E_INVALIDARG);
+        if (blackwall::gpu::ImmutableRangeTrackingEnabled() && obj->buffer_shadow) {
+            if (obj->buffer_shadow->immutable_ranges.InvalidateAll()) {
+                g_immutable_range_invalidations.fetch_add(1, std::memory_order_relaxed);
+            }
+            obj->buffer_shadow->cpu_mapped = true;
+        }
         *out = obj->buffer_shadow->watch.base();
         return 0;
     }
@@ -11761,6 +11823,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyUnmap(void* self, uintptr_t subres, uint
     // The watch already holds what was written, and Unmap's range would only
     // repeat it, so a shadowed buffer has nothing to unmap.
     if (obj->buffer_shadow) {
+        if (blackwall::gpu::ImmutableRangeTrackingEnabled()) {
+            obj->buffer_shadow->cpu_mapped = false;
+            if (obj->buffer_shadow->immutable_ranges.InvalidateAll()) {
+                g_immutable_range_invalidations.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         return 0;
     }
     if (obj->pc_res) {
@@ -12068,6 +12136,9 @@ struct XboxD3D12GraphicsCommandListProxy {
     };
     CaptureView capture_vertex{};
     CaptureView capture_index{};
+    // Issue #998: transient-pool execute-read constant table fills recorded on
+    // this list, copied on the recording thread when the list closes.
+    blackwall::gpu::ListCloseTransientConstantFills transient_const_fills;
 #endif
 };
 void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy) {
@@ -12939,6 +13010,19 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, u
         // Issue #763: the list's waiting calls reach the host list before it
         // closes, so the closed list holds every call the title recorded.
         DrainDeferredShimCalls(obj);
+        if (blackwall::gpu::ListCloseTransientConstEnabled()) {
+            std::vector<blackwall::gpu::StagedTransientConstantFill> committed;
+            if (obj->transient_const_fills.Commit(committed).ok()) {
+                uint64_t bytes = 0;
+                for (const auto& fill : committed) bytes += fill.bytes;
+                if (!committed.empty()) {
+                    g_transient_const_fills.fetch_add(committed.size(),
+                                                      std::memory_order_relaxed);
+                    g_transient_const_fill_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                }
+                g_transient_const_closes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         const HRESULT hr = obj->pc_list->Close();
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] CmdList::Close(self=" << self << ") -> 0x"
@@ -12960,6 +13044,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
     obj->pending_tables.clear();
+    // Issue #998: fills a reset list recorded but never closed go with it.
+    obj->transient_const_fills.Reset();
     // Issue #763: a reset list discards the recording it never finished, so
     // any call it was still holding is dropped and its numbering restarts.
     ForgetDeferredShimCalls(obj);
@@ -15078,6 +15164,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
         TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
                            reinterpret_cast<const uint32_t*>(pSrcData),
                            static_cast<UINT>(numVals), /*compute=*/true);
+        if (blackwall::gpu::ListCloseTransientConstEnabled()) {
+            (void)obj->transient_const_fills.Enqueue(
+                static_cast<uint32_t>(rootParamIdx), static_cast<uint32_t>(destOffset),
+                static_cast<uint64_t>(rootParamIdx), reinterpret_cast<const void*>(pSrcData),
+                static_cast<uint64_t>(numVals) * sizeof(uint32_t));
+        }
     }
 #endif
     return 0;
@@ -15101,6 +15193,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
         TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
                            reinterpret_cast<const uint32_t*>(pSrcData),
                            static_cast<UINT>(numVals), /*compute=*/false);
+        if (blackwall::gpu::ListCloseTransientConstEnabled()) {
+            (void)obj->transient_const_fills.Enqueue(
+                static_cast<uint32_t>(rootParamIdx), static_cast<uint32_t>(destOffset),
+                static_cast<uint64_t>(rootParamIdx), reinterpret_cast<const void*>(pSrcData),
+                static_cast<uint64_t>(numVals) * sizeof(uint32_t));
+        }
     }
 #endif
     return 0;
@@ -30102,6 +30200,11 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // not a write the GPU is missing.
     std::vector<blackwall::gpu::DirtyRange> stale;
     shadow->watch.TakeDirtyRanges(stale);
+    if (blackwall::gpu::ImmutableRangeTrackingEnabled()) {
+        if (shadow->immutable_ranges.InvalidateAll()) {
+            g_immutable_range_invalidations.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // The bindings this writeback answered are spent: the next one starts from
     // nothing again.
     g_uav_writes.Consume(guest_va);
@@ -30209,6 +30312,18 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
         g_streamed_range_slab_creates.load(std::memory_order_relaxed);
     out_stats->StreamedRangeSlabReleases =
         g_streamed_range_slab_releases.load(std::memory_order_relaxed);
+    out_stats->ImmutableRangeFinalized =
+        g_immutable_range_finalized.load(std::memory_order_relaxed);
+    out_stats->ImmutableRangeInvalidations =
+        g_immutable_range_invalidations.load(std::memory_order_relaxed);
+    out_stats->ImmutableRangeSkips =
+        g_immutable_range_skips.load(std::memory_order_relaxed);
+    out_stats->TransientConstFills =
+        g_transient_const_fills.load(std::memory_order_relaxed);
+    out_stats->TransientConstFillBytes =
+        g_transient_const_fill_bytes.load(std::memory_order_relaxed);
+    out_stats->TransientConstCloses =
+        g_transient_const_closes.load(std::memory_order_relaxed);
     return 0;
 }
 

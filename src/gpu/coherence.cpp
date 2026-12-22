@@ -3331,6 +3331,316 @@ ShardedWriteWatchJournal::Stats ShardedWriteWatchJournal::GetStats() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #998: generation-tagged immutable range tracking
+// ---------------------------------------------------------------------------
+
+bool ImmutableRangeTrackingEnabled() noexcept {
+    const char* value = std::getenv(kImmutableRangeTrackingEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+ImmutableRangeTracker::ImmutableRangeTracker(uint64_t region_bytes)
+    : region_bytes_(region_bytes) {}
+
+void ImmutableRangeTracker::Configure(uint64_t region_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    region_bytes_ = region_bytes;
+    generation_ = 1;
+    ranges_.clear();
+    stats_ = Stats{};
+}
+
+uint64_t ImmutableRangeTracker::region_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return region_bytes_;
+}
+
+uint64_t ImmutableRangeTracker::generation() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return generation_;
+}
+
+Status ImmutableRangeTracker::Finalize(uint64_t offset, uint64_t size,
+                                       uint64_t* out_generation) {
+    if (out_generation) *out_generation = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (region_bytes_ == 0 || size == 0 || offset >= region_bytes_) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "immutable range names no byte of the region");
+    }
+    const uint64_t bytes = std::min<uint64_t>(size, region_bytes_ - offset);
+    const uint64_t end = offset + bytes;
+    uint64_t merged_start = offset;
+    uint64_t merged_end = end;
+    std::vector<ImmutableRangeSpan> kept;
+    kept.reserve(ranges_.size() + 1);
+    for (const ImmutableRangeSpan& range : ranges_) {
+        const uint64_t range_end = range.offset + range.size;
+        if (range_end < merged_start || range.offset > merged_end) {
+            kept.push_back(range);
+            continue;
+        }
+        merged_start = std::min(merged_start, range.offset);
+        merged_end = std::max(merged_end, range_end);
+    }
+    kept.push_back(ImmutableRangeSpan{merged_start, merged_end - merged_start, generation_});
+    std::sort(kept.begin(), kept.end(),
+              [](const ImmutableRangeSpan& a, const ImmutableRangeSpan& b) {
+                  return a.offset < b.offset;
+              });
+    ranges_ = std::move(kept);
+    stats_.finalize_calls += 1;
+    stats_.finalized_bytes += bytes;
+    if (out_generation) *out_generation = generation_;
+    return Status::Ok();
+}
+
+bool ImmutableRangeTracker::Invalidate(uint64_t offset, uint64_t size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (region_bytes_ == 0 || size == 0 || offset >= region_bytes_) {
+        return false;
+    }
+    const uint64_t end = offset + std::min<uint64_t>(size, region_bytes_ - offset);
+    generation_ += 1;
+    stats_.invalidations += 1;
+    bool invalidated_any = false;
+    std::vector<ImmutableRangeSpan> kept;
+    kept.reserve(ranges_.size() + 1);
+    for (const ImmutableRangeSpan& range : ranges_) {
+        const uint64_t range_end = range.offset + range.size;
+        if (range_end <= offset || range.offset >= end) {
+            kept.push_back(range);
+            continue;
+        }
+        invalidated_any = true;
+        if (range.offset < offset) {
+            kept.push_back(ImmutableRangeSpan{range.offset, offset - range.offset,
+                                              range.generation});
+        }
+        if (range_end > end) {
+            kept.push_back(ImmutableRangeSpan{end, range_end - end, range.generation});
+        }
+    }
+    ranges_ = std::move(kept);
+    return invalidated_any;
+}
+
+bool ImmutableRangeTracker::InvalidateAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    generation_ += 1;
+    stats_.invalidations += 1;
+    const bool had_ranges = !ranges_.empty();
+    ranges_.clear();
+    return had_ranges;
+}
+
+bool ImmutableRangeTracker::IsImmutableLocked(uint64_t offset, uint64_t size) const {
+    if (region_bytes_ == 0 || size == 0 || offset >= region_bytes_) {
+        return false;
+    }
+    const uint64_t end = offset + std::min<uint64_t>(size, region_bytes_ - offset);
+    uint64_t cursor = offset;
+    for (const ImmutableRangeSpan& range : ranges_) {
+        const uint64_t range_end = range.offset + range.size;
+        if (range_end <= cursor) continue;
+        if (range.offset > cursor) return false;
+        cursor = std::min(end, range_end);
+        if (cursor >= end) return true;
+    }
+    return cursor >= end;
+}
+
+bool ImmutableRangeTracker::IsImmutable(uint64_t offset, uint64_t size) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return IsImmutableLocked(offset, size);
+}
+
+bool ImmutableRangeTracker::RangeGeneration(uint64_t offset, uint64_t size,
+                                            uint64_t* out_generation) const {
+    if (out_generation) *out_generation = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (region_bytes_ == 0 || size == 0 || offset >= region_bytes_) {
+        return false;
+    }
+    const uint64_t end = offset + std::min<uint64_t>(size, region_bytes_ - offset);
+    for (const ImmutableRangeSpan& range : ranges_) {
+        const uint64_t range_end = range.offset + range.size;
+        if (range.offset <= offset && range_end >= end) {
+            if (out_generation) *out_generation = range.generation;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ImmutableRangeTracker::ShouldQueryWriteWatch(uint64_t offset, uint64_t size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (IsImmutableLocked(offset, size)) {
+        stats_.skipped_queries += 1;
+        return false;
+    }
+    return true;
+}
+
+Status ImmutableRangeTracker::FilterDirtyRanges(const std::vector<DirtyRange>& dirty,
+                                                std::vector<DirtyRange>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const DirtyRange& range : dirty) {
+        if (range.size == 0) continue;
+        uint64_t start = range.offset;
+        uint64_t bytes = range.size;
+        if (region_bytes_ != 0) {
+            if (start >= region_bytes_) continue;
+            bytes = std::min<uint64_t>(bytes, region_bytes_ - start);
+        }
+        const uint64_t end = start + bytes;
+        uint64_t cursor = start;
+        uint64_t emitted = 0;
+        for (const ImmutableRangeSpan& immutable : ranges_) {
+            const uint64_t immutable_end = immutable.offset + immutable.size;
+            if (immutable_end <= cursor) continue;
+            if (immutable.offset >= end) break;
+            if (immutable.offset > cursor) {
+                const uint64_t piece_end = std::min(end, immutable.offset);
+                out.push_back(DirtyRange{cursor, piece_end - cursor});
+                emitted += piece_end - cursor;
+            }
+            if (immutable_end > cursor) cursor = immutable_end;
+            if (cursor >= end) break;
+        }
+        if (cursor < end) {
+            out.push_back(DirtyRange{cursor, end - cursor});
+            emitted += end - cursor;
+        }
+        if (emitted < bytes) {
+            stats_.filtered_ranges += 1;
+            stats_.filtered_bytes += bytes - emitted;
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const DirtyRange& a, const DirtyRange& b) { return a.offset < b.offset; });
+    return Status::Ok();
+}
+
+std::vector<ImmutableRangeSpan> ImmutableRangeTracker::Ranges() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ranges_;
+}
+
+ImmutableRangeTracker::Stats ImmutableRangeTracker::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void ImmutableRangeTracker::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ranges_.clear();
+    generation_ = 1;
+    stats_ = Stats{};
+}
+
+// ---------------------------------------------------------------------------
+// Issue #998: list-close transient constant fills
+// ---------------------------------------------------------------------------
+
+bool ListCloseTransientConstEnabled() noexcept {
+    const char* value = std::getenv(kListCloseTransientConstEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+Status ListCloseTransientConstantFills::Enqueue(uint32_t slot, uint32_t dest_dword_offset,
+                                                uint64_t destination, const void* source,
+                                                uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (source == nullptr || bytes == 0) {
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "transient constant fill needs bytes and a source");
+    }
+    pending_.push_back(TransientConstantFillRequest{slot, dest_dword_offset, destination,
+                                                    source, bytes});
+    stats_.enqueued += 1;
+    return Status::Ok();
+}
+
+Status ListCloseTransientConstantFills::Commit(std::vector<StagedTransientConstantFill>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.closes += 1;
+    if (pending_.empty()) {
+        copies_.clear();
+        staging_.clear();
+        return Status::Ok();
+    }
+    uint64_t total = 0;
+    for (const TransientConstantFillRequest& request : pending_) {
+        if (request.bytes > std::numeric_limits<uint64_t>::max() - total) {
+            stats_.refused += 1;
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "transient constant fill batch overflows staging");
+        }
+        total += request.bytes;
+    }
+    if (total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "transient constant fill batch is too large to stage");
+    }
+    std::vector<uint8_t> staged(static_cast<size_t>(total));
+    std::vector<StagedTransientConstantFill> copies;
+    copies.reserve(pending_.size());
+    uint64_t offset = 0;
+    for (const TransientConstantFillRequest& request : pending_) {
+        std::memcpy(staged.data() + static_cast<size_t>(offset), request.source,
+                    static_cast<size_t>(request.bytes));
+        copies.push_back(StagedTransientConstantFill{request.slot, request.dest_dword_offset,
+                                                     request.destination, offset,
+                                                     request.bytes});
+        offset += request.bytes;
+        stats_.committed_fills += 1;
+    }
+    stats_.committed_bytes += total;
+    pending_.clear();
+    copies_.swap(copies);
+    staging_.swap(staged);
+    out = copies_;
+    return Status::Ok();
+}
+
+const void* ListCloseTransientConstantFills::staged_data() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return staging_.empty() ? nullptr : staging_.data();
+}
+
+uint64_t ListCloseTransientConstantFills::staged_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint64_t>(staging_.size());
+}
+
+size_t ListCloseTransientConstantFills::pending_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.size();
+}
+
+bool ListCloseTransientConstantFills::empty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.empty() && staging_.empty();
+}
+
+void ListCloseTransientConstantFills::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_.clear();
+    copies_.clear();
+    staging_.clear();
+}
+
+ListCloseTransientConstantFills::Stats ListCloseTransientConstantFills::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
 // Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 
