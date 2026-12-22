@@ -53,8 +53,10 @@ bool IsTlsArrayLoadAt(const uint8_t* code, size_t size, size_t at, uint8_t* targ
 // and the flags the patched `mov` would have left intact, calls the provider
 // once, and writes the pointer it returned into the register the original
 // instruction targeted.
-constexpr size_t kBytesPerThunk = 96;
+constexpr size_t kBytesPerThunk = 128;
 constexpr size_t kThunkRegisters = 16;
+constexpr int kXmmRegisters = 6;
+constexpr uint8_t kXmmSaveOffset = 0x20;  // past the 32-byte shadow space
 
 struct Emit {
     uint8_t* code = nullptr;
@@ -87,6 +89,15 @@ struct Emit {
         Bytes({static_cast<uint8_t>(0x48 | (dst >= 8 ? 1 : 0)), 0x89,
                static_cast<uint8_t>(0xC0 | (dst & 7))});
     }
+    // `movdqu [rsp + disp], xmm` and `movdqu xmm, [rsp + disp]`.
+    void StoreXmm(int xmm, uint8_t disp) {
+        Bytes({0xF3, 0x0F, 0x7F, static_cast<uint8_t>(0x44 | ((xmm & 7) << 3)), 0x24,
+               disp});
+    }
+    void LoadXmm(int xmm, uint8_t disp) {
+        Bytes({0xF3, 0x0F, 0x6F, static_cast<uint8_t>(0x44 | ((xmm & 7) << 3)), 0x24,
+               disp});
+    }
 };
 
 void EmitThunk(Emit* emit, int target, void* provider) {
@@ -94,8 +105,11 @@ void EmitThunk(Emit* emit, int target, void* provider) {
     // at the provider call: the thunk is entered by a `call` from inside a guest
     // function, so rsp % 16 is 8 here. rax carries the result back, so it is not
     // saved when it is also the target - and then the frame is one slot shorter,
-    // which is why the shadow space differs between the two shapes.
-    const uint8_t frame = target == 0 ? 0x20 : 0x28;
+    // which is why the shadow space differs between the two shapes. XMM0-XMM5 are
+    // volatile in the Windows x64 ABI and the provider may clobber them, so they
+    // get a 16-byte-aligned save area above the shadow space. The frame exceeds
+    // 127 bytes, hence the imm32 form of sub/add rsp.
+    const uint32_t frame = target == 0 ? 0x80u : 0x88u;
     emit->Byte(0x9C);  // pushfq: the patched mov never changed the flags
     if (target != 0) {
         emit->Byte(0x50);  // push rax
@@ -106,11 +120,19 @@ void EmitThunk(Emit* emit, int target, void* provider) {
     emit->Bytes({0x41, 0x51});  // push r9
     emit->Bytes({0x41, 0x52});  // push r10
     emit->Bytes({0x41, 0x53});  // push r11
-    emit->Bytes({0x48, 0x83, 0xEC, frame});  // sub rsp, frame (shadow space + alignment)
-    emit->Bytes({0x48, 0xB8});               // mov rax, imm64
+    emit->Bytes({0x48, 0x81, 0xEC});  // sub rsp, imm32 (shadow space + XMM area)
+    emit->Imm32(frame);
+    for (int xmm = 0; xmm < kXmmRegisters; ++xmm) {
+        emit->StoreXmm(xmm, static_cast<uint8_t>(kXmmSaveOffset + xmm * 16));
+    }
+    emit->Bytes({0x48, 0xB8});  // mov rax, imm64
     emit->Imm64(reinterpret_cast<uint64_t>(provider));
-    emit->Bytes({0xFF, 0xD0});               // call rax
-    emit->Bytes({0x48, 0x83, 0xC4, frame});  // add rsp, frame
+    emit->Bytes({0xFF, 0xD0});  // call rax
+    for (int xmm = kXmmRegisters - 1; xmm >= 0; --xmm) {
+        emit->LoadXmm(xmm, static_cast<uint8_t>(kXmmSaveOffset + xmm * 16));
+    }
+    emit->Bytes({0x48, 0x81, 0xC4});  // add rsp, imm32
+    emit->Imm32(frame);
     emit->Bytes({0x41, 0x5B});  // pop r11
     emit->Bytes({0x41, 0x5A});  // pop r10
     emit->Bytes({0x41, 0x59});  // pop r9
@@ -173,6 +195,382 @@ void* AllocateThunkPage(const uint8_t* image_base, size_t image_size,
 }
 #endif
 
+// Compact x86-64 instruction-length decoder for the instruction-boundary scan.
+// It covers the legacy prefixes, REX, VEX/EVEX, the one-byte map, the two- and
+// three-byte 0F maps, ModRM/SIB/displacements and the common immediate forms.
+// Anything it does not recognise reports zero and the scanner then advances by
+// one byte rather than losing the rest of the range.
+size_t ImmZBytes(bool operand16, bool rex_w) {
+    if (rex_w) {
+        return 4;
+    }
+    return operand16 ? 2u : 4u;
+}
+
+bool TakeModRm(const uint8_t* p, size_t available, size_t* index, uint8_t* modrm_out) {
+    if (*index >= available) {
+        return false;
+    }
+    const uint8_t modrm = p[(*index)++];
+    *modrm_out = modrm;
+    const uint8_t mod = modrm >> 6;
+    const uint8_t rm = modrm & 7;
+    if (mod == 3) {
+        return true;
+    }
+    size_t disp = 0;
+    if (mod == 1) {
+        disp = 1;
+    } else if (mod == 2) {
+        disp = 4;
+    }
+    if (rm == 4) {
+        if (*index >= available) {
+            return false;
+        }
+        const uint8_t sib = p[(*index)++];
+        if (mod == 0 && (sib & 7) == 5) {
+            disp = 4;
+        }
+    } else if (mod == 0 && rm == 5) {
+        disp = 4;
+    }
+    if (disp > available - *index) {
+        return false;
+    }
+    *index += disp;
+    return true;
+}
+
+size_t X64InstructionLength(const uint8_t* p, size_t available) {
+    size_t index = 0;
+    bool operand16 = false;
+    bool addr32 = false;
+    bool rex_w = false;
+    while (index < available) {
+        const uint8_t b = p[index];
+        if (b == 0x66) {
+            operand16 = true;
+            ++index;
+            continue;
+        }
+        if (b == 0x67) {
+            addr32 = true;
+            ++index;
+            continue;
+        }
+        if (b >= 0x40 && b <= 0x4F) {
+            rex_w = (b & 0x08) != 0;
+            ++index;
+            continue;
+        }
+        if (b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 ||
+            b == 0xF0 || b == 0xF2 || b == 0xF3) {
+            ++index;
+            continue;
+        }
+        break;
+    }
+    if (index >= available) {
+        return 0;
+    }
+
+    uint8_t op = 0;
+    int map = 0;
+    const uint8_t lead = p[index];
+    if (lead == 0xC5) {
+        ++index;
+        if (available - index < 2) {
+            return 0;
+        }
+        index += 1;  // VEX byte
+        op = p[index++];
+        map = 1;
+    } else if (lead == 0xC4) {
+        ++index;
+        if (available - index < 3) {
+            return 0;
+        }
+        const uint8_t mm = p[index] & 0x1F;
+        index += 2;  // two VEX bytes
+        op = p[index++];
+        map = mm == 1 ? 1 : (mm == 2 ? 2 : (mm == 3 ? 3 : 0));
+        if (map == 0) {
+            return 0;
+        }
+    } else if (lead == 0x62) {
+        ++index;
+        if (available - index < 4) {
+            return 0;
+        }
+        const uint8_t mm = p[index] & 0x03;
+        index += 3;  // three EVEX prefix bytes
+        op = p[index++];
+        map = mm == 1 ? 1 : (mm == 2 ? 2 : (mm == 3 ? 3 : 0));
+        if (map == 0) {
+            return 0;
+        }
+    } else if (lead == 0x0F) {
+        ++index;
+        if (index >= available) {
+            return 0;
+        }
+        const uint8_t op2 = p[index++];
+        if (op2 == 0x38 || op2 == 0x3A) {
+            map = op2 == 0x38 ? 2 : 3;
+            if (index >= available) {
+                return 0;
+            }
+            op = p[index++];
+        } else {
+            map = 1;
+            op = op2;
+        }
+    } else {
+        op = p[index++];
+        map = 0;
+    }
+
+    const auto take_imm = [&](size_t bytes) -> bool {
+        if (bytes > available - index) {
+            return false;
+        }
+        index += bytes;
+        return true;
+    };
+    const auto take_modrm = [&](uint8_t* modrm) -> bool {
+        return TakeModRm(p, available, &index, modrm);
+    };
+    const auto finish = [&](bool has_modrm, size_t imm) -> size_t {
+        if (has_modrm) {
+            uint8_t modrm = 0;
+            if (!take_modrm(&modrm)) {
+                return 0;
+            }
+        }
+        if (!take_imm(imm)) {
+            return 0;
+        }
+        return index;
+    };
+    const size_t imm_z = ImmZBytes(operand16, rex_w);
+
+    if (map == 0) {
+        if (op <= 0x3F) {
+            const uint8_t low = op & 7;
+            if (low <= 3) {
+                return finish(true, 0);
+            }
+            if (low == 4) {
+                return finish(false, 1);
+            }
+            if (low == 5) {
+                return finish(false, imm_z);
+            }
+            return 0;
+        }
+        if (op >= 0x50 && op <= 0x5F) {
+            return finish(false, 0);
+        }
+        if (op == 0x60 || op == 0x61) {
+            return 0;
+        }
+        if (op == 0x63) {
+            return finish(true, 0);
+        }
+        if (op == 0x68) {
+            return finish(false, operand16 ? 2u : 4u);
+        }
+        if (op == 0x69) {
+            return finish(true, imm_z);
+        }
+        if (op == 0x6A) {
+            return finish(false, 1);
+        }
+        if (op == 0x6B) {
+            return finish(true, 1);
+        }
+        if (op >= 0x6C && op <= 0x6F) {
+            return finish(false, 0);
+        }
+        if (op >= 0x70 && op <= 0x7F) {
+            return finish(false, 1);
+        }
+        if (op == 0x80) {
+            return finish(true, 1);
+        }
+        if (op == 0x81) {
+            return finish(true, imm_z);
+        }
+        if (op == 0x82) {
+            return 0;
+        }
+        if (op == 0x83) {
+            return finish(true, 1);
+        }
+        if (op >= 0x84 && op <= 0x8F) {
+            return finish(true, 0);
+        }
+        if (op >= 0x90 && op <= 0x99) {
+            return finish(false, 0);
+        }
+        if (op == 0x9A) {
+            return 0;
+        }
+        if (op >= 0x9B && op <= 0x9F) {
+            return finish(false, 0);
+        }
+        if (op >= 0xA0 && op <= 0xA3) {
+            return finish(false, addr32 ? 4u : 8u);
+        }
+        if (op >= 0xA4 && op <= 0xA7) {
+            return finish(false, 0);
+        }
+        if (op == 0xA8) {
+            return finish(false, 1);
+        }
+        if (op == 0xA9) {
+            return finish(false, imm_z);
+        }
+        if (op >= 0xAA && op <= 0xAF) {
+            return finish(false, 0);
+        }
+        if (op >= 0xB0 && op <= 0xB7) {
+            return finish(false, 1);
+        }
+        if (op >= 0xB8 && op <= 0xBF) {
+            return finish(false, rex_w ? 8u : (operand16 ? 2u : 4u));
+        }
+        if (op == 0xC0 || op == 0xC1) {
+            return finish(true, 1);
+        }
+        if (op == 0xC2 || op == 0xCA) {
+            return finish(false, 2);
+        }
+        if (op == 0xC3 || op == 0xCB) {
+            return finish(false, 0);
+        }
+        if (op == 0xC6) {
+            return finish(true, 1);
+        }
+        if (op == 0xC7) {
+            return finish(true, imm_z);
+        }
+        if (op == 0xC8) {
+            return finish(false, 3);
+        }
+        if (op == 0xC9) {
+            return finish(false, 0);
+        }
+        if (op == 0xCC) {
+            return finish(false, 0);
+        }
+        if (op == 0xCD) {
+            return finish(false, 1);
+        }
+        if (op == 0xCE) {
+            return 0;
+        }
+        if (op == 0xCF) {
+            return finish(false, 0);
+        }
+        if (op >= 0xD0 && op <= 0xD3) {
+            return finish(true, 0);
+        }
+        if (op >= 0xD4 && op <= 0xD6) {
+            return 0;
+        }
+        if (op == 0xD7) {
+            return finish(false, 0);
+        }
+        if (op >= 0xD8 && op <= 0xDF) {
+            return finish(true, 0);
+        }
+        if (op >= 0xE0 && op <= 0xE7) {
+            return finish(false, 1);
+        }
+        if (op == 0xE8 || op == 0xE9) {
+            return finish(false, 4);
+        }
+        if (op == 0xEA) {
+            return 0;
+        }
+        if (op == 0xEB) {
+            return finish(false, 1);
+        }
+        if (op >= 0xEC && op <= 0xEF) {
+            return finish(false, 0);
+        }
+        if (op == 0xF1 || op == 0xF4 || op == 0xF5) {
+            return finish(false, 0);
+        }
+        if (op == 0xF6 || op == 0xF7) {
+            uint8_t modrm = 0;
+            if (!take_modrm(&modrm)) {
+                return 0;
+            }
+            const uint8_t reg = (modrm >> 3) & 7;
+            size_t imm = 0;
+            if (reg == 0 || reg == 1) {
+                imm = op == 0xF6 ? 1u : imm_z;
+            }
+            if (!take_imm(imm)) {
+                return 0;
+            }
+            return index;
+        }
+        if (op >= 0xF8 && op <= 0xFD) {
+            return finish(false, 0);
+        }
+        if (op == 0xFE || op == 0xFF) {
+            return finish(true, 0);
+        }
+        return 0;
+    }
+
+    if (map == 1) {
+        if (op == 0x05 || op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 ||
+            op == 0x0B || op == 0x0E) {
+            return finish(false, 0);
+        }
+        if (op == 0x0F) {
+            return finish(true, 1);
+        }
+        if (op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 ||
+            op == 0x35 || op == 0x37) {
+            return finish(false, 0);
+        }
+        if (op == 0x70 || op == 0x71 || op == 0x72 || op == 0x73) {
+            return finish(true, 1);
+        }
+        if (op == 0x77) {
+            return finish(false, 0);
+        }
+        if (op >= 0x80 && op <= 0x8F) {
+            return finish(false, 4);
+        }
+        if (op == 0xA0 || op == 0xA1 || op == 0xA2 || op == 0xA4 || op == 0xA8 ||
+            op == 0xA9 || op == 0xAA || op == 0xAC) {
+            const bool immediate = op == 0xA4 || op == 0xAC;
+            return finish(!immediate, immediate ? 1u : 0u);
+        }
+        if (op == 0xBA || op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6) {
+            return finish(true, 1);
+        }
+        if (op >= 0xC8 && op <= 0xCF) {
+            return finish(false, 0);
+        }
+        return finish(true, 0);
+    }
+    if (map == 2) {
+        return finish(true, 0);
+    }
+    if (map == 3) {
+        return finish(true, 1);
+    }
+    return 0;
+}
+
 }  // namespace
 
 size_t FindTlsArrayLoads(const uint8_t* code, size_t size, std::vector<TlsArrayLoadSite>* out) {
@@ -191,7 +589,8 @@ size_t FindTlsArrayLoads(const uint8_t* code, size_t size, std::vector<TlsArrayL
             at += kLoadBytes;
             continue;
         }
-        ++at;
+        const size_t length = X64InstructionLength(code + at, size - at);
+        at += length == 0 ? 1 : length;
     }
     return count;
 }

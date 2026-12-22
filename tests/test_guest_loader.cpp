@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -326,8 +327,9 @@ uint8_t* AllocateGuestCode(const uint8_t* code, size_t size) {
 void TestTlsArrayLoadScan() {
     std::vector<uint8_t> code(64, 0x90);
     const uint8_t rax_form[9] = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0};
-    // Same shape with a different modrm: not a `gs:[0x58]` load.
-    const uint8_t near_miss[9] = {0x65, 0x48, 0x8B, 0x05, 0x25, 0x58, 0, 0, 0};
+    // Same shape with a different modrm: not a `gs:[0x58]` load. This is the
+    // 8-byte RIP-relative form; the next byte is the NOP padding at offset 17.
+    const uint8_t near_miss[8] = {0x65, 0x48, 0x8B, 0x05, 0x25, 0x58, 0, 0};
     const uint8_t r9_form[9] = {0x65, 0x4C, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0};
     const uint8_t rsp_form[9] = {0x65, 0x48, 0x8B, 0x24, 0x25, 0x58, 0, 0, 0};
     std::memcpy(code.data(), rax_form, sizeof(rax_form));
@@ -346,6 +348,91 @@ void TestTlsArrayLoadScan() {
     SX_REQUIRE(blackwall::FindTlsArrayLoads(code.data(), code.size(), nullptr) == 3);
     SX_REQUIRE(blackwall::FindTlsArrayLoads(code.data(), 8, nullptr) == 0);
     SX_REQUIRE(blackwall::FindTlsArrayLoads(nullptr, 64, nullptr) == 0);
+
+    // A matching byte sequence inside a movabs immediate (spanning into the
+    // next instruction) is not at an instruction boundary and must be skipped.
+    std::vector<uint8_t> embedded(32, 0x90);
+    const uint8_t hidden_in_imm[] = {0x48, 0xB8, 0x65, 0x48, 0x8B, 0x04,
+                                     0x25, 0x58, 0x00, 0x00, 0x00, 0xC0};
+    std::memcpy(embedded.data(), hidden_in_imm, sizeof(hidden_in_imm));
+    std::memcpy(embedded.data() + 12, rax_form, sizeof(rax_form));
+    std::vector<blackwall::TlsArrayLoadSite> boundary_sites;
+    SX_REQUIRE(blackwall::FindTlsArrayLoads(embedded.data(), embedded.size(), &boundary_sites) ==
+               1);
+    SX_REQUIRE(boundary_sites.size() == 1);
+    SX_REQUIRE(boundary_sites[0].offset == 12 && boundary_sites[0].target_register == 0);
+
+    // The same bytes alone in the immediate are not counted at all.
+    const uint8_t only_hidden[] = {0x48, 0xB8, 0x65, 0x48, 0x8B, 0x04,
+                                   0x25, 0x58, 0x00, 0x00, 0x00, 0xC0, 0xC3};
+    SX_REQUIRE(blackwall::FindTlsArrayLoads(only_hidden, sizeof(only_hidden), nullptr) == 0);
+}
+
+void TestTlsSlot0XmmPreservation() {
+    FakeImage image;
+    InitFakeImage(&image);
+    guest::TlsBinding binding;
+    const Status attach = guest::AttachTls(reinterpret_cast<uint8_t*>(&image), &image.directory,
+                                           true, &binding);
+    SX_REQUIRE(attach.ok());
+
+    std::vector<uint8_t> bytes;
+    const auto emit = [&](std::initializer_list<uint8_t> values) {
+        bytes.insert(bytes.end(), values);
+    };
+    emit({0xF3, 0x0F, 0x6F, 0x01});        // movdqu xmm0, [rcx]
+    emit({0xF3, 0x0F, 0x6F, 0x49, 0x10});  // movdqu xmm1, [rcx+0x10]
+    emit({0xF3, 0x0F, 0x6F, 0x51, 0x20});  // movdqu xmm2, [rcx+0x20]
+    emit({0xF3, 0x0F, 0x6F, 0x59, 0x30});  // movdqu xmm3, [rcx+0x30]
+    emit({0xF3, 0x0F, 0x6F, 0x61, 0x40});  // movdqu xmm4, [rcx+0x40]
+    emit({0xF3, 0x0F, 0x6F, 0x69, 0x50});  // movdqu xmm5, [rcx+0x50]
+    // mov rax, gs:[0x58] (target register 0, the shorter thunk shape)
+    emit({0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00});
+    emit({0xF3, 0x0F, 0x7F, 0x02});        // movdqu [rdx], xmm0
+    emit({0xF3, 0x0F, 0x7F, 0x4A, 0x10});  // movdqu [rdx+0x10], xmm1
+    emit({0xF3, 0x0F, 0x7F, 0x52, 0x20});  // movdqu [rdx+0x20], xmm2
+    emit({0xF3, 0x0F, 0x7F, 0x5A, 0x30});  // movdqu [rdx+0x30], xmm3
+    emit({0xF3, 0x0F, 0x7F, 0x62, 0x40});  // movdqu [rdx+0x40], xmm4
+    emit({0xF3, 0x0F, 0x7F, 0x6A, 0x50});  // movdqu [rdx+0x50], xmm5
+    emit({0xC3});
+
+    uint8_t* code = AllocateGuestCode(bytes.data(), bytes.size());
+    blackwall::TlsSlot0Redirect redirect;
+    const Status installed = redirect.Install(
+        code, 0x1000, {blackwall::TlsCodeRange{code, bytes.size()}});
+    SX_REQUIRE(installed.ok());
+    SX_REQUIRE(redirect.Stats().sites_found == 1);
+    SX_REQUIRE(redirect.Stats().sites_patched == 1);
+
+    alignas(16) uint8_t input[96];
+    alignas(16) uint8_t output[96];
+    for (size_t i = 0; i < sizeof(input); ++i) {
+        input[i] = static_cast<uint8_t>(i * 7u + 3u);
+    }
+    std::memset(output, 0, sizeof(output));
+    using Function = void (*)(const void*, void*);
+    reinterpret_cast<Function>(code)(input, output);
+    SX_REQUIRE(std::memcmp(input, output, sizeof(input)) == 0);
+
+    // The first thunk (target rax) saves and restores XMM0-XMM5 in its frame.
+    const auto* thunk = static_cast<const uint8_t*>(redirect.ThunkPage());
+    const uint8_t store_xmm5[6] = {0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x70};
+    const uint8_t load_xmm5[6] = {0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x70};
+    bool found_store = false;
+    bool found_load = false;
+    for (size_t i = 0; i + sizeof(store_xmm5) <= 128; ++i) {
+        if (std::memcmp(thunk + i, store_xmm5, sizeof(store_xmm5)) == 0) {
+            found_store = true;
+        }
+        if (std::memcmp(thunk + i, load_xmm5, sizeof(load_xmm5)) == 0) {
+            found_load = true;
+        }
+    }
+    SX_REQUIRE(found_store && found_load);
+
+    redirect.Remove();
+    VirtualFree(code, 0, MEM_RELEASE);
+    guest::DetachTls(&binding);
 }
 
 void TestTlsSlot0Redirect() {
@@ -995,6 +1082,7 @@ int main(int argc, char** argv) {
     TestModuleQueries();
     TestTlsArrayLoadScan();
     TestTlsSlot0Redirect();
+    TestTlsSlot0XmmPreservation();
     TestMappedModuleQueries();
     TestSectionCopyBounds();
     TestLoadConfigPreparation();

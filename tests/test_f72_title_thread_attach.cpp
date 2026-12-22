@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstdio>
 
+#include "blackwall/loader/thread_lifecycle.h"
 #include "blackwall/loader/title_thread_attach.h"
 
 namespace {
@@ -56,6 +57,22 @@ BOOL WINAPI FakeDllMain(HINSTANCE, DWORD reason, LPVOID) {
 
 char g_image_a[64];
 char g_image_b[64];
+
+std::atomic<int> g_lifecycle_attach{0};
+std::atomic<int> g_lifecycle_detach{0};
+std::atomic<void*> g_lifecycle_module{nullptr};
+std::atomic<uint32_t> g_lifecycle_reason{0};
+char g_lifecycle_image[64];
+
+void LifecycleCallback(void* module, uint32_t reason, void*) {
+    g_lifecycle_module.store(module);
+    g_lifecycle_reason.store(reason);
+    if (reason == DLL_THREAD_ATTACH) {
+        g_lifecycle_attach.fetch_add(1);
+    } else if (reason == DLL_THREAD_DETACH) {
+        g_lifecycle_detach.fetch_add(1);
+    }
+}
 
 }  // namespace
 
@@ -137,7 +154,45 @@ int main() {
     UnregisterThreadAttachDll(g_image_a);
     CHECK(RegisteredThreadAttachDllCount() == 0);
 
-    // 7. Refusals: a null base and a null entry point register nothing.
+    // 7. The runner's TLS callback drives ThreadLifecycleDispatch for thread
+    // attach and detach, and leaves process reasons alone.
+    {
+        auto& dispatch = blackwall::ThreadLifecycleDispatch::Instance();
+        static const blackwall::ThreadLifecycleCallback kCallbacks[] = {&LifecycleCallback,
+                                                                        nullptr};
+        CHECK(dispatch.RegisterModule(g_lifecycle_image, kCallbacks, "lifecycle").ok());
+        dispatch.EnableModule(g_lifecycle_image, true);
+        dispatch.ResetStats();
+        g_lifecycle_attach = 0;
+        g_lifecycle_detach = 0;
+        g_lifecycle_module = nullptr;
+        g_lifecycle_reason = 0;
+
+        TitleThreadAttachCallback(nullptr, DLL_THREAD_ATTACH, nullptr);
+        CHECK(g_lifecycle_attach.load() == 1);
+        CHECK(g_lifecycle_detach.load() == 0);
+        CHECK(g_lifecycle_module.load() == static_cast<void*>(g_lifecycle_image));
+        CHECK(g_lifecycle_reason.load() == DLL_THREAD_ATTACH);
+        CHECK(dispatch.AttachDispatchCount() == 1);
+
+        TitleThreadAttachCallback(nullptr, DLL_THREAD_DETACH, nullptr);
+        CHECK(g_lifecycle_attach.load() == 1);
+        CHECK(g_lifecycle_detach.load() == 1);
+        CHECK(g_lifecycle_reason.load() == DLL_THREAD_DETACH);
+        CHECK(dispatch.DetachDispatchCount() == 1);
+        CHECK(dispatch.CallbackCount() == 2);
+
+        TitleThreadAttachCallback(nullptr, DLL_PROCESS_ATTACH, nullptr);
+        TitleThreadAttachCallback(nullptr, DLL_PROCESS_DETACH, nullptr);
+        CHECK(g_lifecycle_attach.load() == 1 && g_lifecycle_detach.load() == 1);
+        CHECK(dispatch.AttachDispatchCount() == 1 && dispatch.DetachDispatchCount() == 1);
+
+        dispatch.UnregisterModule(g_lifecycle_image);
+        TitleThreadAttachCallback(nullptr, DLL_THREAD_ATTACH, nullptr);
+        CHECK(g_lifecycle_attach.load() == 1);
+    }
+
+    // 8. Refusals: a null base and a null entry point register nothing.
     CHECK(!RegisterThreadAttachDll(nullptr, reinterpret_cast<void*>(&FakeDllMain)));
     CHECK(!RegisterThreadAttachDll(g_image_a, nullptr));
     CHECK(RegisteredThreadAttachDllCount() == 0);

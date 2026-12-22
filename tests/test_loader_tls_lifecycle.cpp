@@ -232,7 +232,8 @@ void TestThreadLifecycleDispatch() {
     SX_REQUIRE(dispatch.ModuleCount() == 1);
     dispatch.EnableModule(image_c, true);
 
-    // Real threads: every one of them delivers its own attach and detach.
+    // Real threads: every one of them delivers its own attach and detach, both
+    // through the runner's TLS callback and through the explicit calls below.
     dispatch.ResetStats();
     std::vector<std::thread> threads;
     for (int i = 0; i < 4; ++i) {
@@ -244,12 +245,12 @@ void TestThreadLifecycleDispatch() {
     for (auto& thread : threads) {
         thread.join();
     }
-    SX_REQUIRE(dispatch.AttachDispatchCount() == 4);
-    SX_REQUIRE(dispatch.DetachDispatchCount() == 4);
-    // One enabled module with one callback, attached and detached once per thread.
-    SX_REQUIRE(dispatch.CallbackCount() == 8);
-    // One attach and one detach before the threads, then one of each per thread.
-    SX_REQUIRE(g_calls[2][0].load() == 5 && g_calls[2][1].load() == 5);
+    SX_REQUIRE(dispatch.AttachDispatchCount() == 8);
+    SX_REQUIRE(dispatch.DetachDispatchCount() == 8);
+    // One enabled module with one callback, attached and detached twice per thread.
+    SX_REQUIRE(dispatch.CallbackCount() == 16);
+    // One attach and one detach before the threads, then two of each per thread.
+    SX_REQUIRE(g_calls[2][0].load() == 9 && g_calls[2][1].load() == 9);
 
     dispatch.UnregisterModule(image_c);
     SX_REQUIRE(dispatch.ModuleCount() == 0);
