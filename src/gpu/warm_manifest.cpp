@@ -843,6 +843,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // arena and VRAM trimming are run-time memory policy choices; they
         // change no cached shader bytes and no warm-cache identity.
         {"BLACKWALL_VULKAN_MEMORY_SLABS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_VULKAN_PRESENT_TIMING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WAIT_HOLDER_PROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},

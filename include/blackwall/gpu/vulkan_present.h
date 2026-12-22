@@ -36,6 +36,9 @@ struct BringUpFrameDesc {
     uint32_t height = 0;
     uint32_t color_format = vk::kFormatR8G8B8A8Unorm;
     float clear_color[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    // Issue #1006: request HDR10/PQ on a surface that offers it; a surface
+    // without HDR10 support stays in the sRGB fallback.
+    bool hdr10 = false;
 };
 
 // One window's present path, created once and presented once per frame.

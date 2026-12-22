@@ -4,6 +4,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -618,6 +619,32 @@ constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001u;
 constexpr uint32_t VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO = 1000044001u;
+// Issue #1006: HDR10 metadata and present wait/timing structure types.
+constexpr uint32_t VK_STRUCTURE_TYPE_HDR_METADATA_EXT = 1000105000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR = 1000119000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR = 1000119001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT = 1000208000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT = 1000208001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT = 1000208002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT = 1000208003u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT = 1000208004u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT = 1000208005u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT = 1000208006u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT = 1000208007u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT = 1000208008u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR = 1000248000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_ID_KHR = 1000294000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR = 1000294001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR = 1000479001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR = 1000479002u;
+constexpr uint32_t VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR = 0x00000040u;
+constexpr uint32_t VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT = 0x00000200u;
+constexpr uint32_t VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT = 0x00000001u;
+constexpr uint32_t VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT = 0x00000002u;
+constexpr uint32_t VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT = 0x00000004u;
+constexpr uint32_t VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT = 0x00000008u;
+constexpr uint32_t VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT = 0x00000001u;
+constexpr int32_t VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT = 1000208000;
 
 constexpr uint32_t VK_LOAD_OP_LOAD = 0;
 constexpr uint32_t VK_LOAD_OP_CLEAR = 1;
@@ -656,7 +683,7 @@ constexpr uint32_t VK_INDEX_TYPE_UINT16 = 0;
 constexpr uint32_t VK_INDEX_TYPE_UINT32 = 1;
 constexpr uint32_t VK_SHARING_MODE_EXCLUSIVE = 0;
 constexpr uint32_t VK_SHARING_MODE_CONCURRENT = 1;
-constexpr uint32_t VK_COLOR_SPACE_SRGB_NONLINEAR_KHR = 0;
+[[maybe_unused]] constexpr uint32_t VK_COLOR_SPACE_SRGB_NONLINEAR_KHR = 0;
 constexpr uint32_t VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR = 0x00000001u;
 constexpr uint32_t VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR = 0x00000001u;
 constexpr uint32_t VK_PRESENT_MODE_FIFO_KHR = 0;
@@ -1384,6 +1411,157 @@ struct VkSurfaceCapabilitiesKHR {
     uint32_t supportedUsageFlags = 0;
 };
 
+// Issue #1006: VK_EXT_hdr_metadata, VK_KHR_present_wait/present_id and
+// VK_EXT_present_timing structures, laid out as the specification defines them.
+struct VkXYColorEXT {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct VkHdrMetadataEXT {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkXYColorEXT displayPrimaryRed{};
+    VkXYColorEXT displayPrimaryGreen{};
+    VkXYColorEXT displayPrimaryBlue{};
+    VkXYColorEXT whitePoint{};
+    float maxLuminance = 0.0f;
+    float minLuminance = 0.0f;
+    float maxContentLightLevel = 0.0f;
+    float maxFrameAverageLightLevel = 0.0f;
+};
+
+struct VkPhysicalDevicePresentIdFeaturesKHR {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkBool32 presentId = 0;
+};
+
+struct VkPhysicalDevicePresentWaitFeaturesKHR {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkBool32 presentWait = 0;
+};
+
+struct VkPhysicalDevicePresentId2FeaturesKHR {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkBool32 presentId2 = 0;
+};
+
+struct VkPresentIdKHR {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint32_t swapchainCount = 0;
+    const uint64_t* pPresentIds = nullptr;
+};
+
+struct VkPresentId2KHR {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint32_t swapchainCount = 0;
+    const uint64_t* pPresentIds = nullptr;
+};
+
+struct VkPhysicalDevicePresentTimingFeaturesEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkBool32 presentTiming = 0;
+    VkBool32 presentAtAbsoluteTime = 0;
+    VkBool32 presentAtRelativeTime = 0;
+};
+
+using VkPresentStageFlagsEXT = uint32_t;
+using VkPresentTimingInfoFlagsEXT = uint32_t;
+using VkPastPresentationTimingFlagsEXT = uint32_t;
+using VkTimeDomainKHR = int32_t;
+
+struct VkPresentTimingSurfaceCapabilitiesEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkBool32 presentTimingSupported = 0;
+    VkBool32 presentAtAbsoluteTimeSupported = 0;
+    VkBool32 presentAtRelativeTimeSupported = 0;
+    VkPresentStageFlagsEXT presentStageQueries = 0;
+};
+
+struct VkPresentStageTimeEXT {
+    VkPresentStageFlagsEXT stage = 0;
+    uint64_t time = 0;
+};
+
+struct VkPastPresentationTimingInfoEXT {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkPastPresentationTimingFlagsEXT flags = 0;
+    VkSwapchainKHR swapchain = nullptr;
+};
+
+struct VkPastPresentationTimingEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    uint64_t presentId = 0;
+    uint64_t targetTime = 0;
+    uint32_t presentStageCount = 0;
+    VkPresentStageTimeEXT* pPresentStages = nullptr;
+    VkTimeDomainKHR timeDomain = 0;
+    uint64_t timeDomainId = 0;
+    VkBool32 reportComplete = 0;
+};
+
+struct VkPastPresentationTimingPropertiesEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    uint64_t timingPropertiesCounter = 0;
+    uint64_t timeDomainsCounter = 0;
+    uint32_t presentationTimingCount = 0;
+    VkPastPresentationTimingEXT* pPresentationTimings = nullptr;
+};
+
+struct VkPresentTimingInfoEXT {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkPresentTimingInfoFlagsEXT flags = 0;
+    uint64_t targetTime = 0;
+    uint64_t timeDomainId = 0;
+    VkPresentStageFlagsEXT presentStageQueries = 0;
+    VkPresentStageFlagsEXT targetTimeDomainPresentStage = 0;
+};
+
+struct VkPresentTimingsInfoEXT {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint32_t swapchainCount = 0;
+    const VkPresentTimingInfoEXT* pTimingInfos = nullptr;
+};
+
+struct VkSwapchainTimingPropertiesEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    uint64_t refreshDuration = 0;
+    uint64_t refreshInterval = 0;
+};
+
+struct VkSwapchainTimeDomainPropertiesEXT {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    uint32_t timeDomainCount = 0;
+    VkTimeDomainKHR* pTimeDomains = nullptr;
+    uint64_t* pTimeDomainIds = nullptr;
+};
+
+struct VkPhysicalDeviceSurfaceInfo2KHR {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkSurfaceKHR surface = nullptr;
+};
+
+struct VkSurfaceCapabilities2KHR {
+    uint32_t sType = 0;
+    void* pNext = nullptr;
+    VkSurfaceCapabilitiesKHR surfaceCapabilities{};
+};
+
 // --- ABI guards ---
 //
 // These structures are passed straight to the ICD, which reads them with the
@@ -1534,6 +1712,50 @@ static_assert(offsetof(VkDescriptorBufferBindingInfoEXT, usage) == 24,
               "ABI: DescriptorBufferBinding usage");
 static_assert(offsetof(VkPhysicalDeviceProperties2, properties) == 16,
               "ABI: VkPhysicalDeviceProperties2 properties");
+static_assert(offsetof(VkHdrMetadataEXT, displayPrimaryRed) == 16, "ABI: hdr red");
+static_assert(offsetof(VkHdrMetadataEXT, whitePoint) == 40, "ABI: hdr white point");
+static_assert(offsetof(VkHdrMetadataEXT, maxLuminance) == 48, "ABI: hdr max luminance");
+static_assert(sizeof(VkHdrMetadataEXT) == 64, "ABI: VkHdrMetadataEXT");
+static_assert(sizeof(VkPhysicalDevicePresentIdFeaturesKHR) == 24,
+              "ABI: VkPhysicalDevicePresentIdFeaturesKHR");
+static_assert(sizeof(VkPhysicalDevicePresentWaitFeaturesKHR) == 24,
+              "ABI: VkPhysicalDevicePresentWaitFeaturesKHR");
+static_assert(sizeof(VkPhysicalDevicePresentId2FeaturesKHR) == 24,
+              "ABI: VkPhysicalDevicePresentId2FeaturesKHR");
+static_assert(sizeof(VkPhysicalDevicePresentTimingFeaturesEXT) == 32,
+              "ABI: VkPhysicalDevicePresentTimingFeaturesEXT");
+static_assert(offsetof(VkPresentIdKHR, pPresentIds) == 24, "ABI: present id list");
+static_assert(sizeof(VkPresentIdKHR) == 32, "ABI: VkPresentIdKHR");
+static_assert(sizeof(VkPresentId2KHR) == 32, "ABI: VkPresentId2KHR");
+static_assert(offsetof(VkPresentTimingInfoEXT, targetTime) == 24,
+              "ABI: present timing target time");
+static_assert(offsetof(VkPresentTimingInfoEXT, presentStageQueries) == 40,
+              "ABI: present timing stages");
+static_assert(sizeof(VkPresentTimingInfoEXT) == 48, "ABI: VkPresentTimingInfoEXT");
+static_assert(sizeof(VkPresentTimingsInfoEXT) == 32, "ABI: VkPresentTimingsInfoEXT");
+static_assert(sizeof(VkPresentStageTimeEXT) == 16, "ABI: VkPresentStageTimeEXT");
+static_assert(sizeof(VkPastPresentationTimingInfoEXT) == 32,
+              "ABI: VkPastPresentationTimingInfoEXT");
+static_assert(offsetof(VkPastPresentationTimingEXT, pPresentStages) == 40,
+              "ABI: past timing stages");
+static_assert(offsetof(VkPastPresentationTimingEXT, timeDomainId) == 56,
+              "ABI: past timing domain");
+static_assert(sizeof(VkPastPresentationTimingEXT) == 72,
+              "ABI: VkPastPresentationTimingEXT");
+static_assert(sizeof(VkPastPresentationTimingPropertiesEXT) == 48,
+              "ABI: VkPastPresentationTimingPropertiesEXT");
+static_assert(sizeof(VkSwapchainTimingPropertiesEXT) == 32,
+              "ABI: VkSwapchainTimingPropertiesEXT");
+static_assert(sizeof(VkSwapchainTimeDomainPropertiesEXT) == 40,
+              "ABI: VkSwapchainTimeDomainPropertiesEXT");
+static_assert(sizeof(VkPresentTimingSurfaceCapabilitiesEXT) == 32,
+              "ABI: VkPresentTimingSurfaceCapabilitiesEXT");
+static_assert(sizeof(VkPhysicalDeviceSurfaceInfo2KHR) == 24,
+              "ABI: VkPhysicalDeviceSurfaceInfo2KHR");
+static_assert(offsetof(VkSurfaceCapabilities2KHR, surfaceCapabilities) == 16,
+              "ABI: surface capabilities 2");
+static_assert(sizeof(VkSurfaceCapabilities2KHR) == 72,
+              "ABI: VkSurfaceCapabilities2KHR");
 #endif
 
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkDevice, const char*);
@@ -1593,6 +1815,23 @@ using PFN_vkDestroySwapchainKHR = void(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, con
 using PFN_vkGetSwapchainImagesKHR = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
 using PFN_vkAcquireNextImageKHR = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
 using PFN_vkQueuePresentKHR = VkResult(VKAPI_PTR*)(VkQueue, const VkPresentInfoKHR*);
+using PFN_vkSetHdrMetadataEXT = void(VKAPI_PTR*)(VkDevice, uint32_t,
+                                               const VkSwapchainKHR*, const VkHdrMetadataEXT*);
+using PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR =
+    VkResult(VKAPI_PTR*)(VkPhysicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*,
+                         VkSurfaceCapabilities2KHR*);
+using PFN_vkWaitForPresentKHR = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint64_t,
+                                                 uint64_t);
+using PFN_vkSetSwapchainPresentTimingQueueSizeEXT =
+    VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint32_t);
+using PFN_vkGetSwapchainTimingPropertiesEXT =
+    VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, VkSwapchainTimingPropertiesEXT*, uint64_t*);
+using PFN_vkGetSwapchainTimeDomainPropertiesEXT =
+    VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, VkSwapchainTimeDomainPropertiesEXT*,
+                         uint64_t*);
+using PFN_vkGetPastPresentationTimingEXT =
+    VkResult(VKAPI_PTR*)(VkDevice, const VkPastPresentationTimingInfoEXT*,
+                         VkPastPresentationTimingPropertiesEXT*);
 using PFN_vkCmdBeginRendering = void(VKAPI_PTR*)(VkCommandBuffer, const VkRenderingInfo*);
 using PFN_vkCmdEndRendering = void(VKAPI_PTR*)(VkCommandBuffer);
 using PFN_vkCmdCopyImageToBuffer = void(VKAPI_PTR*)(VkCommandBuffer, VkImage, uint32_t,
@@ -1902,6 +2141,15 @@ struct VulkanBackend::Impl {
             card_heap.Free(allocation);
         }
     }
+    // Issue #1006: HDR metadata and present wait/timing entry points.
+    PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR get_surface_capabilities2 = nullptr;
+    PFN_vkWaitForPresentKHR wait_for_present = nullptr;
+    PFN_vkSetSwapchainPresentTimingQueueSizeEXT set_present_timing_queue_size = nullptr;
+    PFN_vkGetSwapchainTimingPropertiesEXT get_swapchain_timing_properties = nullptr;
+    PFN_vkGetSwapchainTimeDomainPropertiesEXT get_swapchain_time_domain_properties = nullptr;
+    PFN_vkGetPastPresentationTimingEXT get_past_presentation_timing = nullptr;
+    VulkanPresentTelemetry present_telemetry{};
 
     void RecordMemoryBarrier(VkCommandBuffer cmd, uint32_t src_stage, uint32_t src_access,
                              uint32_t dst_stage, uint32_t dst_access) {
@@ -2108,6 +2356,20 @@ int32_t FindMemoryType(VkPhysicalDevice physical_device,
     return fallback;
 }
 
+// Issue #1006: an on/off runner switch: any non-empty value that does not
+// start with '0' arms it, matching BLACKWALL_HDR10.
+bool EnvSwitchEnabled(const char* name) {
+    const char* value = name != nullptr ? std::getenv(name) : nullptr;
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+// A monotonic nanosecond clock for the present wait telemetry.
+uint64_t SteadyNowNs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
 }  // namespace
 
 VulkanBackend::VulkanBackend() : impl_(std::make_unique<Impl>()) {}
@@ -2184,6 +2446,10 @@ Status VulkanBackend::Initialize() {
     bool has_xlib_surface_ext = false;
     bool has_wayland_surface_ext = false;
     bool has_properties2_ext = false;
+    // Issue #1006: the instance extensions HDR10 colorspaces and extensible
+    // surface capabilities need.
+    bool has_swapchain_colorspace_ext = false;
+    bool has_surface_capabilities2_ext = false;
     if (enum_inst_exts) {
         uint32_t inst_ext_count = 0;
         if (enum_inst_exts(nullptr, &inst_ext_count, nullptr) == VK_SUCCESS && inst_ext_count > 0) {
@@ -2195,6 +2461,12 @@ Status VulkanBackend::Initialize() {
                 }
                 if (std::strcmp(ext.extensionName, "VK_KHR_get_physical_device_properties2") == 0) {
                     has_properties2_ext = true;
+                }
+                if (std::strcmp(ext.extensionName, "VK_EXT_swapchain_colorspace") == 0) {
+                    has_swapchain_colorspace_ext = true;
+                }
+                if (std::strcmp(ext.extensionName, "VK_KHR_get_surface_capabilities2") == 0) {
+                    has_surface_capabilities2_ext = true;
                 }
 #if defined(_WIN32)
                 if (std::strcmp(ext.extensionName, "VK_KHR_win32_surface") == 0) {
@@ -2225,6 +2497,12 @@ Status VulkanBackend::Initialize() {
             enabled_inst_exts.push_back("VK_KHR_wayland_surface");
         }
 #endif
+        if (has_swapchain_colorspace_ext) {
+            enabled_inst_exts.push_back("VK_EXT_swapchain_colorspace");
+        }
+        if (has_surface_capabilities2_ext) {
+            enabled_inst_exts.push_back("VK_KHR_get_surface_capabilities2");
+        }
     }
     // Issue #1004: the descriptor-buffer extension needs the properties2 query
     // when the granted instance API is older than 1.1.
@@ -2358,6 +2636,13 @@ Status VulkanBackend::Initialize() {
     bool has_push_descriptor_ext = false;
     bool has_buffer_device_address_ext = false;
     bool has_sparse_residency_ext = false;
+    // Issue #1006: HDR metadata and present wait/timing extensions.
+    bool has_hdr_metadata_ext = false;
+    bool has_present_id_ext = false;
+    bool has_present_wait_ext = false;
+    bool has_present_id2_ext = false;
+    bool has_calibrated_timestamps_ext = false;
+    bool has_present_timing_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -2400,6 +2685,18 @@ Status VulkanBackend::Initialize() {
                     has_buffer_device_address_ext = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_sparse_residency") == 0) {
                     has_sparse_residency_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_hdr_metadata") == 0) {
+                    has_hdr_metadata_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_present_id") == 0) {
+                    has_present_id_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_present_wait") == 0) {
+                    has_present_wait_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_present_id2") == 0) {
+                    has_present_id2_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_calibrated_timestamps") == 0) {
+                    has_calibrated_timestamps_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_present_timing") == 0) {
+                    has_present_timing_ext = true;
                 }
             }
         }
@@ -2442,6 +2739,13 @@ Status VulkanBackend::Initialize() {
     bool descriptor_buffer_feature = false;
     bool buffer_device_address_feature = false;
     VkPhysicalDeviceFeatures core_features{};
+    // Issue #1006: the present wait/timing feature bits.
+    bool present_id_feature = false;
+    bool present_wait_feature = false;
+    bool present_id2_feature = false;
+    bool present_timing_feature = false;
+    bool present_at_absolute_time_feature = false;
+    bool present_at_relative_time_feature = false;
     if (get_features2) {
         VkPhysicalDeviceSynchronization2Features sync2_query{};
         sync2_query.sType =
@@ -2455,24 +2759,73 @@ Status VulkanBackend::Initialize() {
         VkPhysicalDeviceDescriptorBufferFeaturesEXT db_query{};
         db_query.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
-        VkPhysicalDeviceFeatures2 features2{};
-        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        features2.pNext = &sync2_query;
-        sync2_query.pNext = &timeline_query;
+        VkPhysicalDevicePresentIdFeaturesKHR present_id_query{};
+        present_id_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+        VkPhysicalDevicePresentWaitFeaturesKHR present_wait_query{};
+        present_wait_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+        VkPhysicalDevicePresentId2FeaturesKHR present_id2_query{};
+        present_id2_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+        VkPhysicalDevicePresentTimingFeaturesEXT present_timing_query{};
+        present_timing_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
+        void* query_chain = &timeline_query;
+        timeline_query.pNext = nullptr;
+        if (has_present_id_ext) {
+            present_id_query.pNext = query_chain;
+            query_chain = &present_id_query;
+        }
+        if (has_present_wait_ext) {
+            present_wait_query.pNext = query_chain;
+            query_chain = &present_wait_query;
+        }
+        if (has_present_id2_ext) {
+            present_id2_query.pNext = query_chain;
+            query_chain = &present_id2_query;
+        }
+        if (has_present_timing_ext) {
+            present_timing_query.pNext = query_chain;
+            query_chain = &present_timing_query;
+        }
         const bool chain_bda = effective_api >= ((1u << 22) | (1u << 12)) ||
                                has_buffer_device_address_ext ||
                                has_descriptor_buffer_ext;
         if (chain_bda) {
-            timeline_query.pNext = &bda_query;
+            bda_query.pNext = query_chain;
+            query_chain = &bda_query;
             if (has_descriptor_buffer_ext) {
-                bda_query.pNext = &db_query;
+                db_query.pNext = query_chain;
+                query_chain = &db_query;
             }
         } else if (has_descriptor_buffer_ext) {
-            timeline_query.pNext = &db_query;
+            db_query.pNext = query_chain;
+            query_chain = &db_query;
         }
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.pNext = &sync2_query;
+        sync2_query.pNext = query_chain;
         get_features2(impl_->physical_device, &features2);
         sync2_feature = sync2_query.synchronization2 != 0;
         timeline_feature = timeline_query.timelineSemaphore != 0;
+        if (has_present_id_ext) {
+            present_id_feature = present_id_query.presentId != 0;
+        }
+        if (has_present_wait_ext) {
+            present_wait_feature = present_wait_query.presentWait != 0;
+        }
+        if (has_present_id2_ext) {
+            present_id2_feature = present_id2_query.presentId2 != 0;
+        }
+        if (has_present_timing_ext) {
+            present_timing_feature = present_timing_query.presentTiming != 0;
+            present_at_absolute_time_feature =
+                present_timing_query.presentAtAbsoluteTime != 0;
+            present_at_relative_time_feature =
+                present_timing_query.presentAtRelativeTime != 0;
+        }
         buffer_device_address_feature = bda_query.bufferDeviceAddress != 0;
         descriptor_buffer_feature = db_query.descriptorBuffer != 0;
         core_features = features2.features;
@@ -2590,6 +2943,37 @@ Status VulkanBackend::Initialize() {
     adapter_info_.supports_sparse_residency =
         sparse_residency_feature || has_sparse_residency_ext;
     adapter_info_.sparse_binding_enabled = false;
+    // Issue #1006: HDR10 swapchain support and present wait/timing, decided by
+    // the device-free planners from the instance and device probes. The
+    // present timing path is behind the off-by-default switch, so the default
+    // sRGB/FIFO path and its present behaviour are unchanged.
+    adapter_info_.supports_swapchain_colorspace =
+        has_surface_ext && has_swapchain_colorspace_ext;
+    adapter_info_.supports_hdr_metadata = has_hdr_metadata_ext;
+    adapter_info_.hdr_metadata_enabled = has_hdr_metadata_ext;
+    gpu::vk::PresentTimingCaps present_caps;
+    present_caps.timing_switch_enabled = EnvSwitchEnabled("BLACKWALL_VULKAN_PRESENT_TIMING");
+    present_caps.present_id_extension = has_present_id_ext;
+    present_caps.present_id_feature = present_id_feature;
+    present_caps.present_wait_extension = has_present_wait_ext;
+    present_caps.present_wait_feature = present_wait_feature;
+    present_caps.present_id2_extension = has_present_id2_ext;
+    present_caps.present_id2_feature = present_id2_feature;
+    present_caps.surface_capabilities2_extension =
+        has_surface_ext && has_surface_capabilities2_ext;
+    present_caps.calibrated_timestamps_extension = has_calibrated_timestamps_ext;
+    present_caps.present_timing_extension = has_present_timing_ext;
+    present_caps.present_timing_feature = present_timing_feature;
+    present_caps.present_at_absolute_time_feature = present_at_absolute_time_feature;
+    present_caps.present_at_relative_time_feature = present_at_relative_time_feature;
+    const gpu::vk::PresentTimingPlan present_plan =
+        gpu::vk::PlanPresentTiming(present_caps);
+    adapter_info_.supports_present_wait = present_plan.supports_present_wait;
+    adapter_info_.present_wait_enabled = present_plan.enable_present_wait;
+    adapter_info_.supports_present_timing = present_plan.supports_present_timing;
+    adapter_info_.present_timing_enabled = present_plan.enable_present_timing;
+    adapter_info_.present_timing_absolute = present_plan.absolute_time_pacing;
+    adapter_info_.present_timing_relative = present_plan.relative_time_pacing;
 
     // Presentation requires both instance surface extensions and device swapchain extension.
 #if defined(_WIN32)
@@ -2617,6 +3001,11 @@ Status VulkanBackend::Initialize() {
             load("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
         impl_->get_surface_formats = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(
             load("vkGetPhysicalDeviceSurfaceFormatsKHR"));
+        if (has_surface_capabilities2_ext) {
+            impl_->get_surface_capabilities2 =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                    load("vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+        }
     }
 
     uint32_t qf_count = 0;
@@ -2716,6 +3105,21 @@ Status VulkanBackend::Initialize() {
     if (adapter_info_.push_descriptor_enabled) {
         enabled_dev_exts.push_back("VK_KHR_push_descriptor");
     }
+    // Issue #1006: HDR metadata and present wait/timing extensions. The
+    // present extensions stay off unless the present timing switch armed them
+    // at device creation.
+    if (adapter_info_.hdr_metadata_enabled) {
+        enabled_dev_exts.push_back("VK_EXT_hdr_metadata");
+    }
+    if (adapter_info_.present_wait_enabled) {
+        enabled_dev_exts.push_back("VK_KHR_present_id");
+        enabled_dev_exts.push_back("VK_KHR_present_wait");
+    }
+    if (adapter_info_.present_timing_enabled) {
+        enabled_dev_exts.push_back("VK_KHR_present_id2");
+        enabled_dev_exts.push_back("VK_KHR_calibrated_timestamps");
+        enabled_dev_exts.push_back("VK_EXT_present_timing");
+    }
 #if !defined(_WIN32)
     // Stage F60: the dma-buf import the /dev/udmabuf guest regions feed. The
     // external-memory handle types are core in 1.1; the dma-buf one is the
@@ -2756,6 +3160,26 @@ Status VulkanBackend::Initialize() {
     descriptor_buffer_features.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
     descriptor_buffer_features.descriptorBuffer = 1u;
+    // Issue #1006: the present id/wait/timing feature structs.
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_features{};
+    present_id_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+    present_id_features.presentId = 1u;
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features{};
+    present_wait_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+    present_wait_features.presentWait = 1u;
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_features{};
+    present_id2_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+    present_id2_features.presentId2 = 1u;
+    VkPhysicalDevicePresentTimingFeaturesEXT present_timing_features{};
+    present_timing_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
+    present_timing_features.presentTiming = 1u;
+    present_timing_features.presentAtAbsoluteTime =
+        adapter_info_.present_timing_absolute ? 1u : 0u;
+    present_timing_features.presentAtRelativeTime =
+        adapter_info_.present_timing_relative ? 1u : 0u;
 
     // VK_KHR_dynamic_rendering is an extension of Vulkan 1.1 that builds on
     // the render pass 2 and the depth stencil resolve extensions, so they are
@@ -2802,6 +3226,18 @@ Status VulkanBackend::Initialize() {
     if (adapter_info_.graphics_pipeline_library_enabled) {
         gpl_features.pNext = feature_chain;
         feature_chain = &gpl_features;
+    }
+    if (adapter_info_.present_timing_enabled) {
+        present_timing_features.pNext = feature_chain;
+        feature_chain = &present_timing_features;
+        present_id2_features.pNext = feature_chain;
+        feature_chain = &present_id2_features;
+    }
+    if (adapter_info_.present_wait_enabled) {
+        present_wait_features.pNext = feature_chain;
+        feature_chain = &present_wait_features;
+        present_id_features.pNext = feature_chain;
+        feature_chain = &present_id_features;
     }
     if (adapter_info_.timeline_semaphore_enabled) {
         timeline_features.pNext = feature_chain;
@@ -2851,12 +3287,28 @@ Status VulkanBackend::Initialize() {
         dyn_rendering.pNext = nullptr;
         bda_features.pNext = nullptr;
         descriptor_buffer_features.pNext = nullptr;
-        // The first retry keeps the dynamic rendering, synchronization2 and
-        // timeline features when their extensions were probed and stay
-        // enabled: a feature struct for an extension the request does not
-        // enable is an invalid VkDeviceCreateInfo, and the ICD would be right
-        // to reject it again.
+        present_id_features.pNext = nullptr;
+        present_wait_features.pNext = nullptr;
+        present_id2_features.pNext = nullptr;
+        present_timing_features.pNext = nullptr;
+        // The first retry keeps the dynamic rendering, synchronization2,
+        // timeline, descriptor buffer and present timing features when their
+        // extensions were probed and stay enabled: a feature struct for an
+        // extension the request does not enable is an invalid
+        // VkDeviceCreateInfo, and the ICD would be right to reject it again.
         void* retry_chain = nullptr;
+        if (adapter_info_.present_timing_enabled) {
+            present_timing_features.pNext = retry_chain;
+            retry_chain = &present_timing_features;
+            present_id2_features.pNext = retry_chain;
+            retry_chain = &present_id2_features;
+        }
+        if (adapter_info_.present_wait_enabled) {
+            present_wait_features.pNext = retry_chain;
+            retry_chain = &present_wait_features;
+            present_id_features.pNext = retry_chain;
+            retry_chain = &present_id_features;
+        }
         if (adapter_info_.timeline_semaphore_enabled) {
             timeline_features.pNext = retry_chain;
             retry_chain = &timeline_features;
@@ -2883,26 +3335,42 @@ Status VulkanBackend::Initialize() {
     }
     if ((vr != VK_SUCCESS || !impl_->device) &&
         (adapter_info_.synchronization2_enabled ||
-         adapter_info_.timeline_semaphore_enabled)) {
-        // Graded fallback, second step: synchronization2 and timeline
-        // semaphores are dropped together, keeping dynamic rendering when it
-        // is supported, so an ICD that refuses either feature still gets the
-        // present path and the legacy barrier/semaphore fallback.
+         adapter_info_.timeline_semaphore_enabled ||
+         adapter_info_.present_wait_enabled ||
+         adapter_info_.present_timing_enabled)) {
+        // Graded fallback, second step: synchronization2, timeline semaphores
+        // and the present wait/timing features are dropped together, keeping
+        // dynamic rendering when it is supported, so an ICD that refuses any
+        // of them still gets the present path and the legacy barrier, semaphore
+        // and FIFO fallback.
         enabled_dev_exts.erase(
             std::remove_if(enabled_dev_exts.begin(), enabled_dev_exts.end(),
                            [](const char* e) {
                                return std::strcmp(e, "VK_KHR_synchronization2") == 0 ||
-                                      std::strcmp(e, "VK_KHR_timeline_semaphore") == 0;
+                                      std::strcmp(e, "VK_KHR_timeline_semaphore") == 0 ||
+                                      std::strcmp(e, "VK_KHR_present_id") == 0 ||
+                                      std::strcmp(e, "VK_KHR_present_wait") == 0 ||
+                                      std::strcmp(e, "VK_KHR_present_id2") == 0 ||
+                                      std::strcmp(e, "VK_KHR_calibrated_timestamps") == 0 ||
+                                      std::strcmp(e, "VK_EXT_present_timing") == 0;
                            }),
             enabled_dev_exts.end());
         timeline_features.pNext = nullptr;
         sync2_features.pNext = nullptr;
         dyn_rendering.pNext = nullptr;
+        present_id_features.pNext = nullptr;
+        present_wait_features.pNext = nullptr;
+        present_id2_features.pNext = nullptr;
+        present_timing_features.pNext = nullptr;
         dci.pNext = adapter_info_.supports_dynamic_rendering
                         ? static_cast<void*>(&dyn_rendering)
                         : nullptr;
         adapter_info_.synchronization2_enabled = false;
         adapter_info_.timeline_semaphore_enabled = false;
+        adapter_info_.present_wait_enabled = false;
+        adapter_info_.present_timing_enabled = false;
+        adapter_info_.present_timing_absolute = false;
+        adapter_info_.present_timing_relative = false;
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
         dci.ppEnabledExtensionNames =
             enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
@@ -2934,6 +3402,11 @@ Status VulkanBackend::Initialize() {
         adapter_info_.timeline_semaphore_enabled = false;
         adapter_info_.descriptor_buffer_enabled = false;
         adapter_info_.push_descriptor_enabled = false;
+        adapter_info_.hdr_metadata_enabled = false;
+        adapter_info_.present_wait_enabled = false;
+        adapter_info_.present_timing_enabled = false;
+        adapter_info_.present_timing_absolute = false;
+        adapter_info_.present_timing_relative = false;
         vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     }
     if (vr != VK_SUCCESS || !impl_->device) {
@@ -3114,6 +3587,43 @@ Status VulkanBackend::Initialize() {
             load_device("vkAcquireNextImageKHR"));
         impl_->queue_present =
             reinterpret_cast<PFN_vkQueuePresentKHR>(load_device("vkQueuePresentKHR"));
+        // Issue #1006: the HDR metadata and present wait/timing entry points.
+        if (adapter_info_.hdr_metadata_enabled) {
+            impl_->set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(
+                load_device("vkSetHdrMetadataEXT"));
+            if (!impl_->set_hdr_metadata) {
+                adapter_info_.hdr_metadata_enabled = false;
+            }
+        }
+        if (adapter_info_.present_wait_enabled) {
+            impl_->wait_for_present = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+                load_device("vkWaitForPresentKHR"));
+            if (!impl_->wait_for_present) {
+                adapter_info_.present_wait_enabled = false;
+            }
+        }
+        if (adapter_info_.present_timing_enabled) {
+            impl_->set_present_timing_queue_size =
+                reinterpret_cast<PFN_vkSetSwapchainPresentTimingQueueSizeEXT>(
+                    load_device("vkSetSwapchainPresentTimingQueueSizeEXT"));
+            impl_->get_swapchain_timing_properties =
+                reinterpret_cast<PFN_vkGetSwapchainTimingPropertiesEXT>(
+                    load_device("vkGetSwapchainTimingPropertiesEXT"));
+            impl_->get_swapchain_time_domain_properties =
+                reinterpret_cast<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(
+                    load_device("vkGetSwapchainTimeDomainPropertiesEXT"));
+            impl_->get_past_presentation_timing =
+                reinterpret_cast<PFN_vkGetPastPresentationTimingEXT>(
+                    load_device("vkGetPastPresentationTimingEXT"));
+            if (!impl_->set_present_timing_queue_size ||
+                !impl_->get_swapchain_timing_properties ||
+                !impl_->get_swapchain_time_domain_properties ||
+                !impl_->get_past_presentation_timing) {
+                adapter_info_.present_timing_enabled = false;
+                adapter_info_.present_timing_absolute = false;
+                adapter_info_.present_timing_relative = false;
+            }
+        }
         impl_->cmd_copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
             load_device("vkCmdCopyImageToBuffer"));
         // Dynamic rendering is core in Vulkan 1.3 and an extension before it:
@@ -3152,7 +3662,14 @@ Status VulkanBackend::Initialize() {
         adapter_info_.timeline_semaphore_enabled = false;
         adapter_info_.descriptor_buffer_enabled = false;
         adapter_info_.push_descriptor_enabled = false;
+        adapter_info_.hdr_metadata_enabled = false;
+        adapter_info_.present_wait_enabled = false;
+        adapter_info_.present_timing_enabled = false;
+        adapter_info_.present_timing_absolute = false;
+        adapter_info_.present_timing_relative = false;
     }
+    impl_->present_telemetry.present_wait_enabled = adapter_info_.present_wait_enabled;
+    impl_->present_telemetry.present_timing_enabled = adapter_info_.present_timing_enabled;
     if (sparse_feature_requested && impl_->queue_bind_sparse && impl_->sparse_queue) {
         adapter_info_.sparse_binding_enabled = true;
     } else {
@@ -3272,6 +3789,14 @@ void VulkanBackend::Shutdown() {
     impl_->cmd_push_descriptor_set = nullptr;
     impl_->descriptor_buffer_props = {};
     impl_->sampler_interner = gpu::vk::SamplerDescriptorInterner{};
+    impl_->set_hdr_metadata = nullptr;
+    impl_->get_surface_capabilities2 = nullptr;
+    impl_->wait_for_present = nullptr;
+    impl_->set_present_timing_queue_size = nullptr;
+    impl_->get_swapchain_timing_properties = nullptr;
+    impl_->get_swapchain_time_domain_properties = nullptr;
+    impl_->get_past_presentation_timing = nullptr;
+    impl_->present_telemetry = {};
     if (impl_->instance && impl_->destroy_instance) {
         impl_->destroy_instance(impl_->instance, nullptr);
     }
@@ -6396,6 +6921,18 @@ VulkanBackend::Swapchain::Swapchain(Swapchain&& other) noexcept
       width_(other.width_),
       height_(other.height_),
       format_(other.format_),
+      color_space_(other.color_space_),
+      hdr10_(other.hdr10_),
+      hdr_metadata_applied_(other.hdr_metadata_applied_),
+      present_timing_(other.present_timing_),
+      timing_absolute_(other.timing_absolute_),
+      timing_relative_(other.timing_relative_),
+      timing_stage_mask_(other.timing_stage_mask_),
+      timing_time_domain_id_(other.timing_time_domain_id_),
+      refresh_duration_ns_(other.refresh_duration_ns_),
+      next_present_id_(other.next_present_id_),
+      last_present_id_(other.last_present_id_),
+      last_present_time_ns_(other.last_present_time_ns_),
       semaphore_(other.semaphore_),
       render_finished_(other.render_finished_),
       retired_semaphore_(other.retired_semaphore_),
@@ -6408,6 +6945,18 @@ VulkanBackend::Swapchain::Swapchain(Swapchain&& other) noexcept
     other.render_finished_ = nullptr;
     other.retired_semaphore_ = nullptr;
     other.owner_ = nullptr;
+    other.color_space_ = gpu::vk::kColorSpaceSrgbNonlinear;
+    other.hdr10_ = false;
+    other.hdr_metadata_applied_ = false;
+    other.present_timing_ = false;
+    other.timing_absolute_ = false;
+    other.timing_relative_ = false;
+    other.timing_stage_mask_ = 0;
+    other.timing_time_domain_id_ = 0;
+    other.refresh_duration_ns_ = 0;
+    other.next_present_id_ = 0;
+    other.last_present_id_ = 0;
+    other.last_present_time_ns_ = 0;
 }
 
 VulkanBackend::Swapchain& VulkanBackend::Swapchain::operator=(Swapchain&& other) noexcept {
@@ -6419,6 +6968,18 @@ VulkanBackend::Swapchain& VulkanBackend::Swapchain::operator=(Swapchain&& other)
         width_ = other.width_;
         height_ = other.height_;
         format_ = other.format_;
+        color_space_ = other.color_space_;
+        hdr10_ = other.hdr10_;
+        hdr_metadata_applied_ = other.hdr_metadata_applied_;
+        present_timing_ = other.present_timing_;
+        timing_absolute_ = other.timing_absolute_;
+        timing_relative_ = other.timing_relative_;
+        timing_stage_mask_ = other.timing_stage_mask_;
+        timing_time_domain_id_ = other.timing_time_domain_id_;
+        refresh_duration_ns_ = other.refresh_duration_ns_;
+        next_present_id_ = other.next_present_id_;
+        last_present_id_ = other.last_present_id_;
+        last_present_time_ns_ = other.last_present_time_ns_;
         semaphore_ = other.semaphore_;
         render_finished_ = other.render_finished_;
         retired_semaphore_ = other.retired_semaphore_;
@@ -6431,6 +6992,18 @@ VulkanBackend::Swapchain& VulkanBackend::Swapchain::operator=(Swapchain&& other)
         other.render_finished_ = nullptr;
         other.retired_semaphore_ = nullptr;
         other.owner_ = nullptr;
+        other.color_space_ = gpu::vk::kColorSpaceSrgbNonlinear;
+        other.hdr10_ = false;
+        other.hdr_metadata_applied_ = false;
+        other.present_timing_ = false;
+        other.timing_absolute_ = false;
+        other.timing_relative_ = false;
+        other.timing_stage_mask_ = 0;
+        other.timing_time_domain_id_ = 0;
+        other.refresh_duration_ns_ = 0;
+        other.next_present_id_ = 0;
+        other.last_present_id_ = 0;
+        other.last_present_time_ns_ = 0;
     }
     return *this;
 }
@@ -6659,9 +7232,12 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
                              "the swap chain has no render area (the window is minimised)");
     }
 
-    // The console's format when the surface lists it, otherwise the first one
-    // the surface supports.
-    uint32_t surface_format = desc.format;
+    // Issue #1006: the surface's format and color-space negotiation. The
+    // device-free plan picks the console's requested format in sRGB unless
+    // HDR10/PQ was requested and both the colorspace extension and the
+    // mastering-metadata extension are enabled and the surface offers a
+    // 10-bit HDR10 ST2084 format; every other case is the clean sRGB fallback.
+    std::vector<gpu::vk::SwapchainSurfaceFormat> plan_formats;
     if (impl.get_surface_formats) {
         uint32_t format_count = 0;
         if (impl.get_surface_formats(impl.physical_device, surface, &format_count, nullptr) ==
@@ -6669,28 +7245,76 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
             format_count > 0) {
             std::vector<VkSurfaceFormatKHR> formats(format_count);
             impl.get_surface_formats(impl.physical_device, surface, &format_count, formats.data());
-            bool found = false;
+            plan_formats.reserve(formats.size());
             for (const VkSurfaceFormatKHR& candidate : formats) {
-                // An undefined format means any format is accepted as it is
-                // presented.
-                if (candidate.format == desc.format || candidate.format == gpu::vk::kFormatUndefined) {
-                    surface_format = desc.format;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                surface_format = formats[0].format;
+                gpu::vk::SwapchainSurfaceFormat entry;
+                entry.format = candidate.format;
+                entry.color_space = candidate.colorSpace;
+                plan_formats.push_back(entry);
             }
         }
+    }
+    gpu::vk::HdrSwapchainCaps hdr_caps;
+    hdr_caps.hdr10_requested = desc.hdr10 || EnvSwitchEnabled("BLACKWALL_HDR10");
+    hdr_caps.swapchain_colorspace_extension = adapter_info_.supports_swapchain_colorspace;
+    hdr_caps.hdr_metadata_extension = adapter_info_.hdr_metadata_enabled;
+    hdr_caps.preferred_format = desc.format;
+    const gpu::vk::HdrSwapchainPlan hdr_plan = gpu::vk::PlanHdrSwapchain(
+        hdr_caps, plan_formats.empty() ? nullptr : plan_formats.data(), plan_formats.size());
+    const uint32_t surface_format = hdr_plan.format;
+    const uint32_t surface_color_space = hdr_plan.color_space;
+
+    // Issue #1006: present timing is only enabled for a swap chain when the
+    // surface itself supports it; VK_EXT_present_timing makes surface support
+    // a per-surface capability. Everything else keeps the legacy FIFO path.
+    bool chain_present_timing = adapter_info_.present_timing_enabled;
+    bool chain_timing_absolute = adapter_info_.present_timing_absolute;
+    bool chain_timing_relative = adapter_info_.present_timing_relative;
+    uint32_t chain_timing_stages = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+                                   VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+    if (chain_present_timing) {
+        if (!impl.get_surface_capabilities2) {
+            chain_present_timing = false;
+        } else {
+            VkPhysicalDeviceSurfaceInfo2KHR surface_info{};
+            surface_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+            surface_info.surface = surface;
+            VkPresentTimingSurfaceCapabilitiesEXT timing_caps{};
+            timing_caps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
+            VkSurfaceCapabilities2KHR caps2{};
+            caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+            caps2.pNext = &timing_caps;
+            if (impl.get_surface_capabilities2(impl.physical_device, &surface_info, &caps2) ==
+                    VK_SUCCESS &&
+                timing_caps.presentTimingSupported != 0) {
+                chain_timing_absolute =
+                    chain_timing_absolute && timing_caps.presentAtAbsoluteTimeSupported != 0;
+                chain_timing_relative =
+                    chain_timing_relative && timing_caps.presentAtRelativeTimeSupported != 0;
+                if (timing_caps.presentStageQueries != 0) {
+                    chain_timing_stages = timing_caps.presentStageQueries;
+                }
+            } else {
+                chain_present_timing = false;
+            }
+        }
+    }
+    if (!chain_present_timing) {
+        chain_timing_absolute = false;
+        chain_timing_relative = false;
     }
 
     VkSwapchainCreateInfoKHR scci{};
     scci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    scci.flags = 0;
+    if (chain_present_timing) {
+        scci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT |
+                      VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+    }
     scci.surface = surface;
     scci.minImageCount = image_count;
     scci.imageFormat = surface_format;
-    scci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    scci.imageColorSpace = surface_color_space;
     scci.imageExtent = {extent_width, extent_height};
     scci.imageArrayLayers = 1;
     scci.imageUsage = image_usage;
@@ -6735,6 +7359,73 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
         views.push_back(view);
     }
 
+    // Issue #1006: apply the HDR10 mastering-display metadata when the plan
+    // selected HDR10/PQ and the device enabled VK_EXT_hdr_metadata.
+    bool hdr_metadata_applied = false;
+    if (hdr_plan.apply_hdr_metadata && impl.set_hdr_metadata) {
+        const gpu::vk::HdrMasteringMetadata metadata = gpu::vk::DefaultHdr10Metadata();
+        VkHdrMetadataEXT vk_metadata{};
+        vk_metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+        vk_metadata.displayPrimaryRed = VkXYColorEXT{metadata.red.x, metadata.red.y};
+        vk_metadata.displayPrimaryGreen = VkXYColorEXT{metadata.green.x, metadata.green.y};
+        vk_metadata.displayPrimaryBlue = VkXYColorEXT{metadata.blue.x, metadata.blue.y};
+        vk_metadata.whitePoint = VkXYColorEXT{metadata.white.x, metadata.white.y};
+        vk_metadata.maxLuminance = metadata.max_luminance;
+        vk_metadata.minLuminance = metadata.min_luminance;
+        vk_metadata.maxContentLightLevel = metadata.max_content_light_level;
+        vk_metadata.maxFrameAverageLightLevel = metadata.max_frame_average_light_level;
+        VkSwapchainKHR metadata_chain = swapchain;
+        impl.set_hdr_metadata(impl.device, 1u, &metadata_chain, &vk_metadata);
+        hdr_metadata_applied = true;
+    }
+
+    // Issue #1006: allocate the swap chain timing results queue and read the
+    // display timing properties and the present-stage time domain. A chain
+    // whose swap chain has no timing domain keeps the plain present path.
+    bool chain_timing_active = false;
+    uint64_t chain_time_domain_id = 0;
+    uint64_t chain_refresh_duration_ns = 0;
+    if (chain_present_timing && impl.set_present_timing_queue_size &&
+        impl.get_swapchain_timing_properties && impl.get_swapchain_time_domain_properties) {
+        if (impl.set_present_timing_queue_size(impl.device, swapchain, 4u) == VK_SUCCESS) {
+            VkSwapchainTimingPropertiesEXT timing_props{};
+            timing_props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT;
+            uint64_t properties_counter = 0;
+            if (impl.get_swapchain_timing_properties(impl.device, swapchain, &timing_props,
+                                                     &properties_counter) == VK_SUCCESS) {
+                chain_refresh_duration_ns = timing_props.refreshDuration;
+            }
+            VkSwapchainTimeDomainPropertiesEXT domain_props{};
+            domain_props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT;
+            uint64_t domains_counter = 0;
+            if (impl.get_swapchain_time_domain_properties(impl.device, swapchain, &domain_props,
+                                                          &domains_counter) == VK_SUCCESS &&
+                domain_props.timeDomainCount > 0) {
+                std::vector<VkTimeDomainKHR> domains(domain_props.timeDomainCount);
+                std::vector<uint64_t> domain_ids(domain_props.timeDomainCount);
+                domain_props.pTimeDomains = domains.data();
+                domain_props.pTimeDomainIds = domain_ids.data();
+                if (impl.get_swapchain_time_domain_properties(impl.device, swapchain, &domain_props,
+                                                              &domains_counter) == VK_SUCCESS &&
+                    domain_props.timeDomainCount > 0) {
+                    bool found_domain = false;
+                    for (uint32_t index = 0; index < domain_props.timeDomainCount; ++index) {
+                        if (domains[index] == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT) {
+                            chain_time_domain_id = domain_ids[index];
+                            found_domain = true;
+                            break;
+                        }
+                    }
+                    if (!found_domain) {
+                        chain_time_domain_id = domain_ids[0];
+                        found_domain = true;
+                    }
+                    chain_timing_active = found_domain;
+                }
+            }
+        }
+    }
+
     out.handle_ = swapchain;
     out.surface_ = surface;
     out.images_.clear();
@@ -6745,7 +7436,23 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
     out.width_ = extent_width;
     out.height_ = extent_height;
     out.format_ = surface_format;
+    out.color_space_ = surface_color_space;
+    out.hdr10_ = hdr_plan.hdr10;
+    out.hdr_metadata_applied_ = hdr_metadata_applied;
+    out.present_timing_ = chain_timing_active;
+    out.timing_absolute_ = chain_timing_active && chain_timing_absolute;
+    out.timing_relative_ = chain_timing_active && chain_timing_relative;
+    out.timing_stage_mask_ = chain_timing_stages;
+    out.timing_time_domain_id_ = chain_time_domain_id;
+    out.refresh_duration_ns_ = chain_refresh_duration_ns;
+    out.next_present_id_ = 0;
+    out.last_present_id_ = 0;
+    out.last_present_time_ns_ = 0;
     out.owner_ = this;
+    impl.present_telemetry.hdr10 = hdr_plan.hdr10;
+    impl.present_telemetry.present_wait_enabled = adapter_info_.present_wait_enabled;
+    impl.present_telemetry.present_timing_enabled = chain_timing_active;
+    impl.present_telemetry.refresh_duration_ns = chain_refresh_duration_ns;
     return Status::Ok();
 }
 
@@ -6838,6 +7545,17 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     if (!impl.queue_present || !chain.NativeHandle()) {
         return Status::Error(StatusCode::DeviceError, "Missing Vulkan swap chain functions");
     }
+    const bool timing_active = chain.present_timing_ && impl.get_past_presentation_timing;
+    const bool wait_active = adapter_info_.present_wait_enabled && impl.wait_for_present;
+    uint64_t present_id = 0;
+    if (wait_active || timing_active) {
+        present_id = chain.next_present_id_ + 1u;
+        if (present_id == 0u) {
+            present_id = 1u;
+        }
+        chain.next_present_id_ = present_id;
+    }
+
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     const VkSemaphore rendered = static_cast<VkSemaphore>(chain.render_finished_);
@@ -6849,6 +7567,61 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     const VkSwapchainKHR swapchain = static_cast<VkSwapchainKHR>(chain.NativeHandle());
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index;
+
+    // Issue #1006: chain the present id (v2 when present timing owns the
+    // swapchain, v1 otherwise) and the timing info. With no extension enabled
+    // this pNext chain stays null and the present is the plain FIFO one.
+    VkPresentIdKHR present_id_info{};
+    VkPresentId2KHR present_id2_info{};
+    VkPresentTimingInfoEXT timing_info{};
+    VkPresentTimingsInfoEXT timings_info{};
+    const void* next = nullptr;
+    if (present_id != 0u) {
+        if (timing_active) {
+            present_id2_info.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+            present_id2_info.pNext = next;
+            present_id2_info.swapchainCount = 1u;
+            present_id2_info.pPresentIds = &present_id;
+            next = &present_id2_info;
+        } else if (wait_active) {
+            present_id_info.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+            present_id_info.pNext = next;
+            present_id_info.swapchainCount = 1u;
+            present_id_info.pPresentIds = &present_id;
+            next = &present_id_info;
+        }
+    }
+    if (timing_active) {
+        timing_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+        timing_info.pNext = nullptr;
+        timing_info.flags = 0;
+        timing_info.targetTime = 0;
+        timing_info.timeDomainId = chain.timing_time_domain_id_;
+        timing_info.presentStageQueries =
+            chain.timing_stage_mask_ != 0u
+                ? chain.timing_stage_mask_
+                : (VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+                   VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT);
+        timing_info.targetTimeDomainPresentStage =
+            (timing_info.presentStageQueries &
+             VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT) != 0u
+                ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT
+                : VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT;
+        if (chain.last_present_time_ns_ != 0u && chain.refresh_duration_ns_ != 0u &&
+            chain.timing_absolute_) {
+            timing_info.targetTime = chain.last_present_time_ns_ + chain.refresh_duration_ns_;
+        } else if (chain.refresh_duration_ns_ != 0u && chain.timing_relative_) {
+            timing_info.flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT;
+            timing_info.targetTime = chain.refresh_duration_ns_;
+        }
+        timings_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+        timings_info.pNext = next;
+        timings_info.swapchainCount = 1u;
+        timings_info.pTimingInfos = &timing_info;
+        next = &timings_info;
+    }
+    present.pNext = next;
+
     const VkResult vr = impl.queue_present(impl.queue, &present);
     // The presentation engine may still be waiting on the render finished
     // semaphore when vkQueuePresentKHR returns, so destroying it here would be
@@ -6862,8 +7635,113 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
         chain.retired_semaphore_ = chain.render_finished_;
         chain.render_finished_ = nullptr;
     }
-    return vr == VK_SUCCESS ? Status::Ok()
-                            : Status::Error(StatusCode::DeviceError, "vkQueuePresentKHR failed");
+    if (vr != VK_SUCCESS) {
+        return Status::Error(StatusCode::DeviceError, "vkQueuePresentKHR failed");
+    }
+    ++impl.present_telemetry.frames_presented;
+    if (present_id != 0u) {
+        chain.last_present_id_ = present_id;
+        impl.present_telemetry.last_present_id = present_id;
+    }
+    if (timing_active) {
+        // Read whatever timing records the presentation engine already holds.
+        // Nothing is waited on here: the query is asynchronous by design.
+        ++impl.present_telemetry.present_timing_queries;
+        constexpr uint32_t kMaxRecords = 8u;
+        constexpr uint32_t kMaxStages = 4u;
+        VkPresentStageTimeEXT stage_storage[kMaxRecords][kMaxStages]{};
+        VkPastPresentationTimingEXT records[kMaxRecords]{};
+        for (uint32_t i = 0; i < kMaxRecords; ++i) {
+            records[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+            records[i].presentStageCount = kMaxStages;
+            records[i].pPresentStages = stage_storage[i];
+        }
+        VkPastPresentationTimingPropertiesEXT properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT;
+        properties.presentationTimingCount = kMaxRecords;
+        properties.pPresentationTimings = records;
+        VkPastPresentationTimingInfoEXT info{};
+        info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
+        info.flags = 0;
+        info.swapchain = swapchain;
+        const VkResult timing_result =
+            impl.get_past_presentation_timing(impl.device, &info, &properties);
+        if (timing_result >= 0) {
+            uint32_t record_count = properties.presentationTimingCount;
+            if (record_count > kMaxRecords) {
+                record_count = kMaxRecords;
+            }
+            for (uint32_t r = 0; r < record_count; ++r) {
+                const VkPastPresentationTimingEXT& record = records[r];
+                const uint32_t stage_count =
+                    record.presentStageCount < kMaxStages ? record.presentStageCount : kMaxStages;
+                uint64_t sample_time = 0;
+                for (uint32_t s = 0; s < stage_count; ++s) {
+                    const VkPresentStageTimeEXT& stage = stage_storage[r][s];
+                    if (stage.time == 0u) {
+                        continue;
+                    }
+                    if (stage.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT) {
+                        sample_time = stage.time;
+                        break;
+                    }
+                    if (sample_time == 0u &&
+                        (stage.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT ||
+                         stage.stage == VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT ||
+                         stage.stage == VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT)) {
+                        sample_time = stage.time;
+                    }
+                }
+                gpu::vk::ApplyPresentTimingSample(impl.present_telemetry, record.presentId,
+                                                  sample_time);
+                if (sample_time != 0u) {
+                    chain.last_present_time_ns_ = sample_time;
+                }
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status VulkanBackend::WaitForPresent(Swapchain& chain, uint64_t present_id,
+                                     uint64_t timeout_ns) {
+    Impl& impl = *impl_;
+    if (!impl.wait_for_present || !adapter_info_.present_wait_enabled) {
+        return Status::Error(StatusCode::DeviceError,
+                             "present wait is not enabled on this device");
+    }
+    if (!chain.NativeHandle()) {
+        return Status::Error(StatusCode::InvalidArgument, "the swap chain was not created");
+    }
+    if (present_id == 0u) {
+        return Status::Error(StatusCode::InvalidArgument, "no present id to wait for");
+    }
+    const uint64_t start_ns = SteadyNowNs();
+    const VkResult vr =
+        impl.wait_for_present(impl.device, static_cast<VkSwapchainKHR>(chain.NativeHandle()),
+                              present_id, timeout_ns);
+    const uint64_t end_ns = SteadyNowNs();
+    const uint64_t elapsed_ns = end_ns >= start_ns ? end_ns - start_ns : 0u;
+    if (vr == VK_SUCCESS) {
+        gpu::vk::ApplyPresentWaitResult(impl.present_telemetry,
+                                        gpu::vk::PresentWaitOutcome::Completed, elapsed_ns);
+        return Status::Ok();
+    }
+    if (vr == VK_TIMEOUT) {
+        gpu::vk::ApplyPresentWaitResult(impl.present_telemetry,
+                                        gpu::vk::PresentWaitOutcome::TimedOut, elapsed_ns);
+        return Status::Error(StatusCode::DeviceError, "vkWaitForPresentKHR timed out");
+    }
+    gpu::vk::ApplyPresentWaitResult(impl.present_telemetry,
+                                    gpu::vk::PresentWaitOutcome::Failed, elapsed_ns);
+    return Status::Error(StatusCode::DeviceError, "vkWaitForPresentKHR failed");
+}
+
+VulkanPresentTelemetry VulkanBackend::PresentTelemetry() const noexcept {
+    if (!impl_) {
+        return {};
+    }
+    return impl_->present_telemetry;
 }
 
 Status VulkanBackend::PresentTranslatedFrame(const gpu::bridge::Translation& translation,
@@ -6888,6 +7766,14 @@ Status VulkanBackend::PresentTranslatedFrame(const gpu::bridge::Translation& tra
                            " commands this device cannot record";
         if (!translation.unsupported.empty()) note += ": " + translation.unsupported.front();
         return Status::Error(StatusCode::DeviceError, note);
+    }
+
+    // Issue #1006: with present wait enabled the previous frame's presentation
+    // paces the next acquire. A timeout or failure is counted in the telemetry
+    // and never refuses the frame: FIFO still paces the presentation engine.
+    if (adapter_info_.present_wait_enabled && impl_->wait_for_present &&
+        chain.LastPresentId() != 0u) {
+        (void)WaitForPresent(chain, chain.LastPresentId(), 1000000000ull);
     }
 
     uint32_t image_index = 0;

@@ -226,7 +226,7 @@ ctest --test-dir build -L win32 --output-on-failure
   rule, which is what the `build-and-test` CI job runs after the `cpu` set.
 - `vulkan` is the Vulkan-focused Windows targets: `test_vulkan_backend`,
   `test_vulkan_bridge`, `test_vulkan_sync2`, `test_vulkan_memory`,
-  `test_vulkan_descriptor_buffer`,
+  `test_vulkan_descriptor_buffer`, `test_vulkan_present_ext`,
   `test_vulkan_quirks`, `test_vulkan_descriptor_heap` and `test_udmabuf`.
 - `win32` is the whole Windows suite.
 
@@ -237,11 +237,11 @@ contract; the suite history for it is at the top of
 ### Linux host targets
 
 The runner and `blackwall_core` are Windows-only, so a Linux configure builds
-only the standalone host targets: the thirteen targets below are excluded from
+only the standalone host targets: the fourteen targets below are excluded from
 the default build and built by name. (CMake still writes a CTest entry for every
 target the file registers, so select the host ones by name or with
 `-R '_host$'`.) They carry `linux-safe`; the six CPU host tests also carry
-`cpu` and the seven Vulkan host tests also carry `vulkan`.
+`cpu` and the eight Vulkan host tests also carry `vulkan`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
@@ -250,14 +250,14 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_
 cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_rdna2_spirv_host test_placed_shadow_slab_allocator_host
 ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
 
-# The seven portable Vulkan host targets
-cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host
+# The eight portable Vulkan host targets
+cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host test_vulkan_present_ext_host
 ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 ```
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the thirteen CTest targets needs a display.
+`WAYLAND_DISPLAY` may be empty: none of the fourteen CTest targets needs a display.
 The `cpu-shader-linux` job also builds
 `test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly.
 Since issue #1023 it is registered as a CTest target with the `linux-safe;cpu`
@@ -266,7 +266,8 @@ labels, so the `linux-safe` CTest selection (including the sanitizer lane's
 move-assignment path as well. The quirks
 table, the descriptor-heap gate, the udmabuf plan, the descriptor-buffer and
 push-descriptor planners, the synchronization2 and timeline semaphore planning
-helpers, the Vulkan slab/sparse arena bookkeeping
+helpers, the Vulkan slab/sparse arena bookkeeping, the HDR10 swapchain and
+present wait/timing planning helpers
 and the bridge translation half pass with no
 Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -362,7 +363,7 @@ cmake -S . -B build-sanitize -G Ninja \
   -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_rdna2_spirv_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host test_placed_shadow_slab_allocator_host
+cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_rdna2_spirv_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host test_vulkan_present_ext_host test_placed_shadow_slab_allocator_host
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 DISPLAY= WAYLAND_DISPLAY= \
   ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \

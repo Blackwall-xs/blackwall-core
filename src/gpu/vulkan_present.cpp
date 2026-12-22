@@ -123,6 +123,7 @@ Status BringUpPresenter::Initialize(VulkanBackend& backend, const BringUpFrameDe
     chain_desc.buffer_count = 2;
     chain_desc.format = desc.color_format;
     chain_desc.swap_effect = 4;
+    chain_desc.hdr10 = desc.hdr10;
     Status st = backend.CreateSwapchain(chain_desc, impl_->chain);
     if (!st.ok()) {
         return st;
@@ -150,7 +151,9 @@ Status BringUpPresenter::Initialize(VulkanBackend& backend, const BringUpFrameDe
     pipeline_desc.depth_write = false;
     pipeline_desc.depth_format = vk::kFormatUndefined;
     pipeline_desc.dynamic_viewport = true;
-    pipeline_desc.color_format = desc.color_format;
+    // Issue #1006: the pipeline and the present pass have to name the format
+    // the swap chain settled on, which is HDR10/PQ when the surface offered it.
+    pipeline_desc.color_format = impl_->chain.Format();
     st = backend.CreateGraphicsPipeline(pipeline_desc, impl_->layout, impl_->pipeline);
     if (!st.ok()) {
         return st;
@@ -174,7 +177,10 @@ Status BringUpPresenter::Initialize(VulkanBackend& backend, const BringUpFrameDe
     // the extent it actually got, so the buffer is sized from the chain rather
     // than from the request.
     VulkanBackend::BufferDesc readback_desc;
-    readback_desc.size = static_cast<uint64_t>(impl_->chain.Width()) * impl_->chain.Height() * 4u;
+    const uint64_t bytes_per_pixel =
+        impl_->chain.Format() == vk::kFormatR16G16B16A16Float ? 8u : 4u;
+    readback_desc.size =
+        static_cast<uint64_t>(impl_->chain.Width()) * impl_->chain.Height() * bytes_per_pixel;
     readback_desc.usage = 0;
     readback_desc.host_visible = true;
     readback_desc.device_local = false;
@@ -223,7 +229,7 @@ Status BringUpPresenter::Present(VulkanBackend& backend, uint64_t* out_pixel_has
     objects.index_32bit = true;
 
     VulkanBackend::PresentFrameDesc present;
-    present.color_format = impl_->desc.color_format;
+    present.color_format = impl_->chain.Format();
     present.clear = true;
     for (uint32_t component = 0; component < 4; ++component) {
         present.clear_color[component] = impl_->desc.clear_color[component];
