@@ -42,6 +42,8 @@
 #include <vector>
 
 #include "blackwall/gpu/fence_wait.h"
+#include "blackwall/gpu/rdna2_cfg.h"
+#include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
@@ -516,6 +518,72 @@ void RunBarrierPlanChecks() {
                 "scoped and ordered\n");
 }
 
+// Issue #995: the RT traversal site checker is device-free and refuses a
+// malformed site with a named reason.  This keeps the RT cache test compiling
+// against the analyzer and pins that a synthetic 32-bit inline BVH loop with a
+// structure view load derives one valid site, while a site whose listed
+// structure-memory reads were dropped is refused as unlisted.
+void RunTraversalSiteChecks() {
+    using namespace blackwall::rdna2;
+    std::vector<uint8_t> code;
+    auto push = [&](uint32_t w) {
+        for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
+    };
+    auto smem = [&](uint32_t op, uint32_t sdata, uint32_t sbase, uint32_t offset) {
+        push((0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+        push(offset | (0x7Fu << 25));
+    };
+    push((0x17Du << 23) | (0u << 16) | (0x003u << 8) | 128u);  // s_mov_b32 s0, 0
+    smem(0x003u, 16u, 6u, 0u);                                 // s_load_dwordx8 s[16:23]
+    push((0x3Fu << 25) | (8u << 17) | (0x001u << 9) | 128u);    // v_mov_b32 v8, 0
+    push((0x3Fu << 25) | (16u << 17) | (0x001u << 9) | 193u);   // v_mov_b32 v16, -1
+    const size_t header_word = code.size() / 4u;
+    push((0x2u << 30) | (0x002u << 23) | (0u << 16) | (128u << 8) | 0u);  // s_add_i32
+    push((0x17Eu << 23) | (0x00Au << 16) | (128u << 8) | 0u);            // s_cmp_lt_u32
+    const size_t leave_word = code.size() / 4u;
+    push(0u);  // s_cbranch_scc0 exit
+    push((0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);  // image_bvh_intersect_ray
+    push((4u << 16) | (4u << 8) | 8u);
+    const size_t repeat_word = code.size() / 4u;
+    push(0u);  // s_branch header
+    const size_t exit_word = code.size() / 4u;
+    push((0x3Fu << 25) | (0u << 17) | (0x001u << 9) | 129u);  // v_mov_b32 v0, 1
+    push((0x17Fu << 23) | (1u << 16));                        // s_endpgm
+    auto bind = [&](size_t at, size_t target, uint32_t op) {
+        const int64_t delta = static_cast<int64_t>(target) -
+                              static_cast<int64_t>(at) - 1;
+        const uint32_t w = (0x17Fu << 23) | (op << 16) |
+                           (static_cast<uint32_t>(delta) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) code[at * 4u + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((w >> (8 * i)) & 0xFFu);
+    };
+    bind(leave_word, exit_word, 0x004u);
+    bind(repeat_word, header_word, 0x002u);
+
+    IrProgram ir;
+    SX_REQUIRE(BuildSsaIr(code.data(), code.size(), false, 32, ir, 32).ok());
+    ControlFlow flow;
+    SX_REQUIRE(AnalyzeControlFlow(ir, flow).ok());
+    std::vector<RtTraversalSite> sites;
+    SX_REQUIRE(DeriveRtTraversalSites(ir, flow, sites).ok());
+    SX_REQUIRE(sites.size() == 1u);
+    SX_REQUIRE(sites[0].in_loop);
+    SX_REQUIRE(sites[0].ray_parameter_registers.size() == 11u);
+    SX_REQUIRE(sites[0].ray_flags.has_value() && *sites[0].ray_flags == 0u);
+    SX_REQUIRE(sites[0].ray_mask.has_value() && *sites[0].ray_mask == 0xFFFFFFFFu);
+    SX_REQUIRE(sites[0].structure_loads.size() == 1u);
+    std::string detail;
+    SX_REQUIRE(CheckRtTraversalSite(ir, flow, sites[0], &detail) ==
+               RtTraversalRefusal::kNone);
+    RtTraversalSite bad = sites[0];
+    bad.structure_memory_reads.clear();
+    SX_REQUIRE(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+               RtTraversalRefusal::kUnlistedStructureRead);
+    SX_REQUIRE(detail.find("unlisted-structure-read") != std::string::npos);
+    std::printf("[test_dxr_rt_cache] traversal site: derived and checked, unlisted "
+                "structure read refused\n");
+}
+
 }  // namespace
 
 #if defined(_WIN32)
@@ -911,6 +979,7 @@ int main() {
     RunPoolChecks();
     RunGenerationChecks();
     RunBarrierPlanChecks();
+    RunTraversalSiteChecks();
 
 #if defined(_WIN32)
     char warp_flag[8] = {};
