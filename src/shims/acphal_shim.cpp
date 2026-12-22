@@ -352,6 +352,25 @@ int32_t BLACKWALL_ACP_CALL AcpDisconnect(void* self) {
     return kS_OK;
 }
 
+// Resolves a device range that must lie wholly inside the single APU allocation
+// holding its first byte. ApuMapApuAddress proves only that the start address
+// belongs to an allocation; a transfer that runs past that allocation's end
+// would write over whatever the APU heap placed next, so its full extent is
+// checked here before any memcpy.
+void* ApuMapApuRange(uint32_t device, uint32_t bytes) {
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.by_device.upper_bound(device);
+    if (it == s.by_device.begin()) return nullptr;
+    --it;
+    const ApuAllocation& rec = it->second;
+    if (device < rec.device) return nullptr;
+    const uint64_t offset = static_cast<uint64_t>(device) - rec.device;
+    if (offset > rec.size) return nullptr;
+    if (static_cast<uint64_t>(bytes) > static_cast<uint64_t>(rec.size) - offset) return nullptr;
+    return static_cast<uint8_t*>(rec.va) + offset;
+}
+
 // Decodes XMA2 packets from `data` into interleaved float PCM at the device
 // address the command id names. The APU heap maps that address onto host memory,
 // so the decode lands where the title's own audio code reads it.
@@ -370,6 +389,11 @@ int32_t DispatchXma2Decode(uint32_t id, uint32_t flags, const void* data, uint32
         return static_cast<int32_t>(0x80004005u);  // E_FAIL: the packet stream is not well formed
     }
     const uint32_t decoded_bytes = static_cast<uint32_t>(pcm.size() * sizeof(float));
+    // The whole decoded extent has to fit the allocation the id names: a title
+    // that sized its buffer for fewer frames than the packet stream carries is
+    // refused instead of having the tail of the decode write past its block.
+    destination = ApuMapApuRange(id, decoded_bytes);
+    if (destination == nullptr) return kE_INVALIDARG;
     // Strict overlapping-buffer rejection: a decode whose source packet bytes
     // overlap its destination would corrupt its own input, and one whose
     // destination overlaps another in-flight command would race the mixer.
@@ -387,7 +411,10 @@ int32_t DispatchXma2Decode(uint32_t id, uint32_t flags, const void* data, uint32
 // names, the APU's own PCM path.
 int32_t DispatchPcmCopy(uint32_t id, const void* data, uint32_t extra, uint32_t* out_bytes) {
     if (data == nullptr || extra == 0) return kE_INVALIDARG;
-    void* destination = ApuMapApuAddress(id);
+    // The copy lands at `id` only when its whole length fits the allocation the
+    // address belongs to; a title that sized the block short of the payload is
+    // refused rather than overwriting the APU heap past it.
+    void* destination = ApuMapApuRange(id, extra);
     if (destination == nullptr) return kE_INVALIDARG;
     if (RangesOverlap(data, extra, destination, extra)) return kE_INVALIDARG;
     const int slot = AcquireCommandSlot(id, extra);
@@ -407,6 +434,7 @@ int32_t DispatchPcmCopy(uint32_t id, const void* data, uint32_t extra, uint32_t*
 // that drains messages sees its commands finish in order.
 int32_t BLACKWALL_ACP_CALL AcpSubmitCommand(
     void* self, uint32_t type, uint32_t id, uint32_t flags, const void* data, uint32_t extra) {
+    if (self == nullptr) return kE_INVALIDARG;
     auto* obj = static_cast<AcpHalImpl*>(self);
 
     AcpMessage message;

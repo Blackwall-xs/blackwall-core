@@ -28,3 +28,15 @@ EXPORTS
     BlackwallXAudio2EffectStats @24
     BlackwallXAudio2Xma2Stats @25
     BlackwallXAudio2SilentOutputStats @26
+    XAudio2SourceVoiceSetSampleRate @27
+    XAudio2VoiceEnableEffect @28
+    XAudio2VoiceDisableEffect @29
+    XAudio2VoiceGetEffectChain @30
+    XAudio2VoiceSetEffectChain @31
+    XAudio2VoiceGetEffectParameters @32
+    XAudio2VoiceSetEffectParameters @33
+    XAudio2VoiceGetEffectState @34
+    XAudio2VoiceGetFilterParameters @35
+    XAudio2VoiceSetFilterParameters @36
+    XAudio2VoiceGetOutputVoices @37
+    XAudio2VoiceSetOutputVoices @38

@@ -16,6 +16,10 @@
 
 #include "blackwall/audio/xaudio2_abi.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -428,6 +432,50 @@ int main() {
         ext_short.BlockAlign = 3;
         voice = 0;
         SX_CHECK_EQ(CreateExt(engine, ext_short, &voice), kE_INVALIDARG);
+        SX_CHECK_EQ(voice, 0u);
+    }
+
+    // 7. #1022: the 12 declared XAudio2 exports that were missing from the
+    // module definition file are all reachable from the built shim, and a
+    // multichannel extensible voice is created with a mask that names exactly
+    // one speaker position per channel (the mask the guest path writes for its
+    // own float descriptors).
+#if defined(_WIN32)
+    {
+        HMODULE module = GetModuleHandleA("xaudio2_9.dll");
+        SX_CHECK(module != nullptr);
+        const char* const kExports[] = {
+            "XAudio2SourceVoiceSetSampleRate", "XAudio2VoiceEnableEffect",
+            "XAudio2VoiceDisableEffect",       "XAudio2VoiceGetEffectChain",
+            "XAudio2VoiceSetEffectChain",      "XAudio2VoiceGetEffectParameters",
+            "XAudio2VoiceSetEffectParameters", "XAudio2VoiceGetEffectState",
+            "XAudio2VoiceGetFilterParameters", "XAudio2VoiceSetFilterParameters",
+            "XAudio2VoiceGetOutputVoices",     "XAudio2VoiceSetOutputVoices",
+        };
+        for (const char* name : kExports) {
+            if (GetProcAddress(module, name) == nullptr) {
+                std::cerr << "[test_xaudio2_extensible] FAILED: export " << name
+                          << " is missing from xaudio2_9.dll\n";
+                return 1;
+            }
+        }
+    }
+#endif
+    {
+        // Six channels at 0x3F (front left/right/centre, LFE, back left/right)
+        // names six positions, so the descriptor creates a voice. The single
+        // front-centre bit a stereo-only mask table produced names one position
+        // for a six-channel voice and is refused as a contradiction.
+        XAUDIO2_WAVE_FORMAT_EXTENSIBLE surround =
+            MakeExtensible(6, 16, 16, 0x3Fu, BLACKWALL_SUBFORMAT_XMA2);
+        uint64_t voice = 0;
+        SX_CHECK_EQ(CreateExt(engine, surround, &voice), 0);
+        SX_CHECK(voice != 0);
+        SX_CHECK_EQ(XAudio2DestroyVoice(voice), 0);
+
+        surround.ChannelMask = 0x4u;
+        voice = 0;
+        SX_CHECK_EQ(CreateExt(engine, surround, &voice), kE_INVALIDARG);
         SX_CHECK_EQ(voice, 0u);
     }
 

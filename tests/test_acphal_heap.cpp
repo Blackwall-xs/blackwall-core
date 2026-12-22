@@ -567,6 +567,130 @@ void TestUnknownFamilyBoundedLastSeenTable() {
     CHECK_EQ(release(acphal), 0u);
 }
 
+// ---------------------------------------------------------------------------
+// #1022: a command's destination range has to fit the APU allocation that holds
+// its first byte. A decode or copy whose payload runs past the end of the block
+// the title allocated is refused at the message rather than written over the
+// rest of the APU heap, and a null AcpHal pointer is refused at the call.
+// ---------------------------------------------------------------------------
+void TestCommandBoundsRefusal() {
+    void* acphal = nullptr;
+    CHECK_EQ(AcpHalCreate(&acphal), 0);
+    CHECK(acphal != nullptr);
+
+    auto** vtable = *reinterpret_cast<void***>(acphal);
+    CHECK(vtable != nullptr);
+    using ConnectFn = int32_t (*)(void*, uint32_t, uint32_t);
+    using SubmitFn = int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+    using PopFn = uint8_t (*)(void*, void*);
+    using ReleaseFn = uint32_t (*)(void*);
+    auto connect = reinterpret_cast<ConnectFn>(vtable[0]);
+    auto submit = reinterpret_cast<SubmitFn>(vtable[2]);
+    auto pop = reinterpret_cast<PopFn>(vtable[3]);
+    auto release = reinterpret_cast<ReleaseFn>(vtable[5]);
+
+    CHECK_EQ(connect(acphal, 8u, 8u), 0);
+
+    // A null AcpHal pointer is refused by the call and does not touch the queue.
+    constexpr int32_t kE_INVALIDARG = static_cast<int32_t>(0x80070057u);
+    CHECK_EQ(submit(nullptr, BLACKWALL_ACP_CMD_PCM_COPY, 0u, 0u, nullptr, 0u), kE_INVALIDARG);
+
+    CHECK_EQ(ApuCreateHeap(256u * 1024u, 0), 0);
+
+    // The same one-frame, two-channel XMA2 packet the command queue test uses:
+    // it decodes to 768 frames of stereo float PCM, 6144 bytes.
+    std::vector<uint8_t> packet(2048, 0);
+    auto put_bits = [](std::vector<uint8_t>& buf, size_t pos, uint32_t n, uint32_t val) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((val >> (n - 1 - i)) & 1u) {
+                const size_t p = pos + i;
+                buf[p / 8] |= static_cast<uint8_t>(1u << (7u - (p % 8)));
+            }
+        }
+    };
+    put_bits(packet, 0, 32, 1u << 26);
+    put_bits(packet, 32, 15, 48u);
+
+    // A block sized for far fewer samples than the packet stream carries.
+    void* short_va = nullptr;
+    uint32_t short_device = 0;
+    CHECK_EQ(ApuAlloc(&short_va, &short_device, 64, 64, 0), 0);
+    std::memset(short_va, 0, 64);
+
+    uint32_t message[6] = {};
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_XMA2_DECODE, short_device, 2u, packet.data(),
+                    static_cast<uint32_t>(packet.size())),
+             0);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK(static_cast<int32_t>(message[2]) < 0);  // refused at the message
+    CHECK_EQ(message[3], 0u);                     // and nothing reported written
+
+    BLACKWALL_ACP_HAL_STATS stats{};
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsRejected, 1u);
+    CHECK_EQ(stats.decodeFailures, 1u);
+    CHECK_EQ(stats.commandsCompleted, 0u);
+
+    // The refused decode wrote nothing: the whole block is still zero.
+    auto* short_bytes = static_cast<uint8_t*>(short_va);
+    bool untouched = true;
+    for (size_t i = 0; i < 64u; ++i) {
+        if (short_bytes[i] != 0) untouched = false;
+    }
+    CHECK(untouched);
+
+    // A block that holds exactly the decoded extent is accepted, so the refusal
+    // is the size and not the packet.
+    void* exact_va = nullptr;
+    uint32_t exact_device = 0;
+    CHECK_EQ(ApuAlloc(&exact_va, &exact_device, 768u * 2u * sizeof(float), 64, 0), 0);
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_XMA2_DECODE, exact_device, 2u, packet.data(),
+                    static_cast<uint32_t>(packet.size())),
+             0);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[2], 0u);
+    CHECK_EQ(message[3], 768u * 2u * sizeof(float));
+
+    // The PCM copy path is bounded the same way: 16 bytes into an 8-byte block is
+    // refused, as is 16 bytes starting 8 bytes into a 16-byte block, where only
+    // 8 bytes of the allocation remain.
+    void* small_va = nullptr;
+    uint32_t small_device = 0;
+    CHECK_EQ(ApuAlloc(&small_va, &small_device, 8, 64, 0), 0);
+    void* half_va = nullptr;
+    uint32_t half_device = 0;
+    CHECK_EQ(ApuAlloc(&half_va, &half_device, 16, 64, 0), 0);
+
+    const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_PCM_COPY, small_device, 0u, payload, 16u), 0);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK(static_cast<int32_t>(message[2]) < 0);
+    CHECK_EQ(message[3], 0u);
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_PCM_COPY, half_device + 8u, 0u, payload, 16u), 0);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK(static_cast<int32_t>(message[2]) < 0);
+    CHECK_EQ(message[3], 0u);
+
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsRejected, 3u);
+    CHECK_EQ(stats.pcmBytesCopied, 0u);
+
+    // Eight bytes from the same offset fits the remaining half of the block.
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_PCM_COPY, half_device + 8u, 0u, payload, 8u), 0);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[2], 0u);
+    CHECK_EQ(message[3], 8u);
+    auto* half_bytes = static_cast<uint8_t*>(half_va);
+    CHECK_EQ(half_bytes[8], payload[0]);
+    CHECK_EQ(half_bytes[15], payload[7]);
+
+    CHECK_EQ(release(acphal), 0u);
+    CHECK_EQ(ApuFree(short_va), 0);
+    CHECK_EQ(ApuFree(exact_va), 0);
+    CHECK_EQ(ApuFree(small_va), 0);
+    CHECK_EQ(ApuFree(half_va), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -580,6 +704,7 @@ int main() {
     TestUnknownFamilyAcceptedAndCounted();
     TestNoneNotCountedAsUnknownFamily();
     TestUnknownFamilyBoundedLastSeenTable();
+    TestCommandBoundsRefusal();
     if (g_failures != 0) {
         std::cerr << "[test_acphal_heap] " << g_failures << " check(s) failed\n";
         return 1;

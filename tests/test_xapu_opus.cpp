@@ -344,13 +344,28 @@ void TestCommandQueue() {
         CHECK_EQ(pcm[768u * 2u], 0.0f);
         CHECK_EQ(pcm[pcm.size() - 1], 0.0f);
 
-        // A packet shorter than the 2048 byte XMA2 packet is refused.
+        // A packet shorter than the 2048 byte XMA2 packet is refused, and the
+        // result reports no bytes written: a failed decode wrote nothing into
+        // the caller's buffer.
         std::vector<uint8_t> short_packet(64, 0);
         command.InputBuffer = short_packet.data();
         command.InputSize = static_cast<uint32_t>(short_packet.size());
         CHECK_EQ(XApuEnqueueCommand(apu, &command, nullptr), 0);
         CHECK_EQ(XApuDequeueResult(apu, &result), 0);
         CHECK_EQ(result.Status, 0x8A100001);
+        CHECK_EQ(result.BytesWritten, 0u);
+
+        // #1022: a full-size packet the decoder refuses is the same story: the
+        // status names the failure and BytesWritten stays zero rather than
+        // claiming the whole output buffer was filled.
+        std::vector<uint8_t> malformed(2048, 0);
+        std::memset(malformed.data(), 0xFF, malformed.size());
+        command.InputBuffer = malformed.data();
+        command.InputSize = static_cast<uint32_t>(malformed.size());
+        CHECK_EQ(XApuEnqueueCommand(apu, &command, nullptr), 0);
+        CHECK_EQ(XApuDequeueResult(apu, &result), 0);
+        CHECK(result.Status != 0);
+        CHECK_EQ(result.BytesWritten, 0u);
     }
 
     // 4. PCM copy keeps the bytes and zero fills the tail.
@@ -418,6 +433,7 @@ void TestCommandQueue() {
         XAPU_RESULT result{};
         CHECK_EQ(XApuDequeueResult(apu, &result), 0);
         CHECK_EQ(result.Status, static_cast<int32_t>(0x8A100001u));
+        CHECK_EQ(result.BytesWritten, 0u);
 
         float samples[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
         XAPU_COMMAND_ID copy{};

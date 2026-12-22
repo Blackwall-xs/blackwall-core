@@ -1747,6 +1747,94 @@ int RunGuestAvSyncFeed(const std::string& evidence_path) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// #1022: a WAVEFORMATEXTENSIBLE source voice whose sub-format GUID names XMA2
+// is an XMA2 voice. The 0xFFFE tag says nothing about the samples; the GUID
+// behind it does, and the voice the shim builds has to be the decoder-fed one
+// the plain 0x0166 descriptor creates.
+// ---------------------------------------------------------------------------
+struct ExtensibleWaveFormat {
+    WaveFormat base;
+    uint16_t valid_bits;
+    uint32_t channel_mask;
+    uint8_t sub_format[16];
+};
+
+int RunExtensibleXma2Voice() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+    void* engine = nullptr;
+    SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+    void* mastering = nullptr;
+    SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                 engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+    const uint8_t kXma2SubFormat[16] = {0x66, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                                        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+    ExtensibleWaveFormat ext{};
+    ext.base.tag = 0xFFFE;  // WAVE_FORMAT_EXTENSIBLE
+    ext.base.channels = 2;
+    ext.base.rate = 48000;
+    ext.base.bytes_per_second = 48000 * 4;
+    ext.base.block_align = 4;
+    ext.base.bits = 16;
+    ext.base.extra = 22;
+    ext.valid_bits = 16;
+    ext.channel_mask = 0x3u;
+    std::memcpy(ext.sub_format, kXma2SubFormat, sizeof(ext.sub_format));
+
+    VoiceCallback cb{kVoiceCallbackVtbl};
+    void* voice = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const ExtensibleWaveFormat*, uint32_t, float, void*, const VoiceSends*,
+                      const void*>(engine, 5, &voice, &ext, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+    SX_CHECK(voice != nullptr);
+    VoiceDetails details{};
+    VCall<void, VoiceDetails*>(voice, 0, &details);
+    SX_CHECK(details.channels == 2u);
+    SX_CHECK(details.rate == 48000u);
+
+    // The voice decodes the packet the way a plain XMA2 voice does: the bytes
+    // never reach the host, which is handed the decoded PCM instead.
+    const std::vector<uint8_t> packet = OneXma2Packet(2);
+    Buffer buffer{};
+    buffer.audio_bytes = static_cast<uint32_t>(packet.size());
+    buffer.audio_data = packet.data();
+    buffer.context = reinterpret_cast<void*>(uintptr_t{0x1022});
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 19, 0u, 0u) == 0);
+    SX_CHECK(WaitFor([&] { return cb.buffer_end >= 1; }));
+    SX_CHECK(cb.last_context.load() == buffer.context);
+
+    // A descriptor that does not carry the 22 extensible bytes is refused
+    // before it reaches the host.
+    ExtensibleWaveFormat short_ext = ext;
+    short_ext.base.extra = 0;
+    void* refused = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const ExtensibleWaveFormat*, uint32_t, float, void*, const VoiceSends*,
+                      const void*>(engine, 5, &refused, &short_ext, 0u, 2.0f, &cb, nullptr, nullptr) ==
+             static_cast<int32_t>(0x80070057u));
+    SX_CHECK(refused == nullptr);
+
+    // A six-channel extensible XMA2 voice is created as a six-channel voice: the
+    // float descriptor the decoder is handed carries a six-speaker mask, not the
+    // single centre bit a stereo-only mask table would give it.
+    ExtensibleWaveFormat surround = ext;
+    surround.base.channels = 6;
+    surround.base.block_align = 12;
+    surround.base.bytes_per_second = 48000u * 12u;
+    surround.channel_mask = 0x3Fu;
+    void* surround_voice = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const ExtensibleWaveFormat*, uint32_t, float, void*, const VoiceSends*,
+                      const void*>(engine, 5, &surround_voice, &surround, 0u, 2.0f, &cb, nullptr,
+                                   nullptr) == 0);
+    SX_CHECK(surround_voice != nullptr);
+    VoiceDetails surround_details{};
+    VCall<void, VoiceDetails*>(surround_voice, 0, &surround_details);
+    SX_CHECK(surround_details.channels == 6u);
+
+    SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1760,6 +1848,7 @@ int main() {
     _putenv_s("BLACKWALL_AV_SYNC_EVIDENCE", "");
     if (RunSilentQueue() != 0) return 1;
     if (RunXma2VoiceAndEffects() != 0) return 1;
+    if (RunExtensibleXma2Voice() != 0) return 1;
     if (RunXma2CallbackResubmit() != 0) return 1;
     if (RunXma2AsyncParity() != 0) return 1;
     if (RunXma2StalledBackpressure() != 0) return 1;

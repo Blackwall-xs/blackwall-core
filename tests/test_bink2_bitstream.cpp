@@ -2362,6 +2362,121 @@ int TestTrackSelectionAndTimestamps(const std::filesystem::path& dir) {
     return 0;
 }
 
+// #1022: a `B2MB` frame's chroma planes are subsampled, so one macroblock
+// covers an 8x8 chroma region. Walking the chroma grid at the 16-sample luma
+// extent skipped every other macroblock's chroma, leaving three quarters of the
+// plane at the neutral fill. Each chroma block here carries its own DC so a
+// quadrant that was never reconstructed is visible.
+int32_t g_chroma_dc_step = 0;
+Block MakeChromaQuadrant(uint32_t bx, uint32_t by) {
+    return FlatBlock(static_cast<int32_t>(bx + 2u * by + 1u) * g_chroma_dc_step);
+}
+
+int TestChromaMacroblockFrame(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_macroblock_chroma.bk2";
+
+    // Quant 8 makes a DC of n * 16 a flat residual of n * 16 in its 8x8 block:
+    // 16, 32, 48 and 64 for the four chroma blocks of the 16x16 plane.
+    g_chroma_dc_step = 16;
+    MacroblockFrameSpec spec;
+    spec.width = 32;
+    spec.height = 32;
+    spec.field.assign(4u, MacroblockCoding{0u, 0, 0});
+    spec.quant_scale = 8;
+    spec.make_y = &MakeFlat;
+    spec.make_cb = &MakeChromaQuadrant;
+    spec.make_cr = &MakeChromaQuadrant;
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.frames = {BuildMacroblockFrame(spec)};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    BINKFRAMEBUFFERS buffers{};
+    BinkGetFrameBuffersInfo(bnk, &buffers);
+    SX_CHECK_EQ(BinkRegisterFrameBuffers(bnk, &buffers), 1);
+
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    SX_CHECK(BinkGetError()[0] == '\0');
+
+    // The 16x16 chroma plane is the four 8x8 blocks at (0,0), (8,0), (0,8) and
+    // (8,8). Each block is flat, intra-predicted from the block to its left and
+    // above, so the four levels are 128+16, +16+32, +16+48 and their mean +64.
+    const std::vector<uint8_t> cb =
+        ReadPlane(buffers.frames[1].planes[BINKPLANE_CB], 16, 16);
+    const std::vector<uint8_t> cr =
+        ReadPlane(buffers.frames[1].planes[BINKPLANE_CR], 16, 16);
+    SX_CHECK_EQ(cb[0], 144u);
+    SX_CHECK_EQ(cb[8], 176u);
+    SX_CHECK_EQ(cb[8u * 16u], 192u);
+    SX_CHECK_EQ(cb[8u * 16u + 8u], 248u);
+    SX_CHECK_EQ(cr[0], 144u);
+    SX_CHECK_EQ(cr[8], 176u);
+    SX_CHECK_EQ(cr[8u * 16u], 192u);
+    SX_CHECK_EQ(cr[8u * 16u + 8u], 248u);
+
+    // Every chroma sample is one of those four levels: no quadrant is left at
+    // the neutral fill the plane was allocated with.
+    for (uint32_t y = 0; y < 16; ++y) {
+        for (uint32_t x = 0; x < 16; ++x) {
+            const uint8_t v = cb[static_cast<size_t>(y) * 16u + x];
+            SX_CHECK(v == 144u || v == 176u || v == 192u || v == 248u);
+        }
+    }
+
+    // The RGBA copy derives its chroma from the same planes, so the blue
+    // channel of the frame carries the four chroma levels rather than one.
+    // The RGBA copy derives chroma per pixel from the 2x2 subsampled plane, so
+    // pixels 16 apart sample different chroma quadrants and carry different
+    // blue levels.
+    std::vector<uint8_t> rgba(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, rgba.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    SX_CHECK(rgba[(0u * 32u + 0u) * 4u + 2u] != rgba[(16u * 32u + 16u) * 4u + 2u]);
+    BinkClose(bnk);
+
+    g_chroma_dc_step = 0;
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// #1022: a copy whose rows would run past the destination pitch is refused
+// instead of writing each row over the next.
+int TestCopyToBufferPitchBounds(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_pitch_bounds.bk2";
+    WriteFile(path, BuildTwoFrameStream(false));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+
+    // A 32-pixel-wide row is 128 bytes; a 100-byte pitch cannot hold one.
+    std::vector<uint8_t> dest(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, dest.data(), 100, 32, 0, 0, BINKSURFACE32RGBA), -1);
+    // The exact width fits, but starting one pixel in needs four more bytes.
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, dest.data(), 32 * 4, 32, 1, 0, BINKSURFACE32RGBA), -1);
+    // And the refused copies wrote nothing.
+    bool untouched = true;
+    for (uint8_t b : dest) {
+        if (b != 0) untouched = false;
+    }
+    SX_CHECK(untouched);
+
+    // One pixel of margin is enough for a copy starting one pixel in.
+    std::vector<uint8_t> wide(32u * 33u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, wide.data(), 33 * 4, 32, 1, 0, BINKSURFACE32RGBA), 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, wide.data(), 33 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+    BinkClose(bnk);
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3019,14 +3134,22 @@ int main() {
         SX_CHECK_EQ(g_files.opens, 0u);
         SX_CHECK_EQ(BinkDoFrame(bnk), 0);
         SX_CHECK_EQ(g_files.opens, 1u);
-        SX_CHECK_EQ(g_files.closes, 1u);
+        // The handle the frame opened stays open on the stream: the next frame
+        // reads through the same one instead of opening the movie again, and
+        // the handle is closed when the stream is.
+        SX_CHECK_EQ(g_files.closes, 0u);
         SX_CHECK(g_files.reads >= 1u);
         SX_CHECK(g_files.bytes > 0u);
         std::vector<uint8_t> through_callbacks(32u * 32u * 4u, 0);
         SX_CHECK_EQ(BinkCopyToBuffer(bnk, through_callbacks.data(), 32 * 4, 32, 0, 0,
                                      BINKSURFACE32RGBA),
                     0);
+        BinkNextFrame(bnk);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(g_files.opens, 1u);
         BinkClose(bnk);
+        SX_CHECK_EQ(g_files.opens, 1u);
+        SX_CHECK_EQ(g_files.closes, 1u);
 
         // The same frame read the runner's own way is the same picture.
         BinkSetOSFileCallbacks(nullptr, nullptr, nullptr, nullptr);
@@ -3059,6 +3182,8 @@ int main() {
     if (TestAudioRefusals(dir) != 0) return 1;
     if (TestAudioOnlyFrame(dir) != 0) return 1;
     if (TestSkipBinkSwitch(dir) != 0) return 1;
+    if (TestChromaMacroblockFrame(dir) != 0) return 1;
+    if (TestCopyToBufferPitchBounds(dir) != 0) return 1;
 
     // 28-35. Issue #215: slice-coded frames with skip macroblocks and the
     // deblocking filter, the KB2 header revisions and their track format

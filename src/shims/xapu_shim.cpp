@@ -407,7 +407,12 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
         case XAPU_COMMAND_DECODE_XMA2: {
             const uint32_t channels = command->Flags & 0xFFFFu;
             res.Status = DecodeXma2Command(*command, channels == 0 ? 2u : channels);
-            res.BytesWritten = command->OutputSize;
+            // A decode that failed wrote nothing into the caller's buffer, so
+            // the result reports zero bytes written instead of claiming the
+            // whole output buffer was filled with audio.
+            const bool filled = res.Status == XAPU_STATUS_OK ||
+                                res.Status == XAPU_STATUS_BUFFER_TOO_SMALL;
+            res.BytesWritten = filled ? command->OutputSize : 0u;
             break;
         }
         case XAPU_COMMAND_PCM_COPY: {
