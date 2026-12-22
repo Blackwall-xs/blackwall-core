@@ -29,6 +29,64 @@
 
 namespace blackwall::bench {
 
+ProcessMemorySample ParseLinuxProcessMemoryStatusText(const char* text) noexcept {
+    ProcessMemorySample sample{};
+    if (text == nullptr) {
+        return sample;
+    }
+    bool have_rss = false;
+    bool have_peak = false;
+    const char* cursor = text;
+    while (*cursor != '\0') {
+        const char* end = std::strchr(cursor, '\n');
+        const size_t length = end != nullptr ? static_cast<size_t>(end - cursor)
+                                             : std::strlen(cursor);
+        char line[256] = {};
+        const size_t copied = length < sizeof(line) - 1 ? length : sizeof(line) - 1;
+        std::memcpy(line, cursor, copied);
+        const auto parse_kb = [](const char* text_line, const char* key, uint64_t& out) {
+            const size_t key_length = std::strlen(key);
+            if (std::strncmp(text_line, key, key_length) != 0) {
+                return false;
+            }
+            const char* digits = text_line + key_length;
+            while (*digits == ' ' || *digits == '\t') {
+                ++digits;
+            }
+            if (*digits < '0' || *digits > '9') {
+                return false;
+            }
+            uint64_t value = 0;
+            while (*digits >= '0' && *digits <= '9') {
+                value = value * 10ull + static_cast<uint64_t>(*digits - '0');
+                ++digits;
+            }
+            out = value * 1024ull;
+            return true;
+        };
+        uint64_t value = 0;
+        if (parse_kb(line, "VmRSS:", value)) {
+            sample.rss_bytes = value;
+            have_rss = true;
+        } else if (parse_kb(line, "VmHWM:", value)) {
+            sample.peak_rss_bytes = value;
+            have_peak = true;
+        }
+        if (end == nullptr) {
+            break;
+        }
+        cursor = end + 1;
+    }
+    if (have_rss) {
+        sample.peak_rss_bytes = have_peak ? sample.peak_rss_bytes : sample.rss_bytes;
+        // Commit has no direct twin in /proc/self/status, so it stays zero
+        // instead of being guessed from RSS; measured says which fields have a
+        // real reading (VmRSS and VmHWM).
+        sample.measured = true;
+    }
+    return sample;
+}
+
 ProcessMemorySample SampleProcessMemory() noexcept {
     ProcessMemorySample sample{};
 #if defined(_WIN32)
@@ -44,31 +102,16 @@ ProcessMemorySample SampleProcessMemory() noexcept {
         sample.measured = true;
     }
 #else
-    // Linux exposes the same three quantities in /proc/self/status as kilobytes.
-    // Commit has no direct twin there, so it stays zero instead of being
-    // guessed from RSS.
+    // Linux exposes VmRSS and VmHWM in /proc/self/status as kilobytes. Commit
+    // has no direct twin there, so it stays zero instead of being guessed from
+    // RSS.
     std::FILE* status = std::fopen("/proc/self/status", "r");
     if (status != nullptr) {
-        char line[256] = {};
-        bool have_rss = false;
-        bool have_peak = false;
-        while (std::fgets(line, sizeof(line), status) != nullptr) {
-            unsigned long value = 0;
-            if (std::sscanf(line, "VmRSS: %lu kB", &value) == 1) {
-                sample.rss_bytes = static_cast<uint64_t>(value) * 1024ull;
-                have_rss = true;
-            } else if (std::sscanf(line, "VmHWM: %lu kB", &value) == 1) {
-                sample.peak_rss_bytes = static_cast<uint64_t>(value) * 1024ull;
-                have_peak = true;
-            }
-        }
+        char buffer[8192] = {};
+        const size_t read = std::fread(buffer, 1, sizeof(buffer) - 1, status);
         std::fclose(status);
-        if (have_rss) {
-            sample.peak_rss_bytes = have_peak ? sample.peak_rss_bytes : sample.rss_bytes;
-            sample.commit_bytes = sample.rss_bytes;
-            sample.peak_commit_bytes = sample.peak_rss_bytes;
-            sample.measured = true;
-        }
+        buffer[read] = '\0';
+        sample = ParseLinuxProcessMemoryStatusText(buffer);
     }
 #endif
     sample.tracked_gpu_bytes = blackwall::SampleTrackedGpuAllocationBytes();

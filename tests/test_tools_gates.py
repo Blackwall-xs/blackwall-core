@@ -313,6 +313,158 @@ class TestGenerateStatus(unittest.TestCase):
             )
 
 
+class TestGenerateStatusIssue1024(unittest.TestCase):
+    """Issue #1024: def exports, xcrdapi exports, xaudio parity and Opus probe."""
+
+    def test_def_export_names_parses_forwards_and_ordinals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "sample.def",
+                "LIBRARY sample\nEXPORTS\n    Alpha=InternalAlpha @1\n    Beta @2\n; comment\n",
+            )
+            self.assertEqual(generate_status.def_export_names(pathlib.Path(path)), {"Alpha", "Beta"})
+            self.assertEqual(generate_status.count_def_exports(pathlib.Path(path)), 2)
+
+    def test_source_export_names_counts_unique_dllexports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "guest.cpp",
+                'extern "C" __declspec(dllexport) int Foo(void);\n'
+                'extern "C" __declspec(dllexport) int Foo(void) { return 0; }\n'
+                'extern "C" __declspec(dllexport) const char* Bar(void);\n',
+            )
+            self.assertEqual(generate_status.source_export_names(pathlib.Path(path)), {"Foo", "Bar"})
+            self.assertEqual(generate_status.count_source_exports(pathlib.Path(path)), 2)
+
+    def test_current_tree_counts_xmem_xcrdapi_and_xaudio_blackwall_exports(self):
+        self.assertEqual(
+            generate_status.count_def_exports(
+                pathlib.Path(REPO_ROOT, "src/shims/xmem.def")
+            ),
+            14,
+        )
+        guest = generate_status.source_export_names(
+            pathlib.Path(REPO_ROOT, "src/shims/dstorage_guest.cpp")
+        )
+        self.assertIn("DStorageGetFactory", guest)
+        self.assertIn("BlackwallDStorageGuestSlotName", guest)
+        self.assertEqual(len(guest), 5)
+        subsystems, total_exports, _ = generate_status.collect_metrics()
+        by_name = {subsystem.short_name: subsystem for subsystem in subsystems}
+        self.assertIn("42 exports (28 xgameruntime + 14 xmem.dll forwarded)", by_name["XMem"].notes)
+        self.assertIn("32 exports (27 DStorage + 5 xcrdapi COM)", by_name["DStor"].notes)
+        self.assertIn("61 exports", by_name["Audio"].notes)
+        self.assertEqual(total_exports, 599)
+
+    def test_xaudio2_def_parity_passes_and_reports_mismatches(self):
+        self.assertEqual(generate_status.check_def_parity(), [])
+        with tempfile.TemporaryDirectory() as directory:
+            header = make_file(
+                directory,
+                "abi.h",
+                "BLACKWALL_XAUDIO2_API int XAudio2Create(void);\n"
+                "BLACKWALL_XAUDIO2_API int Xma2DecodePacket(void);\n",
+            )
+            def_file = make_file(
+                directory,
+                "sample.def",
+                "LIBRARY sample\nEXPORTS\n    XAudio2Create @1\n    MissingOne @2\n",
+            )
+            problems = generate_status.def_parity_problems(
+                "xaudio2_9",
+                pathlib.Path(def_file),
+                pathlib.Path(header),
+                "BLACKWALL_XAUDIO2_API",
+                ("XAudio2", "Xma2", "BlackwallXAudio2"),
+            )
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("Xma2DecodePacket" in problem for problem in problems))
+        self.assertTrue(any("MissingOne" in problem for problem in problems))
+
+    def test_audio_opus_probe_matches_celt_decoder_frame_path(self):
+        source = pathlib.Path(REPO_ROOT, "src/shims/xapu_shim.cpp").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(source, generate_status.AUDIO_OPUS_DECODE_PATTERN)
+        checks = (
+            generate_status.CapabilityCheck(
+                "xapu Opus", "src/shims/xapu_shim.cpp",
+                generate_status.AUDIO_OPUS_DECODE_PATTERN,
+            ),
+        )
+        implemented, total, _, missing = generate_status.evaluate_capabilities(checks)
+        self.assertEqual((implemented, total), (1, 1), missing)
+        subsystems, _, _ = generate_status.collect_metrics()
+        audio = next(subsystem for subsystem in subsystems if subsystem.short_name == "Audio")
+        self.assertEqual(audio.implemented, audio.target)
+        self.assertEqual(audio.target, 6)
+
+
+class TestF60BuildScript(unittest.TestCase):
+    """Issue #1024: tools/f60_build.sh detects its toolchain instead of placeholders."""
+
+    SCRIPT = os.path.join(REPO_ROOT, "tools", "f60_build.sh")
+
+    def test_no_placeholder_and_uses_path_or_vswhere(self):
+        with open(self.SCRIPT, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("<tools folder>", text)
+        for needle in (
+            "command -v",
+            "vswhere",
+            "vcvars64.bat",
+            "cmake.exe",
+            "ctest.exe",
+            "-DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+        ):
+            self.assertIn(needle, text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is needed for the syntax check")
+    def test_bash_syntax_is_valid(self):
+        result = subprocess.run(
+            [shutil.which("bash"), "-n", self.SCRIPT],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TestIssue1024DocsSync(unittest.TestCase):
+    """Issue #1024: stale documentation statements stay fixed."""
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_architecture_opcode_figure_matches_tracker(self):
+        text = self._doc("docs/ARCHITECTURE.md")
+        self.assertNotIn("Currently lowers 34 opcodes", text)
+        self.assertNotIn("~436 additional GFX10/RDNA2 opcodes remain", text)
+        self.assertIn("468 of the 468 GFX10 opcodes", text)
+        self.assertIn("TIER3_PROGRESS.md", text)
+
+    def test_frame_capture_mesh_dispatch_is_no_longer_stale(self):
+        text = self._doc("docs/FRAME_CAPTURE_REPLAY.md")
+        self.assertNotIn("It does **not** record\n  `vkCmdDrawMeshTasksEXT`", text)
+        self.assertIn("vkCmdDrawMeshTasksEXT", text)
+        self.assertIn("RecordTranslatedFrame", text)
+        self.assertIn("command.image", text)
+
+    def test_testing_skip_text_matches_expected_skips(self):
+        text = self._doc("docs/TESTING.md")
+        self.assertNotIn("three\nshared-runner skips", text)
+        self.assertNotIn("three shared-runner skips", text)
+        self.assertIn("shared-runner skip entries in `EXPECTED_SKIPS`", text)
+
+    def test_title_bringup_drops_resolved_issue_354(self):
+        text = self._doc("docs/TITLE_BRINGUP.md")
+        self.assertNotIn("#354", text)
+        self.assertIn("live work stays under #274, #275", text)
+
+
 class TestRegisteredTargetCount(unittest.TestCase):
     FIXTURE = (
         "function(blackwall_add_test name src)\n"

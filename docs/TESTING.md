@@ -167,8 +167,8 @@ The repeat-run sweep is opt-in with the `ctest_repeat_sweep` manual dispatch
 input (default `false`). When it is set, the `build-and-test` job reruns the
 `cpu` label set five times after the normal run, writes a JUnit XML and log
 for each repeat (copying the XML out of `build/` to the workspace root like the
-main run), checks each repeat with `--partial` (so the three
-shared-runner skips are allowed to be absent) and compares its durations against
+main run), checks each repeat with `--partial` (so the
+shared-runner skip entries in `EXPECTED_SKIPS` are allowed to be absent) and compares its durations against
 `ctest-durations.json` from the main run; any failing repeat fails the job. On
 a push or pull request the repeat step is skipped.
 

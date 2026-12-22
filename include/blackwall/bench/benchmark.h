@@ -332,6 +332,11 @@ struct ProcessMemoryReport {
 // cannot read its own numbers returns a sample with `measured` false.
 ProcessMemorySample SampleProcessMemory() noexcept;
 
+// Issue #1024: parse the `/proc/self/status` text the non-Windows reader uses.
+// Only VmRSS and VmHWM have a direct twin there, so commit stays zero instead
+// of being guessed from RSS; `measured` is false when VmRSS is absent.
+ProcessMemorySample ParseLinuxProcessMemoryStatusText(const char* text) noexcept;
+
 // Takes readings and reports the peak and the page-fault delta.
 //
 // The frame loop samples once per frame; a test records its own samples so the

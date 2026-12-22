@@ -334,6 +334,13 @@ reported for the frame, and a `dirty_pages` of zero against a non-zero
 `watched_pages` says the host did not report the GPU's writes through the watch
 on that adapter. The arm's `hypothesis` field is the ADR sentence it moves and
 its `note` says what two matching rung names mean and which side fell back.
+Issue #1024: an `--arm` run is arm-scoped by default. It reports the arm's two
+rungs and skips the full Stage 4 evaluation, so the documented
+`--arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json` invocation exits `0`.
+Passing `--require-targets` opts into the full Stage 4 gate (the arm does not
+populate the ladder and GPU-time rows, so the measured-per-title gate reports
+them unmeasured and exits `2`), and `--no-stage4` keeps the default skipped
+verdict explicit.
 
 **No 60 s result has been recorded yet.** Nothing in this repository has run the
 arms for their full length on an unloaded discrete host, so `docs/TIER3_PROGRESS.md`
@@ -365,7 +372,7 @@ same rule, so a report from either side of M3 is read by the same reader.
 | `adapters` | array of object | One entry per measured adapter; at least one is required |
 | `arm_results` | array of object | The ADR 0004 arms this run executed, each with its rungs. Empty when the run was the frame loop alone |
 | `comparison` | object | Integrated against discrete, computed from `adapters` |
-| `stage4` | object | The Stage 4 verdict, section 6.4. Absent when the run passed `--no-stage4` |
+| `stage4` | object | The Stage 4 verdict, section 6.4. Absent when the run passed `--no-stage4` or when an `--arm` run did not opt in with `--require-targets` |
 | `notes` | array of string | What the run could not measure, in the report itself |
 
 Each `adapters[]` entry:
@@ -566,13 +573,13 @@ build/blackwall_bench --title my-title --budget-tier 60fps --memory-band 10to16g
 | `--output-resolution WxH` | `1920x1080` | The one output resolution every rung presents onto |
 | `--internal-resolutions LIST` | `1280x720,1920x1080,2560x1440` | Comma-separated internal render resolutions |
 | `--cache-mode cold\|warm` | `warm` | Clear the translation cache before the recorded frames, or keep the warm-up's |
-| `--arm NAME` | `frame-loop` | The arm to run; `frame-loop` runs the ladder, the other three run an ADR 0004 arm |
+| `--arm NAME` | `frame-loop` | The arm to run; `frame-loop` runs the ladder, the other three run an ADR 0004 arm. An arm run skips Stage 4 by default unless `--require-targets` is passed |
 | `--duration-s SEC` | 0 | Run each rung for this many seconds instead of `--frames` |
 | `--present-divisor N` | 1 | One present per N rendered frames, so dropped presents can be measured |
 | `--present-delay-ms MS` | 0 | Delay added before each present, so paced presents can be measured |
 | `--present-swapchain` | off | Present through a DXGI swap chain on a hidden window; a host that cannot present keeps the frame's own submit and fence wait, and `present_path` says `queue-submit` |
-| `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
-| `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
+| `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs (an `--arm` run does this by default without `--require-targets`) |
+| `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target. On an `--arm` run it also opts into the full Stage 4 evaluation |
 | `--budget-tier ID` | none | Judge the run against the generic `30fps` or `60fps` performance budget tier instead of the title-id profile; an unknown or malformed id is refused with a named error |
 | `--memory-band BAND` | none | The VRAM band (`under-4gib`, `4to6gib`, `6to10gib`, `10to16gib`, `16gib-plus`) a budget tier's three memory and copy ceilings come from when no adapter publishes dedicated VRAM; an unknown id is refused with a named error. With no band the three rows stay measured and carry no ceiling (section 6.3.2) |
 | `--from-frame-log PATH` | none | Judge a run's frame log instead of running the synthetic workload (section 6.8): no adapter is opened, the log's frame periods give the frame times and both rates, and the copy, memory and ladder rows are reported unmeasured |

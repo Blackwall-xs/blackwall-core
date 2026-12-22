@@ -428,6 +428,13 @@ def present_symbols(path: pathlib.Path, names: tuple[str, ...]) -> tuple[int, in
     return found, len(names)
 
 
+# Issue #1024: the xapu Opus path decodes through CeltDecoder::DecodeFrame; the
+# earlier probe only named the low-level band helpers and missed the decoder.
+AUDIO_OPUS_DECODE_PATTERN = (
+    r"\bcelt_decode\b|\bopus_decode\b|\bDecodeSpectralBands\b|\bCeltDecoder\b"
+)
+
+
 def level_color(ratio: float, implemented: int) -> str:
     if implemented <= 0:
         return EMPTY_FILL
@@ -452,15 +459,19 @@ def level_class(ratio: float, implemented: int) -> str:
     return "lv0"
 
 
-def count_exported_symbols(header: pathlib.Path, macro: str, prefix: str) -> int:
+def exported_symbol_names(header: pathlib.Path, macro: str, prefix: str) -> set[str]:
     if not header.exists():
-        return 0
+        return set()
     text = header.read_text(encoding="utf-8", errors="ignore")
     pat = re.compile(
-        rf"{re.escape(macro)}\b[^;]*?\b({prefix}[A-Za-z0-9_]*)\s*\(",
+        rf"{re.escape(macro)}\b[^;]*?\b({re.escape(prefix)}[A-Za-z0-9_]*)\s*\(",
         re.MULTILINE | re.DOTALL,
     )
-    return len(set(pat.findall(text)))
+    return set(pat.findall(text))
+
+
+def count_exported_symbols(header: pathlib.Path, macro: str, prefix: str) -> int:
+    return len(exported_symbol_names(header, macro, prefix))
 
 
 TEST_BLOCK_HEADING = re.compile(r"^\d+/\d+ Testing: (\S+)\s*$", re.MULTILINE)
@@ -518,11 +529,11 @@ def tests_markdown(test_count: int, results: tuple[int, list[str], list[str]] | 
     return text
 
 
-def count_def_exports(def_path: pathlib.Path) -> int:
+def def_export_names(def_path: pathlib.Path) -> set[str]:
     if not def_path.exists():
-        return 0
+        return set()
     in_exports = False
-    count = 0
+    names: set[str] = set()
     for raw in def_path.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = raw.split(";", 1)[0].strip()
         if not line:
@@ -531,8 +542,70 @@ def count_def_exports(def_path: pathlib.Path) -> int:
             in_exports = True
             continue
         if in_exports:
-            count += 1
-    return count
+            symbol = line.split()[0].split("=", 1)[0].strip()
+            if symbol:
+                names.add(symbol)
+    return names
+
+
+def count_def_exports(def_path: pathlib.Path) -> int:
+    return len(def_export_names(def_path))
+
+
+DLLEXPORT_SYMBOL = re.compile(
+    r"__declspec\s*\(\s*dllexport\s*\)[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def source_export_names(source_path: pathlib.Path) -> set[str]:
+    if not source_path.exists():
+        return set()
+    text = source_path.read_text(encoding="utf-8", errors="ignore")
+    return set(DLLEXPORT_SYMBOL.findall(text))
+
+
+def count_source_exports(source_path: pathlib.Path) -> int:
+    return len(source_export_names(source_path))
+
+
+def def_parity_problems(
+    label: str,
+    def_path: pathlib.Path,
+    header: pathlib.Path,
+    macro: str,
+    prefixes: tuple[str, ...],
+) -> list[str]:
+    """Compare the names in a .def file with the ABI header's declared exports."""
+    header_names: set[str] = set()
+    for prefix in prefixes:
+        header_names |= exported_symbol_names(header, macro, prefix)
+    def_names = def_export_names(def_path)
+    problems: list[str] = []
+    missing_from_def = sorted(header_names - def_names)
+    missing_from_header = sorted(def_names - header_names)
+    if missing_from_def:
+        problems.append(
+            "%s: header exports missing from %s: %s"
+            % (label, def_path.name, ", ".join(missing_from_def))
+        )
+    if missing_from_header:
+        problems.append(
+            "%s: %s exports missing from the ABI header: %s"
+            % (label, def_path.name, ", ".join(missing_from_header))
+        )
+    return problems
+
+
+def check_def_parity() -> list[str]:
+    """Parity of xaudio2_9.def against the XAudio2 ABI header (issue #1024)."""
+    return def_parity_problems(
+        "xaudio2_9",
+        ROOT / "src/shims/xaudio2_9.def",
+        ROOT / "include/blackwall/audio/xaudio2_abi.h",
+        "BLACKWALL_XAUDIO2_API",
+        ("XAudio2", "Xma2", "BlackwallXAudio2"),
+    )
 
 
 def render_baseline_block(counts: dict[str, int]) -> str:
@@ -641,6 +714,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     hc_hdr = ROOT / "include/blackwall/net/httpclient_abi.h"
     curl_hdr = ROOT / "include/blackwall/net/xcurl_abi.h"
     bvh_def = ROOT / "src/shims/xbox_bvh_builder.def"
+    xmem_def = ROOT / "src/shims/xmem.def"
+    ds_guest_src = ROOT / "src/shims/dstorage_guest.cpp"
     vul_hdr = ROOT / "include/blackwall/gpu/vulkan_backend.h"
     xvd_hdr = ROOT / "include/blackwall/loader/xvd_container.h"
     cmake_txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
@@ -662,9 +737,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     xsystem_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XSystem")
     xuser_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XUser")
     xgamesave_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XGameSave")
-    xmem_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XMem") + count_exported_symbols(
+    xmem_header_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XMem") + count_exported_symbols(
         xgr_hdr, "BLACKWALL_XGR_API", "XThread"
     )
+    xmem_def_cnt = count_def_exports(xmem_def)
+    xmem_cnt = xmem_header_cnt + xmem_def_cnt
     xsapi_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "Xbl") + count_exported_symbols(
         xgr_hdr, "BLACKWALL_XGR_API", "XWinRT"
     )
@@ -675,12 +752,15 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     )
     bvh_c_cnt = count_exported_symbols(d3d_hdr, "BLACKWALL_BVH_API", "XboxBvh")
     bvh_total_cnt = max(bvh_c_cnt, count_def_exports(bvh_def))
-    ds_cnt = count_exported_symbols(ds_hdr, "BLACKWALL_DSTORAGE_API", "DStorage")
+    ds_header_cnt = count_exported_symbols(ds_hdr, "BLACKWALL_DSTORAGE_API", "DStorage")
+    ds_guest_cnt = count_source_exports(ds_guest_src)
+    ds_cnt = ds_header_cnt + ds_guest_cnt
     xapu_cnt = count_exported_symbols(xapu_hdr, "BLACKWALL_XAPU_API", "XApu")
     chad_cnt = count_exported_symbols(chad_hdr, "BLACKWALL_CHAD_API", "XDsp")
     xa_cnt = (
         count_exported_symbols(xa_hdr, "BLACKWALL_XAUDIO2_API", "XAudio2")
         + count_exported_symbols(xa_hdr, "BLACKWALL_XAUDIO2_API", "Xma2")
+        + count_exported_symbols(xa_hdr, "BLACKWALL_XAUDIO2_API", "BlackwallXAudio2")
         + count_exported_symbols(acp_hdr, "BLACKWALL_ACP_API", "Apu")
         + count_exported_symbols(acp_hdr, "BLACKWALL_ACP_API", "AcpHal")
         + xapu_cnt
@@ -775,7 +855,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("xaudio2_guest SetEffectChain (#152)", "src/shims/xaudio2_guest.cpp", r"\bVoiceSetEffectChain\b", absent_pattern=r"SetEffectChain\([^)]*\) -> E_NOTIMPL"),
         CapabilityCheck("silent output executes the title effect chain (#626)", "src/shims/xaudio2_null_output.cpp", r"\bProcessEffects\b"),
         CapabilityCheck("IAcpHal::SubmitCommand dispatch (#152)", "src/shims/acphal_shim.cpp", r"\bAcpSubmitCommand\b", absent_pattern=r"uint32_t /\*flags\*/, const void\* /\*data\*/, uint32_t /\*extra\*/"),
-        CapabilityCheck("real xapu Opus spectral decode (#152)", "src/shims/xapu_shim.cpp", r"\bcelt_decode\b|\bopus_decode\b|\bDecodeSpectralBands\b"),
+        CapabilityCheck("real xapu Opus spectral decode (#152)", "src/shims/xapu_shim.cpp", AUDIO_OPUS_DECODE_PATTERN),
     )
     audio_impl, audio_target, _, _ = evaluate_capabilities(audio_checks)
 
@@ -944,7 +1024,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=xmem_impl,
             target=xmem_target,
             notes=(
-                f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the "
+                f"{xmem_cnt} exports ({xmem_header_cnt} xgameruntime + {xmem_def_cnt} xmem.dll forwarded); "
+                "64 KB/4 MB aliasing landed; the XMemRuntime and the "
                 "shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are "
                 "shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset "
                 "aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), the pooled VRAM slabs "
@@ -1010,7 +1091,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=dstor_impl,
             target=dstor_target,
             notes=(
-                f"{ds_cnt} DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + "
+                f"{ds_cnt} exports ({ds_header_cnt} DStorage + {ds_guest_cnt} xcrdapi COM) + XVD container; "
+                "COM dstorage_guest wired to dstorage_codec + "
                 "EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; SHA-256 hash tree over the "
                 "stored XVD blocks checked block by block against the header's root hash (tampered pages refused), "
                 "and the mutable logical-to-physical block table ReadUserData/ReadUserDataStreamed resolve through "
@@ -1747,6 +1829,7 @@ def check_artifacts() -> int:
         committed = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
         if committed != rendered:
             problems.append(str(path.relative_to(ROOT)))
+    problems.extend(check_def_parity())
     problems.extend(check_baseline_docs())
     problems.extend(generate_doc_notes.check_docs())
     if problems:
@@ -1785,6 +1868,9 @@ def main() -> None:
     if args.check:
         raise SystemExit(check_artifacts())
 
+    parity_problems = check_def_parity()
+    if parity_problems:
+        raise SystemExit("[generate_status] " + "; ".join(parity_problems))
     svg, html_doc, readme, tests_text, total_exports = build_artifacts(args.build_dir)
     STATUS_SVG_PATH.parent.mkdir(parents=True, exist_ok=True)
     STATUS_SVG_PATH.write_text(svg, encoding="utf-8")

@@ -223,10 +223,13 @@ Both run in `ctest`, and both are warning-clean at `-DBLACKWALL_WARNINGS_AS_ERRO
   effect under a documented model. Comparing a capture against real hardware
   output is not something this tool does.
 * `VulkanBackend` records buffer barriers, indirect dispatches and draws,
-  bindless descriptor ranges and push constants. It does **not** record
-  `vkCmdDrawMeshTasksEXT`, so a frame with a mesh dispatch is refused by
-  `RecordTranslatedFrame` today — the bridge translates it and the reference
-  replay runs it, but the device path does not emit it yet.
+  bindless descriptor ranges and push constants. `RecordTranslatedFrame`
+  records `kDrawMeshTasks` as `vkCmdDrawMeshTasksEXT` when the device enables
+  `VK_EXT_mesh_shader` (`src/gpu/vulkan_backend.cpp`), and refuses that command
+  by name when the extension or entry point is unavailable. A `kPipelineBarrier`
+  with `command.image` set records the image barrier when the frame carries the
+  texture and orders the two sides with a global memory barrier when it does
+  not (issue #1019).
 * The reference model draws from the frame's first vertex buffer and first index
   buffer, because a capture record does not carry the bind calls: the binding is
   part of the frame's resource set, not a record of its own.

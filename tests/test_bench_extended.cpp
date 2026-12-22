@@ -6,8 +6,15 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#endif
 
 namespace {
 
@@ -28,6 +35,7 @@ using blackwall::bench::ComputeFramerateReport;
 using blackwall::bench::DefaultResolutionLadder;
 using blackwall::bench::FramerateReport;
 using blackwall::bench::kMaxBenchPages;
+using blackwall::bench::ParseLinuxProcessMemoryStatusText;
 using blackwall::bench::ProcessMemoryReport;
 using blackwall::bench::ProcessMemorySample;
 using blackwall::bench::ProcessMemorySampler;
@@ -100,6 +108,31 @@ void TestProcessMemorySampleIsMeasured() {
         SX_REQUIRE(sample.rss_bytes > 0);
     }
 #endif
+}
+
+void TestLinuxProcessMemoryParser() {
+    const char* status =
+        "Name:\tblackwall\n"
+        "VmRSS:\t   100 kB\n"
+        "VmHWM:\t   250 kB\n";
+    const ProcessMemorySample sample = ParseLinuxProcessMemoryStatusText(status);
+    SX_REQUIRE(sample.measured);
+    SX_REQUIRE(sample.rss_bytes == 100ull * 1024ull);
+    SX_REQUIRE(sample.peak_rss_bytes == 250ull * 1024ull);
+    // Issue #1024: /proc/self/status has no commit twin, so commit stays zero
+    // rather than copying rss_bytes into it.
+    SX_REQUIRE(sample.commit_bytes == 0);
+    SX_REQUIRE(sample.peak_commit_bytes == 0);
+
+    const ProcessMemorySample no_peak =
+        ParseLinuxProcessMemoryStatusText("VmRSS:\t 64 kB\n");
+    SX_REQUIRE(no_peak.measured);
+    SX_REQUIRE(no_peak.rss_bytes == 64ull * 1024ull);
+    SX_REQUIRE(no_peak.peak_rss_bytes == no_peak.rss_bytes);
+    SX_REQUIRE(no_peak.commit_bytes == 0);
+
+    SX_REQUIRE(!ParseLinuxProcessMemoryStatusText("Name:\tblackwall\n").measured);
+    SX_REQUIRE(!ParseLinuxProcessMemoryStatusText(nullptr).measured);
 }
 
 void TestProcessMemorySampler() {
@@ -512,12 +545,68 @@ void TestJsonAndTextCoverM2() {
     SX_REQUIRE(Contains(text, "rung3-gpu-write-in-place"));
 }
 
+#if defined(_WIN32)
+std::string BenchPath(const char* name) {
+    return (std::filesystem::path(BLACKWALL_BINARY_DIR) / name).string();
+}
+
+std::string ReadTextFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::string text;
+    char buffer[4096];
+    while (file.read(buffer, sizeof(buffer))) {
+        text.append(buffer, static_cast<size_t>(file.gcount()));
+    }
+    text.append(buffer, static_cast<size_t>(file.gcount()));
+    return text;
+}
+
+int RunBench(const std::string& exe, const std::vector<std::string>& args) {
+    std::vector<const char*> argv;
+    argv.push_back(exe.c_str());
+    for (const std::string& arg : args) {
+        argv.push_back(arg.c_str());
+    }
+    argv.push_back(nullptr);
+    return static_cast<int>(_spawnv(_P_WAIT, exe.c_str(), argv.data()));
+}
+#endif
+
+void TestArmCliSkipsStage4ByDefault() {
+#if defined(_WIN32)
+    const std::string exe = BenchPath("blackwall_bench.exe");
+    const std::string default_json = BenchPath("bench-arm-default.json");
+    SX_REQUIRE(RunBench(exe, {"--arm", "r1-rung2-vs-rung3", "--duration-s", "0.01",
+                              "--json", default_json}) == 0);
+    const std::string default_text = ReadTextFile(default_json);
+    SX_REQUIRE(Contains(default_text, "\"arm_results\""));
+    SX_REQUIRE(!Contains(default_text, "\"stage4\""));
+    SX_REQUIRE(Contains(default_text, "arm-scoped by default"));
+    std::remove(default_json.c_str());
+
+    const std::string no_stage4_json = BenchPath("bench-arm-no-stage4.json");
+    SX_REQUIRE(RunBench(exe, {"--arm", "r1-rung2-vs-rung3", "--duration-s", "0.01",
+                              "--no-stage4", "--json", no_stage4_json}) == 0);
+    SX_REQUIRE(!Contains(ReadTextFile(no_stage4_json), "\"stage4\""));
+    std::remove(no_stage4_json.c_str());
+
+    const std::string require_json = BenchPath("bench-arm-require-targets.json");
+    SX_REQUIRE(RunBench(exe, {"--arm", "r1-rung2-vs-rung3", "--duration-s", "0.01",
+                              "--require-targets", "--json", require_json}) == 2);
+    const std::string require_text = ReadTextFile(require_json);
+    SX_REQUIRE(Contains(require_text, "\"stage4\""));
+    SX_REQUIRE(Contains(require_text, "\"measured_per_title\": false"));
+    std::remove(require_json.c_str());
+#endif
+}
+
 }  // namespace
 
 int main() {
     TestFramerateReport();
     TestFramerateGrowsWithAThrottle();
     TestProcessMemorySampleIsMeasured();
+    TestLinuxProcessMemoryParser();
     TestProcessMemorySampler();
     TestArmNamesAndRanges();
     TestDefaultLadderHasThreeRungs();
@@ -528,6 +617,7 @@ int main() {
     TestRefusesMorePagesThanTheCeiling();
     TestArmRefusesTheFrameLoop();
     TestAllArms();
+    TestArmCliSkipsStage4ByDefault();
     TestJsonAndTextCoverM2();
     std::printf("test_bench_extended: all checks passed\n");
     return 0;
