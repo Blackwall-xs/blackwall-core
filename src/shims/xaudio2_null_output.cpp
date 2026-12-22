@@ -9,6 +9,7 @@
 #include "blackwall/audio/av_sync_live.h"
 #include "blackwall/audio/rate_stretcher.h"
 #include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/core/thread_placement.h"
 
 #include <algorithm>
 #include <atomic>
@@ -465,6 +466,13 @@ void ProcessEffects(NullVoice& v, uint32_t quantum_ms) {
 
 DWORD WINAPI EngineThread(void* param) {
     auto* e = static_cast<NullEngine*>(param);
+    // Issue #1001: the audio pass thread joins the background CPU-set group
+    // when soft partitioning is armed, through SetThreadSelectedCpuSets only.
+    if (blackwall::SoftCpuSetPartitionEnabledFromEnvironment()) {
+        (void)blackwall::ApplySoftCpuSetRoleForCurrentThread(
+            blackwall::ThreadRole::Audio,
+            blackwall::ThreadPlacementService::Instance().Topology());
+    }
     constexpr uint32_t kQuantumMs = 10;
     uint64_t next = GetTickCount64() + kQuantumMs;
     for (;;) {

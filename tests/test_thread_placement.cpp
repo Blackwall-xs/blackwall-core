@@ -11,8 +11,12 @@
 // 2-CCD, SMT 2 part. Neither needs the hardware to run.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <map>
 #include <set>
 #include <thread>
 #include <vector>
@@ -652,6 +656,351 @@ void TestI1014SharedPlacementFreshView() {
 }
 #endif
 
+struct FakeCpuSetHost {
+    std::map<void*, std::vector<uint32_t>> selections;
+    std::vector<std::vector<uint32_t>> select_calls;
+    std::vector<void*> select_handles;
+    uint32_t query_calls = 0;
+    bool query_fail = false;
+    bool select_fail = false;
+    bool resolve_fail = false;
+};
+
+bool FakeQueryThreadCpuSets(void* context, void* thread_handle,
+                            std::vector<uint32_t>* out_sets) {
+    auto* host = static_cast<FakeCpuSetHost*>(context);
+    ++host->query_calls;
+    if (host->query_fail || out_sets == nullptr) return false;
+    const auto found = host->selections.find(thread_handle);
+    *out_sets = found == host->selections.end() ? std::vector<uint32_t>{} : found->second;
+    return true;
+}
+
+bool FakeSelectThreadCpuSets(void* context, void* thread_handle,
+                             const std::vector<uint32_t>& cpu_sets) {
+    auto* host = static_cast<FakeCpuSetHost*>(context);
+    host->select_calls.push_back(cpu_sets);
+    host->select_handles.push_back(thread_handle);
+    if (host->select_fail) return false;
+    if (cpu_sets.empty()) {
+        host->selections.erase(thread_handle);
+    } else {
+        host->selections[thread_handle] = cpu_sets;
+    }
+    return true;
+}
+
+bool FakeResolveProcessorCpuSet(void* context, const blackwall::LogicalProcessor& processor,
+                                uint32_t* out_cpu_set) {
+    auto* host = static_cast<FakeCpuSetHost*>(context);
+    if (host->resolve_fail || out_cpu_set == nullptr) return false;
+    *out_cpu_set = processor.index;
+    return true;
+}
+
+CpuTopology SingleCcdShape(uint32_t cores, uint32_t smt_width) {
+    std::vector<CoreDescriptor> descriptors;
+    for (uint32_t i = 0; i < cores; ++i) {
+        CoreDescriptor core;
+        core.core_id = i;
+        core.core_class = CoreClass::Performance;
+        core.efficiency_class = 200;
+        core.smt_width = smt_width;
+        core.ccd = 0;
+        descriptors.push_back(core);
+    }
+    return CpuTopology::FromCores(descriptors);
+}
+
+void TestSoftCpuSetPartitionPlan() {
+    using blackwall::PlanSoftCpuSetPartition;
+    using blackwall::SoftCpuSetGroup;
+    using blackwall::SoftCpuSetGroupForRole;
+
+    // Hybrid 8P SMT2 + 16E: frame gets the 8 P primaries, background gets the
+    // 16 E cores, and the 8 P siblings stay out of both sets.
+    const blackwall::SoftCpuSetPartition hybrid =
+        PlanSoftCpuSetPartition(HybridHost());
+    CHECK(hybrid.complete());
+    CHECK_EQ(hybrid.frame_processors.size(), 8u);
+    CHECK_EQ(hybrid.background_processors.size(), 16u);
+    CHECK_EQ(hybrid.excluded_processors, 8u);
+    CHECK_EQ(hybrid.ccds_used, 1u);
+    std::set<uint32_t> frame_indices;
+    std::set<uint32_t> background_indices;
+    for (const auto& processor : hybrid.frame_processors) {
+        CHECK_EQ(static_cast<int>(processor.core_class), static_cast<int>(CoreClass::Performance));
+        CHECK_EQ(processor.smt_index, 0u);
+        CHECK(processor.index < 16u);
+        CHECK(frame_indices.insert(processor.index).second);
+    }
+    for (const auto& processor : hybrid.background_processors) {
+        CHECK_EQ(static_cast<int>(processor.core_class), static_cast<int>(CoreClass::Efficiency));
+        CHECK(processor.index >= 16u);
+        CHECK(background_indices.insert(processor.index).second);
+    }
+    for (uint32_t index : frame_indices) CHECK(background_indices.count(index) == 0u);
+    CHECK(hybrid.note.find("8 frame") != std::string::npos);
+    CHECK(hybrid.Summary().find("soft cpuset partition") == 0);
+
+    CHECK_EQ(static_cast<int>(SoftCpuSetGroupForRole(ThreadRole::Render)),
+             static_cast<int>(SoftCpuSetGroup::Frame));
+    CHECK_EQ(static_cast<int>(SoftCpuSetGroupForRole(ThreadRole::Rhi)),
+             static_cast<int>(SoftCpuSetGroup::Frame));
+    CHECK_EQ(static_cast<int>(SoftCpuSetGroupForRole(ThreadRole::JobWorker)),
+             static_cast<int>(SoftCpuSetGroup::Background));
+    CHECK_EQ(static_cast<int>(SoftCpuSetGroupForRole(ThreadRole::Audio)),
+             static_cast<int>(SoftCpuSetGroup::Background));
+    CHECK_EQ(static_cast<int>(SoftCpuSetGroupForRole(ThreadRole::Background)),
+             static_cast<int>(SoftCpuSetGroup::Background));
+
+    // Dual CCD 16-core SMT2: frame stays on the home CCD primaries and
+    // background covers the other CCD, so the two sets never share a CCD.
+    const blackwall::SoftCpuSetPartition dual = PlanSoftCpuSetPartition(DualCcdHost());
+    CHECK(dual.complete());
+    CHECK_EQ(dual.frame_processors.size(), 8u);
+    CHECK_EQ(dual.background_processors.size(), 16u);
+    CHECK_EQ(dual.excluded_processors, 8u);
+    CHECK_EQ(dual.ccds_used, 1u);
+    std::set<uint32_t> frame_ccds;
+    std::set<uint32_t> background_ccds;
+    for (const auto& processor : dual.frame_processors) {
+        CHECK_EQ(processor.smt_index, 0u);
+        frame_ccds.insert(processor.ccd);
+    }
+    for (const auto& processor : dual.background_processors) {
+        background_ccds.insert(processor.ccd);
+    }
+    CHECK_EQ(frame_ccds.size(), 1u);
+    CHECK_EQ(background_ccds.size(), 1u);
+    for (uint32_t ccd : frame_ccds) CHECK(background_ccds.count(ccd) == 0u);
+
+    // One CCD with SMT: no other core exists, so the siblings are the
+    // background set.
+    const blackwall::SoftCpuSetPartition smt = PlanSoftCpuSetPartition(SingleCcdShape(4, 2));
+    CHECK(smt.complete());
+    CHECK_EQ(smt.frame_processors.size(), 4u);
+    CHECK_EQ(smt.background_processors.size(), 4u);
+    CHECK_EQ(smt.excluded_processors, 0u);
+    for (const auto& processor : smt.background_processors) CHECK_EQ(processor.smt_index, 1u);
+
+    // Single-thread cores only: the canonical order splits the primary cores
+    // into two non-empty sets.
+    const blackwall::SoftCpuSetPartition split = PlanSoftCpuSetPartition(SingleCcdShape(4, 1));
+    CHECK(split.complete());
+    CHECK_EQ(split.frame_processors.size(), 2u);
+    CHECK_EQ(split.background_processors.size(), 2u);
+    CHECK_EQ(split.excluded_processors, 0u);
+    CHECK(split.note.find("split in half") != std::string::npos);
+
+    const CpuTopology empty;
+    const blackwall::SoftCpuSetPartition none = PlanSoftCpuSetPartition(empty);
+    CHECK(!none.complete());
+    CHECK_EQ(none.frame_processors.size(), 0u);
+}
+
+void TestSoftCpuSetSaveRestore() {
+    using blackwall::ApplySoftCpuSetPartition;
+    using blackwall::RestoreSoftCpuSetSelection;
+    using blackwall::SoftCpuSetApplyResult;
+    using blackwall::SoftCpuSetGroup;
+    using blackwall::SoftCpuSetOps;
+    using blackwall::SoftCpuSetPartition;
+    using blackwall::SoftCpuSetState;
+
+    const SoftCpuSetPartition partition = blackwall::PlanSoftCpuSetPartition(HybridHost());
+    FakeCpuSetHost host;
+    SoftCpuSetOps ops;
+    ops.context = &host;
+    ops.query_thread_cpu_sets = &FakeQueryThreadCpuSets;
+    ops.select_thread_cpu_sets = &FakeSelectThreadCpuSets;
+    ops.resolve_processor_cpu_set = &FakeResolveProcessorCpuSet;
+    void* thread_handle = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+
+    // Prior explicit selection is saved and restored exactly.
+    const std::vector<uint32_t> prior = {7u, 9u, 11u};
+    host.selections[thread_handle] = prior;
+    SoftCpuSetState state;
+    const SoftCpuSetApplyResult applied =
+        ApplySoftCpuSetPartition(partition, SoftCpuSetGroup::Frame, thread_handle, &state, ops);
+    CHECK(applied.applied);
+    CHECK_EQ(applied.selected_count, 8u);
+    CHECK_EQ(applied.prior_count, 3u);
+    CHECK(applied.had_prior_explicit_selection);
+    CHECK(state.saved);
+    CHECK(state.applied);
+    CHECK(!state.restored);
+    CHECK(host.selections[thread_handle] ==
+          std::vector<uint32_t>({0u, 2u, 4u, 6u, 8u, 10u, 12u, 14u}));
+    CHECK_EQ(host.query_calls, 1u);
+    CHECK_EQ(host.select_calls.size(), 1u);
+    CHECK_EQ(host.select_handles.back(), thread_handle);
+
+    CHECK(RestoreSoftCpuSetSelection(thread_handle, &state, ops));
+    CHECK(host.selections[thread_handle] == prior);
+    CHECK(state.restored);
+    CHECK(!state.applied);
+    CHECK_EQ(host.select_calls.size(), 2u);
+    CHECK(RestoreSoftCpuSetSelection(thread_handle, &state, ops));
+    CHECK_EQ(host.select_calls.size(), 2u);
+
+    // No prior explicit selection: restore clears the explicit selection.
+    host.selections.erase(thread_handle);
+    host.select_calls.clear();
+    host.query_calls = 0;
+    SoftCpuSetState clear_state;
+    const SoftCpuSetApplyResult background = ApplySoftCpuSetPartition(
+        partition, SoftCpuSetGroup::Background, thread_handle, &clear_state, ops);
+    CHECK(background.applied);
+    CHECK_EQ(background.selected_count, 16u);
+    CHECK_EQ(background.prior_count, 0u);
+    CHECK(!background.had_prior_explicit_selection);
+    CHECK_EQ(host.selections[thread_handle].size(), 16u);
+    CHECK(RestoreSoftCpuSetSelection(thread_handle, &clear_state, ops));
+    CHECK(host.selections.count(thread_handle) == 0u);
+    CHECK_EQ(host.select_calls.size(), 2u);
+    CHECK(host.select_calls.back().empty());
+
+    // Failure paths never leave a partial selection behind.
+    host.select_calls.clear();
+    host.query_fail = true;
+    SoftCpuSetState query_state;
+    CHECK(!ApplySoftCpuSetPartition(partition, SoftCpuSetGroup::Frame, thread_handle,
+                                    &query_state, ops).applied);
+    CHECK(!query_state.saved);
+    CHECK(host.select_calls.empty());
+    host.query_fail = false;
+
+    host.resolve_fail = true;
+    SoftCpuSetState resolve_state;
+    CHECK(!ApplySoftCpuSetPartition(partition, SoftCpuSetGroup::Frame, thread_handle,
+                                    &resolve_state, ops).applied);
+    CHECK(resolve_state.saved);
+    CHECK(!resolve_state.applied);
+    CHECK(host.select_calls.empty());
+    host.resolve_fail = false;
+
+    host.select_fail = true;
+    SoftCpuSetState select_state;
+    CHECK(!ApplySoftCpuSetPartition(partition, SoftCpuSetGroup::Frame, thread_handle,
+                                    &select_state, ops).applied);
+    CHECK(select_state.saved);
+    CHECK(!select_state.applied);
+    CHECK_EQ(host.select_calls.size(), 1u);
+    host.select_fail = false;
+    CHECK(RestoreSoftCpuSetSelection(thread_handle, &select_state, ops));
+}
+
+void TestTaskGraphJoinWake() {
+    using blackwall::TaskGraphJoinWake;
+    TaskGraphJoinWake wake;
+    wake.SetUnfinishedTasks(3u);
+    CHECK_EQ(wake.unfinished_tasks(), 3u);
+    CHECK(!wake.NoteJoinWait(0u));
+    CHECK_EQ(wake.Stats().nudges, 0u);
+
+    const int worker_count = 3;
+    std::vector<uint64_t> tokens;
+    tokens.reserve(worker_count);
+    for (int i = 0; i < worker_count; ++i) tokens.push_back(wake.RegisterWorker());
+    std::atomic<int> woken{0};
+    std::vector<std::thread> threads;
+    threads.reserve(worker_count);
+    for (uint64_t token : tokens) {
+        threads.emplace_back([&wake, &woken, token]() {
+            if (wake.WaitForWork(token, std::chrono::milliseconds(2000))) {
+                woken.fetch_add(1);
+            }
+        });
+    }
+    for (int i = 0; i < 2000 && wake.sleeping_workers() != 3u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK_EQ(wake.sleeping_workers(), 3u);
+    CHECK_EQ(wake.Stats().worker_waits, 3u);
+    // No unfinished task means no nudge; one unfinished task wakes every sleeper.
+    CHECK(wake.NoteJoinWait());
+    for (std::thread& thread : threads) thread.join();
+    CHECK_EQ(woken.load(), 3);
+    const blackwall::TaskGraphJoinWakeStats nudged_stats = wake.Stats();
+    CHECK_EQ(nudged_stats.nudges, 1u);
+    CHECK_EQ(nudged_stats.workers_woken, 3u);
+    CHECK_EQ(nudged_stats.join_waits, 1u);
+    CHECK_EQ(nudged_stats.sleeping_workers, 0u);
+    CHECK_EQ(nudged_stats.unfinished_tasks, 3u);
+    CHECK(wake.Summary().find("task-graph join-wake") == 0);
+
+    wake.CompleteTask();
+    CHECK_EQ(wake.unfinished_tasks(), 2u);
+    wake.AddUnfinishedTasks(1u);
+    CHECK_EQ(wake.unfinished_tasks(), 3u);
+    wake.SetUnfinishedTasks(0u);
+    wake.AddUnfinishedTasks(2u);
+    CHECK_EQ(wake.unfinished_tasks(), 2u);
+    CHECK(!wake.NoteJoinWait());
+    const uint64_t nudges_before = wake.Stats().nudges;
+
+    // SignalWork wakes a parked worker without counting a join nudge.
+    const uint64_t signal_token = wake.RegisterWorker();
+    std::atomic<bool> signal_woke{false};
+    std::thread signal_thread([&]() {
+        signal_woke.store(wake.WaitForWork(signal_token, std::chrono::milliseconds(2000)));
+    });
+    for (int i = 0; i < 2000 && wake.sleeping_workers() != 1u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK_EQ(wake.sleeping_workers(), 1u);
+    wake.SignalWork(1u);
+    signal_thread.join();
+    CHECK(signal_woke.load());
+    CHECK(wake.Stats().work_signals >= 1u);
+    CHECK_EQ(wake.Stats().nudges, nudges_before);
+    wake.UnregisterWorker(signal_token);
+
+    // A wait with no wake times out and is counted.
+    const uint64_t timeout_token = wake.RegisterWorker();
+    const uint64_t timeouts_before = wake.Stats().timeouts;
+    CHECK(!wake.WaitForWork(timeout_token, std::chrono::milliseconds(5)));
+    CHECK_EQ(wake.Stats().timeouts, timeouts_before + 1u);
+    wake.UnregisterWorker(timeout_token);
+    CHECK(!wake.WaitForWork(timeout_token, std::chrono::milliseconds(1)));
+}
+
+void TestSoftCpuSetSwitches() {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_SOFT_CPUSET", "1");
+    CHECK(blackwall::SoftCpuSetPartitionEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_SOFT_CPUSET", "on");
+    CHECK(blackwall::SoftCpuSetPartitionEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_SOFT_CPUSET", "0");
+    CHECK(!blackwall::SoftCpuSetPartitionEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_SOFT_CPUSET", "");
+    CHECK(!blackwall::SoftCpuSetPartitionEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_TASK_GRAPH_JOIN_WAKE", "true");
+    CHECK(blackwall::TaskGraphJoinWakeEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_TASK_GRAPH_JOIN_WAKE", "off");
+    CHECK(!blackwall::TaskGraphJoinWakeEnabledFromEnvironment());
+    _putenv_s("BLACKWALL_TASK_GRAPH_JOIN_WAKE", "");
+#endif
+}
+
+void TestHostSoftCpuSetLive() {
+    const CpuTopology topology = blackwall::QueryHostTopology();
+    const blackwall::SoftCpuSetPartition partition = blackwall::PlanSoftCpuSetPartition(topology);
+    if (!partition.complete()) {
+        std::cout << "[test_thread_placement] soft cpuset live: no disjoint partition on host\n";
+        return;
+    }
+    blackwall::SoftCpuSetState state;
+    const blackwall::SoftCpuSetApplyResult result = blackwall::ApplyHostSoftCpuSetPartition(
+        partition, blackwall::SoftCpuSetGroup::Frame, nullptr, &state);
+    std::cout << "[test_thread_placement] soft cpuset live: " << result.note << "\n";
+    if (!result.applied) return;
+    CHECK(result.selected_count > 0u);
+    CHECK(blackwall::RestoreHostSoftCpuSetSelection(&state));
+    CHECK(state.restored);
+}
+
 }  // namespace
 
 int main() {
@@ -668,8 +1017,13 @@ int main() {
     TestExplicitThreadSlots();
     TestRemapConsoleAffinity();
     TestPlacementService();
+    TestSoftCpuSetPartitionPlan();
+    TestSoftCpuSetSaveRestore();
+    TestTaskGraphJoinWake();
+    TestSoftCpuSetSwitches();
 #if defined(_WIN32)
     TestI1014SharedPlacementFreshView();
+    TestHostSoftCpuSetLive();
 #endif
 
     if (g_failures == 0) {

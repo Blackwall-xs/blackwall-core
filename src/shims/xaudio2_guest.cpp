@@ -25,6 +25,7 @@
 #include "blackwall/audio/audio_guardrails.h"
 #include "blackwall/audio/av_sync_live.h"
 #include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/core/thread_placement.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -1439,6 +1440,13 @@ bool Xma2DecodeWorker::Enqueue(std::shared_ptr<Job> job) {
 }
 
 void Xma2DecodeWorker::Run() {
+    // Issue #1001: the audio decode worker joins the background CPU-set group
+    // when soft partitioning is armed, through SetThreadSelectedCpuSets only.
+    if (blackwall::SoftCpuSetPartitionEnabledFromEnvironment()) {
+        (void)blackwall::ApplySoftCpuSetRoleForCurrentThread(
+            blackwall::ThreadRole::Audio,
+            blackwall::ThreadPlacementService::Instance().Topology());
+    }
     for (;;) {
         std::shared_ptr<Job> job;
         {
