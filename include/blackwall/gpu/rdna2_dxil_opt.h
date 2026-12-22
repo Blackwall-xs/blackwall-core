@@ -1,0 +1,103 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <string>
+#include <vector>
+
+#include "blackwall/gpu/dxil_bitcode.h"
+
+namespace blackwall::dxil {
+
+// Issue #993: opt-in DXIL register-pressure relief and wave-uniform promotion
+// passes for the RDNA2-to-DXIL lifter. The passes run on the module the
+// translator built (after the optimization fixpoint) and are selected by the
+// class B switch `BLACKWALL_DXIL_REG_PRESSURE` (off by default, exact `1`, read
+// fresh on each lift and folded into the lift key). With the switch off no pass
+// runs and the emitted container is byte for byte the one the lift produced
+// before.
+//
+// The four passes are:
+//  1. SinkStageInputs: move `dx.op.loadInput.*` stage-input reads closer to the
+//     instruction that first uses them, inside the same block or into the single
+//     block that dominates every use, so the input does not hold a register
+//     across a long live range.
+//  2. FuseCbvRowLoads: coalesce duplicate `dx.op.cbufferLoadLegacy.i32` calls
+//     that name the same constant-buffer handle and row (the shape the lowering
+//     emits for adjacent dword reads of one 16-byte row) into one call, keeping
+//     the dominating call when the duplicates sit in different blocks.
+//  3. RematerializeIntegerArithmetic: guided by CFG liveness, clone cheap pure
+//     integer arithmetic (`add`, `sub`, `mul`, `and`, `or`, `xor`, shifts and
+//     integer casts) immediately before uses whose live range is long, when
+//     every non-constant operand is already live at the clone site, so the
+//     original value's live range shrinks without extending another value's.
+//  4. PromoteWaveUniformValues: prove which scalar values are wave-uniform
+//     (constants, uniform constant-buffer loads and handles, pure arithmetic
+//     over uniform operands, uniform phis under uniform control flow and values
+//     that already pass through `dx.op.waveReadLaneFirst`) and route them
+//     through `dx.op.waveReadLaneFirst` so host compilers can allocate hardware
+//     uniform registers instead of VGPRs and scratch spills.
+//
+// Every pass is sound by construction: a moved read is side-effect free and
+// its operands dominate its new site, a fused row load has identical handle and
+// row operands and the surviving call dominates every rewritten use, a
+// rematerialized instruction is an exact copy of the original with identical
+// operands, and a promoted value is proven wave-uniform so reading the first
+// active lane's value is the value itself.
+
+struct RegisterPressureReport {
+    uint32_t stage_inputs_sunk = 0;
+    uint32_t cbv_rows_fused = 0;
+    uint32_t integers_rematerialized = 0;
+    uint32_t wave_uniform_promoted = 0;
+
+    uint32_t total() const noexcept {
+        return stage_inputs_sunk + cbv_rows_fused + integers_rematerialized +
+               wave_uniform_promoted;
+    }
+};
+
+// The minimum flattened instruction span of a value's live range before the
+// rematerialization pass clones it at a use site. A value whose definition and
+// last use sit closer than this is left alone so the pass does not grow the
+// module for short live ranges.
+inline constexpr uint32_t kRematLiveRangeThreshold = 8;
+
+// Issue #993 class B switch. Exact `1` only, read fresh on each lift.
+inline constexpr const char* kDxilRegPressureEnvVar = "BLACKWALL_DXIL_REG_PRESSURE";
+bool DxilRegPressureEnabled() noexcept;
+
+class DxilRegPressureOptimizer {
+public:
+    explicit DxilRegPressureOptimizer(BitcodeModule& module) : module_(module) {}
+
+    // Each pass returns how many changes it made and accumulates into the
+    // report `report()` carries. A second call on a settled module returns 0.
+    size_t SinkStageInputs();
+    size_t FuseCbvRowLoads();
+    size_t RematerializeIntegerArithmetic();
+    size_t PromoteWaveUniformValues();
+
+    // Runs the four passes in the order above.
+    size_t Run();
+
+    const RegisterPressureReport& report() const noexcept { return report_; }
+    RegisterPressureReport& report() noexcept { return report_; }
+
+private:
+    bool BlockDropped(size_t block) const;
+    std::vector<size_t> Successors(size_t block) const;
+    // Per-block dominance matrix over the module's blocks: `dom[b][a]` is true
+    // when block `a` dominates block `b` in the body that contains them.
+    std::vector<std::vector<uint8_t>> ComputeDominators() const;
+    std::string FunctionName(uint32_t func_id) const;
+
+    BitcodeModule& module_;
+    RegisterPressureReport report_{};
+};
+
+}  // namespace blackwall::dxil
