@@ -82,6 +82,13 @@ enable_testing()
 # per-function target attribute in xma2_avx2.cpp.
 if(MSVC)
     set_source_files_properties(src/shims/xma2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    # Issue #1002: the BCPack AVX2/BMI2 kernels. The runtime CPUID dispatch in
+    # src/io/bcpack.cpp only calls them when the host supports the features.
+    set_source_files_properties(src/io/bcpack_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+else()
+    # GCC/Clang need the feature flags for the intrinsics; this source holds
+    # only kernels called after the CPUID check.
+    set_source_files_properties(src/io/bcpack_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mbmi2")
 endif()
 
 # Core emulator static library
@@ -196,6 +203,7 @@ add_library(blackwall_core STATIC
     src/gpu/fence_wait.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
+    src/io/bcpack_avx2.cpp
     src/io/bcpack_rans.cpp
     src/io/dstorage_codec.cpp
     src/io/dstorage_scheduler.cpp
@@ -1665,6 +1673,15 @@ target_include_directories(test_bcpack_gpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io
 )
 blackwall_enable_warnings(test_bcpack_gpu)
+# Issue #1002: the AVX2 16-lane rANS BCPack decoder and BMI2 BC7 packed-history
+# reconstruction, pinned bit for bit against the scalar reference over BC1,
+# BC3, BC4, BC5, BC6H and BC7 vectors. Device-free: audited to the cpu lane.
+blackwall_add_test(test_bcpack tests/test_bcpack.cpp)
+blackwall_enable_warnings(test_bcpack)
+target_include_directories(test_bcpack PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/io
+)
+set_tests_properties(test_bcpack PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
 target_link_libraries(test_d3d12_guest_texture PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_guest_texture PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")

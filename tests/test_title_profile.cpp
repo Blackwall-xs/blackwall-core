@@ -91,6 +91,7 @@ struct ClassBProfileExemption {
 
 constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_AV_TRACE", "diagnostic access-violation trace, not a title behaviour"},
+    {"BLACKWALL_BCPACK_AVX2", "codec fast path, armed through its environment switch"},
     {"BLACKWALL_BDD_NEWEST_AT_ROOT", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_COMMIT_VALVE", "runner memory smoother, armed through its environment switch"},
     {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", "driver fault containment, armed through its environment switch"},
