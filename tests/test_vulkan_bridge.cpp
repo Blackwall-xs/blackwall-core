@@ -212,6 +212,92 @@ void TestBarrierScopes() {
                blackwall::gpu::vk::kImageLayoutDepthStencilAttachmentOptimal);
 }
 
+void TestFormatAndLayoutTranslation() {
+    using blackwall::gpu::vk::TranslateImageLayout;
+    using blackwall::gpu::vk::TranslateResourceFormat;
+    using blackwall::gpu::vk::TranslateVertexFormat;
+    using blackwall::gpu::vk::TranslateVertexFormatComponents;
+    using blackwall::gpu::vk::VertexFormat;
+    using VkResourceState = blackwall::gpu::vk::ResourceState;
+
+    // Vertex formats are the specification's VkFormat numbers, not another
+    // format's number, and the component counts agree with the format name.
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR32G32B32A32Float) == 109u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR32G32B32A32UInt) == 107u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR32G32B32A32Sint) == 108u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR32G32B32Float) == 106u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16B16A16Float) == 97u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16B16A16UInt) == 95u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16B16A16Sint) == 96u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16B16Float) == 90u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR10G10B10A2Unorm) == 64u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR11G11B10Float) == 122u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR8G8B8A8Unorm) == 37u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR8G8B8A8UInt) == 41u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR8G8B8A8Snorm) == 38u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16Float) == 83u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16Unorm) == 77u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16Snorm) == 78u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16G16UInt) == 81u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16Unorm) == 70u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16Uint) == 74u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR16Sfloat) == 76u);
+    SX_REQUIRE(TranslateVertexFormat(VertexFormat::kR8Unorm) == 9u);
+
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR32G32B32Float) == 3u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR16G16B16Float) == 3u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR16G16Float) == 2u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR16G16Unorm) == 2u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR16G16Snorm) == 2u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR16G16UInt) == 2u);
+    SX_REQUIRE(TranslateVertexFormatComponents(VertexFormat::kR11G11B10Float) == 3u);
+
+    // DXGI depth formats use the depth enum's numbers (55/40/45/20), not the
+    // colour formats that sit at the numbers they were once read from.
+    SX_REQUIRE(TranslateResourceFormat(55u, true) == 124u);  // D16_UNORM
+    SX_REQUIRE(TranslateResourceFormat(40u, true) == 126u);  // D32_FLOAT
+    SX_REQUIRE(TranslateResourceFormat(45u, true) == 129u);  // D24_UNORM_S8_UINT
+    SX_REQUIRE(TranslateResourceFormat(20u, true) == 130u);  // D32_FLOAT_S8X24_UINT
+    SX_REQUIRE(TranslateResourceFormat(24u, true) == 0u);
+    SX_REQUIRE(TranslateResourceFormat(28u, true) == 0u);
+    SX_REQUIRE(TranslateResourceFormat(46u, true) == 0u);
+    SX_REQUIRE(TranslateResourceFormat(2u, false) == 109u);
+    SX_REQUIRE(TranslateResourceFormat(10u, false) == 97u);
+    SX_REQUIRE(TranslateResourceFormat(28u, false) == 37u);
+    SX_REQUIRE(TranslateResourceFormat(29u, false) == 43u);
+    SX_REQUIRE(TranslateResourceFormat(87u, false) == 44u);
+    SX_REQUIRE(TranslateResourceFormat(91u, false) == 50u);  // B8G8R8A8_UNORM_SRGB
+
+    // COMMON is the general-purpose layout, not an attachment-optimal one.
+    SX_REQUIRE(TranslateImageLayout(VkResourceState::kCommon, false) == 1u);
+    SX_REQUIRE(TranslateImageLayout(VkResourceState::kCommon, true) == 1u);
+
+    // The bridge translates an image barrier with both layouts from the
+    // console states, including COMMON's general layout.
+    Frame image_frame;
+    image_frame.width = 8;
+    image_frame.height = 8;
+    blackwall::gpu::capture::FrameCall call;
+    call.kind = blackwall::gpu::capture::CallKind::kResourceBarrier;
+    call.barrier.resource = 7u;
+    call.barrier.image = true;
+    call.barrier.sync_before = BarrierSync::kCopy;
+    call.barrier.sync_after = BarrierSync::kCopy;
+    call.barrier.access_before = BarrierAccess::kNone;
+    call.barrier.access_after = BarrierAccess::kCopyDest;
+    call.barrier.state_before = ResourceState::kCommon;
+    call.barrier.state_after = ResourceState::kCopyDest;
+    image_frame.calls.push_back(call);
+    const Translation translation =
+        blackwall::gpu::bridge::TranslateFrame(image_frame, FullFeatures());
+    SX_REQUIRE(translation.complete);
+    SX_REQUIRE(translation.commands.size() == 1);
+    SX_REQUIRE(translation.commands[0].op == Op::kPipelineBarrier);
+    SX_REQUIRE(translation.commands[0].image);
+    SX_REQUIRE(translation.commands[0].old_layout == 1u);
+    SX_REQUIRE(translation.commands[0].new_layout == 7u);
+}
+
 void TestDescriptorTableLayout() {
     const Frame frame = blackwall::gpu::capture::SyntheticTitleFrame();
     // The frame's first table is the unordered-access one at root parameter 0
@@ -448,7 +534,10 @@ Frame LiveFrame(std::uint32_t* index_buffer_id, std::uint32_t* argument_buffer_i
     const std::uint32_t graphics_pipeline = recorder.AddPipeline(graphics);
 
     recorder.SetPipelineState(compute_pipeline);
-    recorder.SetGraphicsRootDescriptorTable(0, 0, 2, DescriptorKind::kUnorderedAccessView);
+    // Bind the table at a non-zero root parameter so the recorded command's
+    // first_binding is non-zero: the backend still has to bind the set at
+    // descriptor set 0.
+    recorder.SetGraphicsRootDescriptorTable(1, 0, 2, DescriptorKind::kUnorderedAccessView);
     const std::uint32_t zero[1] = {0u};
     recorder.SetGraphicsRoot32BitConstants(0, 0, zero, 1);
 
@@ -477,6 +566,15 @@ void RunLiveTranslatedFrame(blackwall::VulkanBackend& vk) {
     const Translation translation = blackwall::gpu::bridge::TranslateFrame(frame, Features{});
     SX_REQUIRE(translation.complete);
     SX_REQUIRE(!translation.commands.empty());
+    bool saw_descriptor_table = false;
+    for (const Command& command : translation.commands) {
+        if (command.op == Op::kBindDescriptorSet) {
+            saw_descriptor_table = true;
+            SX_REQUIRE(command.set == 0u);
+            SX_REQUIRE(command.first_binding == 1u);
+        }
+    }
+    SX_REQUIRE(saw_descriptor_table);
 
     // The console's table for this frame is a two-binding one, because the
     // compute stage reads two buffers; the bindless *array* form is exercised
@@ -709,7 +807,7 @@ void RunLiveTranslatedFrame(blackwall::VulkanBackend& vk) {
     rendering.height = kHeight;
     rendering.color_count = 1;
     rendering.colors[0].view = target.NativeView();
-    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutGeneral;
     rendering.colors[0].clear = true;
     rendering.colors[0].clear_color[2] = 1.0f;
     rendering.colors[0].clear_color[3] = 1.0f;
@@ -728,8 +826,32 @@ void RunLiveTranslatedFrame(blackwall::VulkanBackend& vk) {
         SX_REQUIRE(false);
     }
     vk.CmdEndRendering(list);
-    vk.CmdTransitionImage(list, target, blackwall::gpu::vk::ResourceState::kCommon,
-                          blackwall::gpu::vk::ResourceState::kCopySource, false);
+    // The barrier that moves the render target to the copy source layout is a
+    // translated frame image barrier, recorded through RecordTranslatedFrame.
+    {
+        constexpr std::uint32_t kTargetResource = 77u;
+        Translation image_barrier;
+        image_barrier.complete = true;
+        Command barrier;
+        barrier.op = Op::kPipelineBarrier;
+        barrier.image = true;
+        barrier.resource = kTargetResource;
+        barrier.src_stage = blackwall::gpu::vk::kPipelineStageColorAttachmentOutputBit;
+        barrier.src_access = blackwall::gpu::vk::kAccessColorAttachmentWriteBit;
+        barrier.dst_stage = blackwall::gpu::vk::kPipelineStageTransferBit;
+        barrier.dst_access = blackwall::gpu::vk::kAccessTransferReadBit;
+        barrier.old_layout = blackwall::gpu::vk::kImageLayoutGeneral;
+        barrier.new_layout = blackwall::gpu::vk::kImageLayoutTransferSrcOptimal;
+        image_barrier.commands.push_back(barrier);
+        objects.images.emplace_back(kTargetResource, &target);
+        const blackwall::Status barrier_status =
+            vk.RecordTranslatedFrame(list, image_barrier, objects);
+        if (!barrier_status.ok()) {
+            std::cout << "[FAIL] RecordTranslatedFrame(image): "
+                      << barrier_status.message << "\n";
+            SX_REQUIRE(false);
+        }
+    }
     vk.CmdCopyImageToBuffer(list, target, color_readback,
                             blackwall::gpu::vk::ResourceState::kCopySource);
     SX_REQUIRE(vk.EndCommandList(list).ok());
@@ -790,6 +912,7 @@ int main() {
 
     // The translation needs no device and always runs.
     TestBarrierScopes();
+    TestFormatAndLayoutTranslation();
     TestDescriptorTableLayout();
     TestTranslatedFrame();
     TestFrameWithoutMesh();

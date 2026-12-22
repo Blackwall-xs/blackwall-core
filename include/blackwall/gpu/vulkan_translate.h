@@ -25,20 +25,37 @@ using Flags = uint32_t;
 
 // VkFormat (the subset the console's resources use).
 constexpr uint32_t kFormatUndefined = 0;
+constexpr uint32_t kFormatR8Unorm = 9;
+constexpr uint32_t kFormatR8Uint = 13;
 constexpr uint32_t kFormatR8G8B8A8Unorm = 37;
+constexpr uint32_t kFormatR8G8B8A8Snorm = 38;
+constexpr uint32_t kFormatR8G8B8A8Uint = 41;
 constexpr uint32_t kFormatR8G8B8A8Srgb = 43;
 constexpr uint32_t kFormatB8G8R8A8Unorm = 44;
+constexpr uint32_t kFormatB8G8R8A8Srgb = 50;
+constexpr uint32_t kFormatR16Unorm = 70;
+constexpr uint32_t kFormatR16Uint = 74;
+constexpr uint32_t kFormatR16Sfloat = 76;
+constexpr uint32_t kFormatR16G16Unorm = 77;
+constexpr uint32_t kFormatR16G16Snorm = 78;
+constexpr uint32_t kFormatR16G16Uint = 81;
+constexpr uint32_t kFormatR16G16Sfloat = 83;
+constexpr uint32_t kFormatR16G16B16Sfloat = 90;
+constexpr uint32_t kFormatR16G16B16A16Uint = 95;
+constexpr uint32_t kFormatR16G16B16A16Sint = 96;
 constexpr uint32_t kFormatR16G16B16A16Float = 97;
+constexpr uint32_t kFormatR32Uint = 98;
+constexpr uint32_t kFormatR32Sfloat = 100;
+constexpr uint32_t kFormatR32G32B32Sfloat = 106;
+constexpr uint32_t kFormatR32G32B32A32Uint = 107;
+constexpr uint32_t kFormatR32G32B32A32Sint = 108;
 constexpr uint32_t kFormatR32G32B32A32Float = 109;
+constexpr uint32_t kFormatR10G10B10A2Unorm = 64;
+constexpr uint32_t kFormatR11G11B10Float = 122;
 constexpr uint32_t kFormatD16Unorm = 124;
 constexpr uint32_t kFormatD32Float = 126;
 constexpr uint32_t kFormatD24UnormS8Uint = 129;
 constexpr uint32_t kFormatD32S8Float = 130;
-constexpr uint32_t kFormatR16Uint = 74;
-constexpr uint32_t kFormatR32Uint = 98;
-constexpr uint32_t kFormatR8Uint = 9;
-constexpr uint32_t kFormatR16Sfloat = 76;
-constexpr uint32_t kFormatR32Sfloat = 100;
 
 // VkImageType / VkImageTiling / VkImageUsageFlagBits.
 constexpr uint32_t kImageType2D = 1;
