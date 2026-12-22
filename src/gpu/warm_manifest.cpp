@@ -839,6 +839,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #1004: the descriptor buffer and push descriptor binding paths
         // change runtime binding work only; no cached bytes or identity change.
         {"BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1005: the Vulkan slab/ReBAR sub-allocator, sparse virtual
+        // arena and VRAM trimming are run-time memory policy choices; they
+        // change no cached shader bytes and no warm-cache identity.
+        {"BLACKWALL_VULKAN_MEMORY_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WAIT_HOLDER_PROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},

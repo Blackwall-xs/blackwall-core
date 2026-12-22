@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -1275,6 +1276,157 @@ void RunPushDescriptorStage(blackwall::VulkanBackend& vk) {
     std::cout << "[PASS] push descriptors: compute dispatch verified\n";
 }
 
+// --- Issue #1005: slab sub-allocation, trimming and sparse virtual arena ---
+
+void SetMemoryTestEnv(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_VULKAN_MEMORY_SLABS", value);
+#else
+    if (value[0] == '\0') {
+        unsetenv("BLACKWALL_VULKAN_MEMORY_SLABS");
+    } else {
+        setenv("BLACKWALL_VULKAN_MEMORY_SLABS", value, 1);
+    }
+#endif
+}
+
+void RunMemoryAllocatorStage(blackwall::VulkanBackend& vk) {
+    SetMemoryTestEnv("1");
+    const auto before = vk.GetMemoryStats();
+    constexpr uint32_t kBufferCount = 48;
+    constexpr uint32_t kImageCount = 8;
+    uint64_t created_suballocations = 0;
+    uint64_t slabs_in_use = 0;
+    {
+        std::vector<blackwall::VulkanBackend::Buffer> host_buffers;
+        host_buffers.reserve(kBufferCount);
+        for (uint32_t i = 0; i < kBufferCount; ++i) {
+            blackwall::VulkanBackend::BufferDesc desc;
+            desc.size = 256 + i * 16u;
+            desc.usage = 0;
+            desc.host_visible = true;
+            desc.device_local = false;
+            host_buffers.emplace_back();
+            SX_REQUIRE(vk.CreateBuffer(desc, host_buffers.back()).ok());
+            const uint32_t marker = 0xA5000000u | i;
+            SX_REQUIRE(host_buffers.back().Write(&marker, sizeof(marker)));
+        }
+        for (uint32_t i = 0; i < kBufferCount; ++i) {
+            const void* mapped = host_buffers[i].Map();
+            SX_REQUIRE(mapped != nullptr);
+            uint32_t marker = 0;
+            std::memcpy(&marker, mapped, sizeof(marker));
+            SX_REQUIRE(marker == (0xA5000000u | i));
+            host_buffers[i].Unmap();
+        }
+
+        std::vector<blackwall::VulkanBackend::Buffer> card_buffers;
+        card_buffers.reserve(kBufferCount);
+        for (uint32_t i = 0; i < kBufferCount; ++i) {
+            blackwall::VulkanBackend::BufferDesc desc;
+            desc.size = 1024 + i * 32u;
+            desc.usage = kBufferUsageStorage;
+            desc.host_visible = false;
+            desc.device_local = true;
+            card_buffers.emplace_back();
+            SX_REQUIRE(vk.CreateBuffer(desc, card_buffers.back()).ok());
+        }
+
+        std::vector<blackwall::VulkanBackend::Image> images;
+        images.reserve(kImageCount);
+        for (uint32_t i = 0; i < kImageCount; ++i) {
+            blackwall::VulkanBackend::ImageDesc desc;
+            desc.width = 16u + i * 4u;
+            desc.height = 16u + i * 4u;
+            desc.format = kFormatR8G8B8A8Unorm;
+            desc.usage = kImageUsageTransferSrc | kImageUsageTransferDst;
+            images.emplace_back();
+            SX_REQUIRE(vk.CreateImage(desc, images.back()).ok());
+        }
+
+        const auto during = vk.GetMemoryStats();
+        created_suballocations =
+            during.suballocated_allocations - before.suballocated_allocations;
+        slabs_in_use = during.slab_count;
+        SX_REQUIRE(created_suballocations >= static_cast<uint64_t>(kBufferCount));
+        SX_REQUIRE(during.direct_allocations <=
+                   before.direct_allocations + kBufferCount + kImageCount);
+        SX_REQUIRE(slabs_in_use >= 1);
+        SX_REQUIRE(slabs_in_use < created_suballocations);
+    }
+
+    const auto idle = vk.GetMemoryStats();
+    SX_REQUIRE(idle.used_bytes == before.used_bytes);
+    SX_REQUIRE(idle.slab_count >= slabs_in_use);
+    SX_REQUIRE(vk.TrimMemory(0).ok());
+    const auto trimmed = vk.GetMemoryStats();
+    SX_REQUIRE(trimmed.slab_count == 0);
+    SX_REQUIRE(trimmed.slab_bytes == 0);
+    SX_REQUIRE(trimmed.trimmed_slabs > before.trimmed_slabs);
+    SX_REQUIRE(trimmed.trimmed_bytes > before.trimmed_bytes);
+
+    // With the switch off the legacy direct path still allocates.
+    SetMemoryTestEnv("");
+    const auto before_direct = vk.GetMemoryStats();
+    {
+        blackwall::VulkanBackend::BufferDesc desc;
+        desc.size = 256;
+        desc.host_visible = true;
+        desc.device_local = false;
+        blackwall::VulkanBackend::Buffer legacy;
+        SX_REQUIRE(vk.CreateBuffer(desc, legacy).ok());
+        const auto direct = vk.GetMemoryStats();
+        SX_REQUIRE(direct.direct_allocations == before_direct.direct_allocations + 1);
+        SX_REQUIRE(direct.suballocated_allocations == before_direct.suballocated_allocations);
+    }
+    std::cout << "[PASS] Vulkan memory slabs: " << created_suballocations
+              << " suballocated resources in " << slabs_in_use << " slabs, trimmed "
+              << trimmed.trimmed_slabs << " slabs\n";
+}
+
+void RunSparseArenaStage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsSparseBinding()) {
+        std::cout << "[SKIP] sparse virtual arena (the device does not enable sparse binding)\n";
+        return;
+    }
+    const uint64_t page64k = blackwall::gpu::vk::kVulkanSparsePage64K;
+    const uint64_t page2m = blackwall::gpu::vk::kVulkanSparsePage2M;
+    {
+        blackwall::VulkanBackend::SparseBufferDesc desc;
+        desc.size = 256 * 1024;
+        desc.page_size = page64k;
+        blackwall::VulkanBackend::SparseBuffer buffer;
+        SX_REQUIRE(vk.CreateSparseBuffer(desc, buffer).ok());
+        SX_REQUIRE(buffer.Size() == desc.size);
+        SX_REQUIRE(buffer.PageSize() == page64k);
+        SX_REQUIRE(buffer.BoundBytes() == 0);
+        SX_REQUIRE(buffer.HoleBytes() == desc.size);
+        SX_REQUIRE(vk.BindSparseRange(buffer, 0, page64k).ok());
+        SX_REQUIRE(vk.BindSparseRange(buffer, 2 * page64k, page64k).ok());
+        SX_REQUIRE(buffer.BoundBytes() == 2 * page64k);
+        SX_REQUIRE(buffer.HoleBytes() == 2 * page64k);
+        SX_REQUIRE(vk.GetMemoryStats().sparse_bound_bytes == 2 * page64k);
+        SX_REQUIRE(!vk.BindSparseRange(buffer, 0, page64k).ok());
+        SX_REQUIRE(!vk.BindSparseRange(buffer, 3 * page64k + 128, page64k).ok());
+        SX_REQUIRE(vk.UnbindSparseRange(buffer, 0, page64k).ok());
+        SX_REQUIRE(buffer.BoundBytes() == page64k);
+        SX_REQUIRE(!vk.UnbindSparseRange(buffer, 0, page64k).ok());
+
+        blackwall::VulkanBackend::SparseBufferDesc large_desc;
+        large_desc.size = 4 * 1024 * 1024;
+        large_desc.page_size = page2m;
+        blackwall::VulkanBackend::SparseBuffer large;
+        SX_REQUIRE(vk.CreateSparseBuffer(large_desc, large).ok());
+        SX_REQUIRE(vk.BindSparseRange(large, page2m, page2m).ok());
+        SX_REQUIRE(large.BoundBytes() == page2m);
+        SX_REQUIRE(large.HoleBytes() == 3 * page2m);
+        SX_REQUIRE(vk.UnbindSparseRange(large, page2m, page2m).ok());
+        SX_REQUIRE(large.BoundBytes() == 0);
+    }
+    SX_REQUIRE(vk.GetMemoryStats().sparse_bound_bytes == 0);
+    std::cout << "[PASS] sparse virtual arena: 64 KiB and 2 MiB bind/unbind\n";
+}
+
 int main() {
     // The stage reports must reach the log even when a driver call dies, which
     // is why the test does not rely on the stream's own buffering.
@@ -1293,6 +1445,8 @@ int main() {
     SX_REQUIRE(info.api_version_major >= 1);
     SX_REQUIRE(vk.VerifyCommandSubmission().ok());
     SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
+    RunMemoryAllocatorStage(vk);
+    RunSparseArenaStage(vk);
     RunSynchronization2Stage(vk);
     RunTimelineStage(vk);
     RunDescriptorBufferStage(vk);

@@ -700,7 +700,7 @@ jobs:
 
       - name: Build the portable Vulkan host tests
         if: steps.changes.outputs.docs_only != 'true'
-        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_descriptor_buffer_host
+        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host
 
       - name: Run the portable Vulkan tests without a display
         if: steps.changes.outputs.docs_only != 'true'
@@ -802,6 +802,7 @@ jobs:
             test_vulkan_bridge_host \
             test_vulkan_sync2_host \
             test_vulkan_descriptor_buffer_host \
+            test_vulkan_memory_host \
             test_placed_shadow_slab_allocator_host
 
       - name: Run the portable host targets under ASan and UBSan
@@ -971,7 +972,7 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
       - name: Build the portable Vulkan host tests
-        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_descriptor_buffer_host
+        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host
 
       - name: Run the Vulkan label set on the host device
         run: |

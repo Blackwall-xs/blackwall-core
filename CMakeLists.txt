@@ -1607,6 +1607,16 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_vulkan_descriptor_buffer_host)
     add_test(NAME test_vulkan_descriptor_buffer_host COMMAND test_vulkan_descriptor_buffer_host)
     set_tests_properties(test_vulkan_descriptor_buffer_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
+    # Issue #1005: device-free slab/ReBAR heap, sparse virtual arena and trim
+    # bookkeeping, portable with no display and no GPU.
+    add_executable(test_vulkan_memory_host EXCLUDE_FROM_ALL tests/test_vulkan_memory.cpp)
+    target_include_directories(test_vulkan_memory_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_vulkan_memory_host)
+    add_test(NAME test_vulkan_memory_host COMMAND test_vulkan_memory_host)
+    set_tests_properties(test_vulkan_memory_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
@@ -2120,6 +2130,11 @@ set_tests_properties(test_vulkan_sync2 PROPERTIES LABELS "win32;cpu;vulkan")
 blackwall_add_test(test_vulkan_descriptor_buffer tests/test_vulkan_descriptor_buffer.cpp)
 blackwall_enable_warnings(test_vulkan_descriptor_buffer)
 set_tests_properties(test_vulkan_descriptor_buffer PROPERTIES LABELS "win32;cpu;vulkan")
+# Issue #1005: the device-free slab/ReBAR allocator, sparse virtual arena and
+# trim decisions.
+blackwall_add_test(test_vulkan_memory tests/test_vulkan_memory.cpp)
+blackwall_enable_warnings(test_vulkan_memory)
+set_tests_properties(test_vulkan_memory PROPERTIES LABELS "win32;cpu;vulkan")
 # F60, scope item 4: the extension quirk table. Pure table logic: no device,
 # no loader, no Vulkan, so the same test runs wherever the library builds.
 blackwall_add_test(test_vulkan_quirks tests/test_vulkan_quirks.cpp)
