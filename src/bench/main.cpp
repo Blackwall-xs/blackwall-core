@@ -60,7 +60,8 @@ struct CliOptions {
     bool has_frame_log = false;
     // M3: whether the run is judged by the Stage 4 gate, and whether the title's
     // thresholds count. The measured-per-title gate is always enforced; only the
-    // thresholds are the caller's decision.
+    // thresholds are the caller's decision. Issue #1024: an --arm run is
+    // arm-scoped by default and skips Stage 4 unless --require-targets opts in.
     bool evaluate_stage4 = true;
     bool require_targets = false;
     // A generic 30 fps or 60 fps budget tier selected with --budget-tier; it
@@ -93,7 +94,9 @@ void PrintUsage() {
         "                             2560x1440 (default: the three-rung ladder)\n"
         "  --cache-mode MODE          cold or warm (default warm)\n"
         "  --arm NAME                 frame-loop (default) or one of the ADR 0004 arms:\n"
-        "                             r1-rung2-vs-rung3, r2-rung3-faults, r3-rowmajor-sample\n"
+        "                             r1-rung2-vs-rung3, r2-rung3-faults, r3-rowmajor-sample.\n"
+        "                             An arm run skips Stage 4 by default (arm-scoped);\n"
+        "                             pass --require-targets to evaluate the full gate\n"
         "  --duration-s SEC           run each rung for this many seconds instead of --frames\n"
         "  --present-divisor N        one present per N rendered frames (default 1)\n"
         "  --present-delay-ms MS      delay added before each present (default 0)\n"
@@ -104,7 +107,8 @@ void PrintUsage() {
         "  --require-targets          count the title's thresholds as a gate: the run fails\n"
         "                             when a measured metric is outside its target (default:\n"
         "                             the thresholds are reported and only the measured-per-\n"
-        "                             title gate fails the run)\n"
+        "                             title gate fails the run). On an --arm run this also\n"
+        "                             opts into the full Stage 4 evaluation\n"
         "  --budget-tier ID           judge the run against a generic performance budget\n"
         "                             tier, 30fps or 60fps, instead of the title-id profile;\n"
         "                             an unknown or malformed id is refused (default: none)\n"
@@ -468,15 +472,24 @@ int main(int argc, char** argv) {
     measurement.host = HostDescription();
     measurement.arms = {blackwall::bench::ArmName(options.bench.arm)};
     measurement.notes = DefaultNotes(adapters, options.bench);
-    if (options.evaluate_stage4) {
+    const bool arm_mode = options.bench.arm != blackwall::bench::Arm::FrameLoop;
+    // Issue #1024: RunArm leaves the ladder rungs and GPU-time row unpopulated,
+    // so a default arm run would fail the full measured-per-title gate with
+    // exit 2. Keep arm runs arm-scoped unless the caller explicitly asks for
+    // the title thresholds (which opts into the full Stage 4 evaluation).
+    const bool evaluate_stage4 =
+        options.evaluate_stage4 && (!arm_mode || options.require_targets);
+    if (evaluate_stage4) {
         measurement.notes.push_back(
             "Stage 4 is measured per title: the stage 4 block says which metrics were measured and "
             "where each stands against this title's targets. A metric with no reading is reported "
             "as such and fails the measured-per-title gate; thresholds are only a gate when the "
             "run asks for one with --require-targets.");
+    } else if (arm_mode && options.evaluate_stage4 && !options.require_targets) {
+        measurement.notes.push_back(
+            "Arm runs are arm-scoped by default: Stage 4 is skipped unless --require-targets "
+            "is passed.");
     }
-
-    const bool arm_mode = options.bench.arm != blackwall::bench::Arm::FrameLoop;
 
     if (!arm_mode) {
         for (const blackwall::XMemAdapterMemoryInfo& adapter : adapters) {
@@ -559,7 +572,7 @@ int main(int argc, char** argv) {
     // M3: Stage 4 is measured per title, so the verdict is taken before either
     // writer runs and travels in the report itself. The profile is the title's
     // own; the thresholds count only when the caller asked for them.
-    if (options.evaluate_stage4) {
+    if (evaluate_stage4) {
         // An explicit budget tier is the acceptance bar even for the synthetic
         // title id: selecting a tier never needs the synthetic ladder profile.
         // Issue #755: a tier's three cost ceilings come from the narrowest band
