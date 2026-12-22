@@ -98,6 +98,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_CONSOLE_RESERVATION", "resolved at process entry, not from the boot profile, and in the safe-mode set"},
     {"BLACKWALL_CONSOLE_SAMPLER_DECODE", "translation option, armed through its environment switch"},
     {"BLACKWALL_CPU_FLIGHT_RECORDER", "diagnostic burst flight recorder, not a title behaviour"},
+    {"BLACKWALL_DIAG_IPC_CONTROL", "diagnostic control endpoint, not a title behaviour"},
     {"BLACKWALL_DXIL_REG_PRESSURE", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_FRAME_LOG", "diagnostic frame log; its companion frame_log_gpu_us key is bound"},
     {"BLACKWALL_GPU_BARRIER_SCOPE", "shader translation option, armed through its environment switch"},
@@ -129,6 +130,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_TASK_GRAPH_JOIN_WAKE", "thread scheduling policy, armed through its environment switch"},
     {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "texture streaming policy, armed through its environment switch"},
     {"BLACKWALL_TRIM_DRIVER_CACHE", "host driver shader cache worker, not a title behaviour"},
+    {"BLACKWALL_WAIT_HOLDER_PROBE", "diagnostic wait-holder attribution probe, not a title behaviour"},
 };
 
 std::string ReadTextFile(const std::string& path) {

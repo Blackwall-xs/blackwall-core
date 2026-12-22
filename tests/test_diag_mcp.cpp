@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 // F61 (issue #207): the built-in diagnostic stdio tool (`--diag-mcp`).
 //
 // The suite drives the same request/response code the stdio loop runs: a line
@@ -9,13 +11,17 @@
 // is asked for something it must answer, including the refusals.
 
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/thread_sampler.h"
 
 #include "sx_check.h"
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -393,6 +399,553 @@ void TestCallToolDirect() {
     SX_REQUIRE(is_error);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1010: the live IPC control endpoint and the wait-holder probe
+// ---------------------------------------------------------------------------
+
+std::string ReadEnvText(const char* name) {
+    const char* text = std::getenv(name);
+    return text != nullptr ? std::string(text) : std::string();
+}
+
+void WriteEnvText(const char* name, const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) {
+        unsetenv(name);
+    } else {
+        setenv(name, value.c_str(), 1);
+    }
+#endif
+}
+
+// Restores one environment variable however the test body leaves.
+class EnvVarGuard {
+public:
+    explicit EnvVarGuard(const char* name) : name_(name), previous_(ReadEnvText(name)) {}
+    ~EnvVarGuard() { WriteEnvText(name_.c_str(), previous_); }
+    EnvVarGuard(const EnvVarGuard&) = delete;
+    EnvVarGuard& operator=(const EnvVarGuard&) = delete;
+
+    void Set(const std::string& value) { WriteEnvText(name_.c_str(), value); }
+
+private:
+    std::string name_;
+    std::string previous_;
+};
+
+using blackwall::diag::ControlAnswer;
+using blackwall::diag::HandleControlRequest;
+
+ControlAnswer ControlRequest(const std::string& line) { return HandleControlRequest(line); }
+
+Json ParseControlAnswer(const std::string& line) {
+    Json parsed;
+    std::string error;
+    SX_REQUIRE(Json::Parse(line, &parsed, &error));
+    return parsed;
+}
+
+void TestControlCommands() {
+    // Blank lines and comments get no reply, the same as the stdio protocol.
+    SX_REQUIRE(ControlRequest("").body.empty());
+    SX_REQUIRE(ControlRequest("   \t ").body.empty());
+    SX_REQUIRE(ControlRequest("# a human may drive this too").body.empty());
+    // Malformed and shapeless requests answer a named refusal.
+    SX_REQUIRE(ParseControlAnswer(ControlRequest("{not json").body).Find("ok")->boolean == false);
+    SX_REQUIRE(ParseControlAnswer(ControlRequest("[1]").body).Find("error") != nullptr);
+    SX_REQUIRE(ParseControlAnswer(ControlRequest("{\"name\":\"x\"}").body)
+                   .Find("error") != nullptr);
+    {
+        const Json reply =
+            ParseControlAnswer(ControlRequest("{\"cmd\":\"no_such\"}").body);
+        SX_REQUIRE(reply.Find("ok")->boolean == false);
+        SX_REQUIRE(reply.Find("cmd")->text == "no_such");
+        SX_REQUIRE(reply.Find("error")->text.find("unknown command") != std::string::npos);
+    }
+
+    EnvVarGuard control_switch("BLACKWALL_DIAG_IPC_CONTROL");
+    EnvVarGuard capture_frames("BLACKWALL_CAPTURE_FRAMES");
+
+    // get: an unknown or non-switch name is refused before any read.
+    SX_REQUIRE(ParseControlAnswer(
+                   ControlRequest("{\"cmd\":\"get\",\"name\":\"BLACKWALL_NOPE\"}").body)
+                   .Find("ok")->boolean == false);
+    SX_REQUIRE(ParseControlAnswer(
+                   ControlRequest("{\"cmd\":\"get\",\"name\":\"PATH\"}").body)
+                   .Find("ok")->boolean == false);
+    SX_REQUIRE(ParseControlAnswer(ControlRequest("{\"cmd\":\"get\"}").body)
+                   .Find("error") != nullptr);
+
+    // get: an unset switch answers an empty value and set false.
+    WriteEnvText("BLACKWALL_DIAG_IPC_CONTROL", "");
+    {
+        const Json reply = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"get\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\"}")
+                .body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("cmd")->text == "get");
+        SX_REQUIRE(reply.Find("value")->text.empty());
+        SX_REQUIRE(reply.Find("set")->boolean == false);
+        SX_REQUIRE(reply.Find("type")->text == "bool");
+        SX_REQUIRE(reply.Find("default") != nullptr);
+    }
+
+    // set: the value lands in the environment and get reads it back.
+    {
+        const Json reply = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\","
+                           "\"value\":\"1\"}")
+                .body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("name")->text == "BLACKWALL_DIAG_IPC_CONTROL");
+        SX_REQUIRE(reply.Find("value")->text == "1");
+        SX_REQUIRE(reply.Find("changed")->boolean == true);
+        SX_REQUIRE(ReadEnvText("BLACKWALL_DIAG_IPC_CONTROL") == "1");
+        const Json read_back = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"get\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\"}")
+                .body);
+        SX_REQUIRE(read_back.Find("value")->text == "1");
+        SX_REQUIRE(read_back.Find("set")->boolean == true);
+    }
+    // set: the same value again answers changed false.
+    {
+        const Json reply = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\","
+                           "\"value\":\"1\"}")
+                .body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("previous")->text == "1");
+        SX_REQUIRE(reply.Find("changed")->boolean == false);
+    }
+    // set: a number and a boolean are carried as their text forms.
+    {
+        const Json reply = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_CAPTURE_FRAMES\","
+                           "\"value\":3}")
+                .body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("value")->text == "3");
+        SX_REQUIRE(ReadEnvText("BLACKWALL_CAPTURE_FRAMES") == "3");
+    }
+    {
+        const Json reply = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_CAPTURE_FRAMES\","
+                           "\"value\":false}")
+                .body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("value")->text == "0");
+    }
+    // set: unknown switch and malformed value are refused.
+    SX_REQUIRE(ParseControlAnswer(
+                   ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_NOPE\","
+                                  "\"value\":\"1\"}")
+                       .body)
+                   .Find("ok")->boolean == false);
+    SX_REQUIRE(ParseControlAnswer(
+                   ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\"}")
+                       .body)
+                   .Find("ok")->boolean == false);
+    SX_REQUIRE(ParseControlAnswer(
+                   ControlRequest("{\"cmd\":\"set\",\"name\":\"BLACKWALL_DIAG_IPC_CONTROL\","
+                                  "\"value\":[1]}")
+                       .body)
+                   .Find("ok")->boolean == false);
+
+    // measure: idle when no window is open.
+    {
+        const Json reply = ParseControlAnswer(ControlRequest("{\"cmd\":\"measure\"}").body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("state")->text == "idle");
+        SX_REQUIRE(reply.Find("elapsed_ms")->number == 0.0);
+    }
+    // measure: open, refuse a second window, then close with the bounded
+    // summary the window collected.
+    {
+        const Json opened = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"measure\",\"window_ms\":250}").body);
+        SX_REQUIRE(opened.Find("ok")->boolean == true);
+        SX_REQUIRE(opened.Find("state")->text == "open");
+        SX_REQUIRE(opened.Find("window_ms")->number == 250.0);
+        SX_REQUIRE(opened.Find("clamped")->boolean == false);
+        const Json refused = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"measure\",\"window_ms\":250}").body);
+        SX_REQUIRE(refused.Find("ok")->boolean == false);
+        SX_REQUIRE(refused.Find("error") != nullptr);
+        const Json closed =
+            ParseControlAnswer(ControlRequest("{\"cmd\":\"measure\"}").body);
+        SX_REQUIRE(closed.Find("ok")->boolean == true);
+        SX_REQUIRE(closed.Find("state")->text == "closed");
+        SX_REQUIRE(closed.Find("window_ms")->number == 250.0);
+        SX_REQUIRE(closed.Find("expired")->boolean == false);
+        SX_REQUIRE(closed.Find("elapsed_ms")->number >= 0.0);
+        SX_REQUIRE(closed.Find("wait_edges")->number >= 0.0);
+        SX_REQUIRE(closed.Find("dirty_pages")->number >= 0.0);
+        SX_REQUIRE(closed.Find("copy_bytes")->number >= 0.0);
+        SX_REQUIRE(closed.Find("stall_total_ns")->number >= 0.0);
+        // A second close has no window to close.
+        SX_REQUIRE(ParseControlAnswer(ControlRequest("{\"cmd\":\"measure\"}").body)
+                       .Find("state")->text == "idle");
+    }
+    // measure: the window is clamped to its ceiling, a non-positive window is
+    // refused, and an expired window is replaced by the next open.
+    {
+        const Json clamped = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"measure\",\"window_ms\":999999}").body);
+        SX_REQUIRE(clamped.Find("ok")->boolean == true);
+        SX_REQUIRE(clamped.Find("window_ms")->number == 60000.0);
+        SX_REQUIRE(clamped.Find("clamped")->boolean == true);
+        SX_REQUIRE(ParseControlAnswer(ControlRequest("{\"cmd\":\"measure\"}").body)
+                       .Find("state")->text == "closed");
+        SX_REQUIRE(ParseControlAnswer(
+                       ControlRequest("{\"cmd\":\"measure\",\"window_ms\":0}").body)
+                       .Find("ok")->boolean == false);
+        SX_REQUIRE(ParseControlAnswer(
+                       ControlRequest("{\"cmd\":\"measure\",\"window_ms\":-5}").body)
+                       .Find("ok")->boolean == false);
+        SX_REQUIRE(ParseControlAnswer(
+                       ControlRequest("{\"cmd\":\"measure\",\"window_ms\":\"5\"}").body)
+                       .Find("ok")->boolean == false);
+        // A one millisecond window is expired by the time the next opens.
+        SX_REQUIRE(ParseControlAnswer(
+                       ControlRequest("{\"cmd\":\"measure\",\"window_ms\":1}").body)
+                       .Find("state")->text == "open");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const Json replaced = ParseControlAnswer(
+            ControlRequest("{\"cmd\":\"measure\",\"window_ms\":5}").body);
+        SX_REQUIRE(replaced.Find("ok")->boolean == true);
+        SX_REQUIRE(replaced.Find("state")->text == "open");
+        SX_REQUIRE(replaced.Find("window_ms")->number == 5.0);
+        SX_REQUIRE(ParseControlAnswer(ControlRequest("{\"cmd\":\"measure\"}").body)
+                       .Find("state")->text == "closed");
+    }
+
+    // memory: the hotspot snapshot rides in the answer.
+    {
+        const Json reply = ParseControlAnswer(ControlRequest("{\"cmd\":\"memory\"}").body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        const Json* snapshot = reply.Find("snapshot");
+        SX_REQUIRE(snapshot != nullptr && snapshot->type == Json::Type::kObject);
+        SX_REQUIRE(snapshot->Find("elapsed_ms") != nullptr);
+        SX_REQUIRE(snapshot->Find("copy") != nullptr);
+    }
+
+    // quit: the answer carries the stop flag.
+    {
+        const ControlAnswer answer = ControlRequest("{\"cmd\":\"quit\"}");
+        SX_REQUIRE(answer.quit == true);
+        const Json reply = ParseControlAnswer(answer.body);
+        SX_REQUIRE(reply.Find("ok")->boolean == true);
+        SX_REQUIRE(reply.Find("cmd")->text == "quit");
+        SX_REQUIRE(reply.Find("quitting")->boolean == true);
+    }
+    // Any other request leaves the endpoint serving.
+    SX_REQUIRE(ControlRequest("{\"cmd\":\"memory\"}").quit == false);
+}
+
+// Polls the endpoint's running flag down after a quit, bounded so a failure
+// does not hang the suite.
+bool WaitControlIpcStopped() {
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        if (!blackwall::diag::DiagControlIpcRunning()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return !blackwall::diag::DiagControlIpcRunning();
+}
+
+void TestLiveControlEndpoint() {
+    EnvVarGuard endpoint("BLACKWALL_DIAG_IPC_ENDPOINT");
+    EnvVarGuard control_switch("BLACKWALL_DIAG_IPC_CONTROL");
+    EnvVarGuard demo_switch("BLACKWALL_CAPTURE_FRAMES");
+    const std::string endpoint_name =
+        "blackwall-test-diag-" + std::to_string(blackwall::runtime::WaitHolderProcessId());
+    endpoint.Set(endpoint_name);
+    SX_REQUIRE(blackwall::diag::ControlEndpointName() == endpoint_name);
+
+    // With the switch off nothing is opened and nothing answers.
+    blackwall::diag::SetControlIpcArmed(false);
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == false);
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == false);
+    {
+        std::string answer;
+        SX_REQUIRE(blackwall::diag::ControlIpcRoundTrip(endpoint_name, "{\"cmd\":\"memory\"}",
+                                                        &answer) == false);
+        SX_REQUIRE(!blackwall::diag::RunDiagControlIpcServer());
+    }
+
+    // Armed, the endpoint serves a harness over the real pipe or socket.
+    blackwall::diag::SetControlIpcArmed(true);
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == true);
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == true);
+    // Starting again while it runs keeps the one endpoint.
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == true);
+
+    std::string answer;
+    auto round_trip = [&](const std::string& request) {
+        SX_REQUIRE(blackwall::diag::ControlIpcRoundTrip(endpoint_name, request, &answer));
+        return ParseControlAnswer(answer);
+    };
+
+    // set then get over the endpoint.
+    {
+        const Json set_reply = round_trip(
+            "{\"cmd\":\"set\",\"name\":\"BLACKWALL_CAPTURE_FRAMES\",\"value\":2}");
+        SX_REQUIRE(set_reply.Find("ok")->boolean == true);
+        SX_REQUIRE(set_reply.Find("value")->text == "2");
+        const Json get_reply = round_trip(
+            "{\"cmd\":\"get\",\"name\":\"BLACKWALL_CAPTURE_FRAMES\"}");
+        SX_REQUIRE(get_reply.Find("ok")->boolean == true);
+        SX_REQUIRE(get_reply.Find("value")->text == "2");
+        SX_REQUIRE(get_reply.Find("set")->boolean == true);
+    }
+    // measure open and close over the endpoint.
+    {
+        const Json opened = round_trip("{\"cmd\":\"measure\",\"window_ms\":100}");
+        SX_REQUIRE(opened.Find("ok")->boolean == true);
+        SX_REQUIRE(opened.Find("state")->text == "open");
+        const Json closed = round_trip("{\"cmd\":\"measure\"}");
+        SX_REQUIRE(closed.Find("ok")->boolean == true);
+        SX_REQUIRE(closed.Find("state")->text == "closed");
+        SX_REQUIRE(closed.Find("elapsed_ms")->number >= 0.0);
+    }
+    // memory over the endpoint.
+    {
+        const Json memory = round_trip("{\"cmd\":\"memory\"}");
+        SX_REQUIRE(memory.Find("ok")->boolean == true);
+        SX_REQUIRE(memory.Find("snapshot") != nullptr);
+        SX_REQUIRE(memory.Find("snapshot")->Find("dirty_pages_total") != nullptr);
+    }
+    // A malformed request over the wire is answered, not dropped.
+    {
+        const Json refused = round_trip("{not json");
+        SX_REQUIRE(refused.Find("ok")->boolean == false);
+        SX_REQUIRE(refused.Find("error") != nullptr);
+    }
+    // quit ends the endpoint.
+    {
+        const Json quit = round_trip("{\"cmd\":\"quit\"}");
+        SX_REQUIRE(quit.Find("ok")->boolean == true);
+        SX_REQUIRE(quit.Find("quitting")->boolean == true);
+    }
+    SX_REQUIRE(WaitControlIpcStopped());
+    blackwall::diag::StopDiagControlIpc();
+
+    // A second start after the quit serves again, and Stop ends it.
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == true);
+    blackwall::diag::StopDiagControlIpc();
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == false);
+
+    // A round trip to a name nothing serves answers false.
+    {
+        std::string missing;
+        SX_REQUIRE(blackwall::diag::ControlIpcRoundTrip(
+                       "blackwall-no-such-endpoint-" +
+                           std::to_string(blackwall::runtime::WaitHolderProcessId()),
+                       "{\"cmd\":\"memory\"}", &missing) == false);
+    }
+    blackwall::diag::SetControlIpcArmed(false);
+}
+
+void TestWaitHolderProbe() {
+    using blackwall::runtime::ParseWaitEdgeKind;
+    using blackwall::runtime::RecordWaitEdge;
+    using blackwall::runtime::SharedWaitHolderRing;
+    using blackwall::runtime::WaitEdge;
+    using blackwall::runtime::WaitEdgeKind;
+    using blackwall::runtime::WaitEdgeKindName;
+    using blackwall::runtime::WaitHolderAttribution;
+    using blackwall::runtime::WaitHolderProcessId;
+    using blackwall::runtime::WaitHolderRing;
+
+    // Wait kind names and their parser.
+    SX_REQUIRE(std::string(WaitEdgeKindName(WaitEdgeKind::kMutex)) == "mutex");
+    SX_REQUIRE(std::string(WaitEdgeKindName(WaitEdgeKind::kCondvar)) == "condvar");
+    SX_REQUIRE(std::string(WaitEdgeKindName(WaitEdgeKind::kFence)) == "fence");
+    SX_REQUIRE(std::string(WaitEdgeKindName(WaitEdgeKind::kLimiter)) == "limiter");
+    SX_REQUIRE(std::string(WaitEdgeKindName(WaitEdgeKind::kIo)) == "io");
+    {
+        WaitEdgeKind parsed = WaitEdgeKind::kIo;
+        SX_REQUIRE(ParseWaitEdgeKind("condvar", &parsed));
+        SX_REQUIRE(parsed == WaitEdgeKind::kCondvar);
+        SX_REQUIRE(!ParseWaitEdgeKind("Mutex", &parsed));
+        SX_REQUIRE(!ParseWaitEdgeKind("", &parsed));
+        SX_REQUIRE(parsed == WaitEdgeKind::kCondvar);
+    }
+
+    // With the probe off nothing is mapped and no edge is recorded.
+    blackwall::runtime::SetWaitHolderProbeArmed(false);
+    SX_REQUIRE(!SharedWaitHolderRing().valid());
+    RecordWaitEdge(WaitEdgeKind::kMutex, 11, 0xAA, 12, 0x111, 0x222, 5);
+    SX_REQUIRE(!SharedWaitHolderRing().valid());
+
+    // A named shared ring: two mappings over the same name see the same bytes.
+    const std::string ring_name =
+        "blackwall-wait-holder-test-" + std::to_string(WaitHolderProcessId());
+    WaitHolderRing writer;
+    WaitHolderRing reader;
+    SX_REQUIRE(!writer.Open("", 8));
+    SX_REQUIRE(!writer.Open(ring_name, 1));
+    SX_REQUIRE(!writer.Open(ring_name, 5000));
+    SX_REQUIRE(writer.Open(ring_name, 8));
+    SX_REQUIRE(writer.valid());
+    SX_REQUIRE(writer.slots() == 8);
+    SX_REQUIRE(writer.shared_name() == ring_name);
+    SX_REQUIRE(reader.Open(ring_name, 8));
+    SX_REQUIRE(reader.slots() == 8);
+    // A second mapping with a different slot count is refused.
+    {
+        WaitHolderRing mismatch;
+        SX_REQUIRE(!mismatch.Open(ring_name, 16));
+    }
+
+    // The five wait kinds, each linking a blocked waiter to its holder.
+    writer.Record(WaitEdgeKind::kMutex, 900, 0xABCD, 700, 0x1000, 0x2000, 250);
+    writer.Record(WaitEdgeKind::kFence, 901, 0xBEEF, 701, 0x1100, 0x2100, 900);
+    writer.Record(WaitEdgeKind::kCondvar, 902, 0xC0DE, 0, 0, 0x2200, 40);
+    writer.Record(WaitEdgeKind::kLimiter, 903, 0xD00D, 702, 0x1200, 0x2300, 15);
+    writer.Record(WaitEdgeKind::kIo, 904, 0xF00D, 703, 0x1300, 0x2400, 7000);
+    SX_REQUIRE(writer.Recorded() == 5);
+    SX_REQUIRE(writer.Dropped() == 0);
+
+    // The reader mapping attributes the blocked waiter to its active holder.
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(reader.Attribute(900, &attribution));
+        SX_REQUIRE(attribution.waiter_tid == 900);
+        SX_REQUIRE(attribution.holder_tid == 700);
+        SX_REQUIRE(attribution.kind == WaitEdgeKind::kMutex);
+        SX_REQUIRE(attribution.lock_id == 0xABCD);
+        SX_REQUIRE(attribution.holder_rva == 0x1000);
+        SX_REQUIRE(attribution.waiter_rva == 0x2000);
+        SX_REQUIRE(attribution.waited_us == 250);
+        SX_REQUIRE(attribution.sequence == 1);
+    }
+    // A fence wait attributes its holder too.
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(reader.Attribute(901, &attribution));
+        SX_REQUIRE(attribution.holder_tid == 701);
+        SX_REQUIRE(attribution.kind == WaitEdgeKind::kFence);
+        SX_REQUIRE(attribution.holder_rva == 0x1100);
+        SX_REQUIRE(attribution.waited_us == 900);
+    }
+    // An unattributed wait and an unknown waiter have no holder.
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(!reader.Attribute(902, &attribution));
+        SX_REQUIRE(!reader.Attribute(12345, &attribution));
+        SX_REQUIRE(!reader.Attribute(0, &attribution));
+    }
+    // One holder, several blocked waiters, one of each kind.
+    {
+        WaitHolderAttribution rows[8];
+        SX_REQUIRE(reader.WaitersOf(700, rows, 8) == 1);
+        SX_REQUIRE(rows[0].waiter_tid == 900);
+        SX_REQUIRE(rows[0].kind == WaitEdgeKind::kMutex);
+        SX_REQUIRE(reader.WaitersOf(0, rows, 8) == 0);
+        SX_REQUIRE(reader.WaitersOf(999, rows, 8) == 0);
+    }
+
+    // A newer wait from the same waiter to another holder moves the
+    // attribution; the waiter leaves the old holder's set.
+    writer.Record(WaitEdgeKind::kFence, 900, 0xBEEF, 701, 0x1100, 0x3000, 12);
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(reader.Attribute(900, &attribution));
+        SX_REQUIRE(attribution.holder_tid == 701);
+        SX_REQUIRE(attribution.kind == WaitEdgeKind::kFence);
+        SX_REQUIRE(attribution.sequence == 6);
+        WaitHolderAttribution rows[8];
+        SX_REQUIRE(reader.WaitersOf(700, rows, 8) == 0);
+        SX_REQUIRE(reader.WaitersOf(701, rows, 8) == 2);
+        SX_REQUIRE(rows[0].waiter_tid == 900);
+        SX_REQUIRE(rows[1].waiter_tid == 901);
+    }
+
+    // Snapshot answers the ring oldest first, bounded by the caller's cap.
+    {
+        WaitEdge edges[8];
+        SX_REQUIRE(reader.Snapshot(edges, 8) == 6);
+        SX_REQUIRE(edges[0].sequence == 1);
+        SX_REQUIRE(edges[0].waiter_tid == 900);
+        SX_REQUIRE(edges[0].held == 1);
+        SX_REQUIRE(edges[1].kind == static_cast<uint32_t>(WaitEdgeKind::kFence));
+        SX_REQUIRE(edges[2].kind == static_cast<uint32_t>(WaitEdgeKind::kCondvar));
+        SX_REQUIRE(edges[2].held == 0);
+        SX_REQUIRE(edges[2].holder_rva == 0);
+        SX_REQUIRE(edges[3].kind == static_cast<uint32_t>(WaitEdgeKind::kLimiter));
+        SX_REQUIRE(edges[4].kind == static_cast<uint32_t>(WaitEdgeKind::kIo));
+        SX_REQUIRE(edges[5].sequence == 6);
+        SX_REQUIRE(edges[5].holder_rva == 0x1100);
+        WaitEdge last_two[2];
+        SX_REQUIRE(reader.Snapshot(last_two, 2) == 2);
+        SX_REQUIRE(last_two[0].sequence == 5);
+        SX_REQUIRE(last_two[1].sequence == 6);
+        SX_REQUIRE(reader.Snapshot(edges, 0) == 0);
+    }
+
+    // The ring rotates past its slot count, counting what rotated out.
+    for (uint32_t i = 0; i < 4; ++i) {
+        writer.Record(WaitEdgeKind::kIo, 1000 + i, 0x100 + i, 700, 0x4000, 0x5000, 3);
+    }
+    SX_REQUIRE(writer.Recorded() == 10);
+    SX_REQUIRE(writer.Dropped() == 2);
+    {
+        WaitEdge edges[8];
+        SX_REQUIRE(reader.Snapshot(edges, 8) == 8);
+        SX_REQUIRE(edges[0].sequence == 3);
+        SX_REQUIRE(edges[7].sequence == 10);
+        // The newest attributed edge of waiter 900 is still the fence wait.
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(reader.Attribute(900, &attribution));
+        SX_REQUIRE(attribution.sequence == 6);
+    }
+    writer.Close();
+    SX_REQUIRE(!writer.valid());
+    // The reader's mapping keeps the region readable after the writer left.
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(reader.Attribute(900, &attribution));
+        SX_REQUIRE(attribution.holder_tid == 701);
+    }
+    reader.Close();
+
+    // The process-wide probe: armed, the record entry point lands edges in the
+    // shared ring, and a separate mapping of the same name resolves them.
+    blackwall::runtime::SetWaitHolderProbeArmed(true);
+    RecordWaitEdge(WaitEdgeKind::kFence, 1100, 0x7777, 701, 0x1234, 0x5678, 42);
+    SX_REQUIRE(SharedWaitHolderRing().valid());
+    SX_REQUIRE(SharedWaitHolderRing().Recorded() == 1);
+    SX_REQUIRE(SharedWaitHolderRing().slots() ==
+               blackwall::runtime::kDefaultWaitHolderRingSlots);
+    {
+        WaitHolderAttribution attribution;
+        SX_REQUIRE(SharedWaitHolderRing().Attribute(1100, &attribution));
+        SX_REQUIRE(attribution.holder_tid == 701);
+        SX_REQUIRE(attribution.holder_rva == 0x1234);
+        SX_REQUIRE(attribution.waiter_rva == 0x5678);
+        SX_REQUIRE(attribution.waited_us == 42);
+        WaitHolderRing external;
+        const std::string shared_name =
+            "blackwall-wait-holder-" + std::to_string(WaitHolderProcessId());
+        SX_REQUIRE(external.Open(shared_name,
+                                 blackwall::runtime::kDefaultWaitHolderRingSlots));
+        WaitHolderAttribution from_external;
+        SX_REQUIRE(external.Attribute(1100, &from_external));
+        SX_REQUIRE(from_external.holder_tid == 701);
+        SX_REQUIRE(from_external.holder_rva == 0x1234);
+        WaitHolderAttribution rows[4];
+        SX_REQUIRE(external.WaitersOf(701, rows, 4) == 1);
+        SX_REQUIRE(rows[0].waiter_tid == 1100);
+    }
+    // Off again: the record entry point is a no-op and no edge is added.
+    blackwall::runtime::SetWaitHolderProbeArmed(false);
+    const uint64_t before = SharedWaitHolderRing().Recorded();
+    RecordWaitEdge(WaitEdgeKind::kMutex, 1200, 0x8888, 701, 0x1234, 0x9999, 7);
+    SX_REQUIRE(SharedWaitHolderRing().Recorded() == before);
+}
+
 }  // namespace
 
 int main() {
@@ -405,6 +958,9 @@ int main() {
     TestShaderSummary();
     TestPsoSummary();
     TestCallToolDirect();
+    TestControlCommands();
+    TestLiveControlEndpoint();
+    TestWaitHolderProbe();
     std::puts("test_diag_mcp: all checks passed");
     return 0;
 }
