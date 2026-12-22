@@ -543,6 +543,47 @@ void RunSwapchainStage(blackwall::VulkanBackend& vk) {
         std::cout << "[PASS] Win32 swap chain: " << chain.ImageCount() << " images of "
                   << chain.Width() << "x" << chain.Height() << " (format " << chain.Format()
                   << "), acquired image " << image_index << ", cleared and presented\n";
+
+        // Issue #1006: the HDR10/PQ negotiation and the present wait/timing
+        // telemetry, with the clean sRGB/FIFO fallback when unsupported or
+        // switched off.
+        const auto adapter = vk.AdapterInfo();
+        const auto telemetry = vk.PresentTelemetry();
+        SX_REQUIRE(chain.ColorSpace() == blackwall::gpu::vk::kColorSpaceSrgbNonlinear ||
+                   chain.ColorSpace() == blackwall::gpu::vk::kColorSpaceHdr10St2084);
+        if (chain.IsHdr10()) {
+            SX_REQUIRE(chain.ColorSpace() == blackwall::gpu::vk::kColorSpaceHdr10St2084);
+            SX_REQUIRE(blackwall::gpu::vk::IsHdr10PresentFormat(chain.Format()));
+            SX_REQUIRE(chain.HdrMetadataApplied());
+        } else {
+            SX_REQUIRE(chain.ColorSpace() == blackwall::gpu::vk::kColorSpaceSrgbNonlinear);
+        }
+        SX_REQUIRE(telemetry.frames_presented >= 1u);
+        SX_REQUIRE(telemetry.hdr10 == chain.IsHdr10());
+        SX_REQUIRE(telemetry.present_wait_enabled == adapter.present_wait_enabled);
+        if (adapter.present_wait_enabled) {
+            SX_REQUIRE(chain.LastPresentId() > 0u);
+            SX_REQUIRE(telemetry.last_present_id == chain.LastPresentId());
+            (void)vk.WaitForPresent(chain, chain.LastPresentId(), 1000000000ull);
+            const auto waited = vk.PresentTelemetry();
+            SX_REQUIRE(waited.present_wait_calls == telemetry.present_wait_calls + 1u);
+            SX_REQUIRE(waited.present_wait_completions + waited.present_wait_timeouts +
+                           waited.present_wait_failures ==
+                       waited.present_wait_calls);
+        } else {
+            SX_REQUIRE(chain.LastPresentId() == 0u);
+        }
+        SX_REQUIRE(telemetry.present_timing_enabled == chain.PresentTimingActive());
+        if (chain.PresentTimingActive()) {
+            SX_REQUIRE(telemetry.present_timing_queries >= 1u);
+        }
+        std::cout << "[PASS] HDR10/present timing: color_space=" << chain.ColorSpace()
+                  << ", hdr10=" << chain.IsHdr10()
+                  << ", metadata=" << chain.HdrMetadataApplied()
+                  << ", present_wait=" << adapter.present_wait_enabled
+                  << ", present_timing=" << chain.PresentTimingActive()
+                  << ", wait_calls=" << telemetry.present_wait_calls
+                  << ", timing_queries=" << telemetry.present_timing_queries << "\n";
     }
 
     DestroyHiddenWindow(window);
@@ -1558,6 +1599,12 @@ int main() {
               << info.descriptor_buffer_enabled
               << ", push_descriptor=" << info.supports_push_descriptor << "/"
               << info.push_descriptor_enabled
+              << ", hdr_metadata=" << info.supports_hdr_metadata << "/"
+              << info.hdr_metadata_enabled
+              << ", present_wait=" << info.supports_present_wait << "/"
+              << info.present_wait_enabled
+              << ", present_timing=" << info.supports_present_timing << "/"
+              << info.present_timing_enabled
               << ", vkd3d_proton=" << info.vkd3d_proton_available << ")\n";
     return 0;
 }

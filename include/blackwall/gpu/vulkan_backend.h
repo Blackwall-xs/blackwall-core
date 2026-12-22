@@ -17,6 +17,25 @@
 
 namespace blackwall {
 
+// Issue #1006: present completion and HDR telemetry reported by the backend.
+struct VulkanPresentTelemetry {
+    uint64_t frames_presented = 0;
+    uint64_t present_wait_calls = 0;
+    uint64_t present_wait_completions = 0;
+    uint64_t present_wait_timeouts = 0;
+    uint64_t present_wait_failures = 0;
+    uint64_t present_wait_total_ns = 0;
+    uint64_t present_wait_last_ns = 0;
+    uint64_t present_timing_queries = 0;
+    uint64_t present_timing_records = 0;
+    uint64_t last_present_id = 0;
+    uint64_t last_present_time_ns = 0;
+    uint64_t refresh_duration_ns = 0;
+    bool present_wait_enabled = false;
+    bool present_timing_enabled = false;
+    bool hdr10 = false;
+};
+
 namespace gpu {
 namespace vk {
 
@@ -354,6 +373,238 @@ private:
     uint32_t hits_ = 0;
 };
 
+// Issue #1006: the device-free decisions behind HDR10/PQ swapchain
+// negotiation, mastering-display metadata, and present_wait/present_timing
+// pacing. The backend feeds its probe into these helpers and the tests check
+// the same decisions with no device.
+
+// VkColorSpaceKHR values the swapchain plan chooses between.
+inline constexpr uint32_t kColorSpaceSrgbNonlinear = 0u;
+inline constexpr uint32_t kColorSpaceHdr10St2084 = 1000104008u;
+// VK_FORMAT_UNDEFINED: the surface accepts any format as presented.
+inline constexpr uint32_t kFormatUndefinedSurface = 0u;
+
+inline bool IsHdr10PresentFormat(uint32_t format) {
+    return format == kFormatR10G10B10A2Unorm || format == kFormatR16G16B16A16Float;
+}
+
+struct SwapchainSurfaceFormat {
+    uint32_t format = 0;
+    uint32_t color_space = kColorSpaceSrgbNonlinear;
+};
+
+struct HdrSwapchainCaps {
+    bool hdr10_requested = false;
+    bool swapchain_colorspace_extension = false;
+    bool hdr_metadata_extension = false;
+    uint32_t preferred_format = kFormatR8G8B8A8Unorm;
+};
+
+struct HdrSwapchainPlan {
+    bool hdr10 = false;
+    uint32_t format = kFormatR8G8B8A8Unorm;
+    uint32_t color_space = kColorSpaceSrgbNonlinear;
+    bool apply_hdr_metadata = false;
+};
+
+inline HdrSwapchainPlan PlanHdrSwapchain(const HdrSwapchainCaps& caps,
+                                         const SwapchainSurfaceFormat* formats,
+                                         size_t format_count) {
+    HdrSwapchainPlan plan;
+    plan.format = caps.preferred_format;
+    plan.color_space = kColorSpaceSrgbNonlinear;
+    if (formats != nullptr && format_count > 0) {
+        bool sdr_match = false;
+        bool have_srgb_fallback = false;
+        uint32_t srgb_fallback = caps.preferred_format;
+        uint32_t first_fallback = caps.preferred_format;
+        for (size_t index = 0; index < format_count; ++index) {
+            const SwapchainSurfaceFormat& candidate = formats[index];
+            if (index == 0 && candidate.format != kFormatUndefinedSurface) {
+                first_fallback = candidate.format;
+            }
+            if (candidate.color_space != kColorSpaceSrgbNonlinear) {
+                continue;
+            }
+            if (!have_srgb_fallback) {
+                srgb_fallback = candidate.format == kFormatUndefinedSurface
+                                    ? caps.preferred_format
+                                    : candidate.format;
+                have_srgb_fallback = true;
+            }
+            if (candidate.format == caps.preferred_format ||
+                candidate.format == kFormatUndefinedSurface) {
+                plan.format = caps.preferred_format;
+                sdr_match = true;
+                break;
+            }
+        }
+        if (!sdr_match) {
+            plan.format = have_srgb_fallback ? srgb_fallback : first_fallback;
+        }
+    }
+    if (!caps.hdr10_requested || !caps.swapchain_colorspace_extension ||
+        !caps.hdr_metadata_extension) {
+        return plan;
+    }
+    bool hdr_match = false;
+    uint32_t hdr_format = caps.preferred_format;
+    if (formats != nullptr) {
+        for (size_t index = 0; index < format_count; ++index) {
+            const SwapchainSurfaceFormat& candidate = formats[index];
+            if (candidate.color_space != kColorSpaceHdr10St2084) {
+                continue;
+            }
+            if (candidate.format == kFormatUndefinedSurface) {
+                if (!hdr_match && IsHdr10PresentFormat(caps.preferred_format)) {
+                    hdr_format = caps.preferred_format;
+                    hdr_match = true;
+                }
+                continue;
+            }
+            if (!IsHdr10PresentFormat(candidate.format)) {
+                continue;
+            }
+            if (candidate.format == caps.preferred_format) {
+                hdr_format = candidate.format;
+                hdr_match = true;
+                break;
+            }
+            if (!hdr_match) {
+                hdr_format = candidate.format;
+                hdr_match = true;
+            }
+        }
+    }
+    if (hdr_match) {
+        plan.hdr10 = true;
+        plan.format = hdr_format;
+        plan.color_space = kColorSpaceHdr10St2084;
+        plan.apply_hdr_metadata = true;
+    }
+    return plan;
+}
+
+struct HdrChromaticity {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct HdrMasteringMetadata {
+    HdrChromaticity red{};
+    HdrChromaticity green{};
+    HdrChromaticity blue{};
+    HdrChromaticity white{};
+    float max_luminance = 0.0f;
+    float min_luminance = 0.0f;
+    float max_content_light_level = 0.0f;
+    float max_frame_average_light_level = 0.0f;
+};
+
+// BT.2020 primaries with a D65 white point and the 1000 nit grade most HDR10
+// surfaces expect.
+inline HdrMasteringMetadata DefaultHdr10Metadata() {
+    HdrMasteringMetadata metadata;
+    metadata.red = HdrChromaticity{0.708f, 0.292f};
+    metadata.green = HdrChromaticity{0.170f, 0.797f};
+    metadata.blue = HdrChromaticity{0.131f, 0.046f};
+    metadata.white = HdrChromaticity{0.3127f, 0.3290f};
+    metadata.max_luminance = 1000.0f;
+    metadata.min_luminance = 0.01f;
+    metadata.max_content_light_level = 1000.0f;
+    metadata.max_frame_average_light_level = 400.0f;
+    return metadata;
+}
+
+struct PresentTimingCaps {
+    bool timing_switch_enabled = false;
+    bool present_id_extension = false;
+    bool present_id_feature = false;
+    bool present_wait_extension = false;
+    bool present_wait_feature = false;
+    bool present_id2_extension = false;
+    bool present_id2_feature = false;
+    bool surface_capabilities2_extension = false;
+    bool calibrated_timestamps_extension = false;
+    bool present_timing_extension = false;
+    bool present_timing_feature = false;
+    bool present_at_absolute_time_feature = false;
+    bool present_at_relative_time_feature = false;
+};
+
+struct PresentTimingPlan {
+    bool supports_present_wait = false;
+    bool supports_present_timing = false;
+    bool enable_present_id = false;
+    bool enable_present_wait = false;
+    bool enable_present_id2 = false;
+    bool enable_present_timing = false;
+    bool absolute_time_pacing = false;
+    bool relative_time_pacing = false;
+    bool record_telemetry = false;
+};
+
+inline PresentTimingPlan PlanPresentTiming(const PresentTimingCaps& caps) {
+    PresentTimingPlan plan;
+    const bool has_present_id = caps.present_id_extension && caps.present_id_feature;
+    const bool has_present_id2 = caps.present_id2_extension && caps.present_id2_feature &&
+                                 caps.surface_capabilities2_extension;
+    plan.supports_present_wait =
+        has_present_id && caps.present_wait_extension && caps.present_wait_feature;
+    plan.supports_present_timing =
+        caps.present_timing_extension && caps.present_timing_feature &&
+        caps.surface_capabilities2_extension && caps.calibrated_timestamps_extension &&
+        has_present_id2;
+    if (!caps.timing_switch_enabled) {
+        return plan;
+    }
+    plan.enable_present_wait = plan.supports_present_wait;
+    plan.enable_present_id = plan.enable_present_wait;
+    plan.enable_present_timing = plan.supports_present_timing;
+    plan.enable_present_id2 = plan.enable_present_timing;
+    plan.absolute_time_pacing =
+        plan.enable_present_timing && caps.present_at_absolute_time_feature;
+    plan.relative_time_pacing =
+        plan.enable_present_timing && caps.present_at_relative_time_feature;
+    plan.record_telemetry = plan.enable_present_wait || plan.enable_present_timing;
+    return plan;
+}
+
+enum class PresentWaitOutcome : uint8_t {
+    Completed = 0,
+    TimedOut = 1,
+    Failed = 2,
+};
+
+inline void ApplyPresentWaitResult(VulkanPresentTelemetry& telemetry,
+                                   PresentWaitOutcome outcome, uint64_t elapsed_ns) {
+    ++telemetry.present_wait_calls;
+    telemetry.present_wait_total_ns += elapsed_ns;
+    telemetry.present_wait_last_ns = elapsed_ns;
+    switch (outcome) {
+        case PresentWaitOutcome::Completed:
+            ++telemetry.present_wait_completions;
+            break;
+        case PresentWaitOutcome::TimedOut:
+            ++telemetry.present_wait_timeouts;
+            break;
+        case PresentWaitOutcome::Failed:
+            ++telemetry.present_wait_failures;
+            break;
+    }
+}
+
+inline void ApplyPresentTimingSample(VulkanPresentTelemetry& telemetry,
+                                     uint64_t present_id, uint64_t present_time_ns) {
+    ++telemetry.present_timing_records;
+    if (present_id != 0u) {
+        telemetry.last_present_id = present_id;
+    }
+    if (present_time_ns != 0u) {
+        telemetry.last_present_time_ns = present_time_ns;
+    }
+}
+
 }  // namespace vk
 }  // namespace gpu
 
@@ -403,6 +654,16 @@ struct VulkanAdapterInfo {
     bool supports_sparse_binding = false;
     bool supports_sparse_residency = false;
     bool sparse_binding_enabled = false;
+    // Issue #1006: HDR10 swapchain and present-wait/present-timing support.
+    bool supports_swapchain_colorspace = false;
+    bool supports_hdr_metadata = false;
+    bool hdr_metadata_enabled = false;
+    bool supports_present_wait = false;
+    bool present_wait_enabled = false;
+    bool supports_present_timing = false;
+    bool present_timing_enabled = false;
+    bool present_timing_absolute = false;
+    bool present_timing_relative = false;
 };
 
 // Cross-platform Vulkan GPU backend (dynamically loads vulkan-1.dll / libvulkan.so.1
@@ -889,6 +1150,8 @@ public:
         // The D3D12 swap effect.
         uint32_t swap_effect = 4;
         bool srgb = false;
+        // Issue #1006: request HDR10/PQ when the surface and device support it.
+        bool hdr10 = false;
     };
 
     // A Vulkan swap chain with its images.
@@ -910,6 +1173,15 @@ public:
         uint32_t Width() const noexcept { return width_; }
         uint32_t Height() const noexcept { return height_; }
         uint32_t Format() const noexcept { return format_; }
+        // Issue #1006: the VkColorSpaceKHR the chain was created with.
+        uint32_t ColorSpace() const noexcept { return color_space_; }
+        // Whether the chain was created in HDR10/PQ with mastering metadata.
+        bool IsHdr10() const noexcept { return hdr10_; }
+        bool HdrMetadataApplied() const noexcept { return hdr_metadata_applied_; }
+        // Whether present timing is active on this chain.
+        bool PresentTimingActive() const noexcept { return present_timing_; }
+        uint64_t LastPresentId() const noexcept { return last_present_id_; }
+        uint64_t RefreshDurationNs() const noexcept { return refresh_duration_ns_; }
 
     private:
         friend class VulkanBackend;
@@ -920,6 +1192,18 @@ public:
         uint32_t width_ = 0;
         uint32_t height_ = 0;
         uint32_t format_ = 0;
+        uint32_t color_space_ = gpu::vk::kColorSpaceSrgbNonlinear;
+        bool hdr10_ = false;
+        bool hdr_metadata_applied_ = false;
+        bool present_timing_ = false;
+        bool timing_absolute_ = false;
+        bool timing_relative_ = false;
+        uint32_t timing_stage_mask_ = 0;
+        uint64_t timing_time_domain_id_ = 0;
+        uint64_t refresh_duration_ns_ = 0;
+        uint64_t next_present_id_ = 0;
+        uint64_t last_present_id_ = 0;
+        uint64_t last_present_time_ns_ = 0;
         // The semaphore the acquire signals and the submit waits on.
         void* semaphore_ = nullptr;
         // The semaphore the submit signals and the present waits on.
@@ -940,6 +1224,13 @@ public:
     Status SubmitAndWaitForSwapchain(CommandList& list, Swapchain& chain);
     // Presents the image at the index.
     Status Present(Swapchain& chain, uint32_t image_index);
+    // Issue #1006: waits for a present id through vkWaitForPresentKHR when the
+    // device enables VK_KHR_present_wait. Records the wait in the present
+    // telemetry whether it completes, times out or fails.
+    Status WaitForPresent(Swapchain& chain, uint64_t present_id,
+                          uint64_t timeout_ns = 1000000000ull);
+    // The present completion and HDR telemetry of this backend.
+    VulkanPresentTelemetry PresentTelemetry() const noexcept;
 
     // --- The render passes -----------------------------------------------------
 
