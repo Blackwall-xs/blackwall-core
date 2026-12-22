@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -411,6 +412,12 @@ class RunEvidenceAccumulator {
 public:
     explicit RunEvidenceAccumulator(RunEvidenceConfig config = RunEvidenceConfig{});
 
+    // Issue #1015: every method is thread safe. The live session feeds the
+    // accumulator from the presenter thread and the terminating paths (frame
+    // stall watchdog, frame cap monitor) finalize it from their own thread, so
+    // the window, the bucket ring, the growth tracker and the peak figures are
+    // serialized by one mutex.
+
     // Memory: the peak private commit and working set are the maxima over
     // every sample taken, so the peak is monotone and never below a sample.
     void SampleMemory(const MemoryTelemetry& telemetry);
@@ -457,19 +464,58 @@ public:
     void SetRunnerVersion(std::string runner_version);
 
     const RunEvidenceConfig& config() const noexcept { return config_; }
-    uint64_t frames_presented() const noexcept { return frames_presented_; }
-    uint64_t frames_refused() const noexcept { return frames_refused_; }
-    uint64_t memory_samples() const noexcept { return memory_samples_; }
-    bool memory_measured() const noexcept { return memory_measured_; }
-    uint64_t peak_private_commit_bytes() const noexcept { return peak_private_commit_bytes_; }
-    uint64_t peak_working_set_bytes() const noexcept { return peak_working_set_bytes_; }
-    uint64_t rss_bytes() const noexcept { return rss_bytes_; }
-    uint64_t commit_bytes() const noexcept { return commit_bytes_; }
-    uint64_t tracked_gpu_bytes() const noexcept { return tracked_gpu_bytes_; }
-    uint64_t peak_tracked_gpu_bytes() const noexcept { return peak_tracked_gpu_bytes_; }
-    MemoryGrowthReport MemoryGrowth() const noexcept { return growth_.Report(); }
-    size_t window_sample_count() const noexcept { return window_.size(); }
-    bool first_frame_seen() const noexcept { return first_frame_seen_; }
+    uint64_t frames_presented() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return frames_presented_;
+    }
+    uint64_t frames_refused() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return frames_refused_;
+    }
+    uint64_t memory_samples() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return memory_samples_;
+    }
+    bool memory_measured() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return memory_measured_;
+    }
+    uint64_t peak_private_commit_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_private_commit_bytes_;
+    }
+    uint64_t peak_working_set_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_working_set_bytes_;
+    }
+    uint64_t rss_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return rss_bytes_;
+    }
+    uint64_t commit_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return commit_bytes_;
+    }
+    uint64_t tracked_gpu_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return tracked_gpu_bytes_;
+    }
+    uint64_t peak_tracked_gpu_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_tracked_gpu_bytes_;
+    }
+    MemoryGrowthReport MemoryGrowth() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return growth_.Report();
+    }
+    size_t window_sample_count() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return window_.size();
+    }
+    bool first_frame_seen() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return first_frame_seen_;
+    }
     // Milliseconds from the run start to the first presented frame; 0 when
     // either has not happened.
     double first_frame_ms() const noexcept;
@@ -485,6 +531,13 @@ public:
     std::string RecordJson() const;
 
 private:
+    // Issue #1015: the unlocked bodies, called with mutex_ held.
+    void SampleMemoryBytesLocked(uint64_t working_set_bytes, uint64_t private_commit_bytes,
+                                 uint64_t tracked_gpu_bytes, uint64_t peak_tracked_gpu_bytes);
+    RunEvidenceWindow SustainedWindowLocked() const;
+    RunEvidenceRecord BuildRecordLocked() const;
+
+    mutable std::mutex mutex_;
     RunEvidenceConfig config_;
     std::deque<int64_t> window_;
     uint64_t frames_presented_ = 0;
@@ -558,6 +611,15 @@ struct RunEvidenceExitFlush {
 // or the record could not be written.
 bool FlushRunEvidenceOnExit(const RunEvidenceExitFlush& observation);
 
+// Issue #1015: drops the process-wide live session `FromEnvironment` cached so
+// a repeated in-process boot re-arms it from the current switches instead of
+// keeping the first boot's session for the life of the process. A session that
+// observed frames and was never finished still writes its destructor-fallback
+// record when it is dropped. `FromEnvironment` also rebinds on its own whenever
+// the switches it read changed, and answers nullptr while the output switch is
+// unset.
+void ResetRunEvidenceSession();
+
 // The process-wide live writer the present pacer feeds. `FromEnvironment`
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
 // not ask for a record pays one cached pointer check per frame and writes
@@ -612,7 +674,16 @@ private:
     bool FinishInternal(const std::string& exit_class, bool device_lost,
                         const std::string& fault, const MemoryTelemetry* memory_sample,
                         bool take_live_memory_sample);
+    // Issue #1015: the unlocked finalization body, called with mutex_ held.
+    bool FinishInternalLocked(const std::string& exit_class, bool device_lost,
+                              const std::string& fault, const MemoryTelemetry* memory_sample,
+                              bool take_live_memory_sample);
+    // Issue #1015: the unlocked due-sample body, called with mutex_ held.
+    void SampleMemoryIfDueLocked(int64_t timestamp_us);
 
+    // Issue #1015: serializes the presenter feed (OnPresent, SampleMemoryIfDue)
+    // against the terminating paths (FlushOnExit, Finish) and the destructor.
+    mutable std::mutex mutex_;
     RunEvidenceAccumulator accumulator_;
     std::string output_path_;
     bool finished_ = false;

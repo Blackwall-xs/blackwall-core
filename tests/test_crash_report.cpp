@@ -33,6 +33,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1067,6 +1068,70 @@ void TestEvidenceAvTraceLockHeld() {
     std::filesystem::remove_all(dump_dir, cleanup_error);
 }
 
+// Issue #1015: the CRT handlers the reporter installed are restored by
+// RemoveCrashReporter, so a repeat install/remove cycle leaves the caller's
+// signal, terminate, invalid-parameter and purecall handlers in place.
+void TestSignalHandler(int) {}
+void TestTerminateHandler() {}
+void TestInvalidParameterHandler(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int,
+                                 uintptr_t) {}
+void TestPurecallHandler() {}
+
+void TestRemoveRestoresCrtHandlers() {
+    const std::string dir = TempDirectory("blackwall_crash_handlers_test");
+    CHECK(!dir.empty());
+    _putenv_s("BLACKWALL_MINIDUMP_DIR", dir.c_str());
+    _putenv_s("BLACKWALL_AV_TRACE", "1");
+
+    // Install the test's own handlers first, saving the process defaults.
+    const auto saved_signal = std::signal(SIGABRT, TestSignalHandler);
+    const auto saved_terminate = std::set_terminate(TestTerminateHandler);
+    const auto saved_invalid = _set_invalid_parameter_handler(TestInvalidParameterHandler);
+    const auto saved_purecall = _set_purecall_handler(TestPurecallHandler);
+
+    blackwall::InstallCrashReporter("handler restore test");
+    CHECK(blackwall::CrashReporterInstalled());
+
+    // The reporter replaced all four handlers (querying returns the current one
+    // and installs the test's again, so the reporter's is put back below).
+    const auto installed_signal = std::signal(SIGABRT, TestSignalHandler);
+    CHECK(installed_signal != TestSignalHandler);
+    const auto installed_terminate = std::set_terminate(TestTerminateHandler);
+    CHECK(installed_terminate != TestTerminateHandler);
+    const auto installed_invalid = _set_invalid_parameter_handler(TestInvalidParameterHandler);
+    CHECK(installed_invalid != TestInvalidParameterHandler);
+    const auto installed_purecall = _set_purecall_handler(TestPurecallHandler);
+    CHECK(installed_purecall != TestPurecallHandler);
+    std::signal(SIGABRT, installed_signal);
+    std::set_terminate(installed_terminate);
+    _set_invalid_parameter_handler(installed_invalid);
+    _set_purecall_handler(installed_purecall);
+
+    blackwall::RemoveCrashReporter();
+    CHECK(!blackwall::CrashReporterInstalled());
+
+    // Removal restored the handlers the reporter saved at install, which were
+    // the test's handlers.
+    const auto restored_signal = std::signal(SIGABRT, TestSignalHandler);
+    CHECK(restored_signal == TestSignalHandler);
+    const auto restored_terminate = std::set_terminate(TestTerminateHandler);
+    CHECK(restored_terminate == TestTerminateHandler);
+    const auto restored_invalid = _set_invalid_parameter_handler(TestInvalidParameterHandler);
+    CHECK(restored_invalid == TestInvalidParameterHandler);
+    const auto restored_purecall = _set_purecall_handler(TestPurecallHandler);
+    CHECK(restored_purecall == TestPurecallHandler);
+
+    // Put the process defaults and the switches back.
+    std::signal(SIGABRT, saved_signal);
+    std::set_terminate(saved_terminate);
+    _set_invalid_parameter_handler(saved_invalid);
+    _set_purecall_handler(saved_purecall);
+    _putenv_s("BLACKWALL_AV_TRACE", "");
+    _putenv_s("BLACKWALL_MINIDUMP_DIR", "");
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dir, cleanup_error);
+}
+
 // Issue #774: the report log is opened for append at install, so two crashes on
 // one folder leave both report blocks in one file.
 void TestCrashReportLogAppends() {
@@ -1118,6 +1183,7 @@ int main(int argc, char** argv) {
     TestFormatWithoutException();
     TestInstallIsIdempotent();
 #if defined(_WIN32)
+    TestRemoveRestoresCrtHandlers();
     TestChildReport();
     TestChildWriteFailureStillPrintsReport();
     TestFreshArtifactsSurviveLargerStamps();

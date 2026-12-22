@@ -27,9 +27,12 @@ struct AtomicWriteOptions {
 
 struct AtomicWriteOutcome {
     bool ok = false;
-    // Replace attempts made (0 when the temporary file could not be written).
+    // Attempts made: every open, write, close or replace attempt the call
+    // spent, the first one included (issue #1015: a failure before the replace
+    // counts too).
     unsigned attempts = 0;
-    // Platform error of the last failed attempt (Win32 code or errno); 0 on success.
+    // Platform error of the last failed attempt (Win32 code on Windows, errno on
+    // other hosts); 0 on success.
     unsigned long last_error = 0;
 };
 

@@ -63,7 +63,35 @@ struct SharedChildRunState {
     std::atomic<uint64_t> save_ledger_ignored;
     std::atomic<uint8_t> save_key[kChildRunStateSaveKeyCapacity];
     std::atomic<uint32_t> ready;
+    // Issue #1015: sequence generation for the multi-field input block, the
+    // save block and the variable-length save_key. Even is stable and odd is a
+    // write in progress; see BeginSeqlockWrite/EndSeqlockWrite. Appended after
+    // ready so the earlier field offsets stay the same as layout version 3.
+    std::atomic<uint64_t> seqlock;
 };
+
+// Issue #1015: the sequence lock around the multi-field blocks. A writer claims
+// an odd generation with a compare-exchange (a second writer spins until the
+// first finishes), writes its fields, then publishes the next even generation
+// with release ordering. A reader samples the generation, reads the fields and
+// retries when it was odd or changed, so a concurrent parent read never tears.
+void BeginSeqlockWrite(SharedChildRunState* page) noexcept {
+    for (;;) {
+        uint64_t sequence = page->seqlock.load(std::memory_order_relaxed);
+        if ((sequence & 1u) == 0u &&
+            page->seqlock.compare_exchange_weak(sequence, sequence + 1u,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+            std::atomic_thread_fence(std::memory_order_release);
+            return;
+        }
+    }
+}
+
+void EndSeqlockWrite(SharedChildRunState* page) noexcept {
+    const uint64_t sequence = page->seqlock.load(std::memory_order_relaxed);
+    page->seqlock.store(sequence + 1u, std::memory_order_release);
+}
 
 constexpr uint64_t kChildRunStateServedPollsOne = 1ull;
 constexpr uint64_t kChildRunStateServedReadingsOne = 1ull << 32;
@@ -189,12 +217,15 @@ void ChildRunStateNoteInputReading(uint32_t kind, bool changed) {
     if (kind >= kChildRunStateInputKindCount) return;
     SharedChildRunState* page = OpenChildPage();
     if (page == nullptr) return;
+    BeginSeqlockWrite(page);
     page->input_served[kind].fetch_add(
         kChildRunStateServedPollsOne + kChildRunStateServedReadingsOne,
         std::memory_order_relaxed);
-    if (!changed) return;
-    page->input_changes[kind].fetch_add(1, std::memory_order_relaxed);
-    page->input_change_total.fetch_add(1, std::memory_order_relaxed);
+    if (changed) {
+        page->input_changes[kind].fetch_add(1, std::memory_order_relaxed);
+        page->input_change_total.fetch_add(1, std::memory_order_relaxed);
+    }
+    EndSeqlockWrite(page);
 }
 
 void ChildRunStateNoteInputPresentedFrame() {
@@ -206,6 +237,7 @@ void ChildRunStateNoteInputPresentedFrame() {
 void ChildRunStateNoteSaveProviderOpened(const char* key) {
     SharedChildRunState* page = OpenChildPage();
     if (page == nullptr) return;
+    BeginSeqlockWrite(page);
     if (key != nullptr && page->save_key[0].load(std::memory_order_relaxed) == 0u) {
         size_t index = 0;
         for (; key[index] != '\0' && index + 1 < kChildRunStateSaveKeyCapacity; ++index) {
@@ -216,21 +248,25 @@ void ChildRunStateNoteSaveProviderOpened(const char* key) {
     }
     page->save_present.store(1, std::memory_order_relaxed);
     page->save_sequence.fetch_add(1, std::memory_order_relaxed);
+    EndSeqlockWrite(page);
 }
 
 void ChildRunStateNoteSaveBlobWritten(uint64_t bytes) {
     SharedChildRunState* page = OpenChildPage();
     if (page == nullptr) return;
+    BeginSeqlockWrite(page);
     page->save_present.store(1, std::memory_order_relaxed);
     page->save_sequence.fetch_add(1, std::memory_order_relaxed);
     page->save_write_count.fetch_add(1, std::memory_order_relaxed);
     page->save_bytes_written.fetch_add(bytes, std::memory_order_relaxed);
+    EndSeqlockWrite(page);
 }
 
 void ChildRunStateNoteSaveBlobRead(bool readback_ok, bool restart_ok,
                                    bool restart_cross_process) {
     SharedChildRunState* page = OpenChildPage();
     if (page == nullptr) return;
+    BeginSeqlockWrite(page);
     page->save_present.store(1, std::memory_order_relaxed);
     page->save_sequence.fetch_add(1, std::memory_order_relaxed);
     page->save_readback_count.fetch_add(1, std::memory_order_relaxed);
@@ -239,6 +275,7 @@ void ChildRunStateNoteSaveBlobRead(bool readback_ok, bool restart_ok,
     if (restart_cross_process) {
         page->save_restart_cross_process.store(1, std::memory_order_relaxed);
     }
+    EndSeqlockWrite(page);
 }
 
 void ChildRunStateNoteSaveLedgerIgnored(uint64_t ignored) {
@@ -330,6 +367,7 @@ bool ChildRunStatePage::Create() {
     for (size_t i = 0; i < kChildRunStateSaveKeyCapacity; ++i) {
         page->save_key[i].store(0u, std::memory_order_relaxed);
     }
+    page->seqlock.store(0u, std::memory_order_relaxed);
     page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
     page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
     mapping_ = mapping;
@@ -341,41 +379,40 @@ bool ChildRunStatePage::Create() {
 #endif
 }
 
-ChildRunStateSnapshot ChildRunStatePage::Read() const noexcept {
-    ChildRunStateSnapshot snapshot;
-    if (view_ == nullptr) return snapshot;
-    const SharedChildRunState* page = static_cast<const SharedChildRunState*>(view_);
-    if (page->magic.load(std::memory_order_acquire) != kChildRunStateMagicValue) return snapshot;
-    if (page->version.load(std::memory_order_relaxed) != kChildRunStateVersionValue) return snapshot;
-    if (page->ready.load(std::memory_order_acquire) != 1u) return snapshot;
-    snapshot.frames_presented = page->frames_presented.load(std::memory_order_relaxed);
-    snapshot.frames_refused = page->frames_refused.load(std::memory_order_relaxed);
-    snapshot.max_frames_stops = page->max_frames_stops.load(std::memory_order_relaxed);
-    snapshot.last_present_tick_ms = page->last_present_tick_ms.load(std::memory_order_relaxed);
-    snapshot.input_presented_frames =
+namespace {
+
+void ReadSnapshotFields(const SharedChildRunState* page,
+                        ChildRunStateSnapshot* snapshot) noexcept {
+    snapshot->frames_presented = page->frames_presented.load(std::memory_order_relaxed);
+    snapshot->frames_refused = page->frames_refused.load(std::memory_order_relaxed);
+    snapshot->max_frames_stops = page->max_frames_stops.load(std::memory_order_relaxed);
+    snapshot->last_present_tick_ms =
+        page->last_present_tick_ms.load(std::memory_order_relaxed);
+    snapshot->input_presented_frames =
         page->input_presented_frames.load(std::memory_order_relaxed);
     for (uint32_t k = 0; k < kChildRunStateInputKindCount; ++k) {
-        snapshot.input_devices_connected[k] =
+        snapshot->input_devices_connected[k] =
             page->input_devices_connected[k].load(std::memory_order_relaxed);
-        snapshot.input_disconnects[k] =
+        snapshot->input_disconnects[k] =
             page->input_disconnects[k].load(std::memory_order_relaxed);
         const uint64_t served = page->input_served[k].load(std::memory_order_relaxed);
-        snapshot.input_polls[k] = served & 0xFFFFFFFFull;
-        snapshot.input_readings[k] = served >> 32;
-        snapshot.input_changes[k] = page->input_changes[k].load(std::memory_order_relaxed);
+        snapshot->input_polls[k] = served & 0xFFFFFFFFull;
+        snapshot->input_readings[k] = served >> 32;
+        snapshot->input_changes[k] = page->input_changes[k].load(std::memory_order_relaxed);
     }
-    snapshot.input_changes_recorded =
+    snapshot->input_changes_recorded =
         page->input_change_total.load(std::memory_order_relaxed);
-    snapshot.save.present = page->save_present.load(std::memory_order_relaxed) != 0;
-    snapshot.save.write_count = page->save_write_count.load(std::memory_order_relaxed);
-    snapshot.save.readback_count = page->save_readback_count.load(std::memory_order_relaxed);
-    snapshot.save.bytes_written = page->save_bytes_written.load(std::memory_order_relaxed);
-    snapshot.save.sequence = page->save_sequence.load(std::memory_order_relaxed);
-    snapshot.save.readback_ok = page->save_readback_ok.load(std::memory_order_relaxed) != 0;
-    snapshot.save.restart_ok = page->save_restart_ok.load(std::memory_order_relaxed) != 0;
-    snapshot.save.restart_cross_process =
+    snapshot->save.present = page->save_present.load(std::memory_order_relaxed) != 0;
+    snapshot->save.write_count = page->save_write_count.load(std::memory_order_relaxed);
+    snapshot->save.readback_count = page->save_readback_count.load(std::memory_order_relaxed);
+    snapshot->save.bytes_written = page->save_bytes_written.load(std::memory_order_relaxed);
+    snapshot->save.sequence = page->save_sequence.load(std::memory_order_relaxed);
+    snapshot->save.readback_ok = page->save_readback_ok.load(std::memory_order_relaxed) != 0;
+    snapshot->save.restart_ok = page->save_restart_ok.load(std::memory_order_relaxed) != 0;
+    snapshot->save.restart_cross_process =
         page->save_restart_cross_process.load(std::memory_order_relaxed) != 0;
-    snapshot.save.ledger_ignored = page->save_ledger_ignored.load(std::memory_order_relaxed);
+    snapshot->save.ledger_ignored =
+        page->save_ledger_ignored.load(std::memory_order_relaxed);
     char key[kChildRunStateSaveKeyCapacity] = {};
     size_t key_length = 0;
     for (; key_length + 1 < kChildRunStateSaveKeyCapacity; ++key_length) {
@@ -383,9 +420,48 @@ ChildRunStateSnapshot ChildRunStatePage::Read() const noexcept {
         if (byte == 0u) break;
         key[key_length] = static_cast<char>(byte);
     }
-    snapshot.save.key.assign(key, key_length);
-    snapshot.present = true;
-    return snapshot;
+    snapshot->save.key.assign(key, key_length);
+    snapshot->present = true;
+}
+
+}  // namespace
+
+ChildRunStateSnapshot ChildRunStatePage::Read() const noexcept {
+    ChildRunStateSnapshot snapshot;
+    if (view_ == nullptr) return snapshot;
+    const SharedChildRunState* page = static_cast<const SharedChildRunState*>(view_);
+    if (page->magic.load(std::memory_order_acquire) != kChildRunStateMagicValue) return snapshot;
+    if (page->version.load(std::memory_order_relaxed) != kChildRunStateVersionValue) return snapshot;
+    if (page->ready.load(std::memory_order_acquire) != 1u) return snapshot;
+    // Issue #1015: retry while a writer holds the sequence odd or moved it, so
+    // every field of the returned snapshot belongs to one stable generation.
+    // A writer's critical section is a handful of stores with no wait and no
+    // call, so an odd generation only stays put when the writer died inside it
+    // (a preempted writer resumes inside a scheduler quantum, far below this
+    // window): after the window the block is read once as the writer left it,
+    // which is then not racing anyone.
+    uint64_t stuck_odd_value = 0;
+    std::chrono::steady_clock::time_point stuck_odd_since{};
+    for (;;) {
+        const uint64_t start = page->seqlock.load(std::memory_order_acquire);
+        if ((start & 1u) != 0u) {
+            const auto now = std::chrono::steady_clock::now();
+            if (start != stuck_odd_value) {
+                stuck_odd_value = start;
+                stuck_odd_since = now;
+            } else if (now - stuck_odd_since > std::chrono::seconds(2)) {
+                ReadSnapshotFields(page, &snapshot);
+                return snapshot;
+            }
+            continue;
+        }
+        stuck_odd_value = 0;
+        ReadSnapshotFields(page, &snapshot);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (page->seqlock.load(std::memory_order_relaxed) == start) {
+            return snapshot;
+        }
+    }
 }
 
 void ChildRunStatePage::SetVersionForTest(uint32_t version) noexcept {

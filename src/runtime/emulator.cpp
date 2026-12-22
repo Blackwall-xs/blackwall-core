@@ -264,6 +264,49 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // left by an earlier BootPackage call in this process cannot leak in.
     gpu::ResetDeviceRemovalState();
 
+    // Issue #1015: drop any live run-evidence session an earlier in-process
+    // boot armed so this boot's switches re-arm a fresh session instead of
+    // keeping the first boot's for the life of the process. A session that
+    // observed frames and was never finished writes its fallback record here.
+    ResetRunEvidenceSession();
+
+    // Issue #1015: one atomic latch coordinates the two terminating paths (the
+    // frame-stall watchdog hook and the off-thread frame-cap monitor) and the
+    // normal teardown: only the thread that flips it from false to true writes
+    // the boot report, flushes the evidence and ends the process.
+    std::atomic<bool> process_exit_claim{false};
+    const auto claim_process_exit = [&process_exit_claim]() {
+        bool expected = false;
+        return process_exit_claim.compare_exchange_strong(expected, true,
+                                                          std::memory_order_acq_rel);
+    };
+    (void)claim_process_exit;
+
+#if defined(_WIN32)
+    // Issue #1015: the native entry path changes the working directory to the
+    // package root for the guest. Put the caller's directory back on every
+    // return and error path so a later in-process step starts where it was.
+    struct CurrentDirectoryGuard {
+        std::string saved;
+        bool captured = false;
+        CurrentDirectoryGuard() {
+            const DWORD needed = GetCurrentDirectoryA(0, nullptr);
+            if (needed > 0) {
+                std::string buffer(needed, '\0');
+                const DWORD copied = GetCurrentDirectoryA(needed, buffer.data());
+                if (copied > 0 && copied < needed) {
+                    buffer.resize(copied);
+                    saved = std::move(buffer);
+                    captured = true;
+                }
+            }
+        }
+        ~CurrentDirectoryGuard() {
+            if (captured) SetCurrentDirectoryA(saved.c_str());
+        }
+    } current_directory_guard;
+#endif
+
     // Issue #836: the opt-in run evidence directory (`--run-dir DIR`). With the
     // switch unset nothing is created and the boot is the one it was before.
     // With it set, the directory is created before the boot report guard so the
@@ -272,6 +315,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     std::string run_dir_error;
     std::string run_dir_explicit_report;
     bool run_dir_ready = false;
+    // Issue #1015: resolve the boot report path in a local and never mutate the
+    // caller's config_.report_path, so a second BootPackage with the same config
+    // resolves its own path and the caller keeps what it passed in.
+    std::string boot_report_path = config_.report_path;
     if (!config_.run_dir.empty()) {
         if (!PrepareRunEvidenceDirectory(config_.run_dir, &run_dir_error)) {
             std::cerr << "[Blackwall][run-evidence-dir] directory not created: "
@@ -280,10 +327,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             run_dir_ready = true;
             const std::string run_boot_report =
                 RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceBootReportFile);
-            if (config_.report_path.empty() || config_.report_path == "-") {
-                config_.report_path = run_boot_report;
-            } else if (config_.report_path != run_boot_report) {
-                run_dir_explicit_report = config_.report_path;
+            if (boot_report_path.empty() || boot_report_path == "-") {
+                boot_report_path = run_boot_report;
+            } else if (boot_report_path != run_boot_report) {
+                run_dir_explicit_report = boot_report_path;
             }
         }
     }
@@ -338,11 +385,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     };
     struct BootReportGuard {
         bool wanted = false;
+        bool written = false;
         std::string path;
         runtime::BootReport* report = nullptr;
         Status* status = nullptr;
-        ~BootReportGuard() {
-            if (!wanted || report == nullptr || status == nullptr) return;
+        void Finish() {
+            if (!wanted || written || report == nullptr || status == nullptr) return;
+            written = true;
             runtime::DisarmBootReportForFault();
             *status = runtime::WriteBootReportJson(path, *report);
             if (!status->ok()) {
@@ -350,6 +399,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                           << status->message << "\n";
             }
         }
+        ~BootReportGuard() { Finish(); }
     };
     // Issue #836: writes run.json and memory.json at every boot return path
     // (after the input and save evidence guards have written their documents),
@@ -367,6 +417,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // document shape.
     struct RunEvidenceDirectoryGuard {
         bool armed = false;
+        bool finished = false;
         std::string directory;
         std::string explicit_report_path;
         std::string title_id;
@@ -444,7 +495,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
 
         void Finish() {
-            if (!armed) return;
+            if (!armed || finished) return;
+            finished = true;
             StopMemorySampler();
             if (!title_id.empty()) {
                 std::string error;
@@ -467,24 +519,26 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
             MemoryTelemetry telemetry = SampleMemoryTelemetry();
             RecordGrowthSample(telemetry);
+            const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
             if (first_memory_sampled) {
-                const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
                 telemetry.peak_rss_bytes =
                     max_u64(max_u64(telemetry.peak_rss_bytes, first_memory.rss_bytes),
                             telemetry.rss_bytes);
                 telemetry.peak_commit_bytes =
                     max_u64(max_u64(telemetry.peak_commit_bytes, first_memory.commit_bytes),
                             telemetry.commit_bytes);
-                telemetry.tracked_gpu_bytes =
-                    max_u64(telemetry.tracked_gpu_bytes, first_memory.tracked_gpu_bytes);
+                telemetry.peak_tracked_gpu_bytes =
+                    max_u64(telemetry.peak_tracked_gpu_bytes, first_memory.tracked_gpu_bytes);
             }
-            const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
             telemetry.peak_rss_bytes =
                 max_u64(telemetry.peak_rss_bytes, observed_peak_rss_bytes);
             telemetry.peak_commit_bytes =
                 max_u64(telemetry.peak_commit_bytes, observed_peak_commit_bytes);
-            telemetry.tracked_gpu_bytes =
-                max_u64(telemetry.tracked_gpu_bytes, observed_peak_tracked_gpu_bytes);
+            // Issue #1015: report the true peak tracked GPU bytes in the peak
+            // member instead of overwriting the instantaneous reading with it.
+            telemetry.peak_tracked_gpu_bytes =
+                max_u64(max_u64(telemetry.peak_tracked_gpu_bytes, telemetry.tracked_gpu_bytes),
+                        observed_peak_tracked_gpu_bytes);
             const MemoryGrowthReport growth = memory_growth.Report();
             RunEvidenceMemoryGrowth growth_document;
             const bool has_growth = growth.samples >= 2;
@@ -543,8 +597,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Constructed after the run-directory guard, so the boot report lands before
     // the run-directory guard finishes and counts the artifacts.
     BootReportGuard boot_report_guard;
-    boot_report_guard.wanted = !config_.report_path.empty() && config_.report_path != "-";
-    boot_report_guard.path = config_.report_path;
+    boot_report_guard.wanted = !boot_report_path.empty() && boot_report_path != "-";
+    boot_report_guard.path = boot_report_path;
     boot_report_guard.report = &last_boot_report_;
     boot_report_guard.status = &last_boot_report_status_;
 
@@ -883,8 +937,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(false);
     struct UncleanEndGuard {
         std::string dir;
+        mutable bool cleared = false;
         void Clear(const char* why) const {
-            if (dir.empty()) return;
+            if (dir.empty() || cleared) return;
+            cleared = true;
             const Status clear_status = runtime::ClearUncleanEndMarker(dir);
             if (!clear_status.ok()) {
                 std::cerr << "[Blackwall][unclean-end] marker not deleted on " << why << ": "
@@ -1169,7 +1225,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     struct InputEvidenceGuard {
         const runtime::ChildRunStateSnapshot* child = nullptr;
         bool child_present = false;
-        ~InputEvidenceGuard() {
+        bool finished = false;
+        void Finish() {
+            if (finished) return;
+            finished = true;
             const char* path = std::getenv(blackwall::input::kInputEvidenceSwitchName);
             if (path == nullptr || path[0] == '\0') return;
             const blackwall::input::InputEvidenceSnapshot snapshot =
@@ -1182,6 +1241,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
             std::cout << blackwall::input::FormatInputEvidenceStatsLine(snapshot, path) << std::endl;
         }
+        ~InputEvidenceGuard() { Finish(); }
     } input_evidence_guard;
     input_evidence_guard.child = &child_evidence_snapshot;
     (void)input_evidence_guard;
@@ -1198,9 +1258,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // the armed switch is still set and before the directory guard counts the
     // artifacts.
     struct AvSyncEvidenceGuard {
-        ~AvSyncEvidenceGuard() {
+        bool finished = false;
+        void Finish() {
+            if (finished) return;
+            finished = true;
             (void)blackwall::audio::FinishAvSyncEvidenceFromEnvironment();
         }
+        ~AvSyncEvidenceGuard() { Finish(); }
     } av_sync_evidence_guard;
     (void)av_sync_evidence_guard;
 
@@ -1214,7 +1278,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     struct SaveEvidenceGuard {
         const runtime::ChildRunStateSnapshot* child = nullptr;
         bool child_present = false;
-        ~SaveEvidenceGuard() {
+        bool finished = false;
+        void Finish() {
+            if (finished) return;
+            finished = true;
             const char* path = std::getenv(blackwall::save_evidence::kSaveEvidenceSwitchName);
             if (path == nullptr || path[0] == '\0') return;
             const blackwall::save_evidence::SaveEvidenceSnapshot snapshot =
@@ -1228,9 +1295,35 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << blackwall::save_evidence::FormatSaveEvidenceStatsLine(snapshot, path)
                       << std::endl;
         }
+        ~SaveEvidenceGuard() { Finish(); }
     } save_evidence_guard;
     save_evidence_guard.child = &child_evidence_snapshot;
     (void)save_evidence_guard;
+
+#if defined(_WIN32)
+    // Issue #1015: the one terminating-exit flush. The frame-stall watchdog
+    // hook and the frame-cap monitor end the process through TerminateProcess,
+    // which runs no scope guard, so the path that claimed process_exit_claim
+    // writes the evidence documents the scope guards would have written, folds
+    // the live evidence session, writes the boot report, clears the unclean-end
+    // marker and flushes stdio before it terminates. A path that loses the
+    // claim never calls this and never touches the report.
+    const auto finalize_terminated_exit = [&](const char* exit_class,
+                                              uint64_t frames_presented,
+                                              const char* unclean_reason) {
+        save_evidence_guard.Finish();
+        av_sync_evidence_guard.Finish();
+        input_evidence_guard.Finish();
+        publish_evidence_exit_class(exit_class);
+        flush_evidence_exit(exit_class, frames_presented);
+        boot_report_guard.Finish();
+        unclean_end_guard.Clear(unclean_reason);
+        run_evidence_dir_guard.Finish();
+        std::cout.flush();
+        std::cerr.flush();
+    };
+    (void)finalize_terminated_exit;
+#endif
 
     if (in_process) {
         StageTimer map_stage(&last_boot_report_, "map");
@@ -1350,6 +1443,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             runtime::FrameStallConfigFromEnvironment();
         runtime::FrameStallWatchdog frame_stall_watchdog(frame_stall_config);
         std::atomic<bool> frame_stall_stop{false};
+        // Issue #1015: true only when the watchdog's own hook claimed the one
+        // process exit latch, so its exit function terminates for that hook and
+        // stands down when another path owns the exit.
+        std::atomic<bool> stall_exit_claimed{false};
         std::thread frame_stall_thread;
         struct FrameStallThreadGuard {
             std::atomic<bool>* stop;
@@ -1362,10 +1459,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         (void)frame_stall_thread_guard;
         if (frame_stall_config.Enabled()) {
             frame_stall_watchdog.SetExitHook([&]() {
-                // The watchdog exits through TerminateProcess, which runs no
-                // scope guard, atexit handler or exception filter, so release
-                // the package drive mapping before the process is terminated.
-                vfs::UnmapPackageDrive();
+                // Issue #1015: only the path that claims the one process exit
+                // latch writes the report, flushes the evidence and terminates;
+                // a path that loses the claim stands down instead of racing a
+                // second WriteBootReportJson or a second TerminateProcess.
+                if (!claim_process_exit()) {
+                    stall_exit_claimed.store(false, std::memory_order_release);
+                    return;
+                }
+                stall_exit_claimed.store(true, std::memory_order_release);
                 // Issue #617 review: never query D3D12XboxGetPresentPacingStats
                 // from the exit hook. It takes the shim's PresentPacingState
                 // mutex, which the stalled presenter thread holds across its
@@ -1376,18 +1478,22 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                     runtime::FrameStallExitFrameCounts();
                 last_boot_report_.frames = stall_frames;
                 last_boot_report_.exit_class = runtime::BootExitClass::Stall;
-                if (boot_report_guard.wanted) {
-                    runtime::DisarmBootReportForFault();
-                    last_boot_report_status_ = runtime::WriteBootReportJson(
-                        boot_report_guard.path, last_boot_report_);
-                }
-                publish_evidence_exit_class(kRunEvidenceExitStall);
-                flush_evidence_exit(kRunEvidenceExitStall, stall_frames.presented);
                 // Issue #759: the watchdog's controlled exit is a clean exit
                 // for the marker, so it deletes it.
-                unclean_end_guard.Clear("stall exit");
-                std::cout.flush();
-                std::cerr.flush();
+                finalize_terminated_exit(kRunEvidenceExitStall, stall_frames.presented,
+                                         "stall exit");
+            });
+            // Issue #1015: the watchdog's own default exit function stamps its
+            // code unconditionally. Terminate for the stall only when this
+            // hook claimed the exit; when the main teardown or the frame-cap
+            // monitor owns the exit, stand down and let it finish.
+            frame_stall_watchdog.SetExitFn([&](int code) {
+                if (!stall_exit_claimed.load(std::memory_order_acquire)) {
+                    return;
+                }
+                vfs::UnmapPackageDrive();
+                ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(code));
+                ::ExitProcess(static_cast<UINT>(code));
             });
             frame_stall_watchdog.Start();
             frame_stall_thread = std::thread([&]() {
@@ -1459,14 +1565,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                 expected, false, std::memory_order_acq_rel)) {
                             break;
                         }
+                        // Issue #1015: the monitor must win the one process
+                        // exit claim before writing anything; a stall watchdog
+                        // or the main teardown that already claimed the exit
+                        // owns the report and the termination.
+                        if (!claim_process_exit()) {
+                            break;
+                        }
                         frame_cap_offthread_stop.store(true, std::memory_order_release);
                         D3D12XBOX_FRAME_CAP_STATS latest{};
                         if (QueryShimFrameCapStats(&latest) && latest.MaxFramesStops > 0) {
                             stats = latest;
                         }
-                        // Release the package drive mapping first: the boot ends
-                        // through TerminateProcess, which runs no scope guard.
-                        vfs::UnmapPackageDrive();
                         last_boot_report_.frames.presented = stats.FramesPresented;
                         last_boot_report_.max_frames_stops = stats.MaxFramesStops;
                         last_boot_report_.exit_class = runtime::BootExitClass::Clean;
@@ -1474,16 +1584,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                             last_boot_report_.device_lost = true;
                             last_boot_report_.device_lost_reason = "removed";
                         }
-                        if (boot_report_guard.wanted) {
-                            runtime::DisarmBootReportForFault();
-                            last_boot_report_status_ = runtime::WriteBootReportJson(
-                                boot_report_guard.path, last_boot_report_);
-                        }
-                        publish_evidence_exit_class(kRunEvidenceExitClean);
-                        flush_evidence_exit(kRunEvidenceExitClean, stats.FramesPresented);
-                        unclean_end_guard.Clear("clean exit");
-                        std::cout.flush();
-                        std::cerr.flush();
+                        finalize_terminated_exit(kRunEvidenceExitClean, stats.FramesPresented,
+                                                 "clean exit");
+                        // Release the package drive mapping before terminating:
+                        // TerminateProcess runs no scope guard.
+                        vfs::UnmapPackageDrive();
                         ::TerminateProcess(::GetCurrentProcess(), 0);
                         ::ExitProcess(0);
                         break;
@@ -1545,10 +1650,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
 #if defined(_WIN32)
         frame_cap_guest_active.store(false, std::memory_order_release);
-        if (frame_cap_offthread_stop.load(std::memory_order_acquire)) {
-            // The monitor claimed an off-thread clean stop and is writing the
-            // report and ending the process; wait for it without touching the
-            // report or the guards it is writing through.
+        // Issue #1015: the main teardown claims the same process exit latch
+        // before it touches the report, so a watchdog or monitor that fires in
+        // the teardown window loses the claim and stands down instead of racing
+        // WriteBootReportJson or stamping a second exit code. A path that
+        // already claimed the exit owns the report and the guards it writes
+        // through, so the main thread waits without touching them.
+        if (!claim_process_exit()) {
             for (;;) std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         }
         frame_cap_monitor_stop.store(true, std::memory_order_release);

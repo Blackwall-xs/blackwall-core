@@ -7,6 +7,7 @@
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 
+#include <atomic>
 #include <csignal>
 #include <cstdarg>
 #include <cstdint>
@@ -53,9 +54,48 @@ constexpr size_t kEvidenceSwitchName = 48;
 char g_context[kContextCapacity] = {};
 LPTOP_LEVEL_EXCEPTION_FILTER g_previous = nullptr;
 bool g_installed = false;
-// A fault inside the report itself leaves this set and the process is left to
-// the filter that was already there, rather than recursing.
-bool g_reporting = false;
+// Issue #1015: the filter and the fixed formatter write into static scratch
+// buffers and the one report buffer, so two threads faulting at once would
+// overwrite each other. One atomic_flag spin serializes the report path and a
+// per-thread recursion depth lets the faulting thread re-enter the formatter
+// (a fault inside the report itself) without deadlocking on its own lock.
+std::atomic_flag g_report_lock = ATOMIC_FLAG_INIT;
+thread_local int t_report_lock_depth = 0;
+// A fault inside the report itself leaves this set on that thread and is left
+// to the filter that was already there, rather than recursing.
+thread_local bool t_reporting = false;
+
+class ReportLockGuard {
+  public:
+    ReportLockGuard() {
+        if (t_report_lock_depth == 0) {
+            while (g_report_lock.test_and_set(std::memory_order_acquire)) {
+                YieldProcessor();
+            }
+        }
+        ++t_report_lock_depth;
+    }
+    ~ReportLockGuard() {
+        --t_report_lock_depth;
+        if (t_report_lock_depth == 0) {
+            g_report_lock.clear(std::memory_order_release);
+        }
+    }
+    ReportLockGuard(const ReportLockGuard&) = delete;
+    ReportLockGuard& operator=(const ReportLockGuard&) = delete;
+
+  private:
+};
+
+// Issue #1015: the CRT handlers the reporter replaced, restored on removal so
+// an in-process boot that removes the reporter leaves the caller's handlers in
+// place.
+using CrashSignalHandler = void (*)(int);
+CrashSignalHandler g_previous_signal_handler = SIG_DFL;
+std::terminate_handler g_previous_terminate_handler = nullptr;
+_invalid_parameter_handler g_previous_invalid_parameter_handler = nullptr;
+_purecall_handler g_previous_purecall_handler = nullptr;
+bool g_abort_hooks_installed = false;
 // Issue #774: the filter formats into this static buffer and writes it with raw
 // WriteFile calls. The append handle is opened at install time, so the fault
 // path neither opens a file nor touches the heap or the CRT stdio lock.
@@ -1127,6 +1167,10 @@ void AppendFixedBootTrace(FixedText* out) {
 size_t FormatCrashReportIntoFixed(const char* context, const void* exception_pointers, char* out,
                                   size_t capacity) {
     if (out == nullptr || capacity == 0) return 0;
+    // Issue #1015: the symbol, symbol text and impact buffers below are static.
+    // The spin lock serializes them across faulting threads; the per-thread
+    // recursion depth lets the filter's own call (which holds the lock) through.
+    ReportLockGuard lock;
     out[0] = '\0';
     FixedText text{out, capacity};
     text.Raw("[Blackwall][crash] ");
@@ -1168,10 +1212,11 @@ size_t FormatCrashReportIntoFixed(const char* context, const void* exception_poi
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
-    if (g_reporting) {
+    if (t_reporting) {
         return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
     }
-    g_reporting = true;
+    t_reporting = true;
+    ReportLockGuard lock;
     // Issue #569: the observer records the fault first, so the caller's own
     // document carries the exception even when the report below cannot run.
     if (g_fault_observer != nullptr) {
@@ -1193,7 +1238,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
         runtime::WriteRawHandle(g_report_file, g_report, length);
     }
     runtime::WriteRawHandle(runtime::RawStderrHandle(), g_report, length);
-    g_reporting = false;
+    t_reporting = false;
     // The drive mapping and anything else already chained still has to run.
     return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -1260,7 +1305,7 @@ void InstallCrashReporter(const std::string& context) {
     if (g_installed) {
         return;
     }
-    g_reporting = false;
+    t_reporting = false;
     g_previous = SetUnhandledExceptionFilter(&CrashFilter);
     g_installed = true;
     ArmSelfMinidump();
@@ -1269,10 +1314,16 @@ void InstallCrashReporter(const std::string& context) {
         g_tracing = g_trace_handle != nullptr;
         WriteReport(g_tracing ? "[Blackwall][av-trace] first-chance tracer installed\n"
                               : "[Blackwall][av-trace] tracer install FAILED\n");
-        std::signal(SIGABRT, &AbortSignalHandler);
-        std::set_terminate(&TerminateHandler);
-        _set_invalid_parameter_handler(&InvalidParameterHandler);
-        _set_purecall_handler(&PurecallHandler);
+        // Issue #1015: save the handlers the CRT carried before replacing them
+        // so RemoveCrashReporter puts them back for the caller's next phase.
+        const CrashSignalHandler previous_signal = std::signal(SIGABRT, &AbortSignalHandler);
+        g_previous_signal_handler =
+            previous_signal != SIG_ERR ? previous_signal : SIG_DFL;
+        g_previous_terminate_handler = std::set_terminate(&TerminateHandler);
+        g_previous_invalid_parameter_handler =
+            _set_invalid_parameter_handler(&InvalidParameterHandler);
+        g_previous_purecall_handler = _set_purecall_handler(&PurecallHandler);
+        g_abort_hooks_installed = true;
         WriteReport("[Blackwall][abort-trace] abort hooks installed\n");
     }
 #else
@@ -1290,10 +1341,25 @@ void RemoveCrashReporter() {
         g_trace_handle = nullptr;
         g_tracing = false;
     }
+    // Issue #1015: put back the CRT signal, terminate, invalid-parameter and
+    // purecall handlers the reporter replaced at install time.
+    if (g_abort_hooks_installed) {
+        std::signal(SIGABRT, g_previous_signal_handler);
+        if (g_previous_terminate_handler != nullptr) {
+            std::set_terminate(g_previous_terminate_handler);
+        }
+        _set_invalid_parameter_handler(g_previous_invalid_parameter_handler);
+        _set_purecall_handler(g_previous_purecall_handler);
+        g_previous_signal_handler = SIG_DFL;
+        g_previous_terminate_handler = nullptr;
+        g_previous_invalid_parameter_handler = nullptr;
+        g_previous_purecall_handler = nullptr;
+        g_abort_hooks_installed = false;
+    }
     SetUnhandledExceptionFilter(g_previous);
     g_previous = nullptr;
     g_installed = false;
-    g_reporting = false;
+    t_reporting = false;
     g_context[0] = 0;
     if (g_report_file != INVALID_HANDLE_VALUE) {
         CloseHandle(g_report_file);
