@@ -105,6 +105,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_GPU_BCPACK", "codec path, armed through its environment switch"},
     {"BLACKWALL_GPU_FLIGHT_RECORDER", "diagnostic burst flight recorder, not a title behaviour"},
     {"BLACKWALL_GPU_UPLOAD_SUBALLOC_SLABS", "memory allocation policy, armed through its environment switch"},
+    {"BLACKWALL_XMEM_HUGE_CODE_PAGES", "memory mapping policy, armed through its environment switch"},
     {"BLACKWALL_IMMUTABLE_RANGE_TRACKING", "memory coherence policy, armed through its environment switch"},
     {"BLACKWALL_IMPACT_STATS", "per-call impact statistics, not a title behaviour"},
     {"BLACKWALL_LIST_CLOSE_TRANSIENT_CONST", "memory coherence policy, armed through its environment switch"},

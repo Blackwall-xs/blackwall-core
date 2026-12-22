@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -2825,11 +2826,153 @@ void TestDirtyWatchProtectionCounters() {
     watch.UnregisterRange(range_base, range_size);
     SX_REQUIRE(!watch.IsRangeRegistered(range_base, range_size));
     SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
+#elif defined(__linux__)
+    // Issue #1009: the Linux watch protects a range, a write faults into the
+    // handler (the signal fallback is forced so the fallback path runs on any
+    // host), the take reports the index and re-arms the page, a refused
+    // protection moves the page failure counter, and the counters are
+    // readable through the shared-view test seam.
+    ForceXMemDirtyWatchSignalBackendForTest(true);
+    void* block = mmap(nullptr, 2 * kXMemPageBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SX_REQUIRE(block != MAP_FAILED);
+    const uint64_t token = 0x0000000094200001ull;
+    const uint64_t faults_before = watch.HandledFaultCount();
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, token, 7).ok());
+    SX_REQUIRE(watch.ProtectedRangeCount() == ranges_before + 1);
+    SX_REQUIRE(watch.WatchedByteCount() == bytes_before + kXMemPageBytes);
+    SX_REQUIRE(watch.WatchedPageCountFor(token) >= kXMemPageBytes / 4096);
+    SX_REQUIRE(watch.WatchedShardCount() >= 1u);
+
+    auto* view = static_cast<volatile uint8_t*>(block);
+    view[0] = 0x5A;  // write fault answered by the SIGSEGV handler
+    SX_REQUIRE(view[0] == 0x5A);
+    SX_REQUIRE(watch.HandledFaultCount() > faults_before);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 7);
+    dirty.clear();
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+
+    view[0] = 0xA5;  // re-armed page faults again
+    SX_REQUIRE(view[0] == 0xA5);
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 7);
+
+    XMemDirtyWatchSharedView shared = ReadXMemDirtyWatchSharedViewForTest();
+    SX_REQUIRE(shared.watched_pages >= kXMemPageBytes / 4096);
+    SX_REQUIRE(shared.protected_ranges == ranges_before + 1);
+    SX_REQUIRE(shared.watched_bytes == bytes_before + kXMemPageBytes);
+    SX_REQUIRE(shared.handled_faults > faults_before);
+
+    // A range with no readable mapping cannot be protected and is refused
+    // whole, counted as a page failure with the counters left alone.
+    void* unreadable = mmap(nullptr, kXMemPageBytes, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SX_REQUIRE(unreadable != MAP_FAILED);
+    const uint64_t failures_before = watch.PageFailureCount();
+    const Status refused = watch.Watch(unreadable, kXMemPageBytes, token + 1, 1);
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(watch.PageFailureCount() > failures_before);
+    SX_REQUIRE(watch.ProtectedRangeCount() == ranges_before + 1);
+    SX_REQUIRE(watch.WatchedByteCount() == bytes_before + kXMemPageBytes);
+    munmap(unreadable, kXMemPageBytes);
+
+    // The final unwatch restores the original protection: a write no longer
+    // faults and reports nothing.
+    watch.Unwatch(block, kXMemPageBytes);
+    SX_REQUIRE(watch.WatchedPageCountFor(token) == 0);
+    view[0] = 0x3C;
+    SX_REQUIRE(view[0] == 0x3C);
+    dirty.clear();
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+    munmap(block, 2 * kXMemPageBytes);
+
+    const uint64_t range_base = 0x0000015900000000ull;
+    const uint64_t range_size = 3 * kXMemPageBytes;
+    const size_t registered_before = watch.RegisteredRangeCount();
+    SX_REQUIRE(watch.RegisterRange(range_base, range_size).ok());
+    SX_REQUIRE(watch.IsRangeRegistered(range_base, range_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before + 1);
+    watch.UnregisterRange(range_base, range_size);
+    SX_REQUIRE(!watch.IsRangeRegistered(range_base, range_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
 #else
     (void)ranges_before;
     (void)bytes_before;
 #endif
 }
+
+#if defined(__linux__)
+void TestLinuxDirtyWatchBackendAndFallback() {
+    // Issue #1009: the Linux probe names a usable backend, the signal fallback
+    // can be forced so the fallback path is exercised on any host, and the
+    // huge-page code switch is opt-in and refuses a range that is not a
+    // read-execute 2 MiB aligned code mapping.
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    unsetenv("BLACKWALL_XMEM_HUGE_CODE_PAGES");
+    SX_REQUIRE(XMemDirtyPageWatch::Supported());
+    const XMemDirtyWatchProbe probe = XMemDirtyPageWatch::Probe();
+    SX_REQUIRE(probe.signal_mprotect);
+    SX_REQUIRE(probe.backend != XMemDirtyWatchBackend::None);
+    if (probe.backend == XMemDirtyWatchBackend::UserfaultfdAsyncWriteProtect) {
+        SX_REQUIRE(probe.userfaultfd_async_wp);
+        SX_REQUIRE(probe.pagemap_scan);
+    } else {
+        SX_REQUIRE(probe.backend == XMemDirtyWatchBackend::SignalMprotect);
+    }
+    SX_REQUIRE(std::strcmp(XMemDirtyPageWatch::BackendName(probe.backend), "none") != 0);
+
+    ForceXMemDirtyWatchSignalBackendForTest(true);
+    SX_REQUIRE(XMemDirtyPageWatch::Backend() == XMemDirtyWatchBackend::SignalMprotect);
+    SX_REQUIRE(std::strcmp(XMemDirtyPageWatch::BackendName(XMemDirtyWatchBackend::SignalMprotect),
+                           "mprotect-sigsegv") == 0);
+
+    const uint64_t collapsed_ranges_before = watch.CollapsedRangeCount();
+    const uint64_t collapsed_bytes_before = watch.CollapsedByteCount();
+    void* page = mmap(nullptr, kXMemPageBytes, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SX_REQUIRE(page != MAP_FAILED);
+    // The switch is off by default, so the opt-in promotion is refused.
+    SX_REQUIRE(!watch.PromoteCodePages(page, kXMemPageBytes).ok());
+    SX_REQUIRE(watch.CollapsedRangeCount() == collapsed_ranges_before);
+    SX_REQUIRE(watch.CollapsedByteCount() == collapsed_bytes_before);
+
+    // With the switch on, a writable data page is still refused and nothing
+    // is collapsed: only read-execute code pages are promoted.
+    setenv("BLACKWALL_XMEM_HUGE_CODE_PAGES", "1", 1);
+    SX_REQUIRE(!watch.PromoteCodePages(page, kXMemPageBytes).ok());
+    SX_REQUIRE(watch.CollapsedRangeCount() == collapsed_ranges_before);
+    SX_REQUIRE(watch.CollapsedByteCount() == collapsed_bytes_before);
+    if (probe.huge_page_collapse) {
+        const size_t two_mib = 2u * 1024u * 1024u;
+        void* code = mmap(nullptr, 2 * two_mib, PROT_READ | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        SX_REQUIRE(code != MAP_FAILED);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(code);
+        const uintptr_t aligned = (base + two_mib - 1) & ~static_cast<uintptr_t>(two_mib - 1);
+        // A range that is not 2 MiB aligned is refused.
+        SX_REQUIRE(!watch.PromoteCodePages(reinterpret_cast<void*>(aligned + 4096), two_mib).ok());
+        const Status promoted = watch.PromoteCodePages(reinterpret_cast<void*>(aligned), two_mib);
+        if (promoted.ok()) {
+            SX_REQUIRE(watch.CollapsedRangeCount() == collapsed_ranges_before + 1);
+            SX_REQUIRE(watch.CollapsedByteCount() == collapsed_bytes_before + two_mib);
+        } else {
+            // A host that reports collapse but refuses this mapping still
+            // leaves the counters alone.
+            SX_REQUIRE(watch.CollapsedRangeCount() == collapsed_ranges_before);
+            SX_REQUIRE(watch.CollapsedByteCount() == collapsed_bytes_before);
+        }
+        munmap(code, 2 * two_mib);
+    }
+    unsetenv("BLACKWALL_XMEM_HUGE_CODE_PAGES");
+    munmap(page, kXMemPageBytes);
+}
+#endif
 
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
@@ -3089,6 +3232,9 @@ int main(int argc, char** argv) {
         {"guest-route-armed-watch", TestGuestRouteArmedWatch},
         {"guest-route-protection-counters", TestGuestRouteProtectionCounters},
         {"dirty-watch-protection-counters", TestDirtyWatchProtectionCounters},
+#if defined(__linux__)
+        {"linux-dirty-watch-backend", TestLinuxDirtyWatchBackendAndFallback},
+#endif
         {"runtime-selftest", TestRuntimeSelfTest},
 #if defined(_WIN32)
         {"i1014-shared-registry-and-watch", TestI1014SharedRegistryAndWatchFreshView},

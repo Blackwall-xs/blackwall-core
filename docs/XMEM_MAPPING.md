@@ -212,6 +212,57 @@ Tests are `tests/test_xmem_filebacked_veh.cpp` (the backing and the watch) and
 `tests/test_xmem_gpu_sync.cpp` (the notifications and the shadows); neither
 needs a GPU and neither uses a title.
 
+## Linux dirty-page watch backend (issue #1009)
+
+The Windows branch takes watched pages read-only and answers the write fault in
+a vectored exception handler. Linux is no longer a stub: the watch probes two
+mechanisms once per process (`XMemDirtyPageWatch::Probe`, `Backend` and
+`BackendName`) and serves the same contract - watch, unwatch, take and forget,
+with the caller's token and index, the 64 MiB address shards and the radix
+dirty bitmaps - through whichever one the host offers.
+
+- **userfaultfd asynchronous write-protect with `PAGEMAP_SCAN`.** The probe
+  opens `/dev/userfaultfd` (falling back to `SYS_userfaultfd`) and issues
+  `UFFDIO_API` requesting `UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED`,
+  and scans one owned page through `/proc/self/pagemap` with the Linux 6.7
+  `PAGEMAP_SCAN` ioctl. Both must be answered or this backend is not selected.
+  When selected, a watched range is registered with `UFFDIO_REGISTER` in
+  `UFFDIO_REGISTER_MODE_WP` mode and write-protected with `UFFDIO_WRITEPROTECT`;
+  a write is resolved by the kernel without a signal, a reader thread drains
+  the queued `UFFD_EVENT_PAGEFAULT` write-protect events into the shard bitmap,
+  and `TakeDirty` calls `PAGEMAP_SCAN` with `PM_SCAN_WP_MATCHING |
+  PM_SCAN_CHECK_WPASYNC` and `category_mask`/`return_mask` `PAGE_IS_WRITTEN`
+  to report the written pages and re-arm them in one ioctl. `Unwatch` and
+  `Forget` write-enable and unregister the ranges they drop.
+- **Fallback: `mprotect` plus a `SA_SIGINFO` `SIGSEGV` handler.** When
+  userfaultfd is unprivileged-disabled (`vm.unprivileged_userfaultfd=0`), the
+  node or syscall is missing or refused, or the kernel predates the feature,
+  the backend is `SignalMprotect`. `Watch` reads `/proc/self/maps` for the
+  original protection of every page and drops `PROT_WRITE` with `mprotect`;
+  the first write faults, the handler looks the page up in its shard, records
+  its dirty bit only after `mprotect` grants `PROT_WRITE` back, and returns so
+  the instruction retries. A fault that is not a watched page is chained to the
+  previous `SIGSEGV` disposition, and a refused `mprotect` counts a rejected
+  fault and changes nothing. A failed `Watch` rolls every page back and erases
+  only the entries it inserted, and overlapping watches share one entry with a
+  holder count, as on Windows. `ForceXMemDirtyWatchSignalBackendForTest` forces
+  the fallback so its path is exercised on hosts whose kernel offers
+  userfaultfd.
+- **Read-execute code page promotion.** `PromoteCodePages` collapses a mapped
+  code range to 2 MiB huge pages with `madvise(MADV_COLLAPSE)` (probed once and
+  reported as `Probe().huge_page_collapse`). It is opt-in behind
+  `BLACKWALL_XMEM_HUGE_CODE_PAGES=1` (exact `1`, off by default) and refuses a
+  range that is not 2 MiB aligned, not a multiple of 2 MiB, or not mapped
+  read-execute. `CollapsedRangeCount` and `CollapsedByteCount` count the
+  accepted ranges; Windows refuses with `NotImplemented`.
+
+The Linux tests live in `tests/test_xmem_mapping.cpp` and run in the
+`test_xmem_mapping_host` target (`linux-safe;cpu`): the Linux arm of
+`dirty-watch-protection-counters` (watch, write fault, take, reset, refused
+protection, counters, unwatch, range registration) and
+`linux-dirty-watch-backend` (probe consistency, the forced fallback, the
+opt-in huge page switch and its refusals).
+
 ## Per-range rung policy (ADR 0004)
 
 The heap plan above is one per adapter, and on its own it is the wrong
@@ -507,7 +558,9 @@ set, print their stderr line, and leave the test working directory empty.
   no current title path reaches this engine.
 - The dirty-page watch is a run-time option and costs a fault per host page
   per ask: the first write to a page after it was watched, or after its pages
-  were reported, traps into the handler. It is off by default for that reason,
+  were reported, traps into the handler (on the Linux userfaultfd backend the
+  write is resolved by the kernel and the take costs one `PAGEMAP_SCAN` walk
+  per watched run instead of a signal). It is off by default for that reason,
   and a title that writes a large range every frame pays one fault per 4 KiB of
   it. The handler is installed once for the whole process and is not removed,
   and a watch only sees writes from threads of this process: a debugger or a
@@ -520,7 +573,16 @@ set, print their stderr line, and leave the test working directory empty.
   write. The permission epoch a handled fault moves is batched to one bump per
   burst, so a cached region answer that still says read-only can outlive the
   first fault of the burst until the next explicit protection change or take;
-  the stale answer is the conservative one.
+  the stale answer is the conservative one. On Linux the userfaultfd backend
+  also depends on the running kernel accepting `PAGEMAP_SCAN` and the two
+  write-protect features: a host that answers only one of them falls back to
+  the `mprotect` plus `SIGSEGV` path, which is the path the Linux CI lane
+  exercises on a runner where unprivileged userfaultfd is disabled. The
+  Linux signal handler takes the page's shard mutex, the same way the Windows
+  vectored handler does, so a fault taken while the faulting thread already
+  holds that shard's mutex would not be answered. Code page promotion
+  (`BLACKWALL_XMEM_HUGE_CODE_PAGES`) is Linux only and its effect is reported
+  as counters, not as a measured frame-time delta.
 - `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
   and the unified manager when they are constructed, and by the guest XMem
   allocator per guest allocation (issues #847 and #942). The switches are

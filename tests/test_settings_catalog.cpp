@@ -512,6 +512,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_XMA_NO_AVX2", "bool"},
     {"BLACKWALL_XMA_SYNC_DECODE", "bool"},
     {"BLACKWALL_XMEM_FILEBACKED", "bool"},
+    {"BLACKWALL_XMEM_HUGE_CODE_PAGES", "bool"},
     {"BLACKWALL_XMEM_MAPPING", "bool"},
     {"BLACKWALL_XMEM_OPEN_HEAP", "bool"},
     {"BLACKWALL_XMEM_PROMOTION", "bool"},
