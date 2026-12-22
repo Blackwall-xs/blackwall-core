@@ -14,6 +14,7 @@
 
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/loader/thread_lifecycle.h"
+#include "blackwall/loader/title_thread_attach.h"
 #include "blackwall/runtime/hle_api.h"
 
 #if defined(_WIN32)
@@ -59,8 +60,8 @@ constexpr uint32_t kMaxTlsBytes = 64u * 1024u * 1024u;
 
 struct TlsSlot {
     std::atomic<void*> helper{nullptr};
-    uint8_t* guest_base = nullptr;
-    const PIMAGE_TLS_CALLBACK* callbacks = nullptr;
+    std::atomic<uint8_t*> guest_base{nullptr};
+    std::atomic<const PIMAGE_TLS_CALLBACK*> callbacks{nullptr};
     // Off until the mapper has made the image executable and run its
     // process-attach callbacks; stays off if the mapper was told not to run them.
     std::atomic<bool> callbacks_enabled{false};
@@ -103,6 +104,12 @@ class TlsSpinLock {
 
 TlsSpinLock g_tls_mutex;
 std::atomic<uint32_t> g_carrier_counter{0};
+// Keeps the runner's .CRT$XLX TLS callback object linked whenever the guest
+// TLS carrier is present: it is the single delivery path for guest thread
+// notifications through ThreadLifecycleDispatch.
+using TitleThreadAttachCallbackFn = void (*)(void*, uint32_t, void*);
+TitleThreadAttachCallbackFn volatile g_thread_attach_callback_anchor =
+    &blackwall::loader::TitleThreadAttachCallback;
 // Bumped whenever the set of attached guest images changes, so a thread knows
 // its guest TLS array was built against the current set. Guarded by g_tls_mutex.
 std::atomic<uint32_t> g_tls_generation{1};
@@ -180,15 +187,13 @@ void ForEachThreadTeb(Fn fn) {
 // Entry point of every carrier DLL (reached through a jmp stub). Runs under the
 // loader lock, like real TLS callbacks, and must not take g_tls_mutex.
 //
-// A module's thread notifications are delivered here, by its own carrier: the
-// host loader sends DLL_THREAD_ATTACH/DLL_THREAD_DETACH to every loaded module,
-// the carrier is one of them, and this is the only place the notification for
-// that module exists. What may not happen here is a call into code that keeps
-// per-thread state of its own: for an executable the guest's static block
-// replaces TLS slot 0, so the host's own thread-locals (the CRT's static-init
-// epoch among them) would be written into the guest's template. The registry in
-// ThreadLifecycleDispatch is therefore read by the runner, not from here.
+// Guest thread notifications are delivered by the runner's .CRT$XLX callback
+// through ThreadLifecycleDispatch, which keeps its own copy-on-write snapshot
+// and never walks fields DetachTls can clear. This carrier keeps only the
+// slot-0 giveback safety net; taking g_tls_mutex here would deadlock against
+// AttachTls, which holds it while calling LoadLibraryW under the loader lock.
 BOOL WINAPI TlsCarrierMain(HINSTANCE carrier, DWORD reason, LPVOID /*reserved*/) {
+    (void)g_thread_attach_callback_anchor;
     if (reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH) {
         return TRUE;
     }
@@ -202,11 +207,6 @@ BOOL WINAPI TlsCarrierMain(HINSTANCE carrier, DWORD reason, LPVOID /*reserved*/)
         // host CRT code (e.g. MSVCP140's _Mtx_lock) on worker threads created by
         // XTaskQueue/D3D12 after mapping. GiveBackSlot0 on DLL_THREAD_DETACH is
         // kept as a no-op safety net.
-        if (slot.callbacks_enabled.load(std::memory_order_acquire)) {
-            for (const PIMAGE_TLS_CALLBACK* cb = slot.callbacks; cb && *cb; ++cb) {
-                (*cb)(slot.guest_base, reason, nullptr);
-            }
-        }
         if (slot.takes_slot0 && reason == DLL_THREAD_DETACH) {
             // The loader frees every slot of an exiting thread exactly once.
             GiveBackSlot0(NtCurrentTeb(), slot);
@@ -454,8 +454,9 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
     TlsSlot& slot = g_tls_slots[slot_index];
     slot.used = true;
     ++g_tls_generation;
-    slot.guest_base = image_base;
-    slot.callbacks = reinterpret_cast<const PIMAGE_TLS_CALLBACK*>(dir->AddressOfCallBacks);
+    slot.guest_base.store(image_base, std::memory_order_release);
+    slot.callbacks.store(reinterpret_cast<const PIMAGE_TLS_CALLBACK*>(dir->AddressOfCallBacks),
+                         std::memory_order_release);
     slot.index = index;
     slot.takes_slot0 = is_exe && index != 0;
     slot.saved_offset = saved_offset;
@@ -489,10 +490,11 @@ void EnableTlsCallbacks(TlsBinding* binding) {
     // Subscribed here rather than in AttachTls: until this point the image is
     // not executable and its process-attach callbacks have not run, so a thread
     // notification must not reach it.
+    void* const guest_base = slot.guest_base.load(std::memory_order_acquire);
+    const auto* const callbacks = slot.callbacks.load(std::memory_order_acquire);
     ThreadLifecycleDispatch::Instance().RegisterModule(
-        slot.guest_base, reinterpret_cast<const ThreadLifecycleCallback*>(slot.callbacks),
-        std::string());
-    ThreadLifecycleDispatch::Instance().EnableModule(slot.guest_base, true);
+        guest_base, reinterpret_cast<const ThreadLifecycleCallback*>(callbacks), std::string());
+    ThreadLifecycleDispatch::Instance().EnableModule(guest_base, true);
 }
 
 void DetachTls(TlsBinding* binding) {
@@ -527,10 +529,11 @@ void DetachTls(TlsBinding* binding) {
             slot.callbacks_enabled.store(false, std::memory_order_release);
             // Withdrawn before the image can be unmapped: the subscription holds
             // a pointer into it.
-            ThreadLifecycleDispatch::Instance().UnregisterModule(slot.guest_base);
+            ThreadLifecycleDispatch::Instance().UnregisterModule(
+                slot.guest_base.load(std::memory_order_acquire));
             slot.helper.store(nullptr, std::memory_order_release);
-            slot.callbacks = nullptr;
-            slot.guest_base = nullptr;
+            slot.callbacks.store(nullptr, std::memory_order_release);
+            slot.guest_base.store(nullptr, std::memory_order_release);
             slot.used = false;
             ++g_tls_generation;
         }

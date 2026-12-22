@@ -3,6 +3,8 @@
 
 #include "blackwall/loader/title_thread_attach.h"
 
+#include "blackwall/loader/thread_lifecycle.h"
+
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -107,6 +109,12 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
     if (reason != kThreadAttachReason && reason != kThreadDetachReason) {
         return;
     }
+    // Guest images with TLS callbacks subscribe to the lifecycle registry; the
+    // runner's TLS callback is the one delivery path that reaches them even
+    // though their carrier modules are not known to the title DLL registry.
+    ThreadLifecycleDispatch::Instance().Dispatch(reason == kThreadAttachReason
+                                                     ? ThreadLifecycleEvent::Attach
+                                                     : ThreadLifecycleEvent::Detach);
     const auto current = Snapshot().load(std::memory_order_acquire);
     if (current->empty()) {
         return;
