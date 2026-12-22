@@ -115,6 +115,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_PIX3_TIMING", "PIX3 marker emission, not a title behaviour"},
     {"BLACKWALL_PSO_BLOB_ASYNC", "blob cache I/O policy, armed through its environment switch"},
     {"BLACKWALL_PSO_BLOB_PREFETCH", "blob cache I/O policy, armed through its environment switch"},
+    {"BLACKWALL_PSO_CULL_CHAIN_PROTECT", "cull-chain PSO protection policy, armed through its environment switch"},
     {"BLACKWALL_RESIDENCY_HEARTBEAT", "residency wait policy, armed through its environment switch"},
     {"BLACKWALL_SHADER_MODE_TRAPS", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", "memory allocation policy, armed through its environment switch"},

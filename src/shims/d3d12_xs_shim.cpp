@@ -5451,6 +5451,45 @@ bool ShimPipelineFamilyPrefetchArmed() {
     return armed;
 }
 
+// Issue #997: the cull-chain protection switch, read once per process. Exact "1"
+// arms protection; unset, empty or any other value leaves every drop and skip
+// decision the one it was.
+bool ShimCullChainProtectArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoCullChainProtectEnvVar);
+        return blackwall::gpu::PsoCullChainProtectFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// Issue #997: the milliseconds clock the compile grace reads for its millisecond
+// bound. A steady monotonic count, so a clock that steps never expires a draw.
+uint64_t PipelineGraceNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// Issue #997: the bounded multi-frame compile grace for non-lasting draws. The
+// two switches are class B and off by default, so with both unset the grace
+// answers off and every draw drops on first sight as it did.
+blackwall::gpu::PipelineCompileGrace& ShimPipelineCompileGrace() {
+    static blackwall::gpu::PipelineCompileGrace grace(
+        []() {
+            blackwall::gpu::CompileGraceLimits limits;
+            const std::string frames_name(blackwall::gpu::kPipelineCompileGraceFramesEnvVar);
+            const std::string ms_name(blackwall::gpu::kPipelineCompileGraceMsEnvVar);
+            limits.max_frames = blackwall::gpu::PipelineCompileGraceFramesFromValue(
+                std::getenv(frames_name.c_str()));
+            limits.grace_ms =
+                blackwall::gpu::PipelineCompileGraceMsFromValue(std::getenv(ms_name.c_str()));
+            return limits;
+        }(),
+        ShimCullChainProtectArmed());
+    return grace;
+}
+
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     static blackwall::gpu::PipelineWorkerPool pool(
         ShimPipelineWorkers(), ShimPipelineWaitMs(),
@@ -5458,6 +5497,9 @@ blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     static const bool family_armed =
         (pool.SetFamilyPrefetchArmed(ShimPipelineFamilyPrefetchArmed()), true);
     (void)family_armed;
+    static const bool cull_chain_armed =
+        (pool.SetCullChainProtectionArmed(ShimCullChainProtectArmed()), true);
+    (void)cull_chain_armed;
     // i378: the arming decision is logged once, at the pool's first use.
     static const bool logged = []() {
         const blackwall::gpu::PipelinePoolSizing& sizing = ShimPipelineSizing();
@@ -6657,6 +6699,22 @@ blackwall::gpu::PipelineDeferredBuilds& ShimDeferredGraphicsBuilds() {
     return builds;
 }
 
+// Issue #997: the culling role a graphics description names. A depth-only state
+// (no pixel stage and no render target) is the cull chain's depth-pyramid shape,
+// so it is tagged as a cull-chain state. The classification reads only the
+// description the title supplied and names no title.
+blackwall::gpu::PsoChainRole GraphicsChainRoleOf(
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    const bool has_pixel_stage =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0;
+    const bool has_render_target =
+        desc.NumRenderTargets != 0 && desc.RTVFormats[0] != DXGI_FORMAT_UNKNOWN;
+    if (!has_pixel_stage && !has_render_target) {
+        return blackwall::gpu::PsoChainRole::kDepthPyramid;
+    }
+    return blackwall::gpu::PsoChainRole::kNone;
+}
+
 // The pool's answer to one graphics compile: the state it built when the wait
 // covered it, and the calling thread's own compile when it did not. A failed
 // compile leaves `*out` null and returns the driver's error.
@@ -6667,6 +6725,13 @@ HRESULT CompileGraphicsPipelineWithPool(
     uint64_t family_key = 0) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
+    // Issue #997: tag a cull-chain state on the pool and consult the bounded
+    // compile grace for a non-lasting draw that is still compiling.
+    const blackwall::gpu::PsoChainRole chain_role = GraphicsChainRoleOf(desc);
+    if (blackwall::gpu::IsCullChainRole(chain_role)) {
+        ShimPipelinePool().TagCullChainRole(key, chain_role);
+    }
+    blackwall::gpu::PipelineCompileGrace& compile_grace = ShimPipelineCompileGrace();
     // Issue #932: a state the frame budget deferred keeps its holder under its
     // pipeline key, so a retry of the same state adopts that holder and waits
     // on the key's own worker build. The retry submits nothing and never
@@ -6820,9 +6885,16 @@ HRESULT CompileGraphicsPipelineWithPool(
     // back to the inline compile below.
     const blackwall::gpu::DeferredBuildAction action = blackwall::gpu::DecideDeferredBuild(
         awaited.outcome, result_ready, deferred_retry, submitted);
+    bool grace_expired = false;
     if (awaited.outcome == blackwall::gpu::PipelineWait::kDeferred) {
         LogPipelineGateEvent("deferred", key, 0, blackwall::gpu::CompileGateReason::kWaitBudget,
                              0, 0);
+        // Issue #997: hold the non-lasting draw for the bounded grace window
+        // instead of dropping it on first sight. A cull-chain state under armed
+        // protection is never dropped; a held draw whose window ran out falls
+        // back to the pending answer the frame path had before.
+        grace_expired = compile_grace.Hold(key, chain_role, PipelineGraceNowMs()) ==
+                        blackwall::gpu::CompileGraceOutcome::kExpired;
     }
     switch (action) {
         case blackwall::gpu::DeferredBuildAction::kTakeReady: {
@@ -6838,6 +6910,9 @@ HRESULT CompileGraphicsPipelineWithPool(
             // proxy, so the holder must not give the bytes back when it goes.
             deferred->shader_heap_bytes = 0;
             ShimDeferredGraphicsBuilds().Take(key);
+            // Issue #997: the compile finished inside the grace window, so the
+            // held draw is promoted and counted.
+            compile_grace.Promote(key, chain_role);
             return deferred->hr;
         }
         case blackwall::gpu::DeferredBuildAction::kFailBad: {
@@ -6870,6 +6945,12 @@ HRESULT CompileGraphicsPipelineWithPool(
             // it can ask again next frame instead of the frame stalling here.
             // Issue #932: the holder stays kept under the key, so the next
             // call adopts it and waits on this same worker compile.
+            if (grace_expired) {
+                // Issue #997: the grace window ran out, so the kept holder is
+                // forgotten and the draw falls back to the pending answer.
+                ShimDeferredGraphicsBuilds().Forget(key);
+                return E_PENDING;
+            }
             ShimDeferredGraphicsBuilds().Keep(key, deferred);
             return E_PENDING;
         case blackwall::gpu::DeferredBuildAction::kPending:
@@ -7278,10 +7359,16 @@ void ReleaseCachedPso(D3D12XsDeviceState& dev, uint64_t digest) {
 }
 
 // Registers a state the device now holds, so a later sweep can decide whether the
-// frame still draws with it. Called with the device lock held.
-void TrackPsoResidency(D3D12XsDeviceState& dev, uint64_t digest, bool compute) {
+// frame still draws with it. Called with the device lock held. Issue #997: a
+// cull-chain role rides into the residency tracker, and the protection switch is
+// applied before the state is registered, so a cull-chain state is never named
+// by a sweep, a hot-set release or a shed while protection is armed.
+void TrackPsoResidency(D3D12XsDeviceState& dev, uint64_t digest, bool compute,
+                       blackwall::gpu::PsoChainRole role = blackwall::gpu::PsoChainRole::kNone) {
+    dev.pso_residency.SetCullChainProtectionArmed(ShimCullChainProtectArmed());
     dev.pso_residency.Track(digest, compute ? blackwall::gpu::PsoKind::kCompute
-                                            : blackwall::gpu::PsoKind::kGraphics);
+                                            : blackwall::gpu::PsoKind::kGraphics,
+                            role);
 }
 
 // Persist then release, the one path a sweep, a hot-set release and a headroom
@@ -19024,6 +19111,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
     // Issue #593: a presented frame starts a new frame for the compile wait budget.
     ShimPipelineFrameGate().BeginFrame();
+    // Issue #997: the same frame boundary advances and expires the compile grace.
+    ShimPipelineCompileGrace().BeginFrame(PipelineGraceNowMs());
     // F76: the frame's fault readback. The GPU side of a frame's translated
     // shaders has had its whole run by present, so the pages it faulted on are
     // known and the next frame's dispatches resolve them.
@@ -30696,6 +30785,8 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     // Issue #593: a headless frame boundary starts a new frame for the compile
     // wait budget the same way a present does.
     ShimPipelineFrameGate().BeginFrame();
+    // Issue #997: the same boundary advances and expires the compile grace.
+    ShimPipelineCompileGrace().BeginFrame(PipelineGraceNowMs());
     // i751: the shared build generation record ages every structure by one
     // frame, so the policy's hold window is measured in frames.
     blackwall::AdvanceRtBuildFrame();
@@ -33439,7 +33530,9 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
-        TrackPsoResidency(dev, library_digest, /*compute=*/false);
+        // Issue #997: a depth-only graphics state is the cull-chain shape, so its
+        // culling role travels with it into the residency tracker.
+        TrackPsoResidency(dev, library_digest, /*compute=*/false, GraphicsChainRoleOf(pso_desc));
     }
 #endif
 
@@ -34607,6 +34700,13 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoConstTwinCompileFailures = dev.pso_const_twin_compile_failures;
     out_stats->PsoConstTwinHits = dev.pso_const_twin_hits;
     out_stats->PsoConstTwinFallbacks = dev.pso_const_twin_fallbacks;
+    // Issue #997: the cull-chain states protection kept resident and the compile
+    // grace's held, promoted and expired draw counts.
+    out_stats->PsoCullChainRetained = dev.pso_residency.Stats().retained_cull_chain;
+    const blackwall::gpu::CompileGraceStats compile_grace = ShimPipelineCompileGrace().Stats();
+    out_stats->PsoCompileGraceHeld = compile_grace.held;
+    out_stats->PsoCompileGracePromoted = compile_grace.promoted;
+    out_stats->PsoCompileGraceExpired = compile_grace.expired;
     out_stats->PsoColdEvictions = dev.pso_cold_evictions;
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);

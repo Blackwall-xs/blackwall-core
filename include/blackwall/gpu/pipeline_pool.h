@@ -663,6 +663,151 @@ inline DeferredBuildAction DecideDeferredBuild(PipelineWait outcome, bool result
     return deferred_retry ? DeferredBuildAction::kPending : DeferredBuildAction::kCompileInline;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #997: cull-chain PSO protection and multi-frame compile grace
+// ---------------------------------------------------------------------------
+//
+// Two class B protections for the frame path. Dropping a depth-pyramid or
+// occlusion-cull state corrupts visibility for the whole frame, so a state
+// tagged with either culling role is marked non-droppable: the residency,
+// warm-up and preload policies never name it for eviction or skip it while
+// protection is armed. And a non-lasting graphics draw whose compile is still on
+// its worker is held for a bounded frame or millisecond grace window instead of
+// being dropped on first sight, so a worker that finishes inside the window
+// promotes the draw and one that does not expires back to the existing fallback.
+// Both are off by default; with the switches off every drop and skip decision is
+// the one it was.
+
+// The culling step one pipeline state belongs to.
+enum class PsoChainRole : uint8_t {
+    kNone = 0,
+    kDepthPyramid = 1,
+    kOcclusionCull = 2,
+};
+
+// "none", "depth-pyramid" or "occlusion-cull".
+const char* PsoChainRoleName(PsoChainRole role) noexcept;
+// True for either culling role: the state belongs to the cull chain.
+bool IsCullChainRole(PsoChainRole role) noexcept;
+// The class B switch: exact "1" arms cull-chain protection.
+inline constexpr std::string_view kPsoCullChainProtectEnvVar =
+    "BLACKWALL_PSO_CULL_CHAIN_PROTECT";
+bool PsoCullChainProtectFromValue(const char* value);
+// The pure drop policy: with protection off every state keeps the drop policy it
+// had, and with it armed a cull-chain state may never be dropped or skipped.
+bool PsoDropAllowed(PsoChainRole role, bool protection_armed) noexcept;
+
+// The two compile-grace switches, both class B and off by default: unset, empty,
+// zero or an unparsable value leaves a non-lasting draw dropped on first sight.
+inline constexpr std::string_view kPipelineCompileGraceFramesEnvVar =
+    "BLACKWALL_PIPELINE_COMPILE_GRACE_FRAMES";
+inline constexpr std::string_view kPipelineCompileGraceMsEnvVar =
+    "BLACKWALL_PIPELINE_COMPILE_GRACE_MS";
+// Ceilings of the two plain-decimal switches: a larger value is capped.
+inline constexpr uint32_t kMaxPipelineCompileGraceFrames = 120;
+inline constexpr uint32_t kMaxPipelineCompileGraceMs = 60000;
+// How many held draws the grace keeps at once; a further hold past the cap drops
+// the oldest one and counts it expired.
+inline constexpr uint32_t kDefaultCompileGraceHolds = 64;
+uint32_t PipelineCompileGraceFramesFromValue(const char* value);
+uint32_t PipelineCompileGraceMsFromValue(const char* value);
+
+// What the compile grace decided for one non-lasting draw.
+enum class CompileGraceOutcome : uint8_t {
+    kOff = 0,        // the grace is off: the draw drops as it did before
+    kProtected = 1,  // a cull-chain draw is never dropped
+    kHeld = 2,       // the draw is held for a later frame inside the window
+    kPromoted = 3,   // the compile finished inside the window: draw with it
+    kExpired = 4,    // the window ran out: fall back to the drop as before
+};
+// "off", "protected", "held", "promoted" or "expired".
+const char* CompileGraceOutcomeName(CompileGraceOutcome outcome) noexcept;
+
+struct CompileGraceLimits {
+    uint32_t max_frames = 0;  // 0 = the frame bound is off
+    uint32_t grace_ms = 0;    // 0 = the millisecond bound is off
+};
+
+struct CompileGraceStats {
+    uint64_t held = 0;             // draws held for a later frame
+    uint64_t promoted = 0;         // held draws the compile finished for
+    uint64_t expired = 0;          // held draws the window gave up on
+    uint64_t protected_holds = 0;  // cull-chain draws protection refused to drop
+    uint64_t evicted = 0;          // holds dropped because the hold cap was full
+    uint64_t active = 0;           // draws held right now
+};
+
+// The bounded multi-frame compile grace for non-lasting graphics draws.
+// Thread-safe. A caller that finds a draw's compile still on its worker asks
+// Hold: the draw is held while the frame and millisecond window is open, and a
+// Promote when the compile finishes inside the window answers kPromoted. One
+// that outlives the window expires on the next BeginFrame, Poll, Hold or Promote
+// and falls back to the drop policy the caller had before. With both limits zero
+// the grace is off: an untagged draw answers kOff and no counter moves, except
+// that a cull-chain draw under armed protection answers kProtected and is
+// counted.
+class PipelineCompileGrace {
+public:
+    PipelineCompileGrace(CompileGraceLimits limits = {},
+                         bool cull_chain_protection_armed = false,
+                         uint64_t max_holds = kDefaultCompileGraceHolds);
+    PipelineCompileGrace(const PipelineCompileGrace&) = delete;
+    PipelineCompileGrace& operator=(const PipelineCompileGrace&) = delete;
+
+    bool armed() const noexcept { return limits_.max_frames != 0 || limits_.grace_ms != 0; }
+    CompileGraceLimits limits() const noexcept { return limits_; }
+    bool cull_chain_protection_armed() const noexcept { return cull_chain_protection_armed_; }
+    uint64_t max_holds() const noexcept { return max_holds_; }
+
+    // Starts a new frame at `now_ms` and expires every hold whose frame or
+    // millisecond bound has run out, in hold order. Answers those keys.
+    std::vector<uint64_t> BeginFrame(uint64_t now_ms);
+
+    // One non-lasting draw whose compile is not ready yet. A cull-chain draw
+    // under armed protection is never dropped and answers kProtected (counted as
+    // a protected hold). A draw already held inside its window answers kHeld
+    // without moving a counter; one whose window has run out expires and answers
+    // kExpired. With the grace off an untagged draw answers kOff.
+    CompileGraceOutcome Hold(uint64_t key, PsoChainRole role, uint64_t now_ms);
+
+    // The compile for `key` finished: a held draw inside its window is promoted
+    // and answers kPromoted, and the hold is dropped. A held draw past its window
+    // expires and answers kExpired instead. A cull-chain draw answers kProtected;
+    // any other key answers kOff.
+    CompileGraceOutcome Promote(uint64_t key, PsoChainRole role);
+
+    // Re-reads one held draw against the clock: kExpired once its window has run
+    // out (the hold is dropped and counted), kHeld while it is open, kOff when
+    // the key is not held.
+    CompileGraceOutcome Poll(uint64_t key, uint64_t now_ms);
+
+    // Whether `key` is held right now; moving no counter and expiring nothing.
+    bool IsHeld(uint64_t key) const;
+    std::vector<uint64_t> HeldKeys() const;
+    uint64_t frame() const;
+    CompileGraceStats Stats() const;
+    void Clear();
+
+private:
+    struct HeldDraw {
+        uint64_t frame = 0;
+        uint64_t since_ms = 0;
+    };
+
+    bool WindowExpired(const HeldDraw& hold, uint64_t frame, uint64_t now_ms) const noexcept;
+    // Called with the lock held.
+    void EraseLocked(uint64_t key);
+
+    CompileGraceLimits limits_{};
+    bool cull_chain_protection_armed_ = false;
+    uint64_t max_holds_ = kDefaultCompileGraceHolds;
+    mutable std::mutex mutex_;
+    uint64_t frame_ = 0;
+    std::unordered_map<uint64_t, HeldDraw> holds_;
+    std::deque<uint64_t> order_;
+    mutable CompileGraceStats stats_{};
+};
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -1058,6 +1203,16 @@ public:
     // Records a strike against `key` without a compile, which is what a caller
     // that gave up on a state outside the pool does.
     void MarkBad(uint64_t key);
+
+    // Issue #997: the cull-chain protection set. Tagging a key files its culling
+    // role; with protection armed a cull-chain key is never dropped or skipped by
+    // the pool's warm-up, preload and bad-key policies. With protection off, or
+    // for an untagged key, every policy answers as it did before.
+    void SetCullChainProtectionArmed(bool armed);
+    bool cull_chain_protection_armed() const;
+    bool TagCullChainRole(uint64_t key, PsoChainRole role);
+    PsoChainRole CullChainRoleOf(uint64_t key) const;
+    bool IsCullChainProtected(uint64_t key) const;
 
     // Waits for every queued and running compile.
     void Drain();
@@ -1656,6 +1811,9 @@ struct PsoResidencyStats {
     uint64_t retained_compute = 0;  // compute states a sweep refused to name
     uint64_t retained_hot = 0;      // graphics states a sweep refused to name
     uint64_t dropped_once = 0;      // states remembered as released at least once
+    // Issue #997: cull-chain states a sweep, a hot-set release or a shed refused
+    // to name while protection is armed.
+    uint64_t retained_cull_chain = 0;
     uint64_t resident_graphics = 0;
     uint64_t resident_compute = 0;
 };
@@ -1668,7 +1826,18 @@ public:
                                  uint32_t cold_after_sweeps = kDefaultPsoColdSweeps,
                                  uint32_t max_idle_graphics = 0);
 
-    void Track(uint64_t key, PsoKind kind);
+    // Issue #997: `role` tags a cull-chain state (depth-pyramid or
+    // occlusion-cull); an untagged state keeps the plain default. With cull-chain
+    // protection armed a cull-chain state is never named by ColdGraphics,
+    // TakeUndrawnGraphics or GraphicsToShed and MarkEvicted refuses to release it.
+    void Track(uint64_t key, PsoKind kind, PsoChainRole role = PsoChainRole::kNone);
+    void SetCullChainProtectionArmed(bool armed);
+    bool cull_chain_protection_armed() const;
+    // Files `role` for a tracked state (or remembers it for the next Track) and
+    // answers false only when `role` is not a culling role.
+    bool SetChainRole(uint64_t key, PsoChainRole role);
+    PsoChainRole ChainRoleOf(uint64_t key) const;
+    bool IsCullChainProtected(uint64_t key) const;
     // Records that the state was bound or drawn with. A state that was never
     // tracked is ignored, so a creation path that skipped tracking cannot be
     // resurrected by a draw.
@@ -1725,10 +1894,18 @@ private:
         // still open. False is the honest default for a state just registered:
         // a state that is made and never drawn is the first one a release takes.
         bool drawn_since_flush = false;
+        // Issue #997: the culling role the state was tagged with.
+        PsoChainRole chain_role = PsoChainRole::kNone;
     };
+
+    // Called with `mutex_` held: whether `key` is a cull-chain state under armed
+    // protection.
+    bool ProtectedLocked(uint64_t key) const;
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, Entry> entries_;
+    std::unordered_map<uint64_t, PsoChainRole> pending_roles_;
+    bool cull_chain_protection_armed_ = false;
     // F57: the states released at least once. The mark outlives the release -
     // a re-created state is still marked - and is what spares a one-shot draw
     // from the routine release after its second life begins.
