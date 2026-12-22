@@ -216,6 +216,7 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     if (!EncodeJumpRel32(rip, stub, jmp_to_stub)) return false;
 
     std::memcpy(reinterpret_cast<void*>(stub), body, len);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(stub), len);
     g_stub_used += (len + 15u) & ~static_cast<size_t>(15u);
 
     // Release g_patch_mutex temporarily? No, avoid deadlock by calling AtomicPatchCode-like body inline:
@@ -244,90 +245,6 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(word_addr), 16u);
     if (patched) g_patched_count.fetch_add(1, std::memory_order_relaxed);
     return patched;
-}
-
-// The linear address a flush instruction targets, from the instruction bytes
-// and the faulting thread's registers. Only the forms console code emits are
-// evaluated: base [+ index*scale] [+ disp], and the RIP-relative form. A
-// segmented or 16-bit-addressed flush cannot be evaluated and answers null;
-// the VEH then leaves the fault alone instead of guessing.
-std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
-                                    uint64_t const* gprs[16], uintptr_t next_rip) {
-    if (!code || avail < 3) return std::nullopt;
-    size_t i = 0;
-    uint8_t rex = 0;
-    while (i < avail) {
-        const uint8_t b = code[i];
-        if (b == 0x66u || b == 0x67u || b == 0xF2u || b == 0xF3u) {
-            ++i;
-        } else if (b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x36u || b == 0x64u ||
-                   b == 0x65u) {
-            // Segmented flushes are not evaluated.
-            return std::nullopt;
-        } else if (b >= 0x40u && b <= 0x4Fu) {
-            rex = b;
-            ++i;
-        } else {
-            break;
-        }
-    }
-    if (i + 3 > avail || code[i] != 0x0Fu || code[i + 1] != 0xAEu) return std::nullopt;
-    const uint8_t modrm = code[i + 2];
-    const uint8_t md = modrm >> 6;
-    const uint8_t rm = (modrm & 7u) | ((rex & 1u) << 3);
-    const uint8_t rex_x = (rex & 2u) ? 8u : 0u;
-    if (md == 3u) return std::nullopt;  // register form: a fence, not a flush
-
-    int64_t disp = 0;
-    uint64_t address = 0;
-    if (rm == 4u) {
-        // SIB byte follows.
-        if (i + 4 > avail) return std::nullopt;
-        const uint8_t sib = code[i + 3];
-        const uint8_t scale = static_cast<uint8_t>(1u << (sib >> 6));
-        const uint8_t index = ((sib >> 3) & 7u) | rex_x;
-        const uint8_t base = (sib & 7u) | ((rex & 1u) << 3);
-        if (base == 5u && md == 0u) {
-            // disp32 with no base.
-            if (i + 8 > avail) return std::nullopt;
-            int32_t d32 = 0;
-            std::memcpy(&d32, code + i + 4, sizeof(d32));
-            disp = d32;
-        } else {
-            address = *gprs[base];
-            if (md == 1u) {
-                if (i + 5 > avail) return std::nullopt;
-                disp = static_cast<int8_t>(code[i + 4]);
-            } else if (md == 2u) {
-                if (i + 8 > avail) return std::nullopt;
-                int32_t d32 = 0;
-                std::memcpy(&d32, code + i + 4, sizeof(d32));
-                disp = d32;
-            }
-            if (((sib >> 3) & 7u) != 0u) {
-                address += *gprs[index] * scale;
-            }
-        }
-    } else if (md == 0u && rm == 5u) {
-        // RIP-relative: the displacement counts from the next instruction.
-        if (i + 7 > avail) return std::nullopt;
-        int32_t d32 = 0;
-        std::memcpy(&d32, code + i + 3, sizeof(d32));
-        disp = d32;
-        address = static_cast<uint64_t>(next_rip);
-    } else {
-        address = *gprs[rm];
-        if (md == 1u) {
-            if (i + 4 > avail) return std::nullopt;
-            disp = static_cast<int8_t>(code[i + 3]);
-        } else if (md == 2u) {
-            if (i + 7 > avail) return std::nullopt;
-            int32_t d32 = 0;
-            std::memcpy(&d32, code + i + 3, sizeof(d32));
-            disp = d32;
-        }
-    }
-    return static_cast<uint64_t>(static_cast<int64_t>(address) + disp);
 }
 
 // F75 (#221): one region's commit/protection answer, as VirtualQuery reports
@@ -388,8 +305,12 @@ bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
     region.committed = (info.state == MEM_COMMIT);
     const bool guarded = (info.protect & PAGE_GUARD) != 0;
     region.readable = region.committed && !guarded && (info.protect & PAGE_NOACCESS) == 0;
+    // A copy-on-write view (PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY) is a
+    // writable page: the write makes a private copy instead of faulting, and
+    // the HLE memory hooks hand such views to titles.
     region.writable = region.committed && !guarded &&
-                      (info.protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
+                      (info.protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE |
+                                       PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
     *out = region;
     return true;
 }
@@ -412,6 +333,30 @@ bool WritableEnd(uintptr_t va, uintptr_t max_end, uintptr_t* out_end) {
     if (!region.committed || !region.writable) return false;
     *out_end = region.end < max_end ? region.end : max_end;
     return *out_end > va;
+}
+
+// CLZERO targeting a committed page that is readable but not writable: the
+// write would fault on real hardware with an access violation, and the page's
+// owner is entitled to see that fault. Watched XMem pages are protected
+// read-only, and the dirty-page watch answers the write fault by marking the
+// page dirty and making it writable for the retry. The VEH was entered for the
+// illegal instruction instead, so raise the write access violation the
+// instruction would have produced and let the exception chain answer it. When
+// a handler answers, the raise returns and the caller retries its permission
+// query; a page nobody answers for ends in an access violation at the CLZERO,
+// exactly as on the console. Returns false when the page is not a committed
+// read-only page, so the caller leaves the fault alone.
+bool RaiseClzeroWriteFault(uintptr_t address) {
+    PermissionRegion region;
+    if (!QueryRegionPermissions(address, &region)) {
+        return false;
+    }
+    if (!region.committed || !region.readable || region.writable) {
+        return false;
+    }
+    const ULONG_PTR arguments[2] = {1u /* write */, static_cast<ULONG_PTR>(address)};
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, arguments);
+    return true;
 }
 
 uint32_t ComputeCmpFlags(uint64_t a, uint64_t b) {
@@ -554,6 +499,14 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
             const uintptr_t line = raw & ~static_cast<uintptr_t>(63u);
             uintptr_t w_end = 0;
             if (!WritableEnd(line, line + 64u, &w_end) || w_end < line + 64u) {
+                // A watched or otherwise read-only page: hand the write fault
+                // to the page's own handler, then emulate once it has made the
+                // line writable.
+                if (RaiseClzeroWriteFault(line) && WritableEnd(line, line + 64u, &w_end) &&
+                    w_end >= line + 64u) {
+                    std::memset(reinterpret_cast<void*>(line), 0, 64u);
+                    break;
+                }
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             std::memset(reinterpret_cast<void*>(line), 0, 64u);
@@ -580,15 +533,31 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
             if (stop < first) return EXCEPTION_CONTINUE_SEARCH;
 
             uintptr_t at = first;
+            bool raised_write_fault = false;
             while (at < stop) {
                 uintptr_t to = 0;
-                if (!WritableEnd(at, stop, &to)) break;
+                if (!WritableEnd(at, stop, &to)) {
+                    // A watched or read-only page inside the span: raise the
+                    // write fault once so the page's own handler can answer
+                    // it, then re-query. A page nobody answers for stops the
+                    // pass at that boundary, the way the console's own CLZERO
+                    // would.
+                    if (!raised_write_fault && RaiseClzeroWriteFault(at)) {
+                        raised_write_fault = true;
+                        continue;
+                    }
+                    break;
+                }
                 std::memset(reinterpret_cast<void*>(at), 0, to - at);
                 at = to;
             }
             const size_t done = (at - first) / 64u;
             if (done == 0) return EXCEPTION_CONTINUE_SEARCH;
-            ctx->Rax += static_cast<uint64_t>(done * 64u);
+            // The pass zeroed whole lines from `first = start & ~63`, so the
+            // counter lands on the same in-line offset past them: a start that
+            // is not 64-byte aligned keeps its phase instead of drifting by
+            // the difference between `start` and `first`.
+            ctx->Rax = first + (start - first) + static_cast<uint64_t>(done * 64u);
             if (done < wanted) {
                 g_emulated_count.fetch_add(1, std::memory_order_relaxed);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -651,6 +620,94 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
 #endif
 
 }  // namespace
+
+// The linear address a flush instruction targets, from the instruction bytes
+// and the faulting thread's registers. Only the forms console code emits are
+// evaluated: base [+ index*scale] [+ disp], and the RIP-relative form. A
+// segmented or 16-bit-addressed flush cannot be evaluated and answers null;
+// the VEH then leaves the fault alone instead of guessing.
+std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
+                                    uint64_t* const* gprs, uintptr_t next_rip) {
+    if (!code || avail < 3) return std::nullopt;
+    size_t i = 0;
+    uint8_t rex = 0;
+    while (i < avail) {
+        const uint8_t b = code[i];
+        if (b == 0x66u || b == 0x67u || b == 0xF2u || b == 0xF3u) {
+            ++i;
+        } else if (b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x36u || b == 0x64u ||
+                   b == 0x65u) {
+            // Segmented flushes are not evaluated.
+            return std::nullopt;
+        } else if (b >= 0x40u && b <= 0x4Fu) {
+            rex = b;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (i + 3 > avail || code[i] != 0x0Fu || code[i + 1] != 0xAEu) return std::nullopt;
+    const uint8_t modrm = code[i + 2];
+    const uint8_t md = modrm >> 6;
+    const uint8_t rm = (modrm & 7u) | ((rex & 1u) << 3);
+    if (md == 3u) return std::nullopt;  // register form: a fence, not a flush
+
+    int64_t disp = 0;
+    uint64_t address = 0;
+    if (rm == 4u) {
+        // SIB byte follows.
+        if (i + 4 > avail) return std::nullopt;
+        const uint8_t sib = code[i + 3];
+        const uint8_t scale = static_cast<uint8_t>(1u << (sib >> 6));
+        // REX.X is bit 3 of the index register number. With REX.X clear,
+        // index field 4 names no index at all (RSP cannot be an index); with
+        // REX.X set the same field is register 12, R12, which is a live index.
+        // Index field 0 is RAX and is a live index too, so the check is on the
+        // full register number rather than the raw field.
+        const uint8_t index = static_cast<uint8_t>(((sib >> 3) & 7u) | ((rex & 2u) ? 8u : 0u));
+        const uint8_t base = (sib & 7u) | ((rex & 1u) << 3);
+        if (base == 5u && md == 0u) {
+            // disp32 with no base.
+            if (i + 8 > avail) return std::nullopt;
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + i + 4, sizeof(d32));
+            disp = d32;
+        } else {
+            address = *gprs[base];
+            if (md == 1u) {
+                if (i + 5 > avail) return std::nullopt;
+                disp = static_cast<int8_t>(code[i + 4]);
+            } else if (md == 2u) {
+                if (i + 8 > avail) return std::nullopt;
+                int32_t d32 = 0;
+                std::memcpy(&d32, code + i + 4, sizeof(d32));
+                disp = d32;
+            }
+            if (index != 4u) {
+                address += *gprs[index] * scale;
+            }
+        }
+    } else if (md == 0u && rm == 5u) {
+        // RIP-relative: the displacement counts from the next instruction.
+        if (i + 7 > avail) return std::nullopt;
+        int32_t d32 = 0;
+        std::memcpy(&d32, code + i + 3, sizeof(d32));
+        disp = d32;
+        address = static_cast<uint64_t>(next_rip);
+    } else {
+        address = *gprs[rm];
+        if (md == 1u) {
+            if (i + 4 > avail) return std::nullopt;
+            disp = static_cast<int8_t>(code[i + 3]);
+        } else if (md == 2u) {
+            if (i + 7 > avail) return std::nullopt;
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + i + 3, sizeof(d32));
+            disp = d32;
+        }
+    }
+    return static_cast<uint64_t>(static_cast<int64_t>(address) + disp);
+}
 
 uint64_t EvalExtrq(uint64_t value, uint8_t len, uint8_t idx) {
     const uint32_t flen = FieldLen(len);

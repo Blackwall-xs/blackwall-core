@@ -48,6 +48,13 @@ struct Decoded {
 // Pure decoder for x86-64 Zen 2 console instructions.
 std::optional<Decoded> Decode(const uint8_t* code, size_t size);
 
+// The linear address a CLFLUSH/CLFLUSHOPT/CLWB instruction targets, from the
+// instruction bytes and the faulting thread's 16 general-purpose registers in
+// CONTEXT order. Answers null for a register form, a segmented operand or an
+// instruction that is not a flush. Exposed for the VEH and for tests.
+std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
+                                    uint64_t* const* gprs, uintptr_t next_rip);
+
 // True when the host CPU executes CLWB natively (CPUID leaf 7, EBX bit 24).
 // A host without it raises an illegal-instruction fault on every CLWB the
 // title runs, which is what the VEH patches.

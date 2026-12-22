@@ -816,6 +816,9 @@ void TestLoadConfigPreparation() {
     SX_REQUIRE(state.applied);
     SX_REQUIRE(state.cookie_replaced);
     SX_REQUIRE(config->SecurityCookie != 0 && outside(config->SecurityCookie));
+    // No CFG dispatch pointer in this image, so no dispatch thunk page is
+    // allocated for it (issue #1012).
+    SX_REQUIRE(state.guard_dispatch_thunk == nullptr);
     blackwall::RestoreLoadConfig(&state);
     SX_REQUIRE(config->SecurityCookie == 0);
     SX_REQUIRE(!state.applied);

@@ -140,6 +140,23 @@ public:
     bool LoadConfigApplied() const noexcept { return load_config_applied_; }
 
 private:
+    // The package DLLs one load maps for itself and for every package DLL it
+    // depends on (F33 E1 rule 2). One graph is shared by every image in the
+    // load, so a DLL reachable through more than one path (a diamond) is mapped
+    // once and every importer binds to the same image at the same address. The
+    // graph owns the nested images and releases them with the image whose
+    // MapFile started it.
+    struct TitleModuleGraph {
+        std::unordered_map<std::string, MappedPeImage*> cache;
+        std::vector<std::unique_ptr<MappedPeImage>> images;
+    };
+
+    Status MapFileInternal(const std::string& pe_path,
+                           const DllRedirectionTable& redirects,
+                           const HleSymbolRegistry& hle_registry,
+                           const PeMapOptions& options,
+                           TitleModuleGraph* inherited_graph);
+
     uint8_t* mapped_base_ = nullptr;
     uint64_t preferred_image_base_ = 0;
     uint32_t size_of_image_ = 0;
@@ -151,10 +168,12 @@ private:
     bool dll_attached_ = false;
 
     std::vector<void*> loaded_modules_;
-    // Side-by-side package DLLs mapped by this loader (E1 rule 2): their images
-    // live here, so they are released with the image that imported them.
-    std::vector<std::unique_ptr<MappedPeImage>> title_images_;
-    std::unordered_map<std::string, MappedPeImage*> title_image_cache_;
+    // Side-by-side package DLLs mapped by this loader (E1 rule 2): the graph
+    // owns them, so they are released with the image that imported them.
+    std::shared_ptr<TitleModuleGraph> title_graph_owner_;
+    // The graph this image maps package DLLs into. A nested image borrows the
+    // graph of the load that mapped it; the owner above keeps it alive.
+    TitleModuleGraph* title_graph_ = nullptr;
     void* loader_state_ = nullptr;  // TLS binding, unwind table and module registration
     ImportRouter router_;
     size_t tls_slot0_sites_ = 0;

@@ -1009,6 +1009,18 @@ if(WIN32)
     # synthetic package and the TLS module built.
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
     add_dependencies(test_guest_loader iat_probe xtitleside tls_probe)
+    # Issue #1012: the PE mapper contracts that do not need a built package - a
+    # forwarded export refused by name and by ordinal, and one package-module
+    # cache shared across a diamond of title DLL dependencies.
+    blackwall_add_test(test_pe_mapper_contracts tests/test_pe_mapper_contracts.cpp)
+    blackwall_enable_warnings(test_pe_mapper_contracts)
+    set_tests_properties(test_pe_mapper_contracts PROPERTIES LABELS "win32;cpu")
+    # Issue #1012: the console instruction contracts - FlushTarget's SIB index
+    # handling, copy-on-write views treated as writable by the CLZERO path, and
+    # an unaligned CLZERO loop's bounded line range and RAX phase.
+    blackwall_add_test(test_console_insn_contracts tests/test_console_insn_contracts.cpp)
+    blackwall_enable_warnings(test_console_insn_contracts)
+    set_tests_properties(test_console_insn_contracts PROPERTIES LABELS "win32;cpu")
     # N09: the PE loader's fidelity stage. The TLS redirect is checked on a
     # synthetic image in memory and end to end on a real module with static TLS;
     # the thread lifecycle dispatch is checked with fake subscribers and with
