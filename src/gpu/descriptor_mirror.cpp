@@ -136,13 +136,18 @@ ConsoleDescriptorHeapPlan PlanConsoleDescriptorHeap(uint32_t console_descriptors
         plan.mirrored = plan.limit_ceiling || plan.switch_mirror || plan.adapter_ceiling;
     }
     if (plan.mirrored) {
-        plan.host_descriptors = limit;
-        plan.null_slot = DescriptorNullSlotOf(limit);
+        // Issue #1017: the adapter ceiling also bounds the host heap. A plan
+        // whose adapter ceiling is below the effective limit builds at that
+        // ceiling, never wider than the driver accepts.
+        const uint32_t host_limit =
+            adapter_ceiling != 0u && adapter_ceiling < limit ? adapter_ceiling : limit;
+        plan.host_descriptors = host_limit;
+        plan.null_slot = DescriptorNullSlotOf(host_limit);
         // Issue #583: the top of the heap is the typed null bank, kept out of
         // the pool: the mirror may hand out only the slots before it, never a
         // slot the clamp redirects to.
         plan.null_bank_slots = kDescriptorNullBankSlots;
-        plan.null_first_slot = DescriptorFirstNullSlot(limit);
+        plan.null_first_slot = DescriptorFirstNullSlot(host_limit);
         plan.pool_slots = plan.null_first_slot;
     } else {
         plan.host_descriptors = console_descriptors;
@@ -431,13 +436,19 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
 
     dirty_.Resize(console_slots_);
 
+    // Issue #1017: a pool with fewer pairs than shards clamps the shard count
+    // to the pair count so hashes distribute across the pairs that exist, and
+    // a pool with no pairs still owns one empty shard so no lookup can index
+    // `shards_.size() - 1u` on an empty vector.
+    if (pairs < shard_count_) shard_count_ = pairs;
+    const uint32_t shard_total = shard_count_ == 0u ? 1u : shard_count_;
     const uint32_t per_shard =
-        (pairs + shard_count_ - 1u) / shard_count_;
+        pairs == 0u ? 0u : (pairs + shard_count_ - 1u) / shard_count_;
     uint32_t first = 0;
-    for (uint32_t s = 0; s < shard_count_ && first < pairs; ++s) {
+    for (uint32_t s = 0; s < shard_total; ++s) {
         auto shard = std::make_unique<Shard>();
         shard->first = first;
-        shard->count = std::min(per_shard, pairs - first);
+        shard->count = pairs == 0u ? 0u : std::min(per_shard, pairs - first);
         shard->used_words = (shard->count + kBitsPerWord - 1u) / kBitsPerWord;
         shard->used = std::make_unique<std::atomic<uint64_t>[]>(
             shard->used_words == 0 ? 1u : shard->used_words);
@@ -447,6 +458,7 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         shard->free_slots = shard->count;
         first += shard->count;
         shards_.push_back(std::move(shard));
+        if (pairs != 0u && first >= pairs) break;
     }
 }
 
@@ -479,6 +491,15 @@ void DescriptorMirror::SetUsed(Shard& shard, uint32_t index, bool used) noexcept
 
 uint32_t DescriptorMirror::NextShardCursor(const Shard& shard) const noexcept {
     return shard.count == 0 ? 0 : shard.cursor % shard.count;
+}
+
+DescriptorMirror::Shard* DescriptorMirror::ShardForHostSlot(uint32_t host_slot) noexcept {
+    for (const auto& shard : shards_) {
+        if (host_slot >= shard->first && host_slot - shard->first < shard->count) {
+            return shard.get();
+        }
+    }
+    return nullptr;
 }
 
 void DescriptorMirror::NoteSlotTaken(const Shard& shard, uint32_t host_slot) {
@@ -518,7 +539,9 @@ uint32_t DescriptorMirror::EvictSlotLocked(Shard& shard, uint32_t index,
     return host_slot;
 }
 
-uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
+uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot,
+                                           bool* evicted) {
+    if (evicted != nullptr) *evicted = false;
     if (shard.count == 0) return kInvalidDescriptorSlot;
     // A free host slot first. The scan starts where the previous one stopped so
     // a repeated allocation does not walk the same filled prefix every time.
@@ -561,6 +584,7 @@ uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
             shard.cursor = index + 1u;
             continue;
         }
+        if (evicted != nullptr) *evicted = true;
         return EvictSlotLocked(shard, index, console_slot);
     }
     // Issue #773: every recyclable candidate spent its second chance in this
@@ -574,6 +598,7 @@ uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
             const uint32_t host_slot = shard.first + index;
             if (pins_[host_slot].load(std::memory_order_acquire) != 0) continue;
             if (!IsSlotSafeToRecycle(host_slot)) continue;
+            if (evicted != nullptr) *evicted = true;
             return EvictSlotLocked(shard, index, console_slot);
         }
     }
@@ -657,7 +682,6 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
         return target;
     }
     Shard& shard = ShardForConsole(console_slot);
-    std::vector<uint32_t> cleared;
     {
         std::lock_guard<std::mutex> lock(shard.mutex);
         // Another thread may have given the slot a host slot while this one
@@ -672,17 +696,17 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
             writes_.fetch_add(1, std::memory_order_relaxed);
             return target;
         }
-        const uint32_t host_slot = AllocateLocked(shard, console_slot);
+        bool evicted = false;
+        const uint32_t host_slot = AllocateLocked(shard, console_slot, &evicted);
         if (host_slot == kInvalidDescriptorSlot) {
             return target;  // exhaustions_ already counted
         }
         mapping_[console_slot].store(host_slot + 1u, std::memory_order_release);
         target.read_slot = host_slot;
         target.host_slot = TwinOfHostSlot(host_slot);
-    }
-    {
-        std::lock_guard<std::mutex> guard(clear_mutex_);
-        target.recycled = !clears_.empty();
+        // Issue #1017: recycled reports this allocation's own eviction, not
+        // whether an earlier eviction's clear is still waiting in the list.
+        target.recycled = evicted;
     }
     writes_.fetch_add(1, std::memory_order_relaxed);
     return target;
@@ -786,6 +810,16 @@ uint32_t DescriptorMirror::MarkResourceStale(uint64_t resource_token) {
     const uint32_t pairs = pair_slots();
     uint32_t marked = 0;
     for (uint32_t read_slot = 0; read_slot < pairs; ++read_slot) {
+        if (slot_resource_[read_slot].load(std::memory_order_acquire) != resource_token) {
+            continue;
+        }
+        // Issue #1017: the slot's generation and dirty mark are updated under
+        // the shard that owns the read slot, the same lock a recycle runs
+        // under, and the token is re-read there so a slot recycled since the
+        // unlocked scan is not marked for its previous owner.
+        Shard* slot_shard = ShardForHostSlot(read_slot);
+        if (slot_shard == nullptr) continue;
+        std::lock_guard<std::mutex> lock(slot_shard->mutex);
         if (slot_resource_[read_slot].load(std::memory_order_acquire) != resource_token) {
             continue;
         }
@@ -900,7 +934,12 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
     // Host slots a window slot was resident in are released after the window's
     // shard lock is dropped, so no second shard lock is ever nested inside the
     // first one.
-    std::vector<std::pair<uint32_t, uint32_t>> strays;
+    struct StrayMove {
+        uint32_t console_slot = kInvalidDescriptorSlot;
+        uint32_t previous_host_slot = kInvalidDescriptorSlot;
+        uint32_t host_slot = kInvalidDescriptorSlot;
+    };
+    std::vector<StrayMove> strays;
     {
         std::lock_guard<std::mutex> lock(shard.mutex);
         // A window is made resident as a run. Refuse when a slot of it is
@@ -924,6 +963,11 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
             if (!IsUsed(shard, index)) continue;
             const uint32_t host_slot = shard.first + index;
             if (pins_[host_slot].load(std::memory_order_acquire) != 0) continue;
+            // Issue #1017: an in-flight slot is not evicted for a window either.
+            if (!IsSlotSafeToRecycle(host_slot)) {
+                delayed_recycles_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             ReleaseLocked(shard, host_slot, true);
             --free_needed;
         }
@@ -957,33 +1001,18 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
             const uint32_t previous =
                 mapping_[console_slot].exchange(host_slot + 1u, std::memory_order_acq_rel);
             if (previous != 0 && previous - 1u != host_slot) {
-                strays.emplace_back(console_slot, previous - 1u);
+                strays.push_back(StrayMove{console_slot, previous - 1u, host_slot});
             }
             const bool was_used = IsUsed(shard, host_slot - shard.first);
             SetUsed(shard, host_slot - shard.first, true);
             if (!was_used) --shard.free_slots;
             owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
-            // Issue #583: the slot's kind travels with it when the window moves
-            // the console slot to another host slot; a slot that was free holds
-            // no descriptor and records Unknown.
-            if (previous != host_slot + 1u) {
-                const DescriptorSlotKind carried =
-                    previous != 0 ? SlotKindForHostSlot(previous - 1u)
-                                  : DescriptorSlotKind::Unknown;
-                slot_kind_[host_slot].store(static_cast<uint8_t>(carried),
-                                            std::memory_order_release);
-            }
-            // Issue #938: a twinned pair's write generation and synced mark
-            // travel with the console slot when the window is ensured or moved
-            // to another read slot, so the moved pair keeps whether its read
-            // view is ahead, behind or level with its write twin.
-            if (twin_offset_ != 0 && previous != 0 && previous != host_slot + 1u &&
-                previous - 1u < twin_offset_ && host_slot < twin_offset_) {
-                slot_generation_[host_slot].store(
-                    slot_generation_[previous - 1u].load(std::memory_order_acquire),
-                    std::memory_order_release);
-                slot_synced_[host_slot].store(
-                    slot_synced_[previous - 1u].load(std::memory_order_acquire),
+            // Issue #583: a slot that was free holds no descriptor and records
+            // Unknown; a moved slot's metadata is carried below under the
+            // previous slot's shard lock.
+            if (previous != host_slot + 1u && previous == 0) {
+                slot_kind_[host_slot].store(
+                    static_cast<uint8_t>(DescriptorSlotKind::Unknown),
                     std::memory_order_release);
             }
             // Issue #773: a window occupant starts with no second-chance state.
@@ -995,10 +1024,46 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
         windows_pinned_.fetch_add(1, std::memory_order_relaxed);
         host_base = first_host;
     }
-    for (const auto& stray : strays) {
-        Shard& stray_shard = ShardForConsole(stray.first);
-        std::lock_guard<std::mutex> lock(stray_shard.mutex);
-        ReleaseLocked(stray_shard, stray.second, true);
+    for (const StrayMove& stray : strays) {
+        // Issue #1017: the previous host slot is owned by the shard its range
+        // falls in, not the shard the console slot hashes to. Its kind and
+        // pair generations are read with that shard's mutex held, the one
+        // ReleaseLocked and recycle run under.
+        Shard* stray_shard = ShardForHostSlot(stray.previous_host_slot);
+        DescriptorSlotKind carried = DescriptorSlotKind::Unknown;
+        uint64_t carried_generation = 0;
+        uint64_t carried_synced = 0;
+        bool carry_twin = false;
+        if (stray_shard != nullptr) {
+            std::lock_guard<std::mutex> lock(stray_shard->mutex);
+            carried = SlotKindForHostSlot(stray.previous_host_slot);
+            // Issue #938: a twinned pair's write generation and synced mark
+            // travel with the console slot when the window is ensured or moved
+            // to another read slot, so the moved pair keeps whether its read
+            // view is ahead, behind or level with its write twin.
+            if (twin_offset_ != 0 && stray.previous_host_slot < twin_offset_ &&
+                stray.host_slot < twin_offset_) {
+                carried_generation =
+                    slot_generation_[stray.previous_host_slot].load(std::memory_order_acquire);
+                carried_synced =
+                    slot_synced_[stray.previous_host_slot].load(std::memory_order_acquire);
+                carry_twin = true;
+            }
+            ReleaseLocked(*stray_shard, stray.previous_host_slot, true);
+        }
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (mapping_[stray.console_slot].load(std::memory_order_acquire) !=
+            stray.host_slot + 1u) {
+            continue;
+        }
+        slot_kind_[stray.host_slot].store(static_cast<uint8_t>(carried),
+                                          std::memory_order_release);
+        if (carry_twin) {
+            slot_generation_[stray.host_slot].store(carried_generation,
+                                                    std::memory_order_release);
+            slot_synced_[stray.host_slot].store(carried_synced,
+                                                std::memory_order_release);
+        }
     }
     return true;
 }
@@ -1146,7 +1211,8 @@ std::vector<uint64_t> DescriptorMirror::TakeReleasedResources() {
     std::vector<uint64_t> out;
     {
         std::lock_guard<std::mutex> lock(released_mutex_);
-        out.swap(released_resources_);
+        out.assign(released_resources_.begin(), released_resources_.end());
+        released_resources_.clear();
     }
     return out;
 }
@@ -1158,10 +1224,13 @@ std::vector<uint64_t> DescriptorMirror::DrainReleasedResources(uint32_t budget) 
         std::lock_guard<std::mutex> lock(released_mutex_);
         const size_t take = (std::min)(static_cast<size_t>(budget), released_resources_.size());
         if (take == 0) return out;
-        const auto end_it = released_resources_.begin() +
-                            static_cast<std::vector<uint64_t>::difference_type>(take);
-        out.assign(released_resources_.begin(), end_it);
-        released_resources_.erase(released_resources_.begin(), end_it);
+        out.reserve(take);
+        // Issue #1017: pop from the deque front so each drained token is O(1)
+        // instead of shifting the whole release list a vector erase would.
+        for (size_t i = 0; i < take; ++i) {
+            out.push_back(released_resources_.front());
+            released_resources_.pop_front();
+        }
     }
     released_drained_.fetch_add(out.size(), std::memory_order_relaxed);
     return out;
@@ -1181,8 +1250,17 @@ std::vector<uint64_t> DescriptorMirror::TakeAllResourceTokens() {
     return out;
 }
 
-void DescriptorMirror::MarkAllInFlight(uint64_t fence_value) {
+void DescriptorMirror::MarkAllInFlight(uint64_t fence_value, uint64_t queue_id) {
     if (fence_value == 0) return;
+    uint64_t token = 0;
+    {
+        std::lock_guard<std::mutex> lock(fence_mutex_);
+        token = ++next_fence_token_;
+        const auto completed = queue_completed_.find(queue_id);
+        if (completed == queue_completed_.end() || fence_value > completed->second) {
+            pending_fences_[token] = PendingFence{queue_id, fence_value};
+        }
+    }
     // Each shard is locked in turn and released before the next one is taken, so
     // this never nests two shard locks. The slots that are not resident are
     // skipped: a free slot has nothing the GPU can name.
@@ -1190,19 +1268,44 @@ void DescriptorMirror::MarkAllInFlight(uint64_t fence_value) {
         std::lock_guard<std::mutex> lock(shard->mutex);
         for (uint32_t i = 0; i < shard->count; ++i) {
             if (!IsUsed(*shard, i)) continue;
-            slot_fence_[shard->first + i].store(fence_value, std::memory_order_release);
+            slot_fence_[shard->first + i].store(token, std::memory_order_release);
         }
     }
 }
 
-void DescriptorMirror::MarkSlotInFlight(uint32_t console_slot, uint64_t fence_value) {
+void DescriptorMirror::MarkSlotInFlight(uint32_t console_slot, uint64_t fence_value,
+                                        uint64_t queue_id) {
     if (console_slot >= console_slots_ || fence_value == 0) return;
     const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
     if (mapped == 0) return;
-    slot_fence_[mapped - 1u].store(fence_value, std::memory_order_release);
+    uint64_t token = 0;
+    {
+        std::lock_guard<std::mutex> lock(fence_mutex_);
+        token = ++next_fence_token_;
+        const auto completed = queue_completed_.find(queue_id);
+        if (completed == queue_completed_.end() || fence_value > completed->second) {
+            pending_fences_[token] = PendingFence{queue_id, fence_value};
+        }
+    }
+    slot_fence_[mapped - 1u].store(token, std::memory_order_release);
 }
 
-void DescriptorMirror::AdvanceFence(uint64_t completed_value) {
+void DescriptorMirror::AdvanceFence(uint64_t completed_value, uint64_t queue_id) {
+    if (completed_value != 0) {
+        std::lock_guard<std::mutex> lock(fence_mutex_);
+        auto completed = queue_completed_.find(queue_id);
+        if (completed == queue_completed_.end() || completed_value > completed->second) {
+            queue_completed_[queue_id] = completed_value;
+            const uint64_t reached = completed_value;
+            for (auto it = pending_fences_.begin(); it != pending_fences_.end();) {
+                if (it->second.queue_id == queue_id && it->second.fence_value <= reached) {
+                    it = pending_fences_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
     uint64_t current = completed_fence_.load(std::memory_order_acquire);
     while (current < completed_value &&
            !completed_fence_.compare_exchange_weak(current, completed_value,
@@ -1211,18 +1314,29 @@ void DescriptorMirror::AdvanceFence(uint64_t completed_value) {
 }
 
 uint32_t DescriptorMirror::pending_retirements() const noexcept {
-    const uint64_t completed = completed_fence_.load(std::memory_order_acquire);
+    uint64_t min_pending = 0;
+    {
+        std::lock_guard<std::mutex> lock(fence_mutex_);
+        if (pending_fences_.empty()) return 0;
+        min_pending = pending_fences_.begin()->first;
+    }
     uint32_t pending = 0;
     for (uint32_t i = 0; i < host_slots_; ++i) {
-        if (slot_fence_[i].load(std::memory_order_acquire) > completed) ++pending;
+        const uint64_t token = slot_fence_[i].load(std::memory_order_acquire);
+        if (token != 0 && token >= min_pending) ++pending;
     }
     return pending;
 }
 
 bool DescriptorMirror::IsSlotSafeToRecycle(uint32_t host_slot) const noexcept {
     if (host_slot >= host_slots_) return false;
-    const uint64_t in_flight = slot_fence_[host_slot].load(std::memory_order_acquire);
-    return in_flight == 0 || in_flight <= completed_fence_.load(std::memory_order_acquire);
+    const uint64_t token = slot_fence_[host_slot].load(std::memory_order_acquire);
+    if (token == 0) return true;
+    std::lock_guard<std::mutex> lock(fence_mutex_);
+    if (pending_fences_.empty()) return true;
+    // A pending fence token at or below this slot's token was issued before
+    // (or with) the submission that named the slot and has not completed yet.
+    return pending_fences_.begin()->first > token;
 }
 
 void DescriptorMirror::NoteResourceReleased(uint32_t host_slot) {
