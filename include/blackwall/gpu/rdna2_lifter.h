@@ -156,6 +156,13 @@ struct LiftOptions {
     // `lds_wave_fences`).
     uint32_t host_device_class_tag = 0;
 
+    // Issue #995: gate the inline BVH traversal RayQuery substitution on the
+    // CFG/dataflow site derivation and structural checker.  Off by default so
+    // the historical lowering is unchanged; with it on, every derived site is
+    // checked and an invalid site falls back to zeroed results with the named
+    // refusal recorded in `LiftReport::ray_query_site_refusal_reason`.
+    bool ray_query_site_gate = false;
+
     // Issue #644: the RDNA 2 driver hazard gates this lift applies, as the bits
     // `blackwall::HazardGate` (`shader_ir.h`) names. Zero (every gate off, the
     // default) emits the module bytes the tree emitted before the gates
@@ -266,6 +273,10 @@ struct LiftReport {
     // (`ray_query_console_loops`) out of every traversal it lowered.
     uint32_t ray_query_traversals = 0;
     uint32_t ray_query_console_loops = 0;
+    // Issue #995: how many derived traversal sites the opt-in site gate
+    // refused, and the first named refusal reason with its block/offset.
+    uint32_t ray_query_site_refusals = 0;
+    std::string ray_query_site_refusal_reason;
     // Stage F26: the export a DXR shader library container describes.  A
     // `lib_6_6` container carries no `PSV0` part - dxil.dll refuses one there -
     // so the export's kind and the payload and attribute byte sizes its

@@ -1805,6 +1805,97 @@ blackwall::rdna2::Value ReadOf(const blackwall::rdna2::IrInst& inst, uint8_t reg
 
 }  // namespace
 
+/// Issue #995: an inline BVH traversal loop for the CFG/dataflow site
+/// analyzer.  The preheader loads the structure view descriptor into
+/// s[16:23] (and, for the 64-bit form, the root pointer into s[24:25] moved to
+/// V18/V19), sets the ray flags and mask constants, and the two-block loop
+/// calls the intersection in its body.  `alpha_test` adds a body memory read
+/// outside the structure path; `structure_body_read` adds a read through the
+/// structure view base; `lane_escape` saves EXEC in the body and reads the
+/// saved mask after the loop.
+blackwall::rdna2::NativeProgram RtTraversalProgram(bool bvh64, bool alpha_test,
+                                                   bool structure_body_read,
+                                                   bool lane_escape,
+                                                   bool with_view_load = true,
+                                                   bool with_root_load = true) {
+    using namespace blackwall::rdna2;
+    NativeProgram program{};
+    program.stage = HwStage::Cs;
+    program.threads = {8u, 1u, 1u};
+    program.wave64 = false;
+    program.vgprs = 32;
+    program.sgprs = 32;
+    Asm a;
+    auto smem = [&](uint32_t op, uint32_t sdata, uint32_t sbase, uint32_t offset) {
+        a.word((0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+        a.word(offset | (0x7Fu << 25));
+    };
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    if (with_view_load) {
+        // s_load_dwordx8 s[16:23], s[6:7], 0: the structure view descriptor.
+        smem(0x003u, 16u, 6u, 0u);
+    }
+    if (bvh64 && with_root_load) {
+        // s_load_dwordx2 s[24:25], s[6:7], 8: the 64-bit root pointer.
+        smem(0x001u, 24u, 6u, 8u);
+    }
+    a.vop1(kVop1MovB32, 8u, Inline(0));       // v8 = 0, ray flags
+    a.vop1(kVop1MovB32, 16u, 193u);           // v16 = -1, ray mask
+    if (bvh64) {
+        a.vop1(kVop1MovB32, 18u, 24u);        // v18 = s24, root pointer low
+        a.vop1(kVop1MovB32, 19u, 25u);        // v19 = s25, root pointer high
+    }
+    const size_t header = a.pc();
+    if (lane_escape) {
+        a.sop1(kSop1AndSaveexecB32, 9u, 0u);  // s9 = s0, EXEC = s0 & s9
+    }
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    a.sopc(kSopcCmpLtU32, 0u, Inline(8));     // scc = s0 < 8
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    const size_t body = a.pc();
+    if (bvh64) {
+        // image_bvh64_intersect_ray v[4:7], v8, s[16:23]
+        a.word((0x3Cu << 26) | (0x67u << 18) | (0xFu << 8) | 1u);
+        a.word((4u << 16) | (4u << 8) | 8u);
+    } else {
+        // image_bvh_intersect_ray v[4:7], v8, s[16:23]
+        a.word((0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+        a.word((4u << 16) | (4u << 8) | 8u);
+    }
+    if (structure_body_read) {
+        // s_load_dword s26, s[16:17], 0: memory read through the view base.
+        smem(0x000u, 26u, 16u, 0u);
+    }
+    if (alpha_test) {
+        // s_load_dword s27, s[28:29], 0: an alpha-test body read.
+        smem(0x000u, 27u, 28u, 0u);
+    }
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    if (lane_escape) {
+        a.sop1(kSop1MovB32, 10u, 9u);         // read the saved mask after the loop
+    }
+    a.vop1(kVop1MovB32, 0u, Inline(1));
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    (void)body;
+    program.code = a.code;
+    return program;
+}
+
+/// Builds the IR and CFG of a synthetic RT traversal program for the site
+/// analyzer tests.  Uses the 32-VGPR allocation the synthetic loop needs.
+bool BuildRtTraversal(const blackwall::rdna2::NativeProgram& program,
+                      blackwall::rdna2::IrProgram& ir,
+                      blackwall::rdna2::ControlFlow& flow) {
+    const blackwall::Status st = blackwall::rdna2::BuildSsaIr(
+        program.code.data(), program.code.size(), program.wave64, program.vgprs, ir,
+        program.sgprs);
+    if (!st.ok()) return false;
+    return blackwall::rdna2::AnalyzeControlFlow(ir, flow).ok();
+}
+
 int main() {
     using namespace blackwall::rdna2;
 
@@ -3082,6 +3173,285 @@ int main() {
         std::vector<uint8_t> restored_dxbc;
         SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), restored_dxbc, UnoptimizedLift()).ok());
         SX_CHECK(restored_dxbc == off_dxbc);
+    }
+
+    // 15. Issue #995: CFG and dataflow RT traversal site derivation and the
+    //     structural checker.  32-bit and 64-bit synthetic loops are derived
+    //     with and without an alpha-test body, the named refusal reasons are
+    //     checked on malformed sites, and the opt-in lifter site gate refuses
+    //     an unverified site cleanly while the default lowering is unchanged.
+    {
+        using namespace blackwall::rdna2;
+
+        // 15a. A 32-bit inline BVH traversal loop without an alpha-test body.
+        {
+            const NativeProgram program = RtTraversalProgram(false, false, false, false);
+            IrProgram ir;
+            ControlFlow flow;
+            SX_CHECK(BuildRtTraversal(program, ir, flow));
+            std::vector<RtTraversalSite> sites;
+            SX_CHECK(DeriveRtTraversalSites(ir, flow, sites).ok());
+            SX_CHECK(sites.size() == 1u);
+            const RtTraversalSite& site = sites[0];
+            SX_CHECK(!site.bvh64);
+            SX_CHECK(site.in_loop);
+            SX_CHECK(site.loop_header != kNoBlock);
+            SX_CHECK(site.entry_block == site.loop_header);
+            SX_CHECK(site.loop_blocks == site.body_blocks);
+            SX_CHECK(site.loop_blocks.size() == 2u);
+            SX_CHECK(site.loop_latches.size() == 1u);
+            SX_CHECK(site.exit_blocks.size() == 1u);
+            SX_CHECK(site.exit_block == site.exit_blocks[0]);
+            SX_CHECK(site.ray_parameter_registers.size() == 11u);
+            SX_CHECK(site.ray_parameters.size() == 11u);
+            SX_CHECK(site.ray_parameters[0].role == RtRayParameterRole::kRayFlags);
+            SX_CHECK(site.ray_parameters[1].role == RtRayParameterRole::kOriginX);
+            SX_CHECK(site.ray_parameters[4].role == RtRayParameterRole::kTMax);
+            SX_CHECK(site.ray_parameters[5].role == RtRayParameterRole::kDirectionX);
+            SX_CHECK(site.ray_parameters[8].role == RtRayParameterRole::kRayMask);
+            SX_CHECK(site.ray_flags.has_value() && *site.ray_flags == 0u);
+            SX_CHECK(site.ray_mask.has_value() && *site.ray_mask == 0xFFFFFFFFu);
+            SX_CHECK(site.ray_flags_register == Reg::V(8u));
+            SX_CHECK(site.ray_mask_register == Reg::V(16u));
+            SX_CHECK(site.structure_view == Reg::S(16u));
+            SX_CHECK(site.structure_view_dwords == 8u);
+            SX_CHECK(site.structure_loads.size() == 1u);
+            SX_CHECK(!site.structure_loads[0].root_pointer);
+            SX_CHECK(site.structure_memory_reads.size() == 1u);
+            SX_CHECK(site.body_memory_reads.empty());
+            SX_CHECK(!site.has_alpha_test);
+            SX_CHECK(site.alpha_test_blocks.empty());
+            SX_CHECK(site.committed_outputs.size() == 4u);
+            SX_CHECK(site.committed_outputs[0].meaning ==
+                     RtCommittedMeaning::kCommittedStatus);
+            SX_CHECK(site.committed_outputs[1].meaning ==
+                     RtCommittedMeaning::kCommittedRayT);
+            SX_CHECK(site.committed_outputs[2].meaning ==
+                     RtCommittedMeaning::kCommittedBaryU);
+            SX_CHECK(site.committed_outputs[3].meaning ==
+                     RtCommittedMeaning::kCommittedBaryV);
+            SX_CHECK(site.committed_outputs[0].reg == Reg::V(4u));
+            SX_CHECK(site.committed_outputs[3].reg == Reg::V(7u));
+            SX_CHECK(site.committed_outputs[0].value != kNoValue);
+            SX_CHECK(std::string(RtTraversalRefusalName(RtTraversalRefusal::kNone)) == "none");
+            SX_CHECK(std::string(RtCommittedMeaningName(
+                                     RtCommittedMeaning::kCommittedBaryU)) ==
+                     "committed-bary-u");
+            std::string detail;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, site, &detail) ==
+                     RtTraversalRefusal::kNone);
+            SX_CHECK(detail.empty());
+            SX_CHECK(CheckAllRtTraversalSites(ir, flow, sites, &detail) ==
+                     RtTraversalRefusal::kNone);
+            RtTraversalChecker checker(ir, flow);
+            SX_CHECK(checker.Check(site, &detail) == RtTraversalRefusal::kNone);
+        }
+
+        // 15a2. The 32-bit loop with an alpha-test body.
+        {
+            const NativeProgram program = RtTraversalProgram(false, true, false, false);
+            IrProgram ir;
+            ControlFlow flow;
+            SX_CHECK(BuildRtTraversal(program, ir, flow));
+            std::vector<RtTraversalSite> sites;
+            SX_CHECK(DeriveRtTraversalSites(ir, flow, sites).ok());
+            SX_CHECK(sites.size() == 1u);
+            SX_CHECK(sites[0].has_alpha_test);
+            SX_CHECK(sites[0].body_memory_reads.size() == 1u);
+            SX_CHECK(sites[0].alpha_test_blocks.size() == 1u);
+            SX_CHECK(sites[0].structure_memory_reads.size() == 1u);
+            std::string detail;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, sites[0], &detail) ==
+                     RtTraversalRefusal::kNone);
+        }
+
+        // 15b. A 64-bit loop with an alpha-test body and an in-body read
+        //      through the structure view base.
+        {
+            const NativeProgram program = RtTraversalProgram(true, true, true, false);
+            IrProgram ir;
+            ControlFlow flow;
+            SX_CHECK(BuildRtTraversal(program, ir, flow));
+            std::vector<RtTraversalSite> sites;
+            SX_CHECK(DeriveRtTraversalSites(ir, flow, sites).ok());
+            SX_CHECK(sites.size() == 1u);
+            const RtTraversalSite& site = sites[0];
+            SX_CHECK(site.bvh64);
+            SX_CHECK(site.in_loop);
+            SX_CHECK(site.ray_parameter_registers.size() == 12u);
+            SX_CHECK(site.ray_parameters[10].role == RtRayParameterRole::kRootPointerLow);
+            SX_CHECK(site.ray_parameters[11].role == RtRayParameterRole::kRootPointerHigh);
+            SX_CHECK(site.root_pointer == Reg::V(18u));
+            SX_CHECK(site.root_pointer_dwords == 2u);
+            SX_CHECK(site.structure_loads.size() == 2u);
+            size_t view_loads = 0;
+            size_t root_loads = 0;
+            for (const RtStructureLoad& load : site.structure_loads) {
+                if (load.root_pointer) {
+                    ++root_loads;
+                } else {
+                    ++view_loads;
+                }
+            }
+            SX_CHECK(view_loads == 1u);
+            SX_CHECK(root_loads == 1u);
+            SX_CHECK(site.structure_memory_reads.size() == 3u);
+            SX_CHECK(site.body_memory_reads.size() == 1u);
+            SX_CHECK(site.has_alpha_test);
+            SX_CHECK(site.alpha_test_blocks.size() == 1u);
+            SX_CHECK(site.ray_flags.has_value() && *site.ray_flags == 0u);
+            SX_CHECK(site.ray_mask.has_value() && *site.ray_mask == 0xFFFFFFFFu);
+            std::string detail;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, site, &detail) ==
+                     RtTraversalRefusal::kNone);
+
+            // Malformed copies are refused with their named reasons.
+            RtTraversalSite bad = site;
+            bad.intersect_block = ir.blocks.size();
+            bad.intersect_offset = 0u;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kIntersectNotFound);
+            SX_CHECK(detail.find(RtTraversalRefusalName(
+                                     RtTraversalRefusal::kIntersectNotFound)) !=
+                     std::string::npos);
+
+            bad = site;
+            bad.loop_latches.clear();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kOpenLoop);
+
+            bad = site;
+            bad.loop_blocks.pop_back();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kBodyClosure);
+
+            bad = site;
+            bad.body_blocks.pop_back();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kBodyClosure);
+
+            bad = site;
+            bad.exit_blocks.clear();
+            bad.exit_block = kNoBlock;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kOpenLoop);
+
+            bad = site;
+            bad.structure_loads.clear();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kStructureViewMissing);
+
+            bad = site;
+            for (auto it = bad.structure_loads.begin(); it != bad.structure_loads.end(); ++it) {
+                if (it->root_pointer) {
+                    bad.structure_loads.erase(it);
+                    break;
+                }
+            }
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kRootPointerMissing);
+
+            bad = site;
+            bad.structure_memory_reads.pop_back();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kUnlistedStructureRead);
+
+            bad = site;
+            bad.ray_parameters[1].role = RtRayParameterRole::kOpaque;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kRayParameterMismatch);
+
+            bad = site;
+            bad.ray_flags.reset();
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kRayParameterMismatch);
+
+            bad = site;
+            bad.committed_outputs[1].meaning = RtCommittedMeaning::kUnknown;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, bad, &detail) ==
+                     RtTraversalRefusal::kCommittedOutputMismatch);
+
+            std::vector<RtTraversalSite> many = sites;
+            many[0].committed_outputs[0].meaning = RtCommittedMeaning::kUnknown;
+            SX_CHECK(CheckAllRtTraversalSites(ir, flow, many, &detail) ==
+                     RtTraversalRefusal::kCommittedOutputMismatch);
+        }
+
+        // 15c. A lane mask written in the body and read outside it is refused.
+        {
+            const NativeProgram program = RtTraversalProgram(false, false, false, true);
+            IrProgram ir;
+            ControlFlow flow;
+            SX_CHECK(BuildRtTraversal(program, ir, flow));
+            std::vector<RtTraversalSite> sites;
+            SX_CHECK(DeriveRtTraversalSites(ir, flow, sites).ok());
+            SX_CHECK(sites.size() == 1u);
+            std::string detail;
+            SX_CHECK(CheckRtTraversalSite(ir, flow, sites[0], &detail) ==
+                     RtTraversalRefusal::kLaneClosure);
+            SX_CHECK(detail.find(RtTraversalRefusalName(
+                                     RtTraversalRefusal::kLaneClosure)) !=
+                     std::string::npos);
+            SX_CHECK(CheckAllRtTraversalSites(ir, flow, sites, &detail) ==
+                     RtTraversalRefusal::kLaneClosure);
+        }
+
+        // 15d. The opt-in lifter gate: default off keeps the historical
+        //      RayQuery lowering; on a valid site the gate substitutes; on a
+        //      site without a structure view load it refuses with the named
+        //      reason and emits no allocateRayQuery.
+        {
+            const NativeProgram valid = RtTraversalProgram(false, false, false, false);
+            std::vector<uint8_t> off_dxbc;
+            LiftReport off_report{};
+            LiftOptions off_options = UnoptimizedLift();
+            SX_CHECK(LiftRdna2ToDxil(valid, off_dxbc, off_options, &off_report).ok());
+            SX_CHECK(off_report.ray_query_traversals == 1u);
+            SX_CHECK(off_report.ray_query_site_refusals == 0u);
+            SX_CHECK(off_report.ray_query_site_refusal_reason.empty());
+
+            LiftOptions on_options = off_options;
+            on_options.ray_query_site_gate = true;
+            std::vector<uint8_t> on_dxbc;
+            LiftReport on_report{};
+            SX_CHECK(LiftRdna2ToDxil(valid, on_dxbc, on_options, &on_report).ok());
+            SX_CHECK(on_report.ray_query_traversals == 1u);
+            SX_CHECK(on_report.ray_query_site_refusals == 0u);
+            SX_CHECK(on_dxbc == off_dxbc);
+            LiftedLayout on_layout;
+            SX_CHECK(ReadLiftedLayout(on_dxbc, on_layout));
+            bool has_allocate = false;
+            for (const LiftedBlock& block : on_layout.blocks) {
+                if (BlockCalls(block, "dx.op.allocateRayQuery")) has_allocate = true;
+            }
+            SX_CHECK(has_allocate);
+
+            const NativeProgram bad = RtTraversalProgram(false, false, false, false,
+                                                         /*with_view_load=*/false);
+            std::vector<uint8_t> bad_off_dxbc;
+            LiftReport bad_off_report{};
+            SX_CHECK(LiftRdna2ToDxil(bad, bad_off_dxbc, off_options, &bad_off_report).ok());
+            SX_CHECK(bad_off_report.ray_query_traversals == 1u);
+            SX_CHECK(bad_off_report.ray_query_site_refusals == 0u);
+
+            std::vector<uint8_t> bad_on_dxbc;
+            LiftReport bad_on_report{};
+            SX_CHECK(LiftRdna2ToDxil(bad, bad_on_dxbc, on_options, &bad_on_report).ok());
+            SX_CHECK(bad_on_report.ray_query_traversals == 0u);
+            SX_CHECK(bad_on_report.ray_query_site_refusals == 1u);
+            SX_CHECK(bad_on_report.ray_query_site_refusal_reason.find(
+                         RtTraversalRefusalName(RtTraversalRefusal::kStructureViewMissing)) !=
+                     std::string::npos);
+            LiftedLayout bad_on_layout;
+            SX_CHECK(ReadLiftedLayout(bad_on_dxbc, bad_on_layout));
+            bool bad_has_allocate = false;
+            for (const LiftedBlock& block : bad_on_layout.blocks) {
+                if (BlockCalls(block, "dx.op.allocateRayQuery")) bad_has_allocate = true;
+            }
+            SX_CHECK(!bad_has_allocate);
+            SX_CHECK(LiftOptionsDigest(valid, on_options, kLiftPassAbiVersion) !=
+                     LiftOptionsDigest(valid, off_options, kLiftPassAbiVersion));
+        }
     }
 
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "

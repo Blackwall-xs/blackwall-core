@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace blackwall::rdna2 {
@@ -1420,6 +1422,920 @@ size_t DuplicateSideEnteredLoopTails(IrProgram& program) {
         added += arms - 1u;
     }
     return added;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #995: CFG and dataflow RT traversal site derivation and checker
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct RtSiteDef {
+    size_t block = kNoBlock;
+    size_t inst_index = 0;
+    const IrInst* inst = nullptr;
+};
+
+struct RtSitePhi {
+    size_t block = kNoBlock;
+    const Phi* phi = nullptr;
+};
+
+using RtSiteDefMap = std::unordered_map<Value, RtSiteDef>;
+using RtSitePhiMap = std::unordered_map<Value, RtSitePhi>;
+
+const char* RtInstName(const IrInst& inst) {
+    return inst.machine.name != nullptr ? inst.machine.name : "";
+}
+
+void RtBuildDefMaps(const IrProgram& program, RtSiteDefMap& defs, RtSitePhiMap& phis) {
+    defs.clear();
+    phis.clear();
+    for (size_t b = 0; b < program.blocks.size(); ++b) {
+        const IrBlock& block = program.blocks[b];
+        for (const Phi& phi : block.phis) {
+            if (phi.value == kNoValue) continue;
+            if (phis.find(phi.value) == phis.end()) phis.emplace(phi.value, RtSitePhi{b, &phi});
+        }
+        for (size_t i = 0; i < block.insts.size(); ++i) {
+            const IrInst& inst = block.insts[i];
+            for (const auto& [reg, value] : inst.writes) {
+                (void)reg;
+                if (value == kNoValue) continue;
+                if (defs.find(value) != defs.end()) continue;
+                defs.emplace(value, RtSiteDef{b, i, &inst});
+            }
+        }
+    }
+}
+
+std::vector<size_t> RtSortedUnique(std::vector<size_t> values) {
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    return values;
+}
+
+bool RtContainsBlock(const std::vector<size_t>& blocks, size_t block) {
+    return std::binary_search(blocks.begin(), blocks.end(), block);
+}
+
+Value RtReadRegValue(const IrInst& inst, Reg reg) {
+    for (const auto& [r, value] : inst.reads) {
+        if (r == reg) return value;
+    }
+    return kNoValue;
+}
+
+bool RtOperandReg(const Operand& op, Reg& out, uint8_t& dwords) {
+    if (op.kind == Operand::Kind::Scalar) {
+        out = Reg::S(op.code);
+        dwords = op.dwords;
+        return true;
+    }
+    if (op.kind == Operand::Kind::Vector) {
+        out = Reg::V(op.code);
+        dwords = op.dwords;
+        return true;
+    }
+    return false;
+}
+
+bool RtIsIntersectName(std::string_view name) {
+    return name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray";
+}
+
+bool RtIsMemoryRead(const IrInst& inst) {
+    const std::string_view name = RtInstName(inst);
+    if (RtIsIntersectName(name)) return false;
+    if (std::holds_alternative<SmemFields>(inst.fields)) {
+        return name.find("_load") != std::string_view::npos;
+    }
+    if (std::holds_alternative<BufferFields>(inst.fields)) {
+        return name.find("_load_") != std::string_view::npos;
+    }
+    if (std::holds_alternative<FlatFields>(inst.fields)) {
+        return name.find("_load_") != std::string_view::npos;
+    }
+    if (std::holds_alternative<ImageFields>(inst.fields)) {
+        return name.starts_with("image_load") || name.starts_with("image_sample") ||
+               name.starts_with("image_gather") || name.starts_with("image_get_lod");
+    }
+    if (std::holds_alternative<DsFields>(inst.fields)) {
+        return name.starts_with("ds_read");
+    }
+    return false;
+}
+
+bool RtMemoryDestination(const IrInst& inst, Reg& reg, uint8_t& dwords) {
+    if (const auto* smem = std::get_if<SmemFields>(&inst.fields)) {
+        if (!smem->data.has_value()) return false;
+        return RtOperandReg(*smem->data, reg, dwords);
+    }
+    if (const auto* buf = std::get_if<BufferFields>(&inst.fields)) {
+        if (!buf->data.has_value()) return false;
+        return RtOperandReg(*buf->data, reg, dwords);
+    }
+    if (const auto* flat = std::get_if<FlatFields>(&inst.fields)) {
+        if (!flat->dst.has_value()) return false;
+        return RtOperandReg(*flat->dst, reg, dwords);
+    }
+    if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
+        return RtOperandReg(img->data, reg, dwords);
+    }
+    if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
+        if (!ds->dst.has_value()) return false;
+        return RtOperandReg(*ds->dst, reg, dwords);
+    }
+    return false;
+}
+
+std::vector<Reg> RtExpandImageAddress(const ImageFields& img, uint8_t& out_dwords) {
+    std::vector<Reg> regs;
+    for (const Operand& op : img.addr) {
+        Reg base{};
+        uint8_t dwords = 0;
+        if (!RtOperandReg(op, base, dwords)) continue;
+        for (uint8_t i = 0; i < dwords; ++i) {
+            regs.push_back(base.kind == Reg::Kind::S
+                               ? Reg::S(static_cast<uint8_t>(base.index + i))
+                               : Reg::V(static_cast<uint8_t>(base.index + i)));
+        }
+    }
+    out_dwords = static_cast<uint8_t>(std::min<size_t>(regs.size(), 255u));
+    return regs;
+}
+
+void RtCollectOperandValues(const IrInst& inst, Reg base, uint8_t dwords,
+                            std::vector<Value>& out) {
+    for (uint8_t i = 0; i < dwords; ++i) {
+        const Reg r = base.kind == Reg::Kind::S
+                          ? Reg::S(static_cast<uint8_t>(base.index + i))
+                          : Reg::V(static_cast<uint8_t>(base.index + i));
+        const Value v = RtReadRegValue(inst, r);
+        if (v != kNoValue) out.push_back(v);
+    }
+}
+
+std::unordered_set<Value> RtValueClosure(const RtSiteDefMap& defs,
+                                         const RtSitePhiMap& phis,
+                                         const std::vector<Value>& seeds) {
+    std::unordered_set<Value> visited;
+    std::vector<Value> work = seeds;
+    while (!work.empty()) {
+        const Value value = work.back();
+        work.pop_back();
+        if (value == kNoValue || visited.find(value) != visited.end()) continue;
+        visited.insert(value);
+        if (const auto it = defs.find(value); it != defs.end()) {
+            for (const auto& [reg, read] : it->second.inst->reads) {
+                // The null, EXEC and reserved scalar codes are operand
+                // markers and lane state, not dataflow dependencies.
+                if (reg.kind == Reg::Kind::S && reg.index >= 125u) continue;
+                if (read != kNoValue) work.push_back(read);
+            }
+        } else if (const auto pit = phis.find(value); pit != phis.end()) {
+            if (pit->second.phi->entry_arg != kNoValue) {
+                work.push_back(pit->second.phi->entry_arg);
+            }
+            for (Value arg : pit->second.phi->args) {
+                if (arg != kNoValue) work.push_back(arg);
+            }
+        }
+    }
+    return visited;
+}
+
+std::optional<uint32_t> RtResolveConstant(const RtSiteDefMap& defs,
+                                          const RtSitePhiMap& phis,
+                                          Value value,
+                                          int depth = 0) {
+    if (value == kNoValue || depth > 16) return std::nullopt;
+    const auto it = defs.find(value);
+    if (it != defs.end()) {
+        const IrInst& inst = *it->second.inst;
+        const std::string_view name = RtInstName(inst);
+        if (name == "s_movk_i32") {
+            if (const auto* sop = std::get_if<SopFields>(&inst.fields)) {
+                if (sop->imm.has_value()) return static_cast<uint32_t>(*sop->imm);
+            }
+        }
+        if (name == "s_mov_b32" || name == "v_mov_b32") {
+            const auto* valu = std::get_if<ValuFields>(&inst.fields);
+            const Operand* src = nullptr;
+            if (valu != nullptr && !valu->src.empty()) {
+                src = &valu->src[0];
+            } else if (const auto* sop = std::get_if<SopFields>(&inst.fields);
+                       sop != nullptr && !sop->src.empty()) {
+                src = &sop->src[0];
+            }
+            if (src != nullptr) {
+                if (const auto constant = ConstantOperandValue(inst.machine, *src)) {
+                    return constant;
+                }
+                Reg base{};
+                uint8_t dwords = 0;
+                if (RtOperandReg(*src, base, dwords)) {
+                    (void)dwords;
+                    const Value source = RtReadRegValue(inst, base);
+                    return RtResolveConstant(defs, phis, source, depth + 1);
+                }
+            }
+        }
+    }
+    if (const auto pit = phis.find(value); pit != phis.end()) {
+        std::optional<uint32_t> common;
+        auto merge = [&](Value arg) -> bool {
+            if (arg == kNoValue || arg == value) return true;
+            const auto c = RtResolveConstant(defs, phis, arg, depth + 1);
+            if (!c.has_value()) return false;
+            if (!common.has_value()) {
+                common = c;
+                return true;
+            }
+            return *common == *c;
+        };
+        if (pit->second.phi->entry_arg != kNoValue &&
+            !merge(pit->second.phi->entry_arg)) {
+            return std::nullopt;
+        }
+        for (Value arg : pit->second.phi->args) {
+            if (!merge(arg)) return std::nullopt;
+        }
+        return common;
+    }
+    return std::nullopt;
+}
+
+RtRayParameterRole RtRoleForAddressIndex(size_t index, bool bvh64, size_t dwords) {
+    if (bvh64 && dwords >= 2u && index == dwords - 2u) return RtRayParameterRole::kRootPointerLow;
+    if (bvh64 && dwords >= 2u && index == dwords - 1u) return RtRayParameterRole::kRootPointerHigh;
+    switch (index) {
+        case 0: return RtRayParameterRole::kRayFlags;
+        case 1: return RtRayParameterRole::kOriginX;
+        case 2: return RtRayParameterRole::kOriginY;
+        case 3: return RtRayParameterRole::kOriginZ;
+        case 4: return RtRayParameterRole::kTMax;
+        case 5: return RtRayParameterRole::kDirectionX;
+        case 6: return RtRayParameterRole::kDirectionY;
+        case 7: return RtRayParameterRole::kDirectionZ;
+        case 8: return RtRayParameterRole::kRayMask;
+        default: return RtRayParameterRole::kOpaque;
+    }
+}
+
+RtCommittedMeaning RtMeaningForOutputIndex(size_t index) {
+    switch (index) {
+        case 0: return RtCommittedMeaning::kCommittedStatus;
+        case 1: return RtCommittedMeaning::kCommittedRayT;
+        case 2: return RtCommittedMeaning::kCommittedBaryU;
+        case 3: return RtCommittedMeaning::kCommittedBaryV;
+        default: return RtCommittedMeaning::kUnknown;
+    }
+}
+
+bool RtIsLaneStateWrite(const IrInst& inst) {
+    const std::string_view name = RtInstName(inst);
+    if (name.find("saveexec") != std::string_view::npos ||
+        name.find("wrexec") != std::string_view::npos) {
+        return true;
+    }
+    for (const auto& [reg, value] : inst.writes) {
+        (void)value;
+        if (reg.kind == Reg::Kind::S &&
+            (reg.index == kOperandExec || reg.index == kOperandExec + 1u ||
+             reg.index == kOperandVcc || reg.index == kOperandVcc + 1u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<size_t> RtBlockSuccessors(const IrBlock& block) {
+    std::vector<size_t> successors;
+    AppendSuccessors(block, successors);
+    return RtSortedUnique(successors);
+}
+
+bool RtLoopClosed(const IrProgram& program, const RtTraversalSite& site) {
+    if (!site.in_loop) return true;
+    if (site.loop_header >= program.blocks.size()) return false;
+    if (site.loop_blocks.empty() || site.loop_latches.empty()) return false;
+    if (!RtContainsBlock(site.loop_blocks, site.loop_header)) return false;
+    if (!RtContainsBlock(site.loop_blocks, site.intersect_block)) return false;
+    for (size_t latch : site.loop_latches) {
+        if (!RtContainsBlock(site.loop_blocks, latch)) return false;
+    }
+    for (size_t block : site.loop_blocks) {
+        if (block >= program.blocks.size()) return false;
+    }
+    std::vector<size_t> work = {site.loop_header};
+    std::vector<size_t> reached;
+    while (!work.empty()) {
+        const size_t at = work.back();
+        work.pop_back();
+        if (!RtContainsBlock(site.loop_blocks, at)) continue;
+        if (std::find(reached.begin(), reached.end(), at) != reached.end()) continue;
+        reached.push_back(at);
+        for (size_t s : RtBlockSuccessors(program.blocks[at])) {
+            if (RtContainsBlock(site.loop_blocks, s)) work.push_back(s);
+        }
+    }
+    if (reached.size() != site.loop_blocks.size()) return false;
+    std::vector<size_t> back = site.loop_latches;
+    std::vector<size_t> can_reach;
+    while (!back.empty()) {
+        const size_t at = back.back();
+        back.pop_back();
+        if (std::find(can_reach.begin(), can_reach.end(), at) != can_reach.end()) continue;
+        can_reach.push_back(at);
+        for (size_t p : program.blocks[at].preds) {
+            if (RtContainsBlock(site.loop_blocks, p)) back.push_back(p);
+        }
+    }
+    if (can_reach.size() != site.loop_blocks.size()) return false;
+    for (size_t block : site.loop_blocks) {
+        if (block == site.loop_header) continue;
+        for (size_t p : program.blocks[block].preds) {
+            if (!RtContainsBlock(site.loop_blocks, p)) return false;
+        }
+    }
+    size_t exits = 0;
+    for (size_t block : site.loop_blocks) {
+        for (size_t s : RtBlockSuccessors(program.blocks[block])) {
+            if (!RtContainsBlock(site.loop_blocks, s)) ++exits;
+        }
+    }
+    return exits != 0u;
+}
+
+bool RtLaneClosureHolds(const IrProgram& program, const RtTraversalSite& site) {
+    if (site.body_blocks.empty()) return true;
+    std::vector<Value> lane_values;
+    for (size_t b : site.body_blocks) {
+        if (b >= program.blocks.size()) return false;
+        for (const IrInst& inst : program.blocks[b].insts) {
+            if (!RtIsLaneStateWrite(inst)) continue;
+            for (const auto& [reg, value] : inst.writes) {
+                (void)reg;
+                if (value != kNoValue) lane_values.push_back(value);
+            }
+        }
+    }
+    if (lane_values.empty()) return true;
+    std::unordered_set<Value> lane_set(lane_values.begin(), lane_values.end());
+    for (size_t b = 0; b < program.blocks.size(); ++b) {
+        if (RtContainsBlock(site.body_blocks, b)) continue;
+        const IrBlock& block = program.blocks[b];
+        for (const Phi& phi : block.phis) {
+            if (phi.entry_arg != kNoValue && lane_set.count(phi.entry_arg) != 0) return false;
+            for (Value arg : phi.args) {
+                if (arg != kNoValue && lane_set.count(arg) != 0) return false;
+            }
+        }
+        for (const IrInst& inst : block.insts) {
+            for (const auto& [reg, value] : inst.reads) {
+                (void)reg;
+                if (value != kNoValue && lane_set.count(value) != 0) return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::optional<RtTraversalSite> RtDeriveSiteAt(
+    const IrProgram& program,
+    const ControlFlow& flow,
+    const RtSiteDefMap& defs,
+    const RtSitePhiMap& phis,
+    size_t block_index,
+    size_t inst_index) {
+    if (block_index >= program.blocks.size()) return std::nullopt;
+    const IrBlock& block = program.blocks[block_index];
+    if (inst_index >= block.insts.size()) return std::nullopt;
+    const IrInst& inst = block.insts[inst_index];
+    const std::string_view name = RtInstName(inst);
+    if (!RtIsIntersectName(name)) return std::nullopt;
+    const auto* img = std::get_if<ImageFields>(&inst.fields);
+    if (img == nullptr) return std::nullopt;
+
+    RtTraversalSite site{};
+    site.intersect_block = block_index;
+    site.intersect_inst = inst_index;
+    site.intersect_offset = inst.machine.offset;
+    site.bvh64 = name == "image_bvh64_intersect_ray";
+
+    if (const LoopRegion* loop = flow.InnermostLoop(block_index)) {
+        if (loop->Contains(block_index)) {
+            site.in_loop = true;
+            site.loop_header = loop->header;
+            site.loop_latches = loop->latches;
+            site.loop_blocks = loop->blocks;
+            site.body_blocks = loop->blocks;
+            site.entry_block = loop->header;
+            std::vector<size_t> exits;
+            for (size_t b : loop->blocks) {
+                for (size_t s : RtBlockSuccessors(program.blocks[b])) {
+                    if (!loop->Contains(s)) exits.push_back(s);
+                }
+            }
+            site.exit_blocks = RtSortedUnique(exits);
+            site.exit_block = site.exit_blocks.empty() ? kNoBlock : site.exit_blocks.front();
+        }
+    }
+    if (!site.in_loop) {
+        site.body_blocks = {block_index};
+        site.entry_block = block_index;
+        site.exit_blocks = RtBlockSuccessors(block);
+        site.exit_block = site.exit_blocks.size() == 1u ? site.exit_blocks.front() : kNoBlock;
+    }
+
+    uint8_t addr_dwords = 0;
+    const std::vector<Reg> addr_regs = RtExpandImageAddress(*img, addr_dwords);
+    site.ray_address_dwords = addr_dwords;
+    if (!addr_regs.empty()) site.ray_address = addr_regs.front();
+    const size_t effective_dwords = addr_regs.size();
+    if (site.bvh64 && effective_dwords >= 2u) {
+        site.root_pointer = addr_regs[effective_dwords - 2u];
+        site.root_pointer_dwords = 2u;
+    }
+    site.ray_parameter_registers.reserve(addr_regs.size());
+    site.ray_parameters.reserve(addr_regs.size());
+    for (size_t i = 0; i < addr_regs.size(); ++i) {
+        RtRayParameter parameter{};
+        parameter.index = static_cast<uint8_t>(std::min<size_t>(i, 255u));
+        parameter.reg = addr_regs[i];
+        parameter.value = RtReadRegValue(inst, addr_regs[i]);
+        parameter.role = RtRoleForAddressIndex(i, site.bvh64, addr_regs.size());
+        site.ray_parameter_registers.push_back(addr_regs[i]);
+        site.ray_parameters.push_back(parameter);
+        if (parameter.role == RtRayParameterRole::kRayFlags) {
+            site.ray_flags_register = addr_regs[i];
+            site.ray_flags = RtResolveConstant(defs, phis, parameter.value);
+        } else if (parameter.role == RtRayParameterRole::kRayMask) {
+            site.ray_mask_register = addr_regs[i];
+            site.ray_mask = RtResolveConstant(defs, phis, parameter.value);
+        }
+    }
+
+    Reg view{};
+    uint8_t view_dwords = 0;
+    if (RtOperandReg(img->rsrc, view, view_dwords)) {
+        site.structure_view = view;
+        site.structure_view_dwords = view_dwords;
+    }
+
+    std::vector<Value> view_seeds;
+    if (site.structure_view_dwords != 0) {
+        RtCollectOperandValues(inst, site.structure_view, site.structure_view_dwords,
+                               view_seeds);
+    }
+    std::vector<Value> root_seeds;
+    if (site.bvh64 && site.root_pointer_dwords != 0) {
+        RtCollectOperandValues(inst, site.root_pointer, site.root_pointer_dwords, root_seeds);
+    }
+    const std::unordered_set<Value> view_closure = RtValueClosure(defs, phis, view_seeds);
+    const std::unordered_set<Value> root_closure = RtValueClosure(defs, phis, root_seeds);
+    std::vector<Value> all_seeds = view_seeds;
+    all_seeds.insert(all_seeds.end(), root_seeds.begin(), root_seeds.end());
+    const std::unordered_set<Value> structure_closure = RtValueClosure(defs, phis, all_seeds);
+
+    auto writes_in_closure = [](const std::unordered_set<Value>& closure,
+                                const IrInst& candidate) {
+        for (const auto& [reg, value] : candidate.writes) {
+            (void)reg;
+            if (value != kNoValue && closure.count(value) != 0) return true;
+        }
+        return false;
+    };
+    auto reads_from_closure = [](const std::unordered_set<Value>& closure,
+                                 const IrInst& candidate) {
+        for (const auto& [reg, value] : candidate.reads) {
+            (void)reg;
+            if (value != kNoValue && closure.count(value) != 0) return true;
+        }
+        return false;
+    };
+
+    std::set<std::pair<size_t, size_t>> setup_reads;
+    for (size_t b = 0; b < program.blocks.size(); ++b) {
+        const IrBlock& candidate_block = program.blocks[b];
+        for (size_t i = 0; i < candidate_block.insts.size(); ++i) {
+            const IrInst& candidate = candidate_block.insts[i];
+            if (!RtIsMemoryRead(candidate)) continue;
+            const bool feeds_view = writes_in_closure(view_closure, candidate);
+            const bool feeds_root = writes_in_closure(root_closure, candidate);
+            if (!feeds_view && !feeds_root) continue;
+            RtStructureLoad load{};
+            load.block = b;
+            load.inst_index = i;
+            load.offset = candidate.machine.offset;
+            uint8_t dst_dwords = 0;
+            if (RtMemoryDestination(candidate, load.destination, dst_dwords)) {
+                load.dwords = dst_dwords;
+            }
+            load.root_pointer = feeds_root && !feeds_view;
+            site.structure_loads.push_back(load);
+            setup_reads.insert({b, i});
+
+            RtMemoryAccess access{};
+            access.block = b;
+            access.inst_index = i;
+            access.offset = load.offset;
+            access.destination = load.destination;
+            access.structure = true;
+            site.structure_memory_reads.push_back(access);
+        }
+    }
+
+    std::vector<size_t> alpha_blocks;
+    for (size_t b : site.body_blocks) {
+        if (b >= program.blocks.size()) continue;
+        const IrBlock& candidate_block = program.blocks[b];
+        for (size_t i = 0; i < candidate_block.insts.size(); ++i) {
+            const IrInst& candidate = candidate_block.insts[i];
+            if (!RtIsMemoryRead(candidate)) continue;
+            if (setup_reads.count({b, i}) != 0) continue;
+            const bool structure =
+                reads_from_closure(structure_closure, candidate) ||
+                writes_in_closure(structure_closure, candidate);
+            RtMemoryAccess access{};
+            access.block = b;
+            access.inst_index = i;
+            access.offset = candidate.machine.offset;
+            uint8_t dst_dwords = 0;
+            if (RtMemoryDestination(candidate, access.destination, dst_dwords)) {
+                (void)dst_dwords;
+            }
+            access.structure = structure;
+            if (structure) {
+                site.structure_memory_reads.push_back(access);
+            } else {
+                site.body_memory_reads.push_back(access);
+                alpha_blocks.push_back(b);
+            }
+        }
+    }
+    auto access_order = [](const RtMemoryAccess& a, const RtMemoryAccess& b) {
+        if (a.block != b.block) return a.block < b.block;
+        return a.inst_index < b.inst_index;
+    };
+    auto access_same = [](const RtMemoryAccess& a, const RtMemoryAccess& b) {
+        return a.block == b.block && a.inst_index == b.inst_index;
+    };
+    std::sort(site.structure_memory_reads.begin(), site.structure_memory_reads.end(),
+              access_order);
+    site.structure_memory_reads.erase(
+        std::unique(site.structure_memory_reads.begin(), site.structure_memory_reads.end(),
+                    access_same),
+        site.structure_memory_reads.end());
+    std::sort(site.body_memory_reads.begin(), site.body_memory_reads.end(), access_order);
+    site.alpha_test_blocks = RtSortedUnique(alpha_blocks);
+    site.has_alpha_test = !site.body_memory_reads.empty();
+
+    Reg data{};
+    uint8_t data_dwords = 0;
+    if (RtOperandReg(img->data, data, data_dwords)) {
+        const size_t count = std::min<size_t>(4u, data_dwords);
+        for (size_t i = 0; i < count; ++i) {
+            RtCommittedOutput output{};
+            output.reg = data.kind == Reg::Kind::S
+                             ? Reg::S(static_cast<uint8_t>(data.index + i))
+                             : Reg::V(static_cast<uint8_t>(data.index + i));
+            output.value = RtReadRegValue(inst, output.reg);
+            output.meaning = RtMeaningForOutputIndex(i);
+            site.committed_outputs.push_back(output);
+        }
+    }
+    return site;
+}
+
+}  // namespace
+
+const char* RtTraversalRefusalName(RtTraversalRefusal reason) noexcept {
+    switch (reason) {
+        case RtTraversalRefusal::kNone: return "none";
+        case RtTraversalRefusal::kIntersectNotFound: return "intersect-not-found";
+        case RtTraversalRefusal::kUnsupportedAddressForm: return "unsupported-address-form";
+        case RtTraversalRefusal::kOpenLoop: return "open-loop";
+        case RtTraversalRefusal::kBodyClosure: return "body-closure";
+        case RtTraversalRefusal::kLaneClosure: return "lane-closure";
+        case RtTraversalRefusal::kStructureViewMissing: return "structure-view-missing";
+        case RtTraversalRefusal::kRootPointerMissing: return "root-pointer-missing";
+        case RtTraversalRefusal::kUnlistedStructureRead: return "unlisted-structure-read";
+        case RtTraversalRefusal::kRayParameterMismatch: return "ray-parameter-mismatch";
+        case RtTraversalRefusal::kCommittedOutputMismatch: return "committed-output-mismatch";
+    }
+    return "unknown";
+}
+
+const char* RtRayParameterRoleName(RtRayParameterRole role) noexcept {
+    switch (role) {
+        case RtRayParameterRole::kOpaque: return "opaque";
+        case RtRayParameterRole::kRayFlags: return "ray-flags";
+        case RtRayParameterRole::kOriginX: return "origin-x";
+        case RtRayParameterRole::kOriginY: return "origin-y";
+        case RtRayParameterRole::kOriginZ: return "origin-z";
+        case RtRayParameterRole::kTMax: return "t-max";
+        case RtRayParameterRole::kDirectionX: return "direction-x";
+        case RtRayParameterRole::kDirectionY: return "direction-y";
+        case RtRayParameterRole::kDirectionZ: return "direction-z";
+        case RtRayParameterRole::kRayMask: return "ray-mask";
+        case RtRayParameterRole::kRootPointerLow: return "root-pointer-low";
+        case RtRayParameterRole::kRootPointerHigh: return "root-pointer-high";
+    }
+    return "unknown";
+}
+
+const char* RtCommittedMeaningName(RtCommittedMeaning meaning) noexcept {
+    switch (meaning) {
+        case RtCommittedMeaning::kUnknown: return "unknown";
+        case RtCommittedMeaning::kCommittedStatus: return "committed-status";
+        case RtCommittedMeaning::kCommittedRayT: return "committed-ray-t";
+        case RtCommittedMeaning::kCommittedBaryU: return "committed-bary-u";
+        case RtCommittedMeaning::kCommittedBaryV: return "committed-bary-v";
+    }
+    return "unknown";
+}
+
+Status DeriveRtTraversalSites(
+    const IrProgram& program,
+    const ControlFlow& control_flow,
+    std::vector<RtTraversalSite>& out_sites) {
+    out_sites.clear();
+    if (control_flow.dominator.size() != program.blocks.size()) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "RT traversal site derivation needs the program's control flow");
+    }
+    RtSiteDefMap defs;
+    RtSitePhiMap phis;
+    RtBuildDefMaps(program, defs, phis);
+    for (size_t b = 0; b < program.blocks.size(); ++b) {
+        const IrBlock& block = program.blocks[b];
+        for (size_t i = 0; i < block.insts.size(); ++i) {
+            if (!RtIsIntersectName(RtInstName(block.insts[i]))) continue;
+            const auto site = RtDeriveSiteAt(program, control_flow, defs, phis, b, i);
+            if (site.has_value()) out_sites.push_back(*site);
+        }
+    }
+    return Status::Ok();
+}
+
+Status DeriveRtTraversalSites(const IrProgram& program,
+                              std::vector<RtTraversalSite>& out_sites) {
+    ControlFlow flow;
+    const Status status = AnalyzeControlFlow(program, flow);
+    if (!status.ok()) return status;
+    return DeriveRtTraversalSites(program, flow, out_sites);
+}
+
+struct RtTraversalChecker::Impl {
+    const IrProgram& program;
+    const ControlFlow& flow;
+    RtSiteDefMap defs;
+    RtSitePhiMap phis;
+
+    Impl(const IrProgram& program_in, const ControlFlow& flow_in)
+        : program(program_in), flow(flow_in) {
+        RtBuildDefMaps(program, defs, phis);
+    }
+
+    RtTraversalRefusal Refuse(RtTraversalRefusal reason, const RtTraversalSite& site,
+                              std::string* detail, const std::string& text) const {
+        if (detail != nullptr) {
+            *detail = std::string(RtTraversalRefusalName(reason)) + " block=" +
+                      std::to_string(site.intersect_block) + " inst=" +
+                      std::to_string(site.intersect_inst) + " offset=" +
+                      std::to_string(site.intersect_offset) + " " + text;
+        }
+        return reason;
+    }
+
+    RtTraversalRefusal Check(const RtTraversalSite& site, std::string* detail) const {
+        if (detail != nullptr) detail->clear();
+        if (site.intersect_block >= program.blocks.size()) {
+            return Refuse(RtTraversalRefusal::kIntersectNotFound, site, detail,
+                          "intersection block is outside the program");
+        }
+        const IrBlock& block = program.blocks[site.intersect_block];
+        if (site.intersect_inst >= block.insts.size()) {
+            return Refuse(RtTraversalRefusal::kIntersectNotFound, site, detail,
+                          "intersection instruction is outside the block");
+        }
+        const std::string_view name = RtInstName(block.insts[site.intersect_inst]);
+        if (!RtIsIntersectName(name)) {
+            return Refuse(RtTraversalRefusal::kIntersectNotFound, site, detail,
+                          "site does not point at an inline BVH intersection");
+        }
+        const auto expected = RtDeriveSiteAt(program, flow, defs, phis,
+                                            site.intersect_block, site.intersect_inst);
+        if (!expected.has_value()) {
+            return Refuse(RtTraversalRefusal::kUnsupportedAddressForm, site, detail,
+                          "intersection operands are not an image BVH address form");
+        }
+        if (expected->bvh64 != site.bvh64) {
+            return Refuse(RtTraversalRefusal::kUnsupportedAddressForm, site, detail,
+                          "site width does not match the intersection form");
+        }
+        if (expected->has_alpha_test != site.has_alpha_test ||
+            expected->alpha_test_blocks != site.alpha_test_blocks) {
+            return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                          "alpha-test body blocks do not match the CFG");
+        }
+        if (site.in_loop != expected->in_loop) {
+            return Refuse(RtTraversalRefusal::kOpenLoop, site, detail,
+                          "loop membership does not match the CFG");
+        }
+        if (!site.in_loop) {
+            if (site.loop_header != kNoBlock || !site.loop_latches.empty() ||
+                !site.loop_blocks.empty()) {
+                return Refuse(RtTraversalRefusal::kOpenLoop, site, detail,
+                              "straight-line site names a loop");
+            }
+        } else {
+            if (site.loop_header != expected->loop_header ||
+                site.loop_latches != expected->loop_latches) {
+                return Refuse(RtTraversalRefusal::kOpenLoop, site, detail,
+                              "loop header or latches do not match the CFG");
+            }
+            if (site.loop_blocks != expected->loop_blocks ||
+                site.body_blocks != expected->body_blocks) {
+                return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                              "loop body blocks are not closed");
+            }
+            if (site.exit_blocks != expected->exit_blocks ||
+                site.exit_block != expected->exit_block) {
+                return Refuse(RtTraversalRefusal::kOpenLoop, site, detail,
+                              "loop exit blocks do not match the CFG");
+            }
+            if (!RtLoopClosed(program, site)) {
+                return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                              "loop is not single-entry and closed at its latches");
+            }
+        }
+        if (site.entry_block != expected->entry_block ||
+            site.body_blocks != expected->body_blocks) {
+            return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                          "entry block or body closure does not match the CFG");
+        }
+        if (!RtLaneClosureHolds(program, site)) {
+            return Refuse(RtTraversalRefusal::kLaneClosure, site, detail,
+                          "lane mask state written in the body is read outside it");
+        }
+        if (expected->structure_view != site.structure_view ||
+            expected->structure_view_dwords != site.structure_view_dwords ||
+            site.structure_view_dwords == 0) {
+            return Refuse(RtTraversalRefusal::kStructureViewMissing, site, detail,
+                          "structure view registers do not match the intersection");
+        }
+        bool view_load = false;
+        bool root_load = false;
+        for (const RtStructureLoad& load : site.structure_loads) {
+            if (load.root_pointer) {
+                root_load = true;
+            } else {
+                view_load = true;
+            }
+        }
+        for (const RtStructureLoad& load : expected->structure_loads) {
+            bool found = false;
+            for (const RtStructureLoad& listed : site.structure_loads) {
+                if (listed.block == load.block && listed.inst_index == load.inst_index &&
+                    listed.root_pointer == load.root_pointer) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return Refuse(load.root_pointer
+                                  ? RtTraversalRefusal::kRootPointerMissing
+                                  : RtTraversalRefusal::kStructureViewMissing,
+                              site, detail,
+                              load.root_pointer
+                                  ? "root pointer load is not listed"
+                                  : "structure view load is not listed");
+            }
+        }
+        if (!view_load) {
+            return Refuse(RtTraversalRefusal::kStructureViewMissing, site, detail,
+                          "no structure view load feeds the intersection");
+        }
+        if (site.bvh64) {
+            if (site.root_pointer != expected->root_pointer ||
+                site.root_pointer_dwords != expected->root_pointer_dwords) {
+                return Refuse(RtTraversalRefusal::kRootPointerMissing, site, detail,
+                              "root pointer registers do not match the address form");
+            }
+            if (!root_load) {
+                return Refuse(RtTraversalRefusal::kRootPointerMissing, site, detail,
+                              "no root pointer load feeds the intersection");
+            }
+        }
+        auto access_equal = [](const RtMemoryAccess& a, const RtMemoryAccess& b) {
+            return a.block == b.block && a.inst_index == b.inst_index;
+        };
+        for (const RtMemoryAccess& wanted : expected->structure_memory_reads) {
+            const bool found = std::any_of(
+                site.structure_memory_reads.begin(), site.structure_memory_reads.end(),
+                [&](const RtMemoryAccess& listed) { return access_equal(listed, wanted); });
+            if (!found) {
+                return Refuse(RtTraversalRefusal::kUnlistedStructureRead, site, detail,
+                              "structure-memory read is not listed");
+            }
+        }
+        for (const RtMemoryAccess& listed : site.structure_memory_reads) {
+            const bool found = std::any_of(
+                expected->structure_memory_reads.begin(),
+                expected->structure_memory_reads.end(),
+                [&](const RtMemoryAccess& wanted) { return access_equal(listed, wanted); });
+            if (!found) {
+                return Refuse(RtTraversalRefusal::kUnlistedStructureRead, site, detail,
+                              "listed structure-memory read is not on the structure path");
+            }
+        }
+        if (site.body_memory_reads.size() != expected->body_memory_reads.size()) {
+            return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                          "body memory reads do not match the loop body");
+        }
+        for (size_t i = 0; i < site.body_memory_reads.size(); ++i) {
+            if (!access_equal(site.body_memory_reads[i], expected->body_memory_reads[i])) {
+                return Refuse(RtTraversalRefusal::kBodyClosure, site, detail,
+                              "body memory reads do not match the loop body");
+            }
+        }
+        if (site.ray_parameter_registers != expected->ray_parameter_registers ||
+            site.ray_parameters.size() != expected->ray_parameters.size()) {
+            return Refuse(RtTraversalRefusal::kRayParameterMismatch, site, detail,
+                          "ray parameter registers do not match the address operands");
+        }
+        for (size_t i = 0; i < site.ray_parameters.size(); ++i) {
+            const RtRayParameter& a = site.ray_parameters[i];
+            const RtRayParameter& b = expected->ray_parameters[i];
+            if (a.reg != b.reg || a.role != b.role || a.index != b.index) {
+                return Refuse(RtTraversalRefusal::kRayParameterMismatch, site, detail,
+                              "ray parameter roles do not match the address layout");
+            }
+        }
+        if (site.ray_flags != expected->ray_flags || site.ray_mask != expected->ray_mask ||
+            site.ray_flags_register != expected->ray_flags_register ||
+            site.ray_mask_register != expected->ray_mask_register) {
+            return Refuse(RtTraversalRefusal::kRayParameterMismatch, site, detail,
+                          "ray flags or mask do not match the dataflow constants");
+        }
+        if (site.committed_outputs.size() != expected->committed_outputs.size()) {
+            return Refuse(RtTraversalRefusal::kCommittedOutputMismatch, site, detail,
+                          "committed output count does not match the destination dwords");
+        }
+        for (size_t i = 0; i < site.committed_outputs.size(); ++i) {
+            const RtCommittedOutput& a = site.committed_outputs[i];
+            const RtCommittedOutput& b = expected->committed_outputs[i];
+            if (a.reg != b.reg || a.meaning != b.meaning || a.value != b.value) {
+                return Refuse(RtTraversalRefusal::kCommittedOutputMismatch, site, detail,
+                              "committed output meanings do not match the destination dwords");
+            }
+        }
+        return RtTraversalRefusal::kNone;
+    }
+
+    RtTraversalRefusal CheckAll(const std::vector<RtTraversalSite>& sites,
+                                std::string* detail) const {
+        if (detail != nullptr) detail->clear();
+        for (const RtTraversalSite& site : sites) {
+            const RtTraversalRefusal reason = Check(site, detail);
+            if (reason != RtTraversalRefusal::kNone) return reason;
+        }
+        return RtTraversalRefusal::kNone;
+    }
+};
+
+RtTraversalChecker::RtTraversalChecker(const IrProgram& program, const ControlFlow& control_flow)
+    : impl_(new Impl(program, control_flow)) {}
+
+RtTraversalChecker::~RtTraversalChecker() { delete impl_; }
+
+RtTraversalRefusal RtTraversalChecker::Check(const RtTraversalSite& site,
+                                             std::string* out_detail) const {
+    return impl_->Check(site, out_detail);
+}
+
+RtTraversalRefusal RtTraversalChecker::CheckAll(const std::vector<RtTraversalSite>& sites,
+                                                std::string* out_detail) const {
+    return impl_->CheckAll(sites, out_detail);
+}
+
+RtTraversalRefusal CheckRtTraversalSite(const IrProgram& program,
+                                        const ControlFlow& control_flow,
+                                        const RtTraversalSite& site,
+                                        std::string* out_detail) {
+    RtTraversalChecker checker(program, control_flow);
+    return checker.Check(site, out_detail);
+}
+
+RtTraversalRefusal CheckAllRtTraversalSites(const IrProgram& program,
+                                            const ControlFlow& control_flow,
+                                            const std::vector<RtTraversalSite>& sites,
+                                            std::string* out_detail) {
+    RtTraversalChecker checker(program, control_flow);
+    return checker.CheckAll(sites, out_detail);
 }
 
 }  // namespace blackwall::rdna2

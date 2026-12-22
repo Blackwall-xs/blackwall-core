@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -143,6 +145,194 @@ private:
 
 /// Convenience wrapper for a single query: builds the map and asks once.
 bool LoopIsLiteralCounted(const IrProgram& program, const LoopRegion& loop);
+
+// ---------------------------------------------------------------------------
+// Issue #995: automated CFG and dataflow RT traversal site derivation/checker
+// ---------------------------------------------------------------------------
+//
+// A console shader performs inline BVH traversal by calling
+// `image_bvh_intersect_ray` or `image_bvh64_intersect_ray` from a loop that it
+// drives itself.  Hard-coding traversal offsets does not scale across updates
+// and variants, so the loop, its entry and exit, the ray parameter registers,
+// the structure view or root pointer loads, the ray flags and mask and the
+// meaning of the committed output dwords are all derived from the program's
+// own CFG and SSA dataflow.  Every derived site is checked against structural
+// invariants before a caller substitutes `RayQuery`; an invalid site is
+// refused with a named reason instead of guessed at.
+
+/// Why a derived traversal site was refused.  Every value except `kNone` is a
+/// named structural failure a caller can report without re-running the check.
+enum class RtTraversalRefusal : uint8_t {
+    kNone = 0,
+    kIntersectNotFound = 1,
+    kUnsupportedAddressForm = 2,
+    kOpenLoop = 3,
+    kBodyClosure = 4,
+    kLaneClosure = 5,
+    kStructureViewMissing = 6,
+    kRootPointerMissing = 7,
+    kUnlistedStructureRead = 8,
+    kRayParameterMismatch = 9,
+    kCommittedOutputMismatch = 10,
+};
+
+/// The stable spelling of a refusal reason, used in detail strings and tests.
+const char* RtTraversalRefusalName(RtTraversalRefusal reason) noexcept;
+
+/// What one address dword of an inline BVH intersection names.
+enum class RtRayParameterRole : uint8_t {
+    kOpaque = 0,
+    kRayFlags = 1,
+    kOriginX = 2,
+    kOriginY = 3,
+    kOriginZ = 4,
+    kTMax = 5,
+    kDirectionX = 6,
+    kDirectionY = 7,
+    kDirectionZ = 8,
+    kRayMask = 9,
+    kRootPointerLow = 10,
+    kRootPointerHigh = 11,
+};
+
+const char* RtRayParameterRoleName(RtRayParameterRole role) noexcept;
+
+/// One of the four dwords an inline BVH intersection commits.
+enum class RtCommittedMeaning : uint8_t {
+    kUnknown = 0,
+    kCommittedStatus = 1,
+    kCommittedRayT = 2,
+    kCommittedBaryU = 3,
+    kCommittedBaryV = 4,
+};
+
+const char* RtCommittedMeaningName(RtCommittedMeaning meaning) noexcept;
+
+/// One address dword of the intersection, resolved to the VGPR it reads.
+struct RtRayParameter {
+    uint8_t index = 0;
+    Reg reg{};
+    Value value = kNoValue;
+    RtRayParameterRole role = RtRayParameterRole::kOpaque;
+};
+
+/// A memory load that feeds the structure view or root pointer of a site.
+struct RtStructureLoad {
+    size_t block = kNoBlock;
+    size_t inst_index = 0;
+    size_t offset = 0;
+    Reg destination{};
+    uint8_t dwords = 0;
+    bool root_pointer = false;
+};
+
+/// One memory read instruction in or around a traversal body.  `structure` is
+/// true when it is on the dataflow path of the structure view/root pointer or
+/// reads memory through it; false when it is an alpha-test body read.
+struct RtMemoryAccess {
+    size_t block = kNoBlock;
+    size_t inst_index = 0;
+    size_t offset = 0;
+    Reg destination{};
+    bool structure = false;
+};
+
+/// One committed output dword of the intersection and what it means.
+struct RtCommittedOutput {
+    Reg reg{};
+    Value value = kNoValue;
+    RtCommittedMeaning meaning = RtCommittedMeaning::kUnknown;
+};
+
+/// A derived inline BVH traversal site.  A site is either a natural loop whose
+/// body holds the intersection, or a straight-line single-block site for the
+/// standalone intersection forms the existing lifter also serves.
+struct RtTraversalSite {
+    size_t intersect_block = kNoBlock;
+    size_t intersect_inst = 0;
+    size_t intersect_offset = 0;
+    bool bvh64 = false;
+    bool in_loop = false;
+    size_t entry_block = kNoBlock;
+    size_t exit_block = kNoBlock;
+    std::vector<size_t> exit_blocks;
+    size_t loop_header = kNoBlock;
+    std::vector<size_t> loop_latches;
+    std::vector<size_t> loop_blocks;
+    std::vector<size_t> body_blocks;
+    std::vector<size_t> alpha_test_blocks;
+    bool has_alpha_test = false;
+    Reg ray_address{};
+    uint8_t ray_address_dwords = 0;
+    std::vector<Reg> ray_parameter_registers;
+    std::vector<RtRayParameter> ray_parameters;
+    std::optional<uint32_t> ray_flags;
+    std::optional<uint32_t> ray_mask;
+    Reg ray_flags_register{};
+    Reg ray_mask_register{};
+    Reg structure_view{};
+    uint8_t structure_view_dwords = 0;
+    Reg root_pointer{};
+    uint8_t root_pointer_dwords = 0;
+    std::vector<RtStructureLoad> structure_loads;
+    std::vector<RtMemoryAccess> structure_memory_reads;
+    std::vector<RtMemoryAccess> body_memory_reads;
+    std::vector<RtCommittedOutput> committed_outputs;
+};
+
+/// Derives every inline BVH traversal site of `program` from `control_flow`
+/// and the program's SSA dataflow.  The sites are returned in block/instruction
+/// order; a program with no intersection instruction returns an empty list.
+Status DeriveRtTraversalSites(
+    const IrProgram& program,
+    const ControlFlow& control_flow,
+    std::vector<RtTraversalSite>& out_sites);
+
+/// Convenience overload that computes the control flow itself.
+Status DeriveRtTraversalSites(
+    const IrProgram& program,
+    std::vector<RtTraversalSite>& out_sites);
+
+/// Checks one derived site against the program before a `RayQuery`
+/// substitution: the loop (when present) is closed and single-entry, the loop
+/// body and alpha-test body match the CFG, lane-mask state does not escape the
+/// body, the structure view/root pointer loads and every structure-memory read
+/// are listed, and the ray parameter and committed output derivations match.
+/// Returns `RtTraversalRefusal::kNone` when the site is valid and a named
+/// reason otherwise.  `out_detail`, when non-null, receives one bounded line
+/// naming the reason and the block/instruction it applies to.
+RtTraversalRefusal CheckRtTraversalSite(
+    const IrProgram& program,
+    const ControlFlow& control_flow,
+    const RtTraversalSite& site,
+    std::string* out_detail = nullptr);
+
+/// Checks every site in `sites` (the `check_all` invariant of issue #995) and
+/// answers the first refusal, or `kNone` when every site is structurally valid.
+RtTraversalRefusal CheckAllRtTraversalSites(
+    const IrProgram& program,
+    const ControlFlow& control_flow,
+    const std::vector<RtTraversalSite>& sites,
+    std::string* out_detail = nullptr);
+
+/// Reusable checker bound to one program's CFG and SSA dataflow, so checking a
+/// whole list of sites builds the definition map once.
+class RtTraversalChecker {
+public:
+    RtTraversalChecker(const IrProgram& program, const ControlFlow& control_flow);
+    ~RtTraversalChecker();
+    RtTraversalChecker(const RtTraversalChecker&) = delete;
+    RtTraversalChecker& operator=(const RtTraversalChecker&) = delete;
+
+    RtTraversalRefusal Check(const RtTraversalSite& site,
+                             std::string* out_detail = nullptr) const;
+    RtTraversalRefusal CheckAll(const std::vector<RtTraversalSite>& sites,
+                                std::string* out_detail = nullptr) const;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 
 /// Duplicates a side-entered join tail inside a natural loop once per entry
 /// arm.  A tail is a block of a natural loop that is neither the header nor a

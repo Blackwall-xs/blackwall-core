@@ -1902,6 +1902,24 @@ Status LiftRdna2ToDxil(
     st = AnalyzeControlFlow(ir, control_flow);
     if (!st.ok()) return st;
 
+    // Issue #995: with the opt-in gate armed, derive every inline BVH traversal
+    // site from the CFG and SSA dataflow and check its structural invariants
+    // before any RayQuery substitution.  A refused site falls back to zeroed
+    // destinations and its named reason is recorded in the lift report.
+    std::map<std::pair<size_t, size_t>, std::pair<RtTraversalRefusal, std::string>>
+        ray_query_site_results;
+    if (options.ray_query_site_gate) {
+        std::vector<RtTraversalSite> sites;
+        st = DeriveRtTraversalSites(ir, control_flow, sites);
+        if (!st.ok()) return st;
+        RtTraversalChecker checker(ir, control_flow);
+        for (const RtTraversalSite& site : sites) {
+            std::string detail;
+            const RtTraversalRefusal reason = checker.Check(site, &detail);
+            ray_query_site_results[{site.intersect_block, site.intersect_inst}] = {reason, detail};
+        }
+    }
+
     // F4: the waterfall loops of the program, recognized on the same control
     // flow the structuring names and lifted as SM 6.6 non-uniform heap
     // indexing.  A graphics program keeps its shader model (below 6.6) and its
@@ -2254,6 +2272,8 @@ Status LiftRdna2ToDxil(
     std::optional<dxil::V> ray_query_handle;
     uint32_t ray_query_traversals = 0;
     uint32_t ray_query_console_loops = 0;
+    uint32_t ray_query_site_refusals = 0;
+    std::string ray_query_site_refusal_reason;
     bool use_unary_f32 = false;
     bool use_binary_f32 = false;
     bool use_unary_bits = false;
@@ -8659,6 +8679,17 @@ Status LiftRdna2ToDxil(
                 // consecutive coordinates, each element carrying the DMASK-
                 // selected channels at the slots `MimgElementSlot` names.
                 if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
+                    const auto site_it = ray_query_site_results.find({b, inst_index});
+                    if (options.ray_query_site_gate &&
+                        site_it != ray_query_site_results.end() &&
+                        site_it->second.first != RtTraversalRefusal::kNone) {
+                        ++ray_query_site_refusals;
+                        if (ray_query_site_refusal_reason.empty()) {
+                            ray_query_site_refusal_reason = site_it->second.second;
+                        }
+                        std::vector<dxil::V> zeros(inst.writes.size(), mod.I32(0));
+                        write_results(inst, zeros);
+                    } else {
                     // Stage F26: the console's BVH traversal, lowered onto DXIL's
                     // inline ray query.
                     //
@@ -8761,6 +8792,7 @@ Status LiftRdna2ToDxil(
                     ++ray_query_traversals;
                     if (b < block_in_loop.size() && block_in_loop[b] != 0u) {
                         ++ray_query_console_loops;
+                    }
                     }
                 } else {
                     // The image access: a load, a store, an atomic, a
@@ -13492,6 +13524,8 @@ Status LiftRdna2ToDxil(
         // query, and how many of them the console program drove in a loop.
         report->ray_query_traversals = ray_query_traversals;
         report->ray_query_console_loops = ray_query_console_loops;
+        report->ray_query_site_refusals = ray_query_site_refusals;
+        report->ray_query_site_refusal_reason = ray_query_site_refusal_reason;
         // Stage F45: the mask tests the canonical table decided, the mask writes
         // it found redundant, the barriers a lane-local loop did not need, and
         // the whole-wave reductions lowered onto DXIL's own intrinsic.
@@ -13763,6 +13797,9 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
     h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
     h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
+    // Issue #995: the opt-in RT traversal site gate changes what a lift emits
+    // and what it refuses, so it is folded into the lift key.
+    h = Fold(h, options.ray_query_site_gate ? 1u : 0u);
     // Issue #530: the device class the translation is for. The gated choices
     // above are folded on their own; the class tag makes forcing the class
     // move the key even where two classes currently resolve to the same
