@@ -28,8 +28,10 @@
 #include <vector>
 
 #include "blackwall/audio/av_sync_live.h"
+#include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
 
@@ -255,16 +257,30 @@ SharedDeviceLost* SharedDeviceLostPage() {
 #endif
 }
 
+// Issue #924: the armed document path when the caller named one, otherwise the
+// sibling artifact beside the live record. An explicit caller value always
+// wins over the derived sibling name.
+std::string ResolveEvidenceDocumentPath(const char* switch_name, const std::string& record_path,
+                                        const char* artifact) {
+    const char* armed = std::getenv(switch_name);
+    if (armed != nullptr && armed[0] != '\0') {
+        return armed;
+    }
+    return RunEvidenceSiblingPath(record_path, artifact);
+}
+
 // Issue #744: reads one armed evidence document and validates it before it is
 // folded into the record. A missing, malformed, wrong-schema or present-less
 // document leaves the member at its default and logs one line naming the
 // switch; the record is never written with invalid JSON. The document is
 // re-serialized through the parser, so only a whole JSON object reaches the
-// record.
-bool FoldArmedEvidenceDocument(const char* switch_name, const char* schema, bool* present,
+// record. Issue #924: when the switch is unset or empty, the sibling artifact
+// beside the record is read instead, so a derived document folds the same way.
+bool FoldArmedEvidenceDocument(const char* switch_name, const std::string& record_path,
+                               const char* artifact, const char* schema, bool* present,
                                std::string* json) {
-    const char* path = std::getenv(switch_name);
-    if (path == nullptr || path[0] == '\0') {
+    const std::string path = ResolveEvidenceDocumentPath(switch_name, record_path, artifact);
+    if (path.empty()) {
         return false;
     }
     std::string text;
@@ -372,6 +388,24 @@ std::string RunEvidenceDirectoryPath(const std::string& directory, const char* f
     return (std::filesystem::path(directory) / file).string();
 }
 
+namespace {
+
+std::string CurrentSwitchValue(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
+}
+
+void PublishSwitch(const char* name, const std::string& value) {
+#if defined(_WIN32)
+    SetEnvironmentVariableA(name, value.c_str());
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+}  // namespace
+
 std::string PublishRunEvidenceAvSyncPath(const std::string& directory) {
     const char* current = std::getenv(audio::kAvSyncEvidenceSwitchName);
     if (current != nullptr && current[0] != '\0') {
@@ -381,13 +415,84 @@ std::string PublishRunEvidenceAvSyncPath(const std::string& directory) {
         return {};
     }
     const std::string path = RunEvidenceDirectoryPath(directory, kRunEvidenceAvSyncFile);
-#if defined(_WIN32)
-    SetEnvironmentVariableA(audio::kAvSyncEvidenceSwitchName, path.c_str());
-    _putenv_s(audio::kAvSyncEvidenceSwitchName, path.c_str());
-#else
-    setenv(audio::kAvSyncEvidenceSwitchName, path.c_str(), 1);
-#endif
+    PublishSwitch(audio::kAvSyncEvidenceSwitchName, path);
     return path;
+}
+
+std::string RunEvidenceSiblingPath(const std::string& record_path, const char* artifact) {
+    if (record_path.empty() || artifact == nullptr || artifact[0] == '\0') {
+        return {};
+    }
+    const std::filesystem::path record(record_path);
+    const std::string filename = record.filename().string();
+    if (filename.empty()) {
+        return {};
+    }
+    std::string stem = record.stem().string();
+    if (stem.empty()) {
+        stem = filename;
+    }
+    return (record.parent_path() / (stem + "." + artifact)).string();
+}
+
+RunEvidenceSiblingPaths DeriveRunEvidenceSiblingPaths(const std::string& record_path) {
+    RunEvidenceSiblingPaths paths;
+    if (record_path.empty()) {
+        return paths;
+    }
+    paths.av_sync_path = RunEvidenceSiblingPath(record_path, kRunEvidenceAvSyncFile);
+    paths.audio_path = paths.av_sync_path;
+    paths.input_path = RunEvidenceSiblingPath(record_path, kRunEvidenceInputFile);
+    paths.save_path = RunEvidenceSiblingPath(record_path, kRunEvidenceSaveFile);
+    return paths;
+}
+
+RunEvidenceSiblingPaths PublishRunEvidenceSiblingPaths(const std::string& record_path) {
+    RunEvidenceSiblingPaths paths;
+    if (record_path.empty()) {
+        return paths;
+    }
+    const RunEvidenceSiblingPaths derived = DeriveRunEvidenceSiblingPaths(record_path);
+
+    // Issue #924: the AV-sync producer path and the audio fold path name the
+    // same document. An explicit caller value on either one wins and the other
+    // follows it rather than deriving a sibling; with neither named both arm to
+    // the derived sibling beside the record.
+    const std::string current_av = CurrentSwitchValue(audio::kAvSyncEvidenceSwitchName);
+    const std::string current_audio = CurrentSwitchValue(kRunEvidenceAudioEvidenceSwitchName);
+    if (!current_av.empty()) {
+        if (current_audio.empty()) {
+            PublishSwitch(kRunEvidenceAudioEvidenceSwitchName, current_av);
+        }
+        paths.av_sync_path = current_av;
+        paths.audio_path = current_av;
+    } else if (!current_audio.empty()) {
+        PublishSwitch(audio::kAvSyncEvidenceSwitchName, current_audio);
+        paths.av_sync_path = current_audio;
+        paths.audio_path = current_audio;
+    } else {
+        PublishSwitch(audio::kAvSyncEvidenceSwitchName, derived.av_sync_path);
+        PublishSwitch(kRunEvidenceAudioEvidenceSwitchName, derived.audio_path);
+        paths.av_sync_path = derived.av_sync_path;
+        paths.audio_path = derived.audio_path;
+    }
+
+    const std::string current_input = CurrentSwitchValue(input::kInputEvidenceSwitchName);
+    if (!current_input.empty()) {
+        paths.input_path = current_input;
+    } else {
+        PublishSwitch(input::kInputEvidenceSwitchName, derived.input_path);
+        paths.input_path = derived.input_path;
+    }
+
+    const std::string current_save = CurrentSwitchValue(save_evidence::kSaveEvidenceSwitchName);
+    if (!current_save.empty()) {
+        paths.save_path = current_save;
+    } else {
+        PublishSwitch(save_evidence::kSaveEvidenceSwitchName, derived.save_path);
+        paths.save_path = derived.save_path;
+    }
+    return paths;
 }
 
 std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error) {
@@ -569,6 +674,10 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += std::to_string(record.pacing_frames);
         out += ",\"seconds\":";
         out += Fixed3(record.pacing_seconds);
+        if (record.has_pacing_gpu_p95) {
+            out += ",\"gpu_p95_us\":";
+            out += std::to_string(record.pacing_gpu_p95_us);
+        }
         out += "}";
     }
 
@@ -910,6 +1019,10 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
             record.pacing_hitches = period.hitches;
             record.pacing_frames = static_cast<uint64_t>(period.frames);
             record.pacing_seconds = pacing_seconds;
+            if (period.gpu_frames > 0u) {
+                record.has_pacing_gpu_p95 = true;
+                record.pacing_gpu_p95_us = period.gpu_p95_us;
+            }
         }
     }
     record.input_present = input_present_;
@@ -998,6 +1111,122 @@ const char* RunEvidenceExitClassForBootStatus(const Status& status) {
         }
     }
     return kRunEvidenceExitBootError;
+}
+
+const char* RunEvidenceExitClassForChildExit(bool timed_out, int exit_code,
+                                             bool frame_stall_armed) {
+    if (timed_out) return kRunEvidenceExitGuestTimeout;
+    if (exit_code == 0) return kRunEvidenceExitClean;
+    if (frame_stall_armed &&
+        runtime::BootCodeNamesFrameStall(static_cast<uint32_t>(exit_code))) {
+        return kRunEvidenceExitStall;
+    }
+    return kRunEvidenceExitGuestNonZero;
+}
+
+namespace {
+
+Json* MutableMember(Json* object, const char* key) {
+    if (object == nullptr || object->type != Json::Type::kObject) return nullptr;
+    for (auto& member : object->members) {
+        if (member.first == key) return &member.second;
+    }
+    return nullptr;
+}
+
+bool ChildWroteInputCounters(const input::InputEvidenceSnapshot& snapshot) {
+    if (snapshot.present) return true;
+    for (uint32_t k = 0; k < input::kInputEvidenceKindCount; ++k) {
+        const input::InputKindCounts& counts = snapshot.counts[k];
+        if (counts.devices_connected != 0 || counts.polls != 0 || counts.readings != 0 ||
+            counts.changes != 0 || counts.disconnects != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChildWroteSaveCounters(const save_evidence::SaveEvidenceSnapshot& snapshot) {
+    return snapshot.present || snapshot.write_count != 0 || snapshot.readback_count != 0 ||
+           snapshot.bytes_written != 0 || snapshot.sequence != 0 || snapshot.readback_ok ||
+           snapshot.restart_ok || snapshot.ledger_ignored != 0 || !snapshot.key.empty();
+}
+
+void LogChildRecordNotFinalized(const char* reason) {
+    std::fprintf(stderr, "[Blackwall][run-evidence] child record not finalized: %s\n", reason);
+    std::fflush(stderr);
+}
+
+}  // namespace
+
+bool FinalizeChildRunEvidenceRecord(const std::string& record_path,
+                                    const std::string& exit_class,
+                                    const runtime::ChildRunStateSnapshot& child_run_state) {
+    if (record_path.empty()) return false;
+    std::string text;
+    if (!ReadTextFile(std::filesystem::path(record_path), &text)) {
+        return false;
+    }
+    Json doc;
+    std::string parse_error;
+    if (!Json::Parse(text, &doc, &parse_error) || doc.type != Json::Type::kObject) {
+        LogChildRecordNotFinalized("document is not a JSON object");
+        return false;
+    }
+    std::string schema;
+    if (!StringMember(&doc, "schema", &schema) || schema != kRunEvidenceSchema) {
+        LogChildRecordNotFinalized("schema is not the run evidence schema");
+        return false;
+    }
+    Json* boot = MutableMember(&doc, "boot_report");
+    if (boot == nullptr || boot->type != Json::Type::kObject) {
+        LogChildRecordNotFinalized("boot_report is missing or not an object");
+        return false;
+    }
+    std::string existing_class;
+    const Json* existing = Member(boot, "exit_class");
+    if (existing == nullptr || existing->type != Json::Type::kString) {
+        LogChildRecordNotFinalized("boot_report.exit_class is missing or not a string");
+        return false;
+    }
+    existing_class = existing->text;
+    if (!existing_class.empty() && existing_class != kRunEvidenceExitUnknown) {
+        // The record already carries a determined exit class: leave it alone.
+        return false;
+    }
+    boot->Set("exit_class", Json::MakeString(exit_class.empty() ? std::string(kRunEvidenceExitUnknown)
+                                                                : exit_class));
+    if (child_run_state.present) {
+        const input::InputEvidenceSnapshot input_snapshot =
+            input::SnapshotInputEvidenceForChild(child_run_state);
+        if (ChildWroteInputCounters(input_snapshot)) {
+            Json input_doc;
+            if (Json::Parse(input::FormatInputEvidenceJson(input_snapshot), &input_doc,
+                            &parse_error) &&
+                input_doc.type == Json::Type::kObject) {
+                doc.Set("input", std::move(input_doc));
+            }
+        }
+        const save_evidence::SaveEvidenceSnapshot save_snapshot =
+            save_evidence::SnapshotSaveEvidenceForChild(child_run_state);
+        if (ChildWroteSaveCounters(save_snapshot)) {
+            Json save_doc;
+            if (Json::Parse(save_evidence::FormatSaveEvidenceJson(save_snapshot), &save_doc,
+                            &parse_error) &&
+                save_doc.type == Json::Type::kObject) {
+                doc.Set("save", std::move(save_doc));
+            }
+        }
+    }
+    std::string out = doc.Dump();
+    out.push_back('\n');
+    const AtomicWriteOutcome outcome =
+        WriteFileAtomicWithRetry(record_path, out.data(), out.size());
+    if (!outcome.ok) {
+        LogChildRecordNotFinalized("record could not be rewritten atomically");
+        return false;
+    }
+    return true;
 }
 
 // Issue #744: the process-wide device-lost flag and fault line.
@@ -1213,15 +1442,17 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
     // the record from being written.
     bool input_present = false;
     std::string input_json;
-    if (FoldArmedEvidenceDocument(input::kInputEvidenceSwitchName, kRunEvidenceInputSchema,
-                                  &input_present, &input_json)) {
+    if (FoldArmedEvidenceDocument(input::kInputEvidenceSwitchName, output_path_,
+                                  kRunEvidenceInputFile, kRunEvidenceInputSchema, &input_present,
+                                  &input_json)) {
         accumulator_.SetInputPresent(input_present);
         accumulator_.SetInputEvidenceJson(std::move(input_json));
     }
     bool audio_present = false;
     std::string audio_json;
-    if (FoldArmedEvidenceDocument(kRunEvidenceAudioEvidenceSwitchName, kRunEvidenceAvSyncSchema,
-                                  &audio_present, &audio_json)) {
+    if (FoldArmedEvidenceDocument(kRunEvidenceAudioEvidenceSwitchName, output_path_,
+                                  kRunEvidenceAvSyncFile, kRunEvidenceAvSyncSchema, &audio_present,
+                                  &audio_json)) {
         accumulator_.SetAudioPresent(audio_present);
         accumulator_.SetAudioEvidenceJson(std::move(audio_json));
     }
@@ -1390,6 +1621,10 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
         record.pacing_hitches = static_cast<uint64_t>(period.hitches);
         record.pacing_frames = static_cast<uint64_t>(period.frames);
         record.pacing_seconds = seconds;
+        if (period.gpu_frames > 0u) {
+            record.has_pacing_gpu_p95 = true;
+            record.pacing_gpu_p95_us = period.gpu_p95_us;
+        }
     }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),

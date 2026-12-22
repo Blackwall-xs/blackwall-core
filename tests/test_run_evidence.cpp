@@ -31,12 +31,16 @@
 #include <vector>
 
 #include "blackwall/bench/playability.h"
+#include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/run_evidence.h"
+#include "blackwall/runtime/save_evidence.h"
 #include "sx_check.h"
 
 #if defined(_WIN32)
+#include <io.h>
 #include <process.h>
 #else
 #include <sys/wait.h>
@@ -56,10 +60,16 @@ using blackwall::RunEvidenceRecord;
 using blackwall::RunEvidenceWindow;
 using blackwall::RunRunEvidenceCli;
 using blackwall::RunEvidenceSession;
+using blackwall::FinalizeChildRunEvidenceRecord;
+using blackwall::RunEvidenceExitClassForChildExit;
 using blackwall::BuildRunEvidenceRecordFromDirectory;
 using blackwall::PrepareRunEvidenceDirectory;
+using blackwall::DeriveRunEvidenceSiblingPaths;
+using blackwall::PublishRunEvidenceSiblingPaths;
 using blackwall::RunEvidenceDirectoryPath;
 using blackwall::RunEvidenceMemoryGrowth;
+using blackwall::RunEvidenceSiblingPath;
+using blackwall::RunEvidenceSiblingPaths;
 using blackwall::RunEvidenceMemoryJson;
 using blackwall::RunEvidenceRunManifestJson;
 using blackwall::WriteRunEvidenceMemoryJson;
@@ -131,6 +141,22 @@ void SetEnvText(const char* name, const char* value) {
     } else {
         setenv(name, value, 1);
     }
+#endif
+}
+
+std::string GetEnvText(const char* name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) {
+        return {};
+    }
+    std::string out(value);
+    std::free(value);
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
 #endif
 }
 
@@ -1844,6 +1870,454 @@ void TestAccumulatorMatrixFields() {
     SX_REQUIRE(!Contains(empty_json, "\"runner_version\""));
 }
 
+// Issue #926: the child-process exit class mapping. Zero is clean, a non-zero
+// exit is guest_exit_nonzero, the frame-stall code 86 is stall only while the
+// watchdog switch is armed, and the bounded wait timeout is guest_timeout.
+void TestExitClassForChildExit() {
+    SX_REQUIRE(std::string(RunEvidenceExitClassForChildExit(false, 0, false)) ==
+               blackwall::kRunEvidenceExitClean);
+    SX_REQUIRE(std::string(RunEvidenceExitClassForChildExit(false, 42, false)) ==
+               blackwall::kRunEvidenceExitGuestNonZero);
+    SX_REQUIRE(std::string(RunEvidenceExitClassForChildExit(false, 86, false)) ==
+               blackwall::kRunEvidenceExitGuestNonZero);
+    SX_REQUIRE(std::string(RunEvidenceExitClassForChildExit(false, 86, true)) ==
+               blackwall::kRunEvidenceExitStall);
+    SX_REQUIRE(std::string(RunEvidenceExitClassForChildExit(true, 0, false)) ==
+               blackwall::kRunEvidenceExitGuestTimeout);
+}
+
+// A child record as the shim writes it when it unloads: the exit class is
+// unknown (the runner's class was not available in the guest process).
+std::string ChildRecordText(const std::string& exit_class, uint64_t frames = 3700) {
+    RunEvidenceRecord record;
+    record.title_id = "synthetic-playable-run";
+    record.tier = PlayabilityTier::k60Fps;
+    record.boot_has_exit_class = true;
+    record.boot_exit_class = exit_class;
+    record.boot_has_frames_presented = true;
+    record.boot_frames_presented = frames;
+    record.boot_has_device_lost = true;
+    record.boot_device_lost = false;
+    record.presented_fps = 60.0;
+    record.sustained_seconds = 60.0;
+    record.input_present = false;
+    record.audio_present = false;
+    record.memory_measured = false;
+    return RunEvidenceRecordJson(record) + "\n";
+}
+
+blackwall::runtime::ChildRunStateSnapshot ChildWithInputAndSave() {
+    blackwall::runtime::ChildRunStateSnapshot child;
+    child.present = true;
+    child.frames_presented = 120;
+    child.input_presented_frames = 120;
+    child.input_devices_connected[0] = 1;
+    child.input_polls[0] = 40;
+    child.input_readings[0] = 40;
+    child.input_changes[0] = 2;
+    child.input_changes_recorded = 2;
+    child.save.key = "save-0123456789abcdef";
+    child.save.present = true;
+    child.save.write_count = 1;
+    child.save.readback_count = 1;
+    child.save.bytes_written = 64;
+    child.save.sequence = 4;
+    child.save.readback_ok = true;
+    child.save.restart_ok = true;
+    return child;
+}
+
+#if defined(_WIN32)
+// Captures stderr so the one corruption log line can be checked as printed.
+class ChildEvidenceStderrCapture {
+public:
+    explicit ChildEvidenceStderrCapture(const std::filesystem::path& path) : path_(path) {
+        std::fflush(stderr);
+        saved_ = _dup(_fileno(stderr));
+        SX_REQUIRE(saved_ >= 0);
+        SX_REQUIRE(fopen_s(&file_, path_.string().c_str(), "w+") == 0);
+        SX_REQUIRE(file_ != nullptr);
+        SX_REQUIRE(_dup2(_fileno(file_), _fileno(stderr)) == 0);
+    }
+    ~ChildEvidenceStderrCapture() {
+        if (saved_ >= 0) {
+            std::fflush(stderr);
+            _dup2(saved_, _fileno(stderr));
+            _close(saved_);
+        }
+        if (file_ != nullptr) std::fclose(file_);
+    }
+    std::string Stop() {
+        if (saved_ >= 0) {
+            std::fflush(stderr);
+            _dup2(saved_, _fileno(stderr));
+            _close(saved_);
+            saved_ = -1;
+        }
+        if (file_ != nullptr) {
+            std::fclose(file_);
+            file_ = nullptr;
+        }
+        return ReadFile(path_);
+    }
+
+private:
+    std::filesystem::path path_;
+    std::FILE* file_ = nullptr;
+    int saved_ = -1;
+};
+#endif
+
+// Issue #926: the parent finalizes the child's evidence record. The exit class
+// maps from the observed exit code, the guest input and save counters merge in,
+// a record that already carries a class or wrote no counters stays untouched,
+// and a corrupt record is left byte-identical with one log line.
+void TestFinalizeChildRunEvidenceRecord() {
+    TempDirectory temp("bw-run-evidence-child-finalize");
+    const blackwall::runtime::ChildRunStateSnapshot counters = ChildWithInputAndSave();
+    const blackwall::runtime::ChildRunStateSnapshot empty_child;
+
+    // Clean exit with guest input and save counters: the record passes
+    // no_fatal_fault, input_present and save_present.
+    {
+        const std::string path = temp.file("clean.json").string();
+        WriteFile(path, ChildRecordText(blackwall::kRunEvidenceExitUnknown));
+        SX_REQUIRE(FinalizeChildRunEvidenceRecord(path, blackwall::kRunEvidenceExitClean,
+                                                  counters));
+        const std::string written = ReadFile(path);
+        SX_REQUIRE(Contains(written, "\"exit_class\":\"clean\""));
+        SX_REQUIRE(Contains(written, "\"schema\":\"blackwall.input-evidence/1\""));
+        SX_REQUIRE(Contains(written, "\"polls\":40"));
+        SX_REQUIRE(Contains(written, "\"schema\":\"blackwall.save-evidence/1\""));
+        SX_REQUIRE(Contains(written, "\"key\":\"save-0123456789abcdef\""));
+        SX_REQUIRE(Contains(written, "\"write_count\":1"));
+        SX_REQUIRE(Contains(written, "\"readback_ok\":true"));
+        SX_REQUIRE(Contains(written, "\"restart_ok\":true"));
+        SX_REQUIRE(!Contains(written, path));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SavePresent));
+    }
+
+    // Non-zero and stall exits state their classes and fail no_fatal_fault.
+    {
+        const std::string path = temp.file("nonzero.json").string();
+        WriteFile(path, ChildRecordText(blackwall::kRunEvidenceExitUnknown));
+        SX_REQUIRE(FinalizeChildRunEvidenceRecord(
+            path, RunEvidenceExitClassForChildExit(false, 42, false), empty_child));
+        const std::string written = ReadFile(path);
+        SX_REQUIRE(Contains(written, "\"exit_class\":\"guest_exit_nonzero\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+    {
+        const std::string path = temp.file("stall.json").string();
+        WriteFile(path, ChildRecordText(blackwall::kRunEvidenceExitUnknown));
+        SX_REQUIRE(FinalizeChildRunEvidenceRecord(
+            path, RunEvidenceExitClassForChildExit(false, 86, true), empty_child));
+        const std::string written = ReadFile(path);
+        SX_REQUIRE(Contains(written, "\"exit_class\":\"stall\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+
+    // A record that already carries a determined exit class is untouched whole,
+    // even when the child counters are present.
+    {
+        const std::string path = temp.file("already-set.json").string();
+        const std::string original = ChildRecordText(blackwall::kRunEvidenceExitClean);
+        WriteFile(path, original);
+        SX_REQUIRE(!FinalizeChildRunEvidenceRecord(path, blackwall::kRunEvidenceExitGuestNonZero,
+                                                   counters));
+        SX_REQUIRE(ReadFile(path) == original);
+    }
+
+    // An in-process style record (clean, no child page) is left unchanged.
+    {
+        const std::string path = temp.file("in-process.json").string();
+        const std::string original = ChildRecordText(blackwall::kRunEvidenceExitClean);
+        WriteFile(path, original);
+        SX_REQUIRE(!FinalizeChildRunEvidenceRecord(path, blackwall::kRunEvidenceExitClean,
+                                                   empty_child));
+        SX_REQUIRE(ReadFile(path) == original);
+    }
+
+    // A child that wrote no counters keeps the record's input and save members.
+    {
+        const std::string path = temp.file("no-counters.json").string();
+        WriteFile(path, ChildRecordText(blackwall::kRunEvidenceExitUnknown));
+        blackwall::runtime::ChildRunStateSnapshot quiet;
+        quiet.present = true;
+        SX_REQUIRE(FinalizeChildRunEvidenceRecord(path, blackwall::kRunEvidenceExitClean, quiet));
+        const std::string written = ReadFile(path);
+        SX_REQUIRE(Contains(written, "\"exit_class\":\"clean\""));
+        SX_REQUIRE(Contains(written, "\"input\":{\"present\":false}"));
+        SX_REQUIRE(!Contains(written, "\"save\""));
+    }
+
+    // A corrupt record is left byte-identical with one log line.
+    {
+        const std::string path = temp.file("corrupt.json").string();
+        const std::string original = "{not json";
+        WriteFile(path, original);
+#if defined(_WIN32)
+        ChildEvidenceStderrCapture capture(temp.file("corrupt.err"));
+#endif
+        SX_REQUIRE(!FinalizeChildRunEvidenceRecord(path, blackwall::kRunEvidenceExitClean,
+                                                   counters));
+#if defined(_WIN32)
+        const std::string logged = capture.Stop();
+        SX_REQUIRE(Contains(logged, "[Blackwall][run-evidence] child record not finalized:"));
+        size_t lines = 0;
+        for (char ch : logged) {
+            if (ch == '\n') ++lines;
+        }
+        SX_REQUIRE(lines == 1);
+#endif
+        SX_REQUIRE(ReadFile(path) == original);
+    }
+}
+
+// Issue #926: the page layout version 3 carries the guest input counters and
+// the fixed save-counter block; a version mismatch reads as absent, and the
+// guest input and save paths mirror their counters while the page is armed.
+// Issue #924: the sibling artifact path beside a live evidence record is
+// derived from the record's own name, and the sibling arming helper fills the
+// AV-sync producer, audio fold, input and save switches only when the caller
+// named none; an explicit caller value wins and leaves no derived sibling.
+void TestRunEvidenceSiblingPathDerivation() {
+    TempDirectory temp("bw-run-evidence-sibling-paths");
+    const std::string record = temp.file("record.json").string();
+    const std::filesystem::path record_path(record);
+    const std::string av = RunEvidenceSiblingPath(record, kRunEvidenceAvSyncFile);
+    const std::string input = RunEvidenceSiblingPath(record, kRunEvidenceInputFile);
+    const std::string save = RunEvidenceSiblingPath(record, kRunEvidenceSaveFile);
+    SX_REQUIRE(std::filesystem::path(av).parent_path() == record_path.parent_path());
+    SX_REQUIRE(std::filesystem::path(av).filename().string() == "record.av-sync.json");
+    SX_REQUIRE(std::filesystem::path(input).parent_path() == record_path.parent_path());
+    SX_REQUIRE(std::filesystem::path(input).filename().string() == "record.input.json");
+    SX_REQUIRE(std::filesystem::path(save).parent_path() == record_path.parent_path());
+    SX_REQUIRE(std::filesystem::path(save).filename().string() == "record.save.json");
+    const RunEvidenceSiblingPaths derived = DeriveRunEvidenceSiblingPaths(record);
+    SX_REQUIRE(derived.av_sync_path == av);
+    SX_REQUIRE(derived.audio_path == av);
+    SX_REQUIRE(derived.input_path == input);
+    SX_REQUIRE(derived.save_path == save);
+
+    // A record with no extension derives from its file name, and an empty
+    // record path or artifact answers empty.
+    const std::string bare = temp.file("record").string();
+    SX_REQUIRE(std::filesystem::path(RunEvidenceSiblingPath(bare, kRunEvidenceInputFile)).filename()
+                   .string() == "record.input.json");
+    SX_REQUIRE(RunEvidenceSiblingPath("", kRunEvidenceInputFile).empty());
+    SX_REQUIRE(RunEvidenceSiblingPath(record, "").empty());
+    const RunEvidenceSiblingPaths none = DeriveRunEvidenceSiblingPaths("");
+    SX_REQUIRE(none.av_sync_path.empty() && none.audio_path.empty());
+    SX_REQUIRE(none.input_path.empty() && none.save_path.empty());
+}
+
+void TestPublishRunEvidenceSiblingPaths() {
+    TempDirectory temp("bw-run-evidence-sibling-arm");
+    const std::string record = temp.file("record.json").string();
+    const std::string caller_audio = temp.file("caller-audio.json").string();
+    const std::string caller_av = temp.file("caller-av-sync.json").string();
+    const std::string caller_input = temp.file("caller-input.json").string();
+    const std::string caller_save = temp.file("caller-save.json").string();
+    const auto clear_all = [&]() {
+        SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", "");
+        SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+        SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+        SetEnvText("BLACKWALL_SAVE_EVIDENCE_OUT", "");
+    };
+    const auto env_text = [](const char* name) { return GetEnvText(name); };
+    clear_all();
+
+    // Unset caller switches: every derived sibling is armed.
+    RunEvidenceSiblingPaths paths = PublishRunEvidenceSiblingPaths(record);
+    SX_REQUIRE(paths.av_sync_path == RunEvidenceSiblingPath(record, kRunEvidenceAvSyncFile));
+    SX_REQUIRE(paths.audio_path == paths.av_sync_path);
+    SX_REQUIRE(paths.input_path == RunEvidenceSiblingPath(record, kRunEvidenceInputFile));
+    SX_REQUIRE(paths.save_path == RunEvidenceSiblingPath(record, kRunEvidenceSaveFile));
+    SX_REQUIRE(env_text("BLACKWALL_AV_SYNC_EVIDENCE") == paths.av_sync_path);
+    SX_REQUIRE(env_text("BLACKWALL_AUDIO_EVIDENCE") == paths.audio_path);
+    SX_REQUIRE(env_text("BLACKWALL_INPUT_EVIDENCE") == paths.input_path);
+    SX_REQUIRE(env_text("BLACKWALL_SAVE_EVIDENCE_OUT") == paths.save_path);
+
+    // An explicit audio fold path wins and the producer follows it rather than
+    // deriving a sibling; an explicit AV-sync path does the same the other way.
+    clear_all();
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", caller_audio.c_str());
+    paths = PublishRunEvidenceSiblingPaths(record);
+    SX_REQUIRE(paths.audio_path == caller_audio);
+    SX_REQUIRE(paths.av_sync_path == caller_audio);
+    SX_REQUIRE(env_text("BLACKWALL_AV_SYNC_EVIDENCE") == caller_audio);
+    SX_REQUIRE(env_text("BLACKWALL_AUDIO_EVIDENCE") == caller_audio);
+
+    clear_all();
+    SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", caller_av.c_str());
+    paths = PublishRunEvidenceSiblingPaths(record);
+    SX_REQUIRE(paths.av_sync_path == caller_av);
+    SX_REQUIRE(paths.audio_path == caller_av);
+    SX_REQUIRE(env_text("BLACKWALL_AUDIO_EVIDENCE") == caller_av);
+
+    // Explicit input and save paths are kept and no derived sibling is armed.
+    clear_all();
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", caller_input.c_str());
+    SetEnvText("BLACKWALL_SAVE_EVIDENCE_OUT", caller_save.c_str());
+    paths = PublishRunEvidenceSiblingPaths(record);
+    SX_REQUIRE(paths.input_path == caller_input);
+    SX_REQUIRE(paths.save_path == caller_save);
+    SX_REQUIRE(env_text("BLACKWALL_INPUT_EVIDENCE") == caller_input);
+    SX_REQUIRE(env_text("BLACKWALL_SAVE_EVIDENCE_OUT") == caller_save);
+
+    // An empty record path leaves every switch untouched and answers empty.
+    clear_all();
+    paths = PublishRunEvidenceSiblingPaths("");
+    SX_REQUIRE(paths.av_sync_path.empty() && paths.audio_path.empty());
+    SX_REQUIRE(paths.input_path.empty() && paths.save_path.empty());
+    SX_REQUIRE(env_text("BLACKWALL_AV_SYNC_EVIDENCE").empty());
+    SX_REQUIRE(env_text("BLACKWALL_AUDIO_EVIDENCE").empty());
+    SX_REQUIRE(env_text("BLACKWALL_INPUT_EVIDENCE").empty());
+    SX_REQUIRE(env_text("BLACKWALL_SAVE_EVIDENCE_OUT").empty());
+    clear_all();
+}
+
+// Issue #924: the live session folds the sibling documents beside its record
+// when the switches are unset, an explicit caller path still wins, and an
+// absent document leaves the record written with the criteria failing.
+void TestSessionFoldsDerivedSiblingDocuments() {
+    TempDirectory temp("bw-run-evidence-derived-fold");
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+
+    const std::string out_path = temp.file("record.json").string();
+    WriteFile(RunEvidenceSiblingPath(out_path, kRunEvidenceAvSyncFile), AvSyncText(true));
+    WriteFile(RunEvidenceSiblingPath(out_path, kRunEvidenceInputFile), InputText(true));
+    SX_REQUIRE(RunLiveSession(out_path));
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\""));
+    SX_REQUIRE(Contains(written, "\"input\":{\"schema\":\"blackwall.input-evidence/1\""));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::AudioPresent));
+
+    // Explicit caller paths win over sibling documents of the same record.
+    const std::string explicit_out = temp.file("explicit.json").string();
+    WriteFile(RunEvidenceSiblingPath(explicit_out, kRunEvidenceAvSyncFile), AvSyncText(false));
+    WriteFile(RunEvidenceSiblingPath(explicit_out, kRunEvidenceInputFile), InputText(false));
+    const std::string caller_audio = temp.file("caller-audio.json").string();
+    const std::string caller_input = temp.file("caller-input.json").string();
+    WriteFile(caller_audio, AvSyncText(true));
+    WriteFile(caller_input, InputText(true));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", caller_audio.c_str());
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", caller_input.c_str());
+    SX_REQUIRE(RunLiveSession(explicit_out));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string explicit_written = ReadFile(explicit_out);
+    const PlayabilityVerdict explicit_verdict = VerifyPlayabilityEvidence(explicit_written);
+    SX_REQUIRE(explicit_verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(explicit_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(CriterionPassed(explicit_verdict, PlayabilityCriterion::AudioPresent));
+
+    // No sibling document at all: the record is still written and both
+    // criteria fail naming the absent evidence.
+    const std::string absent_out = temp.file("absent.json").string();
+    SX_REQUIRE(RunLiveSession(absent_out));
+    const std::string absent_written = ReadFile(absent_out);
+    SX_REQUIRE(Contains(absent_written, "\"audio\":{\"present\":false}"));
+    SX_REQUIRE(Contains(absent_written, "\"input\":{\"present\":false}"));
+    const PlayabilityVerdict absent_verdict = VerifyPlayabilityEvidence(absent_written);
+    SX_REQUIRE(absent_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(absent_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(!CriterionPassed(absent_verdict, PlayabilityCriterion::AudioPresent));
+    const auto* input_row = absent_verdict.Find(PlayabilityCriterion::InputPresent);
+    const auto* audio_row = absent_verdict.Find(PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(input_row != nullptr && Contains(input_row->detail, "no input"));
+    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "no audio"));
+}
+
+void TestChildRunStateGuestCounters() {
+#if defined(_WIN32)
+    using blackwall::runtime::ChildRunStatePage;
+    using blackwall::runtime::ChildRunStateSnapshot;
+    ChildRunStatePage page;
+    SX_REQUIRE(page.Create());
+    page.SetVersionForTest(2);
+    SX_REQUIRE(!page.Read().present);
+    SetEnvText(blackwall::runtime::kChildRunStateSwitchName, page.name().c_str());
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
+    SX_REQUIRE(!page.Read().present);
+    page.SetVersionForTest(3);
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
+    SX_REQUIRE(page.Read().present);
+
+    blackwall::input::InputEvidenceNoteDeviceConnected(blackwall::input::InputKind::Gamepad);
+    blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Gamepad, true, 1, 1);
+    blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Gamepad, false, 1, 1);
+    blackwall::input::InputEvidenceNotePresentedFrame();
+    const std::string save_root = "bw-child-save-root";
+    const blackwall::save_evidence::SaveEvidenceProviderToken first =
+        blackwall::save_evidence::SaveEvidenceNoteProviderOpened("bw-child-save", save_root);
+    const uint8_t bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    blackwall::save_evidence::SaveEvidenceNoteBlobWritten(first, "container", "blob", bytes,
+                                                          sizeof(bytes));
+    const blackwall::save_evidence::SaveEvidenceProviderToken second =
+        blackwall::save_evidence::SaveEvidenceNoteProviderOpened("bw-child-save", save_root);
+    blackwall::save_evidence::SaveEvidenceNoteBlobRead(second, "container", "blob", bytes,
+                                                       sizeof(bytes));
+
+    const ChildRunStateSnapshot snapshot = page.Read();
+    SX_REQUIRE(snapshot.present);
+    SX_REQUIRE(snapshot.input_devices_connected[0] == 1);
+    SX_REQUIRE(snapshot.input_polls[0] == 2);
+    SX_REQUIRE(snapshot.input_readings[0] == 2);
+    SX_REQUIRE(snapshot.input_changes[0] == 1);
+    SX_REQUIRE(snapshot.input_presented_frames == 1);
+    SX_REQUIRE(snapshot.input_changes_recorded == 1);
+    SX_REQUIRE(snapshot.save.present);
+    SX_REQUIRE(snapshot.save.key.rfind("save-", 0) == 0);
+    SX_REQUIRE(snapshot.save.key.size() == 21);
+    SX_REQUIRE(snapshot.save.write_count == 1);
+    SX_REQUIRE(snapshot.save.readback_count == 1);
+    SX_REQUIRE(snapshot.save.bytes_written == sizeof(bytes));
+    SX_REQUIRE(snapshot.save.sequence == 4);
+    SX_REQUIRE(snapshot.save.readback_ok);
+    SX_REQUIRE(snapshot.save.restart_ok);
+    SX_REQUIRE(!snapshot.save.restart_cross_process);
+
+    const blackwall::input::InputEvidenceSnapshot input_snapshot =
+        blackwall::input::SnapshotInputEvidenceForChild(snapshot);
+    SX_REQUIRE(input_snapshot.present);
+    SX_REQUIRE(input_snapshot.counts[0].devices_connected == 1);
+    SX_REQUIRE(input_snapshot.counts[0].polls == 2);
+    SX_REQUIRE(input_snapshot.counts[0].readings == 2);
+    SX_REQUIRE(input_snapshot.counts[0].changes == 1);
+    SX_REQUIRE(input_snapshot.presented_frames == 1);
+    SX_REQUIRE(input_snapshot.changes_recorded == 1);
+    const blackwall::save_evidence::SaveEvidenceSnapshot save_snapshot =
+        blackwall::save_evidence::SnapshotSaveEvidenceForChild(snapshot);
+    SX_REQUIRE(save_snapshot.present);
+    SX_REQUIRE(save_snapshot.key == snapshot.save.key);
+    SX_REQUIRE(save_snapshot.readback_ok);
+    SX_REQUIRE(save_snapshot.restart_ok);
+    SX_REQUIRE(save_snapshot.restart_scope ==
+               blackwall::save_evidence::kSaveRestartScopeProcess);
+
+    SetEnvText(blackwall::runtime::kChildRunStateSwitchName, "");
+    blackwall::runtime::ChildRunStateResetForTest();
+#else
+    blackwall::runtime::ChildRunStatePage page;
+    SX_REQUIRE(!page.Create());
+    SX_REQUIRE(!page.Read().present);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1882,6 +2356,12 @@ int main() {
     TestBuiltVerifierAcceptsWriterOutput();
     TestDirectoryRecordMatrixFields();
     TestAccumulatorMatrixFields();
+    TestExitClassForChildExit();
+    TestFinalizeChildRunEvidenceRecord();
+    TestRunEvidenceSiblingPathDerivation();
+    TestPublishRunEvidenceSiblingPaths();
+    TestSessionFoldsDerivedSiblingDocuments();
+    TestChildRunStateGuestCounters();
     std::printf("test_run_evidence: all checks passed\n");
     return 0;
 }

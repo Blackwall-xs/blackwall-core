@@ -51,6 +51,7 @@
 
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/status.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/save_evidence.h"
 
@@ -121,6 +122,32 @@ std::string RunEvidenceDirectoryPath(const std::string& directory, const char* f
 // leaves the switch untouched and answers empty. The boot-mode environment
 // guard snapshots the switch before this runs and restores it on return.
 std::string PublishRunEvidenceAvSyncPath(const std::string& directory);
+// Issue #924: the sibling artifact path beside one live evidence record. For a
+// record at `dir/name.json` and artifact `av-sync.json`, answers
+// `dir/name.av-sync.json`; a path with no extension answers the same shape from
+// its file name. Empty record path or artifact answers empty.
+std::string RunEvidenceSiblingPath(const std::string& record_path, const char* artifact);
+// Issue #924: the audio, AV-sync, input and save artifact paths beside one live
+// evidence record.
+struct RunEvidenceSiblingPaths {
+    std::string av_sync_path;
+    std::string audio_path;
+    std::string input_path;
+    std::string save_path;
+};
+// Issue #924: derives the sibling artifact paths beside `record_path`.
+RunEvidenceSiblingPaths DeriveRunEvidenceSiblingPaths(const std::string& record_path);
+// Issue #924: arms the AV-sync producer, the audio fold, the input evidence and
+// the save evidence switches to the sibling artifact paths beside `record_path`
+// when the caller named no path for them (both the Win32 environment block and
+// the C runtime copy), so one --evidence-out flag lets the live record fold the
+// documents the same run produces. An explicit caller value wins and is left
+// untouched; when the caller named only one of the AV-sync producer path and
+// the audio fold path, the other follows it instead of deriving a sibling. An
+// empty record path leaves every switch untouched and answers empty paths. The
+// boot-mode environment guard snapshots these switches before this runs and
+// restores them when the boot returns. Answers the paths now in effect.
+RunEvidenceSiblingPaths PublishRunEvidenceSiblingPaths(const std::string& record_path);
 // The run manifest (`run.json`) carrying only the schema and the title id.
 // Refuses an empty or path-like title id: the document carries no path and no
 // title name beyond the title id contract. Empty on refusal, error set.
@@ -192,6 +219,28 @@ inline constexpr char kRunEvidenceExitClassSwitchName[] = "BLACKWALL_EVIDENCE_EX
 // exit and child-process timeout statuses, and `boot_error` for any other
 // failure.
 const char* RunEvidenceExitClassForBootStatus(const Status& status);
+
+// Issue #926: maps a reaped child-process exit to the record's exit class:
+// `guest_timeout` when the bounded wait expired, `clean` for exit code 0,
+// `stall` for the frame-stall exit code while the watchdog switch is armed,
+// and `guest_exit_nonzero` for every other non-zero guest exit.
+const char* RunEvidenceExitClassForChildExit(bool timed_out, int exit_code,
+                                             bool frame_stall_armed = false);
+
+// Issue #926: finalizes the evidence record a child-process boot wrote when
+// its shim unloaded, after the parent reaped the child. The record at
+// `record_path` (the path the evidence-out switch named) is parsed with the
+// JSON parser and field-checked; an absent or `unknown` exit class is replaced
+// with `exit_class`, the guest input and save counters carried by
+// `child_run_state` are merged into the `input` and `save` members when the
+// child wrote any, and the document is rewritten atomically. A record that
+// already carries a determined exit class, and one whose counters are empty,
+// are left as they were; a missing, unreadable, malformed or wrong-schema
+// record is left untouched with one log line for a corrupt one. Answers true
+// only when the record was rewritten.
+bool FinalizeChildRunEvidenceRecord(const std::string& record_path,
+                                    const std::string& exit_class,
+                                    const runtime::ChildRunStateSnapshot& child_run_state);
 
 // Issue #744: the process-wide device-lost state. The device-lost trap and the
 // present path record it, and any module's RunEvidenceSession::Finish folds it
@@ -281,6 +330,11 @@ struct RunEvidenceRecord {
     uint64_t pacing_hitches = 0;
     uint64_t pacing_frames = 0;
     double pacing_seconds = 0.0;
+    // Issue #952: the optional GPU p95 member of the pacing object. Written
+    // only when the frames carried gpu_us, so a record without GPU time keeps
+    // its earlier pacing shape.
+    bool has_pacing_gpu_p95 = false;
+    uint64_t pacing_gpu_p95_us = 0;
 
     bool input_present = false;
     std::string input_json;

@@ -204,11 +204,9 @@ slots of the same pool:
   (`WriteTarget::read_slot`), while `HostSlot` and `EnsureWindow` keep naming
   the read slot, which is what a submitted list and a root table see. A write
   never changes the read slot, so a list that holds it reads the descriptor it
-  was submitted with. One qualification for the COM proxy: its root descriptor
-  table call passes the title's descriptor handle through without translation,
-  and with twins the host pool's upper half is write twins, so a title handle
-  computed in that half names a write twin while the lower-half read slot is
-  the one named here (see the limits below).
+  was submitted with. With twins the host pool's upper half is write twins, so
+  a title GPU handle computed in that half names a write twin: issue #938 adds
+  the translation that maps it back to the lower-half read slot (section 1.4.1).
 - **Generation bump on write.** Each pair keeps a write generation, bumped by
   every `CommitWrite` and reset when the pair is recycled, and a life epoch
   bumped on every recycle. A slot is stale while its generation is ahead of the
@@ -247,7 +245,10 @@ slots of the same pool:
   the released resource.
 - **Counters.** `DescriptorMirrorStats::synced_slots`, `refused_double_sync`
   and `stale_marks` are exported as `SyncedSlots`, `RefusedDoubleSync` and
-  `StaleMarks` in `D3D12XBOX_DESCRIPTOR_MIRROR_STATS`.
+  `StaleMarks` in `D3D12XBOX_DESCRIPTOR_MIRROR_STATS`; issue #938 adds
+  `gpu_handles_translated`, `gpu_handles_untranslated` and `released_drained`,
+  exported as `GpuHandlesTranslated`, `GpuHandlesUntranslated` and
+  `ReleasedDrained` (section 1.4.1).
 
 The switch is the existing mirror switch, so twins are a class B change. With
 `BLACKWALL_DESCRIPTOR_MIRROR` unset the shim builds its mirror untwinned, and
@@ -263,6 +264,45 @@ lock, token or release work beyond `origin/main`. A pool of fewer than two host
 slots cannot form a pair and stays untwinned too. The typed-UAV probe and
 handoff to the translator is a separate follow-up and is not part of this
 slice.
+
+### 1.4.1 Upper-half handle translation, moved-window twin state and the bounded released drain (issue #938)
+
+Three follow-ups named in issue #647's limits are closed here:
+
+- **GPU handle translation.** `DescriptorMirror::TranslateGpuHandleSlot` returns
+  a `DescriptorGpuHandleTranslation` (the host slot, `translated` and
+  `untranslatable`). With twins off it answers the slot unchanged and moves no
+  counter, so untwinned tables behave as before. With twins on, a lower-half
+  slot is already a read slot and is answered unchanged; an upper-half slot in
+  `[twin_offset, 2 * twin_offset)` whose read pair is resident (its read slot
+  holds an owner) is mapped to that read slot and counted in
+  `gpu_handles_translated`; any other upper-half slot (no resident pair, an odd
+  leftover slot, or a slot past the pool) is reported `untranslatable`, left as
+  it came and counted in `gpu_handles_untranslated`. The shim's
+  `TranslateMirroredGpuDescriptorHandle` resolves a COM GPU descriptor handle
+  against the heap's host GPU start and stride, calls the mirror for a slot
+  inside the pool, and rewrites the handle to the read slot; handles outside
+  the pool (including the reserved null bank), unaligned handles, and every
+  handle of an untwinned mirror pass through unchanged. The COM
+  `SetComputeRootDescriptorTable` and `SetGraphicsRootDescriptorTable` proxies
+  translate before recording and forwarding the handle, so a root table naming
+  an upper-half handle names the read slot and not the write twin.
+- **Generation and synced mark on window moves.** `EnsureWindow` already
+  carried the slot kind when a console slot moved to another host slot. On a
+  twinned mirror it now also copies the pair's write generation and its synced
+  mark from the previous read slot to the new read slot before the stray old
+  slot is released, so a moved pair keeps whether its read view is level with,
+  ahead of or behind its write twin and the next execute-time sync reads the
+  new read slot at the generation the pair had already reached.
+- **Bounded released-resource drain on execute.** `DrainReleasedResources(budget)`
+  removes at most `budget` tokens from the released-resource list, oldest
+  first, counts them in `released_drained` and answers them; a budget of zero
+  drains none and tokens past the budget wait for the next call. The COM mirror
+  execute path (`SyncMirroredHeapsBeforeExecute`, called from
+  `QueueProxyExecuteCommandLists`) drains one batch of
+  `kComMirrorReleasedDrainBudget` (64) tokens per twinned mirrored heap per
+  submission before the sync. The untwinned path still returns before the lock,
+  so an unarmed run does no drain work.
 
 ### 1.5 The console sampler description at the device sampler-create slot (issue #833)
 
@@ -486,6 +526,22 @@ that owns the device (stage C3).
   owner's first commit is returned by the next sync), and the copy protection
   (an entry whose pair was rewritten or recycled is refused without calling the
   copy, and a null callback is refused).
+- `tests/test_d3d12_descriptor_mirror.cpp` (issue #938): a GPU handle slot in
+  the upper write-twin half resolves to its pair's read slot and is counted in
+  `gpu_handles_translated`, an upper-half handle with no resident pair and a
+  past-pool handle are reported untranslatable and counted in
+  `gpu_handles_untranslated`, and an untwinned mirror answers every handle
+  unchanged with no counter moved; a twinned window ensured and moved twice
+  keeps its generation and synced mark and the next sync copies from the new
+  read slot at the carried generation; and the bounded released drain returns
+  the oldest 64 tokens, then the remainder, counts the total in
+  `released_drained`, ignores a zero budget and stops at the list end.
+- `tests/test_d3d12_console_descriptor.cpp` (issue #938): a live WARP COM heap
+  with twins armed and 120 queued COM view writes over the 29-pair pool; each
+  pair recycle reports its kept resource token in `ResourcesReleased`, the
+  first guest queue execute drains exactly one `kComMirrorReleasedDrainBudget`
+  batch into `ReleasedDrained`, and a second execute drains the remainder to
+  `ReleasedDrained == ResourcesReleased`.
 - `tests/test_d3d12_pipeline_worker_pool.cpp` — a worker compile answered
   without the caller compiling, the bounded wait-once (a 60 ms compile timed out
   after 5 ms, and the second wait did not wait), a bad state never submitted or
@@ -530,11 +586,18 @@ that owns the device (stage C3).
   handle-based heap mirror stays untwinned. The stale mark on resource destroy
   matches the resource proxy pointer recorded on the shim's COM view writes,
   and the execute-time descriptor copy needs a live device, so the suite
-  exercises the mirror calls device-free and the shim wiring is built and read,
-  not driven through a submitted command list, by the tests. A title GPU handle
-  computed in the pool's upper half is not translated by the COM heap proxy, so
-  a root table naming such a handle names a write twin; translating those
-  handles is a follow-up. `EnsureWindow` on a twinned mirror carries the slot
-  kind but not the generation or synced state, and no current caller builds a
-  twinned mirror it moves; that is a follow-up too. The shim's released-resource
-  list has no drain in the COM mirror path yet.
+  exercises most mirror calls device-free and drives the released-token drain
+  and sync through a live WARP COM queue, while the descriptor copy itself is
+  still read rather than asserted by a submitted-list test. Issue #938 translates
+  upper-half GPU handles only at the COM command list's root descriptor table
+  calls and only for a handle inside the heap's host pool; an upper-half handle
+  with no resident read pair is left unchanged and counted in
+  `gpu_handles_untranslated` rather than guessed, and the handle-based heap API
+  and other GPU handle call sites are not translated yet. A moved twinned window
+  carries its generation and synced mark, but a caller that moves an unpinned
+  window between submissions still relies on the existing dirty mark for the
+  next sync rather than a new mark from `EnsureWindow`. The released-resource
+  drain is one batch of `kComMirrorReleasedDrainBudget` (64) tokens per twinned
+  mirrored heap per submission: a longer list waits for later submissions, and
+  the drain acknowledges the tokens without releasing a COM reference the shim
+  did not add here.

@@ -1096,6 +1096,12 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     uint64_t SyncedSlots;
     uint64_t RefusedDoubleSync;
     uint64_t StaleMarks;
+    // Issue #938: upper-half GPU handles mapped to their read slot, upper-half
+    // handles reported untranslatable, and released resource tokens the COM
+    // mirror execute path drained in bounded batches.
+    uint64_t GpuHandlesTranslated;
+    uint64_t GpuHandlesUntranslated;
+    uint64_t ReleasedDrained;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
@@ -1366,6 +1372,24 @@ typedef struct D3D12XBOX_COMMAND_ALLOCATOR_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandAllocatorStats(
     D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats);
 BLACKWALL_D3D12_API int32_t D3D12XboxResetCommandAllocatorStats(void);
+
+// Issue #944: what the copy shape compatibility plan did with the copies the
+// console copy entry points recorded. `Accepted` counts compatible copies that
+// reached the host copy call, `Clipped` the region copies whose extents the
+// plan narrowed to the intersection of both resources, `Refused` the copies it
+// refused before the host call, and `LastRefusalReason` the CopyRefusalReason
+// value of the latest refusal (0 before any).
+typedef struct D3D12XBOX_COPY_COMPAT_STATS {
+    uint64_t Accepted;
+    uint64_t Clipped;
+    uint64_t Refused;
+    uint32_t LastRefusalReason;
+    uint32_t Reserved;
+} D3D12XBOX_COPY_COMPAT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetCopyCompatStats(
+    D3D12XBOX_COPY_COMPAT_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetCopyCompatStats(void);
 
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs

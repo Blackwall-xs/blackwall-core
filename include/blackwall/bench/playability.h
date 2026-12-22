@@ -20,7 +20,10 @@
 //   frame_pacing          the pacing sample's p95 and p99 frame periods stayed
 //                         inside the selected tier's ceilings and its hitch
 //                         count stayed inside the hitch budget (at most 1
-//                         percent of the sampled frames, rounded down)
+//                         percent of the sampled frames, rounded down); the
+//                         optional `pacing.gpu_p95_us` member, when present,
+//                         stayed inside the tier's GPU p95 ceiling, and a
+//                         record without it keeps its earlier verdict
 //   no_fatal_fault        exit class `clean` (the only class that passes this
 //                         criterion), no device loss, no fault recorded
 //   input_present         input evidence is present

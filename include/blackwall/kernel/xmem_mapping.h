@@ -195,6 +195,14 @@ struct XMemMetricsSnapshot {
     uint64_t aliased_frames = 0;
     uint64_t max_frame_aliases = 0;
     uint64_t alias_bindings_total = 0;
+    // Issue #937: one shared fallback backing page per frame, and one single
+    // 2 MiB view per whole cluster where the host supports it. The plain
+    // counters are live right now; the total counters count creations since
+    // Reset.
+    uint64_t shared_backing_pages = 0;
+    uint64_t shared_backing_pages_total = 0;
+    uint64_t views_2mb = 0;
+    uint64_t views_2mb_total = 0;
     // ADR 0004's addition to the counters: what each range class took and what
     // it cost. Indexed by [static_cast<size_t>(rung) - 1][class].
     uint64_t ranges_by_rung[4][static_cast<size_t>(XMemRangeClass::Count)]{};
@@ -220,6 +228,13 @@ public:
     // bind the frame. A frame that goes from two views to one stops being
     // aliased.
     void RecordFrameAliasReleased(uint64_t aliases_remaining);
+    // Issue #937: one per-frame shared fallback backing page created or
+    // released (the release is when the last alias unbinds).
+    void RecordSharedBackingPageCreated();
+    void RecordSharedBackingPageReleased();
+    // Issue #937: one single 2 MiB cluster view created or dropped.
+    void RecordTwoMiBViewCreated();
+    void RecordTwoMiBViewReleased();
     // Records one range decision: which rung it took and, for rung 2, which
     // class paid for the copy. A refusal increments refused_ranges.
     void RecordRungServed(XMemRung rung, XMemRangeClass range_class);
@@ -243,6 +258,10 @@ private:
     uint64_t aliased_frames_ = 0;
     uint64_t max_frame_aliases_ = 0;
     uint64_t alias_bindings_total_ = 0;
+    uint64_t shared_backing_pages_ = 0;
+    uint64_t shared_backing_pages_total_ = 0;
+    uint64_t views_2mb_ = 0;
+    uint64_t views_2mb_total_ = 0;
     uint64_t ranges_by_rung_[4][static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t bytes_copied_by_class_[static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t refused_ranges_ = 0;
@@ -289,6 +308,13 @@ public:
     // exact-host-VA path. The store lock is held for the whole call so the
     // cluster backing store cannot be released under the mapping call.
     Status MapPageAtIdentity(XMemPfn pfn, void* address);
+
+    // Issue #937: maps one whole 2 MiB cluster as a single 2 MiB view at the
+    // exact identity address, replacing one 2 MiB placeholder. base_pfn must be
+    // cluster aligned and every frame of the cluster allocated. Used only where
+    // the host supports the 2 MiB view path; otherwise the 64 KiB placeholder
+    // path maps the cluster page by page.
+    Status MapClusterAtIdentity(XMemPfn base_pfn, void* address);
 
     Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
     Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
@@ -489,6 +515,9 @@ public:
     // True when the platform can place a section view at the exact requested
     // address. Both modes keep game VA == host VA; only the copy cost differs.
     static bool ExactHostVaSupported() noexcept;
+    // Issue #937: true when the host can map one whole 2 MiB cluster as a
+    // single 2 MiB view instead of 32 separate 64 KiB views or placeholders.
+    static bool TwoMiBViewSupported() noexcept;
     static const char* MappingModeName() noexcept;
 
     // Issue #404: test hook that forces the identity-copy-fallback mapping
@@ -518,11 +547,18 @@ private:
         size_t size = 0;
         XMemPageSize page_size = XMemPageSize::Page64KB;
         bool exact = false;  // page-sized placeholders on the exact path
+        // Issue #937: a Page2MB exact reservation is one 2 MiB placeholder per
+        // cluster instead of 32 64 KiB placeholders.
+        bool cluster_view = false;
     };
 
     struct Binding {
         XMemPfn pfn = kXMemInvalidPfn;
         bool exact_view = false;  // mapped at the address with MapViewOfFile3
+        // Issue #937: this page is part of one 2 MiB cluster view at
+        // cluster_base, not a 64 KiB view of its own.
+        bool cluster_view = false;
+        uintptr_t cluster_base = 0;
     };
 
     // One physical frame in the binding table, keyed by PFN: the alias count is
@@ -535,8 +571,43 @@ private:
         bool retained = false;     // a platform unbind failed: never hand it back
     };
 
+    // Issue #937: the one shared backing page of a frame on the copy fallback
+    // path, keyed by PFN in shared_backings_. Every alias of the frame maps
+    // this same page, seeded from the store once on creation, and the store
+    // copy-back runs once when the last alias unbinds.
+    struct SharedBacking {
+        uint32_t view_count = 0;
+        void* section = nullptr;  // Windows section handle
+        int fd = -1;              // POSIX shared memory descriptor
+    };
+
+    // Issue #937: one whole 2 MiB cluster mapped by a single view at the
+    // cluster base address. All 32 frames stay in pages_ as cluster_view pages.
+    struct ClusterView {
+        XMemPfn base_pfn = kXMemInvalidPfn;
+    };
+
     Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
     Status BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned);
+    // Issue #937: binds a whole cluster as one 2 MiB view and records the 32
+    // page bindings and frame aliases. Only the exact path with a cluster
+    // placeholder calls it.
+    Status BindClusterView(uintptr_t address, XMemPfn base_pfn, bool owned);
+    // Drops one bound page of a 2 MiB cluster view by splitting the cluster
+    // back into 64 KiB placeholder views for the other 31 pages, then removing
+    // this page. Used when an Unmap or Decommit covers less than a whole
+    // cluster.
+    Status DemoteClusterView(uintptr_t cluster_base, uint32_t skip_page);
+    // Drops a whole 2 MiB cluster view, filling outcomes for all 32 frames.
+    // force_drop keeps going when the platform unmap fails, retaining the
+    // frames for the release and teardown paths.
+    Status UnbindWholeCluster(uintptr_t cluster_base,
+                              std::vector<detail::XMemFrameOutcome>& outcomes,
+                              bool force_drop);
+    // Copy fallback: maps the frame's shared backing page at address, creating
+    // the backing page and seeding it from the store on first use.
+    Status BindFallbackPage(uintptr_t address, XMemPfn pfn);
+    void CloseSharedBacking(SharedBacking& backing) noexcept;
     // Drops one view of a frame from the frame table after its platform view is
     // gone, and reports the drop to the metrics. Returns the views that still
     // bind the frame. A frame whose platform unbind failed keeps its record with
@@ -585,6 +656,14 @@ private:
     // Frame table keyed by PFN: the alias count of every frame with a view, or
     // with a retained view whose unbind failed.
     std::map<XMemPfn, FrameAliases> frames_;
+    // Issue #937: fallback backing pages keyed by PFN and 2 MiB cluster views
+    // keyed by their base address.
+    std::map<XMemPfn, SharedBacking> shared_backings_;
+    std::map<uintptr_t, ClusterView> cluster_views_;
+    // Issue #937: cluster bases whose 2 MiB placeholder was split back into
+    // 32 64 KiB placeholders by a partial unmap, so release walks the right
+    // placeholder sizes for the region.
+    std::set<uintptr_t> split_cluster_placeholders_;
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
 

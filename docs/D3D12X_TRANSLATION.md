@@ -558,3 +558,116 @@ and its emitted DXIL is validated by `dxil.dll` in
 `tests/test_d3d12_xs_cache_decoder.cpp`; the handle path is exercised in
 `tests/test_d3d12_xs_abi.cpp` and the counter export in both. No retail title
 was run, so the evidence is the synthetic records and the WARP device.
+
+## Copy shape compatibility (issue #944)
+
+Both console copy entry points (`CmdListCopyResource` and
+`CmdListCopyTextureRegion`) used to forward whatever two resources they were
+handed to the host, and the host answers an unlike copy by refusing it or
+removing the device. `PlanCopyCompatibility` in
+`include/blackwall/gpu/d3d12x_translate.h` and `src/gpu/d3d12x_translate.cpp`
+is the device-free decision both entry points now consult before they record a
+copy:
+
+- **Same dimension.** A whole-resource copy and both texture sides of a region
+  copy must name the same resource dimension. A placed footprint states texture
+  data over a buffer, so it takes the other side's dimension. A raw buffer
+  against a texture is refused with a named reason (`buffer-to-texture-copy`
+  when the source is the buffer, `texture-to-buffer-copy` when the destination
+  is).
+- **Equal extents, or a region clipped inside both.** A whole-resource copy
+  refuses unequal extents (`extent-mismatch`). A region copy whose source box,
+  destination origin or remaining destination extent is larger than either side
+  is clipped to the intersection of both resources and counted as clipped; a
+  region with no intersection is refused (`empty-region`).
+- **Compatible format families.** The typeless, typed, sRGB and depth forms of
+  one layout are one family, and each block-compressed family (BC1 to BC7) is
+  its own. A block-compressed format against an uncompressed one is refused with
+  `bc-vs-uncompressed`; two different uncompressed or block-compressed families
+  are refused with `format-family-mismatch`.
+- **Equal sample count.** A sample-count difference is refused with
+  `sample-count-mismatch`.
+- **Mip and array bounds.** A texture subresource index must name a mip and an
+  array slice the resource has; an out-of-range index is refused with
+  `subresource-out-of-range`.
+
+A compatible copy records exactly as before, a clipped region copy records the
+clipped box and origin, and a refused copy records nothing: it never reaches the
+host `CopyResource` or `CopyTextureRegion` call, is logged once per reason with
+`[Blackwall][d3d12_xs] copy refused: entry=<entry> reason=<name>`, and moves the
+refused counter. The check is the class B switch `BLACKWALL_D3D12X_COPY_COMPAT`,
+on by default: exact `0` restores the unchecked forwarding, and any other value
+or unset keeps the check on. `D3D12XboxGetCopyCompatStats` reports `Accepted`,
+`Clipped`, `Refused` and `LastRefusalReason`, and `D3D12XboxResetCopyCompatStats`
+clears the counts.
+
+`tests/test_d3d12x_translate.cpp` covers the plan device-free (matching copies,
+clipped and empty region copies, unequal sample count, out-of-range mip and
+array indices, block-compressed against uncompressed, buffer against texture,
+unequal extents, typeless and typed family compatibility).
+`tests/test_d3d12_xs_abi.cpp` drives the guest COM list on WARP: a matching copy
+is read back, a clipped region copy is counted, an unequal-sample-count copy, an
+out-of-range subresource copy, a block-compressed against uncompressed copy and
+a buffer-to-texture copy are each refused with their named reason and counted
+without reaching the host, and the device reports `S_OK` and still completes a
+following valid copy and readback afterwards.
+
+Not verified: no retail title was run; the format-family table is this tree's
+reading of the desktop DXGI formats; and the host call the refused copy never
+made is the one that removes a device, so the WARP run's survival is the
+synthetic evidence for that refusal.
+
+## Resolve validation (issue #928)
+
+Both console resolve entry points (`CmdListResolveSubresource` and
+`CmdListResolveSubresourceRegion`) used to forward whatever pair of textures and
+subresources they were handed to the host. `PlanResolveValidation` in
+`include/blackwall/gpu/d3d12x_translate.h` and `src/gpu/d3d12x_translate.cpp`
+is the device-free decision both entry points now consult before they record a
+resolve:
+
+- **Both textures are 2D.** A 1D, 3D or buffer resource is refused with
+  `not-2d-texture`.
+- **Multisampled source, single-sampled destination.** A source with a sample
+  count of one or less is refused with `single-sample-source`, and a destination
+  whose sample count is not one is refused with `dest-sample-count`.
+- **Subresource bounds.** Each side's subresource index must name a mip and an
+  array slice the texture has; an out-of-range index is refused with
+  `subresource-out-of-range`.
+- **Rectangle inside the selected mip.** The source rectangle, or the whole
+  selected source mip when no rectangle is named, must lie inside the selected
+  source mip's extent and be non-empty; a rectangle reaching outside it is
+  refused with `mip-extent-outside-rect`.
+- **Matching pair records whole.** When both sides share their base extents,
+  array size and selected mip, the resolve records whole, and the region
+  entry point keeps the rectangle it named.
+- **Unlike pair records a bounded region.** An unlike base extent, array size or
+  mip selection records the region bounded by both selected mips: the
+  intersection of the requested rectangle (or the full source mip) with the
+  smaller selected mip extent.
+
+A matching or bounded region resolve records as before, an unlike pair through
+`CmdListResolveSubresource` is recorded through
+`ID3D12GraphicsCommandList1::ResolveSubresourceRegion` with the bounded rectangle
+and average mode, and a refused resolve returns before the host resolve and
+before the shadow bookkeeping: it is logged once per reason with
+`[Blackwall][d3d12_xs] resolve refused: entry=<entry> reason=<name>` and moves
+the `resolve_refused=` counter on the shim `[STATS]` line beside
+`resolve_region=`. The check is the class B switch
+`BLACKWALL_D3D12X_RESOLVE_VALIDATION`, on by default: exact `0` restores the
+unchecked forwarding, and any other value or unset keeps the check on.
+
+`tests/test_d3d12x_translate.cpp` covers the plan device-free (a matching pair
+whole and with a rectangle, unlike base extent, array size and mip selection
+falling back to the bounded region, a rectangle clipped to it, and each refusal:
+3D texture, single-sample source, non-single-sampled destination, out-of-range
+subresource on both sides and a rectangle outside the mip).
+`tests/test_d3d12_xs_abi.cpp` drives the guest COM list on WARP: a matching
+multisampled resolve is read back pixel for pixel, an unlike base extent is
+recorded as the bounded region, each refused case is skipped before the host
+call, and the same WARP device still reports `S_OK` and resolves a following
+valid pair afterwards.
+
+Not verified: no retail title was run; the switch-off path is the old forwarding
+and is not driven by a live test; and the WARP device staying alive is the
+synthetic evidence that a refused resolve no longer reaches the host.

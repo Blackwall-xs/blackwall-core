@@ -980,6 +980,82 @@ void TestChildRunStatePageThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+// Issue #926: a child boot's evidence record is finalized by the parent after
+// the child is reaped. A child that exits zero leaves a record whose exit
+// class is clean and which passes no_fatal_fault; a child that exits non-zero
+// records guest_exit_nonzero.
+void TestChildEvidenceFinalizeThroughRunner() {
+    const std::string log_path = TempPath("blackwall_boot_report_child_evidence.log");
+    const std::string record_path = TempPath("blackwall_boot_report_child_evidence.json");
+    const auto passed = [](const blackwall::bench::PlayabilityVerdict& verdict,
+                           blackwall::bench::PlayabilityCriterion criterion) {
+        const auto* row = verdict.Find(criterion);
+        return row != nullptr && row->passed;
+    };
+
+    std::remove(record_path.c_str());
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    const ProcessResult clean = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--mode", "child", "--headless", "--warp",
+         "--evidence-out", record_path, "--evidence-tier", "30fps"},
+        log_path);
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    SX_REQUIRE(clean.started);
+    if (clean.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] child evidence clean output:\n%s\n",
+                     clean.output.c_str());
+    }
+    SX_REQUIRE(clean.exit_code == 0);
+    SX_REQUIRE(std::filesystem::exists(record_path));
+    {
+        const std::string record = ReadText(record_path);
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* boot = doc.Find("boot_report");
+        SX_REQUIRE(boot != nullptr);
+        const blackwall::diag::Json* exit_class = boot->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->type == blackwall::diag::Json::Type::kString);
+        SX_REQUIRE(exit_class->text == "clean");
+        SX_REQUIRE(!Contains(record, record_path));
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(passed(verdict, blackwall::bench::PlayabilityCriterion::Boot));
+        SX_REQUIRE(passed(verdict, blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    }
+    std::remove(record_path.c_str());
+
+    // A child that runs its frame budget out exits 42; the parent reaps it and
+    // records guest_exit_nonzero, which fails no_fatal_fault.
+    const ProcessResult nonzero = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--mode", "child", "--headless", "--warp",
+         "--evidence-out", record_path, "--evidence-tier", "30fps"},
+        log_path);
+    SX_REQUIRE(nonzero.started);
+    SX_REQUIRE(nonzero.exit_code == 1);
+    SX_REQUIRE(std::filesystem::exists(record_path));
+    {
+        const std::string record = ReadText(record_path);
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* boot = doc.Find("boot_report");
+        SX_REQUIRE(boot != nullptr);
+        const blackwall::diag::Json* exit_class = boot->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->type == blackwall::diag::Json::Type::kString);
+        SX_REQUIRE(exit_class->text == "guest_exit_nonzero");
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!passed(verdict, blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    }
+    std::remove(record_path.c_str());
+    std::remove(log_path.c_str());
+}
+
 // Issue #834: the published maximum-frames cap is enforced by the d3d12_xs
 // present path. An unbounded synthetic title that ignores BLACKWALL_MAX_FRAMES
 // exits cleanly after exactly three presented frames in-process, as a child
@@ -2476,6 +2552,261 @@ void TestRunEvidenceDirectoryMemoryGrowthThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+// Issue #924: one in-process synthetic probe boot armed with only --evidence-out
+// derives the sibling audio, input and save documents beside the record, folds
+// them into the live record at Finish, keeps explicit caller document paths and
+// their no-sibling rule, and still writes the record when both documents are
+// absent.
+void TestEvidenceOutFoldsSiblingDocumentsThroughRunner() {
+    ScopedEnvVar av_sync_env("BLACKWALL_AV_SYNC_EVIDENCE");
+    ScopedEnvVar audio_env("BLACKWALL_AUDIO_EVIDENCE");
+    ScopedEnvVar input_env("BLACKWALL_INPUT_EVIDENCE");
+    ScopedEnvVar save_env("BLACKWALL_SAVE_EVIDENCE_OUT");
+    ScopedEnvVar events_env("BLACKWALL_PROBE_EVENTS");
+    ScopedEnvVar refused_env("BLACKWALL_PROBE_REFUSED_PRESENT");
+    const std::string log_path = TempPath("blackwall_evidence_out_fold.log");
+    const auto remove_record = [](const std::string& record) {
+        std::remove(record.c_str());
+        std::remove(blackwall::RunEvidenceSiblingPath(record, blackwall::kRunEvidenceAvSyncFile)
+                        .c_str());
+        std::remove(blackwall::RunEvidenceSiblingPath(record, blackwall::kRunEvidenceInputFile)
+                        .c_str());
+        std::remove(blackwall::RunEvidenceSiblingPath(record, blackwall::kRunEvidenceSaveFile)
+                        .c_str());
+    };
+    const auto criterion_passed = [](const blackwall::bench::PlayabilityVerdict& verdict,
+                                     blackwall::bench::PlayabilityCriterion criterion) {
+        const auto* row = verdict.Find(criterion);
+        return row != nullptr && row->passed;
+    };
+
+    // 1. Only --evidence-out: the probe creates a virtual gamepad reading and
+    // mixes one audio buffer per frame, so both sibling documents exist and the
+    // record folds them with audio and input present true.
+    const std::string record_path = TempPath("blackwall_evidence_out_fold_record.json");
+    remove_record(record_path);
+    {
+        ScopedEnvValue events("BLACKWALL_PROBE_EVENTS");
+        events.Set("1");
+        const ProcessResult boot = RunProcess(
+            RunnerExe(),
+            {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--frames",
+             "2", "--evidence-out", record_path, "--evidence-tier", "30fps"},
+            log_path);
+        SX_REQUIRE(boot.started);
+        if (boot.exit_code != 0) {
+            std::fprintf(stderr, "[test_boot_report] evidence-out events boot output:\n%s\n",
+                         boot.output.c_str());
+        }
+        SX_REQUIRE(boot.exit_code == 0);
+    }
+    SX_REQUIRE(std::filesystem::exists(record_path));
+    const std::string audio_sibling =
+        blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceAvSyncFile);
+    const std::string input_sibling =
+        blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceInputFile);
+    const std::string save_sibling =
+        blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceSaveFile);
+    SX_REQUIRE(std::filesystem::exists(audio_sibling));
+    SX_REQUIRE(std::filesystem::exists(input_sibling));
+    SX_REQUIRE(std::filesystem::exists(save_sibling));
+    {
+        const std::string record = ReadText(record_path);
+        SX_REQUIRE(!Contains(record, record_path));
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* audio = doc.Find("audio");
+        const blackwall::diag::Json* input = doc.Find("input");
+        const blackwall::diag::Json* audio_schema = audio != nullptr ? audio->Find("schema") : nullptr;
+        const blackwall::diag::Json* audio_present = audio != nullptr ? audio->Find("present") : nullptr;
+        const blackwall::diag::Json* input_schema = input != nullptr ? input->Find("schema") : nullptr;
+        const blackwall::diag::Json* input_present = input != nullptr ? input->Find("present") : nullptr;
+        SX_REQUIRE(audio_schema != nullptr &&
+                   audio_schema->text == blackwall::kRunEvidenceAvSyncSchema);
+        SX_REQUIRE(audio_present != nullptr &&
+                   audio_present->type == blackwall::diag::Json::Type::kBool &&
+                   audio_present->boolean);
+        SX_REQUIRE(input_schema != nullptr &&
+                   input_schema->text == blackwall::kRunEvidenceInputSchema);
+        SX_REQUIRE(input_present != nullptr &&
+                   input_present->type == blackwall::diag::Json::Type::kBool &&
+                   input_present->boolean);
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::AudioPresent));
+        SX_REQUIRE(criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::InputPresent));
+    }
+    remove_record(record_path);
+
+    // 2. Explicit caller document paths win: each path receives its document,
+    // the record folds it, and no file appears under a derived sibling name.
+    {
+        const std::string explicit_record =
+            TempPath("blackwall_evidence_out_explicit_record.json");
+        const std::string caller_audio = TempPath("blackwall_evidence_out_caller_audio.json");
+        const std::string caller_input = TempPath("blackwall_evidence_out_caller_input.json");
+        const std::string caller_save = TempPath("blackwall_evidence_out_caller_save.json");
+        remove_record(explicit_record);
+        std::remove(caller_audio.c_str());
+        std::remove(caller_input.c_str());
+        std::remove(caller_save.c_str());
+        {
+            ScopedEnvValue events("BLACKWALL_PROBE_EVENTS");
+            events.Set("1");
+            ScopedEnvValue audio("BLACKWALL_AUDIO_EVIDENCE");
+            audio.Set(caller_audio);
+            ScopedEnvValue input("BLACKWALL_INPUT_EVIDENCE");
+            input.Set(caller_input);
+            ScopedEnvValue save("BLACKWALL_SAVE_EVIDENCE_OUT");
+            save.Set(caller_save);
+            const ProcessResult boot = RunProcess(
+                RunnerExe(),
+                {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--frames",
+                 "2", "--evidence-out", explicit_record, "--evidence-tier", "30fps"},
+                log_path);
+            SX_REQUIRE(boot.started);
+            if (boot.exit_code != 0) {
+                std::fprintf(stderr,
+                             "[test_boot_report] evidence-out explicit boot output:\n%s\n",
+                             boot.output.c_str());
+            }
+            SX_REQUIRE(boot.exit_code == 0);
+        }
+        SX_REQUIRE(std::filesystem::exists(explicit_record));
+        SX_REQUIRE(std::filesystem::exists(caller_audio));
+        SX_REQUIRE(std::filesystem::exists(caller_input));
+        SX_REQUIRE(std::filesystem::exists(caller_save));
+        SX_REQUIRE(!std::filesystem::exists(
+            blackwall::RunEvidenceSiblingPath(explicit_record, blackwall::kRunEvidenceAvSyncFile)));
+        SX_REQUIRE(!std::filesystem::exists(
+            blackwall::RunEvidenceSiblingPath(explicit_record, blackwall::kRunEvidenceInputFile)));
+        SX_REQUIRE(!std::filesystem::exists(
+            blackwall::RunEvidenceSiblingPath(explicit_record, blackwall::kRunEvidenceSaveFile)));
+        const std::string record = ReadText(explicit_record);
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::AudioPresent));
+        SX_REQUIRE(criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::InputPresent));
+        remove_record(explicit_record);
+        std::remove(caller_audio.c_str());
+        std::remove(caller_input.c_str());
+        std::remove(caller_save.c_str());
+    }
+
+    // 3. No audio pass and no input event: the probe's refused present still
+    // leaves a record, the audio sibling stays absent and the input sibling
+    // states present false, so both criteria fail naming the absence.
+    {
+        const std::string bare_record = TempPath("blackwall_evidence_out_bare_record.json");
+        remove_record(bare_record);
+        {
+            ScopedEnvValue refused("BLACKWALL_PROBE_REFUSED_PRESENT");
+            refused.Set("1");
+            const ProcessResult boot = RunProcess(
+                RunnerExe(),
+                {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                 "--evidence-out", bare_record, "--evidence-tier", "30fps"},
+                log_path);
+            SX_REQUIRE(boot.started);
+            if (boot.exit_code != 0) {
+                std::fprintf(stderr,
+                             "[test_boot_report] evidence-out no-event boot output:\n%s\n",
+                             boot.output.c_str());
+            }
+            SX_REQUIRE(boot.exit_code == 0);
+        }
+        SX_REQUIRE(std::filesystem::exists(bare_record));
+        SX_REQUIRE(!std::filesystem::exists(
+            blackwall::RunEvidenceSiblingPath(bare_record, blackwall::kRunEvidenceAvSyncFile)));
+        const std::string record = ReadText(bare_record);
+        blackwall::diag::Json doc;
+        std::string error;
+        SX_REQUIRE(blackwall::diag::Json::Parse(record, &doc, &error));
+        const blackwall::diag::Json* audio = doc.Find("audio");
+        const blackwall::diag::Json* input = doc.Find("input");
+        const blackwall::diag::Json* audio_present = audio != nullptr ? audio->Find("present") : nullptr;
+        const blackwall::diag::Json* input_present = input != nullptr ? input->Find("present") : nullptr;
+        SX_REQUIRE(audio_present != nullptr &&
+                   audio_present->type == blackwall::diag::Json::Type::kBool &&
+                   !audio_present->boolean);
+        SX_REQUIRE(input_present != nullptr &&
+                   input_present->type == blackwall::diag::Json::Type::kBool &&
+                   !input_present->boolean);
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::AudioPresent));
+        SX_REQUIRE(!criterion_passed(verdict, blackwall::bench::PlayabilityCriterion::InputPresent));
+        const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+        const auto* input_row = verdict.Find(blackwall::bench::PlayabilityCriterion::InputPresent);
+        SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "no audio"));
+        SX_REQUIRE(input_row != nullptr && Contains(input_row->detail, "no input"));
+        remove_record(bare_record);
+    }
+    std::remove(log_path.c_str());
+}
+
+// Issue #924: the derived sibling switches are snapshotted by the boot-mode
+// environment guard and restored when the boot returns, so a second boot in the
+// same process never inherits the first boot's sibling paths and an explicit
+// caller value comes back unchanged.
+void TestEvidenceOutDerivedSwitchesRestoredBetweenBoots() {
+    ScopedEnvVar av_sync_env("BLACKWALL_AV_SYNC_EVIDENCE");
+    ScopedEnvVar audio_env("BLACKWALL_AUDIO_EVIDENCE");
+    ScopedEnvVar input_env("BLACKWALL_INPUT_EVIDENCE");
+    ScopedEnvVar save_env("BLACKWALL_SAVE_EVIDENCE_OUT");
+    const std::string record_path = TempPath("blackwall_evidence_out_restore_record.json");
+    std::remove(record_path.c_str());
+    blackwall::EmulatorConfig config;
+    config.evidence_out_path = record_path;
+    config.headless = true;
+    config.prefer_warp = true;
+    blackwall::Emulator first(config);
+    const blackwall::Status first_status = first.BootPackage(PackagePath("default_boot_probe"));
+    if (!first_status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] first evidence-out restore boot failed: %s\n",
+                     first_status.message.c_str());
+    }
+    SX_REQUIRE(first_status.ok());
+    const auto env_empty = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value == nullptr || value[0] == '\0';
+    };
+    SX_REQUIRE(env_empty("BLACKWALL_INPUT_EVIDENCE"));
+    SX_REQUIRE(env_empty("BLACKWALL_AUDIO_EVIDENCE"));
+    SX_REQUIRE(env_empty("BLACKWALL_AV_SYNC_EVIDENCE"));
+    SX_REQUIRE(env_empty("BLACKWALL_SAVE_EVIDENCE_OUT"));
+
+    const std::string caller_input = TempPath("blackwall_evidence_out_restore_caller.json");
+    std::remove(caller_input.c_str());
+    ScopedEnvValue caller("BLACKWALL_INPUT_EVIDENCE");
+    caller.Set(caller_input);
+    blackwall::Emulator second(config);
+    const blackwall::Status second_status = second.BootPackage(PackagePath("default_boot_probe"));
+    if (!second_status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] second evidence-out restore boot failed: %s\n",
+                     second_status.message.c_str());
+    }
+    SX_REQUIRE(second_status.ok());
+    const char* restored = std::getenv("BLACKWALL_INPUT_EVIDENCE");
+    SX_REQUIRE(restored != nullptr && caller_input == restored);
+    SX_REQUIRE(env_empty("BLACKWALL_AUDIO_EVIDENCE"));
+    SX_REQUIRE(env_empty("BLACKWALL_AV_SYNC_EVIDENCE"));
+    SX_REQUIRE(env_empty("BLACKWALL_SAVE_EVIDENCE_OUT"));
+    caller.Clear();
+    std::remove(caller_input.c_str());
+    std::remove(record_path.c_str());
+    std::remove(blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceAvSyncFile)
+                    .c_str());
+    std::remove(blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceInputFile)
+                    .c_str());
+    std::remove(blackwall::RunEvidenceSiblingPath(record_path, blackwall::kRunEvidenceSaveFile)
+                    .c_str());
+}
+
 // Issue #923: the run directory's AV-sync switch is snapshotted by the
 // boot-mode environment guard and restored when the boot returns, so a second
 // boot in the same process never inherits the first boot's path and a caller
@@ -2581,16 +2912,19 @@ int main() {
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
     TestRunEvidenceAvSyncSwitchRestoredBetweenBoots();
+    TestEvidenceOutDerivedSwitchesRestoredBetweenBoots();
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
     TestChildRunStatePageThroughRunner();
+    TestChildEvidenceFinalizeThroughRunner();
     TestFrameCapThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
     TestDeviceRemovalProbeThroughRunner();
     TestRunEvidenceDirectoryThroughRunner();
     TestRunEvidenceDirectoryMemoryGrowthThroughRunner();
+    TestEvidenceOutFoldsSiblingDocumentsThroughRunner();
     TestBootPlanInProcess();
     TestBootPrintPlanThroughRunner();
     TestFrameLogSessionThroughRunner();

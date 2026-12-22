@@ -1130,6 +1130,162 @@ void SecondChanceKeepsTwinAndSideTableContracts() {
     SX_REQUIRE(saw_promoted);
 }
 
+// Issue #938: a GPU handle naming an upper-half write-twin slot maps to the
+// pair's read slot; an upper-half handle with no resident pair is reported
+// untranslatable and counted; an untwinned mirror answers every handle as it
+// came and moves no counter.
+void UpperHalfTwinHandleResolvesToReadSlotAndUntranslatableIsCounted() {
+    DescriptorMirror plain(64, 32, 1, false);
+    const DescriptorGpuHandleTranslation plain_low = plain.TranslateGpuHandleSlot(5);
+    SX_REQUIRE(plain_low.host_slot == 5u);
+    SX_REQUIRE(!plain_low.translated);
+    SX_REQUIRE(!plain_low.untranslatable);
+    const DescriptorGpuHandleTranslation plain_high = plain.TranslateGpuHandleSlot(20);
+    SX_REQUIRE(plain_high.host_slot == 20u);
+    SX_REQUIRE(!plain_high.translated);
+    SX_REQUIRE(!plain_high.untranslatable);
+    const DescriptorGpuHandleTranslation plain_past = plain.TranslateGpuHandleSlot(999);
+    SX_REQUIRE(plain_past.host_slot == 999u);
+    SX_REQUIRE(!plain_past.translated);
+    SX_REQUIRE(!plain_past.untranslatable);
+    SX_REQUIRE(plain.Stats().gpu_handles_translated == 0u);
+    SX_REQUIRE(plain.Stats().gpu_handles_untranslated == 0u);
+
+    DescriptorMirror mirror(64, 32, 1, true);
+    SX_REQUIRE(mirror.twin_slots());
+    // No pair is resident yet: an upper-half handle cannot be mapped.
+    const DescriptorGpuHandleTranslation absent = mirror.TranslateGpuHandleSlot(16);
+    SX_REQUIRE(absent.untranslatable);
+    SX_REQUIRE(!absent.translated);
+    SX_REQUIRE(absent.host_slot == 16u);
+    SX_REQUIRE(mirror.Stats().gpu_handles_untranslated == 1u);
+
+    const DescriptorMirror::WriteTarget target = mirror.BeginWrite(7);
+    SX_REQUIRE(target.read_slot < 16u);
+    SX_REQUIRE(target.host_slot == target.read_slot + 16u);
+    mirror.CommitWrite(7);
+
+    // The upper-half handle names the write twin and resolves to the read slot.
+    const DescriptorGpuHandleTranslation twin =
+        mirror.TranslateGpuHandleSlot(target.host_slot);
+    SX_REQUIRE(twin.translated);
+    SX_REQUIRE(!twin.untranslatable);
+    SX_REQUIRE(twin.host_slot == target.read_slot);
+    SX_REQUIRE(twin.host_slot != target.host_slot);
+    // A lower-half handle is already a read slot and stays unchanged.
+    const DescriptorGpuHandleTranslation read =
+        mirror.TranslateGpuHandleSlot(target.read_slot);
+    SX_REQUIRE(read.host_slot == target.read_slot);
+    SX_REQUIRE(!read.translated);
+    SX_REQUIRE(!read.untranslatable);
+
+    // An upper-half slot whose read pair is not resident, and a slot past the
+    // pool, are both reported untranslatable and counted.
+    const uint32_t missing_read = target.read_slot == 0u ? 1u : 0u;
+    const DescriptorGpuHandleTranslation missing =
+        mirror.TranslateGpuHandleSlot(missing_read + 16u);
+    SX_REQUIRE(missing.untranslatable);
+    SX_REQUIRE(!missing.translated);
+    const DescriptorGpuHandleTranslation past = mirror.TranslateGpuHandleSlot(32u);
+    SX_REQUIRE(past.untranslatable);
+    SX_REQUIRE(!past.translated);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.gpu_handles_translated == 1u);
+    SX_REQUIRE(stats.gpu_handles_untranslated == 3u);
+}
+
+// Issue #938: a twinned window ensured or moved carries the pair's generation
+// and synced mark with the slot, and the moved pair is synced from its new
+// read slot at the generation it had already reached.
+void MovedWindowKeepsTwinGenerationAndSyncedMark() {
+    DescriptorMirror mirror(64, 16, 1, true);
+    SX_REQUIRE(mirror.twin_slots());  // 8 pairs: read 0..7, twins 8..15
+    const DescriptorMirror::WriteTarget first = mirror.BeginWrite(10);
+    SX_REQUIRE(first.read_slot == 0u);
+    SX_REQUIRE(first.host_slot == 8u);
+    mirror.CommitWrite(10);
+    const DescriptorMirrorSyncPass first_pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(first_pass.slots.size() == 1u);
+    SX_REQUIRE(first_pass.slots[0].read_slot == 0u);
+    SX_REQUIRE(mirror.SlotGeneration(10) == 1u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(10) == 1u);
+    SX_REQUIRE(!mirror.SlotStale(10));
+
+    // Ensuring a window over console slot 10 moves its pair from read slot 0 to
+    // the first free run, read slots 1 and 2.
+    uint32_t host_base = kInvalidDescriptorSlot;
+    SX_REQUIRE(mirror.EnsureWindow(10, 2, host_base));
+    SX_REQUIRE(host_base == 1u);
+    SX_REQUIRE(mirror.HostSlot(10) == 1u);
+    SX_REQUIRE(mirror.TwinSlot(10) == 9u);
+    SX_REQUIRE(mirror.SlotGeneration(10) == 1u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(10) == 1u);
+    SX_REQUIRE(!mirror.SlotStale(10));
+
+    // A write now makes the pair stale; moving the window again carries the
+    // ahead generation and the old synced mark to the new read slot.
+    SX_REQUIRE(mirror.BeginWrite(10).resident);
+    mirror.CommitWrite(10);
+    SX_REQUIRE(mirror.SlotGeneration(10) == 2u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(10) == 1u);
+    SX_REQUIRE(mirror.SlotStale(10));
+    mirror.ReleaseWindow(10, 2);
+    SX_REQUIRE(mirror.EnsureWindow(10, 2, host_base));
+    SX_REQUIRE(host_base == 3u);
+    SX_REQUIRE(mirror.HostSlot(10) == 3u);
+    SX_REQUIRE(mirror.TwinSlot(10) == 11u);
+    SX_REQUIRE(mirror.SlotGeneration(10) == 2u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(10) == 1u);
+    SX_REQUIRE(mirror.SlotStale(10));
+
+    const DescriptorMirrorSyncPass second_pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(!second_pass.refused);
+    SX_REQUIRE(second_pass.slots.size() == 1u);
+    SX_REQUIRE(second_pass.slots[0].console_slot == 10u);
+    SX_REQUIRE(second_pass.slots[0].read_slot == 3u);
+    SX_REQUIRE(second_pass.slots[0].twin_slot == 11u);
+    SX_REQUIRE(second_pass.slots[0].generation == 2u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(10) == 2u);
+    SX_REQUIRE(!mirror.SlotStale(10));
+    mirror.ReleaseWindow(10, 2);
+}
+
+// Issue #938: the COM mirror execute path drains the released-resource list in
+// bounded batches, oldest first, and reports the drained count. This is the
+// drain `SyncMirroredHeapsBeforeExecute` runs once per COM submission.
+void ComMirrorExecuteDrainsReleasedTokensInBoundedBatches() {
+    DescriptorMirror mirror(64, 8, 1, true);
+    const DescriptorMirror::WriteTarget target = mirror.BeginWrite(0);
+    SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(0);
+    const uint64_t kTokens = kComMirrorReleasedDrainBudget + 15u;
+    for (uint64_t token = 1; token <= kTokens + 1u; ++token) {
+        mirror.NoteBinding(0, token, DescriptorUavKind::None);
+    }
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.resources_released == kTokens);
+    SX_REQUIRE(stats.released_drained == 0u);
+    // A zero budget drains nothing and does not move the counter.
+    SX_REQUIRE(mirror.DrainReleasedResources(0).empty());
+    SX_REQUIRE(mirror.Stats().released_drained == 0u);
+
+    const std::vector<uint64_t> first =
+        mirror.DrainReleasedResources(kComMirrorReleasedDrainBudget);
+    SX_REQUIRE(first.size() == kComMirrorReleasedDrainBudget);
+    SX_REQUIRE(first.front() == 1u);
+    SX_REQUIRE(first.back() == kComMirrorReleasedDrainBudget);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.released_drained == kComMirrorReleasedDrainBudget);
+
+    const std::vector<uint64_t> rest =
+        mirror.DrainReleasedResources(kComMirrorReleasedDrainBudget);
+    SX_REQUIRE(rest.size() == kTokens - kComMirrorReleasedDrainBudget);
+    SX_REQUIRE(rest.front() == kComMirrorReleasedDrainBudget + 1u);
+    SX_REQUIRE(rest.back() == kTokens);
+    SX_REQUIRE(mirror.DrainReleasedResources(kComMirrorReleasedDrainBudget).empty());
+    SX_REQUIRE(mirror.Stats().released_drained == kTokens);
+}
+
 // A copy with a null callback is refused and nothing is called.
 void CopySyncedSlotRefusesAMissingCallback() {
     DescriptorMirror mirror(64, 4, 1, true);
@@ -1210,6 +1366,9 @@ int main() {
     SecondChanceSecondPassEvictsWhenEveryCandidateWasReAsked();
     SecondChanceLeavesPinnedSlotsAsBefore();
     SecondChanceKeepsTwinAndSideTableContracts();
+    UpperHalfTwinHandleResolvesToReadSlotAndUntranslatableIsCounted();
+    MovedWindowKeepsTwinGenerationAndSyncedMark();
+    ComMirrorExecuteDrainsReleasedTokensInBoundedBatches();
     CopySyncedSlotRefusesAMissingCallback();
     TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";

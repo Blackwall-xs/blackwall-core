@@ -32,7 +32,9 @@ namespace {
 // as its own. `ready` is published last, after the page is mapped and the
 // counters are visible, so the parent never reads a half-initialised page.
 constexpr uint32_t kChildRunStateMagicValue = 0x53525742u;  // "BWRS"
-constexpr uint32_t kChildRunStateVersionValue = 2u;
+// Issue #926: layout version 3 adds the guest input counters and the fixed
+// save-counter block. Version 2 and earlier read as absent.
+constexpr uint32_t kChildRunStateVersionValue = 3u;
 
 struct SharedChildRunState {
     std::atomic<uint32_t> magic;
@@ -41,8 +43,30 @@ struct SharedChildRunState {
     std::atomic<uint64_t> frames_refused;
     std::atomic<uint64_t> max_frames_stops;
     std::atomic<int64_t> last_present_tick_ms;
+    // Issue #926: guest input counters. The served word packs polls (low 32)
+    // and readings (high 32), matching the input evidence page.
+    std::atomic<uint64_t> input_presented_frames;
+    std::atomic<uint64_t> input_devices_connected[kChildRunStateInputKindCount];
+    std::atomic<uint64_t> input_disconnects[kChildRunStateInputKindCount];
+    std::atomic<uint64_t> input_served[kChildRunStateInputKindCount];
+    std::atomic<uint64_t> input_changes[kChildRunStateInputKindCount];
+    std::atomic<uint64_t> input_change_total;
+    // Issue #926: the fixed save-counter block.
+    std::atomic<uint64_t> save_present;
+    std::atomic<uint64_t> save_write_count;
+    std::atomic<uint64_t> save_readback_count;
+    std::atomic<uint64_t> save_bytes_written;
+    std::atomic<uint64_t> save_sequence;
+    std::atomic<uint64_t> save_readback_ok;
+    std::atomic<uint64_t> save_restart_ok;
+    std::atomic<uint64_t> save_restart_cross_process;
+    std::atomic<uint64_t> save_ledger_ignored;
+    std::atomic<uint8_t> save_key[kChildRunStateSaveKeyCapacity];
     std::atomic<uint32_t> ready;
 };
+
+constexpr uint64_t kChildRunStateServedPollsOne = 1ull;
+constexpr uint64_t kChildRunStateServedReadingsOne = 1ull << 32;
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "the child run-state page needs lock-free 64-bit atomics");
@@ -147,6 +171,85 @@ void ChildRunStateNoteFrameCapStop() {
     page->max_frames_stops.fetch_add(1, std::memory_order_relaxed);
 }
 
+void ChildRunStateNoteInputDeviceConnected(uint32_t kind) {
+    if (kind >= kChildRunStateInputKindCount) return;
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->input_devices_connected[kind].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteInputDeviceDisconnected(uint32_t kind) {
+    if (kind >= kChildRunStateInputKindCount) return;
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->input_disconnects[kind].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteInputReading(uint32_t kind, bool changed) {
+    if (kind >= kChildRunStateInputKindCount) return;
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->input_served[kind].fetch_add(
+        kChildRunStateServedPollsOne + kChildRunStateServedReadingsOne,
+        std::memory_order_relaxed);
+    if (!changed) return;
+    page->input_changes[kind].fetch_add(1, std::memory_order_relaxed);
+    page->input_change_total.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteInputPresentedFrame() {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->input_presented_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteSaveProviderOpened(const char* key) {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    if (key != nullptr && page->save_key[0].load(std::memory_order_relaxed) == 0u) {
+        size_t index = 0;
+        for (; key[index] != '\0' && index + 1 < kChildRunStateSaveKeyCapacity; ++index) {
+            page->save_key[index].store(static_cast<uint8_t>(key[index]),
+                                        std::memory_order_relaxed);
+        }
+        page->save_key[index].store(0u, std::memory_order_relaxed);
+    }
+    page->save_present.store(1, std::memory_order_relaxed);
+    page->save_sequence.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteSaveBlobWritten(uint64_t bytes) {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->save_present.store(1, std::memory_order_relaxed);
+    page->save_sequence.fetch_add(1, std::memory_order_relaxed);
+    page->save_write_count.fetch_add(1, std::memory_order_relaxed);
+    page->save_bytes_written.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteSaveBlobRead(bool readback_ok, bool restart_ok,
+                                   bool restart_cross_process) {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->save_present.store(1, std::memory_order_relaxed);
+    page->save_sequence.fetch_add(1, std::memory_order_relaxed);
+    page->save_readback_count.fetch_add(1, std::memory_order_relaxed);
+    if (readback_ok) page->save_readback_ok.store(1, std::memory_order_relaxed);
+    if (restart_ok) page->save_restart_ok.store(1, std::memory_order_relaxed);
+    if (restart_cross_process) {
+        page->save_restart_cross_process.store(1, std::memory_order_relaxed);
+    }
+}
+
+void ChildRunStateNoteSaveLedgerIgnored(uint64_t ignored) {
+    if (ignored == 0) return;
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->save_ledger_ignored.fetch_add(ignored, std::memory_order_relaxed);
+}
+
+bool ChildRunStateAttached() { return OpenChildPage() != nullptr; }
+
 void ChildRunStateResetForTest() {
     std::lock_guard<std::mutex> lock(g_child_open_mutex);
 #if defined(_WIN32)
@@ -207,6 +310,26 @@ bool ChildRunStatePage::Create() {
     page->frames_refused.store(0, std::memory_order_relaxed);
     page->max_frames_stops.store(0, std::memory_order_relaxed);
     page->last_present_tick_ms.store(0, std::memory_order_relaxed);
+    page->input_presented_frames.store(0, std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kChildRunStateInputKindCount; ++k) {
+        page->input_devices_connected[k].store(0, std::memory_order_relaxed);
+        page->input_disconnects[k].store(0, std::memory_order_relaxed);
+        page->input_served[k].store(0, std::memory_order_relaxed);
+        page->input_changes[k].store(0, std::memory_order_relaxed);
+    }
+    page->input_change_total.store(0, std::memory_order_relaxed);
+    page->save_present.store(0, std::memory_order_relaxed);
+    page->save_write_count.store(0, std::memory_order_relaxed);
+    page->save_readback_count.store(0, std::memory_order_relaxed);
+    page->save_bytes_written.store(0, std::memory_order_relaxed);
+    page->save_sequence.store(0, std::memory_order_relaxed);
+    page->save_readback_ok.store(0, std::memory_order_relaxed);
+    page->save_restart_ok.store(0, std::memory_order_relaxed);
+    page->save_restart_cross_process.store(0, std::memory_order_relaxed);
+    page->save_ledger_ignored.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < kChildRunStateSaveKeyCapacity; ++i) {
+        page->save_key[i].store(0u, std::memory_order_relaxed);
+    }
     page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
     page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
     mapping_ = mapping;
@@ -229,8 +352,46 @@ ChildRunStateSnapshot ChildRunStatePage::Read() const noexcept {
     snapshot.frames_refused = page->frames_refused.load(std::memory_order_relaxed);
     snapshot.max_frames_stops = page->max_frames_stops.load(std::memory_order_relaxed);
     snapshot.last_present_tick_ms = page->last_present_tick_ms.load(std::memory_order_relaxed);
+    snapshot.input_presented_frames =
+        page->input_presented_frames.load(std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kChildRunStateInputKindCount; ++k) {
+        snapshot.input_devices_connected[k] =
+            page->input_devices_connected[k].load(std::memory_order_relaxed);
+        snapshot.input_disconnects[k] =
+            page->input_disconnects[k].load(std::memory_order_relaxed);
+        const uint64_t served = page->input_served[k].load(std::memory_order_relaxed);
+        snapshot.input_polls[k] = served & 0xFFFFFFFFull;
+        snapshot.input_readings[k] = served >> 32;
+        snapshot.input_changes[k] = page->input_changes[k].load(std::memory_order_relaxed);
+    }
+    snapshot.input_changes_recorded =
+        page->input_change_total.load(std::memory_order_relaxed);
+    snapshot.save.present = page->save_present.load(std::memory_order_relaxed) != 0;
+    snapshot.save.write_count = page->save_write_count.load(std::memory_order_relaxed);
+    snapshot.save.readback_count = page->save_readback_count.load(std::memory_order_relaxed);
+    snapshot.save.bytes_written = page->save_bytes_written.load(std::memory_order_relaxed);
+    snapshot.save.sequence = page->save_sequence.load(std::memory_order_relaxed);
+    snapshot.save.readback_ok = page->save_readback_ok.load(std::memory_order_relaxed) != 0;
+    snapshot.save.restart_ok = page->save_restart_ok.load(std::memory_order_relaxed) != 0;
+    snapshot.save.restart_cross_process =
+        page->save_restart_cross_process.load(std::memory_order_relaxed) != 0;
+    snapshot.save.ledger_ignored = page->save_ledger_ignored.load(std::memory_order_relaxed);
+    char key[kChildRunStateSaveKeyCapacity] = {};
+    size_t key_length = 0;
+    for (; key_length + 1 < kChildRunStateSaveKeyCapacity; ++key_length) {
+        const uint8_t byte = page->save_key[key_length].load(std::memory_order_relaxed);
+        if (byte == 0u) break;
+        key[key_length] = static_cast<char>(byte);
+    }
+    snapshot.save.key.assign(key, key_length);
     snapshot.present = true;
     return snapshot;
+}
+
+void ChildRunStatePage::SetVersionForTest(uint32_t version) noexcept {
+    if (view_ == nullptr) return;
+    auto* page = static_cast<SharedChildRunState*>(view_);
+    page->version.store(version, std::memory_order_relaxed);
 }
 
 }  // namespace blackwall::runtime

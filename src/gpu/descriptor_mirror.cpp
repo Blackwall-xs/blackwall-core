@@ -723,6 +723,35 @@ uint32_t DescriptorMirror::TwinSlot(uint32_t console_slot) const noexcept {
     return TwinOfHostSlot(read_slot);
 }
 
+DescriptorGpuHandleTranslation DescriptorMirror::TranslateGpuHandleSlot(
+    uint32_t slot) const noexcept {
+    DescriptorGpuHandleTranslation translation;
+    translation.host_slot = slot;
+    // With twins off every host slot is its own read slot, so the handle the
+    // title computed already names the slot a list reads and no counter moves.
+    if (twin_offset_ == 0) return translation;
+    // A lower-half slot is a read slot already: answer it as it came.
+    if (slot < twin_offset_) return translation;
+    // An upper-half slot is a write twin only when it lies inside the twin half
+    // and its pair holds a resident console slot. Anything else - a slot past
+    // the pool, a stray slot in an odd pool, or a twin whose pair was never
+    // resident or has been recycled - cannot be mapped.
+    const bool in_twin_half = slot < host_slots_ && slot - twin_offset_ < twin_offset_;
+    const uint32_t read_slot = in_twin_half ? slot - twin_offset_ : kInvalidDescriptorSlot;
+    const bool resident =
+        read_slot != kInvalidDescriptorSlot &&
+        owner_[read_slot].load(std::memory_order_acquire) != 0;
+    if (!resident) {
+        translation.untranslatable = true;
+        gpu_handles_untranslated_.fetch_add(1, std::memory_order_relaxed);
+        return translation;
+    }
+    translation.host_slot = read_slot;
+    translation.translated = true;
+    gpu_handles_translated_.fetch_add(1, std::memory_order_relaxed);
+    return translation;
+}
+
 uint64_t DescriptorMirror::SlotGeneration(uint32_t console_slot) const noexcept {
     if (twin_offset_ == 0) return 0;
     const uint32_t read_slot = ReadSlotOf(console_slot);
@@ -944,6 +973,19 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
                 slot_kind_[host_slot].store(static_cast<uint8_t>(carried),
                                             std::memory_order_release);
             }
+            // Issue #938: a twinned pair's write generation and synced mark
+            // travel with the console slot when the window is ensured or moved
+            // to another read slot, so the moved pair keeps whether its read
+            // view is ahead, behind or level with its write twin.
+            if (twin_offset_ != 0 && previous != 0 && previous != host_slot + 1u &&
+                previous - 1u < twin_offset_ && host_slot < twin_offset_) {
+                slot_generation_[host_slot].store(
+                    slot_generation_[previous - 1u].load(std::memory_order_acquire),
+                    std::memory_order_release);
+                slot_synced_[host_slot].store(
+                    slot_synced_[previous - 1u].load(std::memory_order_acquire),
+                    std::memory_order_release);
+            }
             // Issue #773: a window occupant starts with no second-chance state.
             slot_second_chance_[host_slot].store(0, std::memory_order_release);
             pins_[host_slot].fetch_add(1, std::memory_order_acq_rel);
@@ -1109,6 +1151,22 @@ std::vector<uint64_t> DescriptorMirror::TakeReleasedResources() {
     return out;
 }
 
+std::vector<uint64_t> DescriptorMirror::DrainReleasedResources(uint32_t budget) {
+    std::vector<uint64_t> out;
+    if (budget == 0) return out;
+    {
+        std::lock_guard<std::mutex> lock(released_mutex_);
+        const size_t take = (std::min)(static_cast<size_t>(budget), released_resources_.size());
+        if (take == 0) return out;
+        const auto end_it = released_resources_.begin() +
+                            static_cast<std::vector<uint64_t>::difference_type>(take);
+        out.assign(released_resources_.begin(), end_it);
+        released_resources_.erase(released_resources_.begin(), end_it);
+    }
+    released_drained_.fetch_add(out.size(), std::memory_order_relaxed);
+    return out;
+}
+
 std::vector<uint64_t> DescriptorMirror::TakeAllResourceTokens() {
     std::vector<uint64_t> out;
     for (uint32_t i = 0; i < host_slots_; ++i) {
@@ -1201,6 +1259,10 @@ DescriptorMirrorStats DescriptorMirror::Stats() const {
     stats.synced_slots = synced_slots_.load(std::memory_order_relaxed);
     stats.refused_double_sync = refused_double_sync_.load(std::memory_order_relaxed);
     stats.stale_marks = stale_marks_.load(std::memory_order_relaxed);
+    stats.gpu_handles_translated = gpu_handles_translated_.load(std::memory_order_relaxed);
+    stats.gpu_handles_untranslated =
+        gpu_handles_untranslated_.load(std::memory_order_relaxed);
+    stats.released_drained = released_drained_.load(std::memory_order_relaxed);
     return stats;
 }
 

@@ -801,7 +801,7 @@ add_custom_command(TARGET gen9_bringup POST_BUILD
 # with no boot flag set.
 if(WIN32)
     add_executable(default_boot_probe tests/synthetic_games/default_boot_probe/main.cpp)
-    target_link_libraries(default_boot_probe PRIVATE d3d12_xs xgameruntime)
+    target_link_libraries(default_boot_probe PRIVATE d3d12_xs xgameruntime xaudio2_9 GameInput)
     target_include_directories(default_boot_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(default_boot_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/default_boot_probe"
@@ -813,6 +813,8 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:d3d12_xs>"
             "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE:xaudio2_9>"
+            "$<TARGET_FILE:GameInput>"
             "$<TARGET_FILE_DIR:default_boot_probe>"
     )
     # Issue #569: the faulted synthetic guest. Its exported entry writes through

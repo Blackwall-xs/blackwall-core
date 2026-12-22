@@ -769,7 +769,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
             // Issue #923: the run directory arms the live AV-sync producer
             // into av-sync.json for one boot and restores the caller's value.
+            // Issue #924: the audio evidence fold switch is armed beside it
+            // for a live --evidence-out record and restored here too.
             saved.push_back({blackwall::audio::kAvSyncEvidenceSwitchName, false, {}});
+            saved.push_back({blackwall::kRunEvidenceAudioEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
@@ -820,6 +823,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #923: arm the live AV-sync producer into the directory unless
         // the caller named its own path, which wins and is left untouched.
         (void)blackwall::PublishRunEvidenceAvSyncPath(config_.run_dir);
+    }
+
+    // Issue #924: a live evidence record armed by --evidence-out derives the
+    // sibling artifact paths beside the record (name.av-sync.json,
+    // name.input.json, name.save.json) when the caller named none, and arms the
+    // AV-sync producer, audio fold, input and save evidence switches to them
+    // for this boot. The boot-mode guard above snapshotted those switches
+    // before this point and restores them when the boot returns, so a second
+    // boot in the same process never inherits the derived paths. An explicit
+    // caller value wins and is written instead of the derived sibling.
+    if (!config_.evidence_out_path.empty()) {
+        (void)blackwall::PublishRunEvidenceSiblingPaths(config_.evidence_out_path);
     }
 
     // Issue #759: arm the one-time safe-mode retry before the safe-mode state
@@ -1124,13 +1139,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // file is written. The child-process boot runs the guest in its own
     // process, so the counters this process holds stay empty and the document
     // reports no input there.
+    // Issue #926: the child-process boot's run-state snapshot, filled once the
+    // parent reaps the child, so the input and save evidence guards below
+    // write the guest's counters instead of this process's empty pages. An
+    // in-process boot leaves it absent and the guards read the local pages as
+    // before.
+    runtime::ChildRunStateSnapshot child_evidence_snapshot;
     blackwall::input::InputEvidenceBeginRun();
     struct InputEvidenceGuard {
+        const runtime::ChildRunStateSnapshot* child = nullptr;
+        bool child_present = false;
         ~InputEvidenceGuard() {
             const char* path = std::getenv(blackwall::input::kInputEvidenceSwitchName);
             if (path == nullptr || path[0] == '\0') return;
             const blackwall::input::InputEvidenceSnapshot snapshot =
-                blackwall::input::SnapshotInputEvidence();
+                (child != nullptr && child_present)
+                    ? blackwall::input::SnapshotInputEvidenceForChild(*child)
+                    : blackwall::input::SnapshotInputEvidence();
             std::string error;
             if (!blackwall::input::WriteInputEvidenceDocument(path, snapshot, &error)) {
                 std::cerr << "[Blackwall][input-evidence] document not written: " << error << "\n";
@@ -1138,6 +1163,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << blackwall::input::FormatInputEvidenceStatsLine(snapshot, path) << std::endl;
         }
     } input_evidence_guard;
+    input_evidence_guard.child = &child_evidence_snapshot;
     (void)input_evidence_guard;
 
     // Issue #619: live audio and video sync evidence is opt-in by environment.
@@ -1166,11 +1192,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // file is written.
     blackwall::save_evidence::SaveEvidenceBeginRun();
     struct SaveEvidenceGuard {
+        const runtime::ChildRunStateSnapshot* child = nullptr;
+        bool child_present = false;
         ~SaveEvidenceGuard() {
             const char* path = std::getenv(blackwall::save_evidence::kSaveEvidenceSwitchName);
             if (path == nullptr || path[0] == '\0') return;
             const blackwall::save_evidence::SaveEvidenceSnapshot snapshot =
-                blackwall::save_evidence::SnapshotSaveEvidence();
+                (child != nullptr && child_present)
+                    ? blackwall::save_evidence::SnapshotSaveEvidenceForChild(*child)
+                    : blackwall::save_evidence::SnapshotSaveEvidence();
             std::string error;
             if (!blackwall::save_evidence::WriteSaveEvidenceDocument(path, snapshot, &error)) {
                 std::cerr << "[Blackwall][save-evidence] document not written: " << error << "\n";
@@ -1179,6 +1209,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << std::endl;
         }
     } save_evidence_guard;
+    save_evidence_guard.child = &child_evidence_snapshot;
     (void)save_evidence_guard;
 
     if (in_process) {
@@ -1738,10 +1769,20 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     } else if (child_run_state_created) {
         std::cout << "[Blackwall][child-run-state] present=no" << std::endl;
     }
+    // Issue #926: the guards write the guest counters the child path carried.
+    child_evidence_snapshot = child_run_state;
+    input_evidence_guard.child_present = child_run_state.present;
+    save_evidence_guard.child_present = child_run_state.present;
+    const auto finalize_child_evidence = [&](const char* exit_class) {
+        const char* path = std::getenv(kRunEvidenceOutSwitchName);
+        if (path == nullptr || path[0] == '\0') return;
+        (void)FinalizeChildRunEvidenceRecord(path, exit_class, child_evidence_snapshot);
+    };
 
     if (timed_out) {
         last_boot_report_.exit_class = runtime::BootExitClass::Timeout;
         publish_evidence_exit_class(kRunEvidenceExitGuestTimeout);
+        finalize_child_evidence(kRunEvidenceExitGuestTimeout);
         return Status::Error(StatusCode::DeviceError, "Guest process did not exit within 60 seconds and was stopped");
     }
 
@@ -1764,8 +1805,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         } else if (runtime::BootCodeNamesFault(code)) {
             runtime::ApplyBootGuestExitFault(&last_boot_report_, code);
         }
-        publish_evidence_exit_class(frame_stall ? kRunEvidenceExitStall
-                                                : kRunEvidenceExitGuestNonZero);
+        const char* evidence_exit_class =
+            RunEvidenceExitClassForChildExit(false, exit_code,
+                                             runtime::FrameStallWantedByEnvironment());
+        publish_evidence_exit_class(evidence_exit_class);
+        finalize_child_evidence(evidence_exit_class);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,
@@ -1774,6 +1818,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     last_boot_report_.exit_class = runtime::BootExitClass::Clean;
     publish_evidence_exit_class(kRunEvidenceExitClean);
+    finalize_child_evidence(kRunEvidenceExitClean);
     unclean_end_guard.Clear("clean exit");
     return Status::Ok();
 #else

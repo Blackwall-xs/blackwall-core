@@ -262,6 +262,12 @@ AdapterMeasurement BandAdapter(uint64_t dedicated_vram_bytes, uint64_t peak_trac
     adapter.frame_time.mean_ms = 10.0;
     adapter.frame_time.p95_ms = 12.0;
     adapter.frame_time.p99_ms = 14.0;
+    // Issue #952: the two GPU time rows need a reading to pass the
+    // measured-per-title gate on this hand-built adapter row.
+    adapter.gpu_time.measured = true;
+    adapter.gpu_time.frames = 100;
+    adapter.gpu_time.mean_ms = 4.0;
+    adapter.gpu_time.p95_ms = 6.0;
     adapter.memory.measured = true;
     adapter.memory.samples = 100;
     adapter.memory.rss_bytes = 100ull * 1024ull * 1024ull;

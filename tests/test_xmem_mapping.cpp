@@ -700,10 +700,10 @@ void TestCommittedFrameAliasReleasesOnLastView() {
     SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
-// Issue #771: the copy-fallback path keeps working for both views of an aliased
-// frame. Each fallback view is a private identity page seeded from the store on
-// bind and copied back to the store on unbind, so the frame alias count tracks
-// the two views and the last unbind returns an owned frame to the store.
+// Issue #937: the copy-fallback path keeps one shared backing page per frame,
+// keyed by PFN. Two aliases map the same private page, so a write through one
+// is visible through the other, the store is seeded once on first bind, and
+// the copy-back runs once when the last alias unbinds.
 void TestFrameAliasCopyFallback() {
     XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
     XMemMetrics metrics;
@@ -723,8 +723,8 @@ void TestFrameAliasCopyFallback() {
         void* other = nullptr;
         SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), kXMemPageBytes, Page64K(), &other).ok());
 
-        // Two views of one caller-owned frame; each bind copies the store page
-        // into its own private identity page.
+        // Two views of one caller-owned frame share the frame's backing page:
+        // the first bind copies the store page in once, the second copies zero.
         SX_REQUIRE(allocator.Map(base, {frame[0]}).ok());
         SX_REQUIRE(allocator.Map(other, {frame[0]}).ok());
         SX_REQUIRE(allocator.MappedPageCount() == 2);
@@ -736,33 +736,43 @@ void TestFrameAliasCopyFallback() {
         SX_REQUIRE(snapshot.aliased_frames == 1);
         SX_REQUIRE(snapshot.max_frame_aliases == 2);
         SX_REQUIRE(snapshot.alias_bindings_total == 1);
-        SX_REQUIRE(snapshot.bytes_copied_total == 2 * kXMemPageBytes);
+        SX_REQUIRE(snapshot.shared_backing_pages == 1);
+        SX_REQUIRE(snapshot.shared_backing_pages_total == 1);
+        SX_REQUIRE(snapshot.bytes_copied_total == kXMemPageBytes);
 
-        // Each view writes its own private page; freeing one view copies its
-        // page back to the store and leaves the other view mapped and valid.
+        // A write through one alias is visible through the other.
         FillPattern(first, 4096, 0x71);
-        FillPattern(second, 4096, 0x92);
-        SX_REQUIRE(second[0] == 0x92);
+        for (size_t i = 0; i < 4096; ++i) {
+            SX_REQUIRE(second[i] == static_cast<uint8_t>(0x71 + i));
+        }
+        second[kXMemPageBytes - 1] = 0x92;
+        SX_REQUIRE(first[kXMemPageBytes - 1] == 0x92);
+
+        // Dropping one of two aliases only removes its view: no copy-back yet,
+        // the shared backing page stays alive, and the other alias is valid.
         SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
         SX_REQUIRE(allocator.MappedPageCount() == 1);
         SX_REQUIRE(allocator.IsMapped(other));
-        SX_REQUIRE(second[0] == 0x92);
+        SX_REQUIRE(second[0] == 0x71);
         snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
         SX_REQUIRE(snapshot.aliased_frames == 0);
-        SX_REQUIRE(snapshot.bytes_copied_total == 3 * kXMemPageBytes);
+        SX_REQUIRE(snapshot.shared_backing_pages == 1);
+        SX_REQUIRE(snapshot.bytes_copied_total == kXMemPageBytes);
         uint8_t probe[8] = {};
         SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
-        SX_REQUIRE(probe[0] == 0x71);
+        SX_REQUIRE(probe[0] == 0x33);
         SX_REQUIRE(store.UsedPageCount() == baseline);
 
-        // Dropping the last view copies its page back as well; the frame stays
-        // the caller's to free.
+        // Dropping the last alias copies the shared page back to the store
+        // exactly once; the frame stays the caller's to free.
         SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
         SX_REQUIRE(allocator.MappedPageCount() == 0);
         snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
-        SX_REQUIRE(snapshot.bytes_copied_total == 4 * kXMemPageBytes);
+        SX_REQUIRE(snapshot.shared_backing_pages == 0);
+        SX_REQUIRE(snapshot.shared_backing_pages_total == 1);
+        SX_REQUIRE(snapshot.bytes_copied_total == 2 * kXMemPageBytes);
         SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
-        SX_REQUIRE(probe[0] == 0x92);
+        SX_REQUIRE(probe[0] == 0x71);
         SX_REQUIRE(store.UsedPageCount() == baseline);
         SX_REQUIRE(store.FreePages(frame).ok());
         SX_REQUIRE(store.UsedPageCount() == baseline - 1);
@@ -787,7 +797,8 @@ void TestFrameAliasCopyFallback() {
         SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
 
         // Teardown with two views of one committed frame: the destructor drops
-        // both fallback views, copies both back, and returns the frame once.
+        // both fallback views, copies the shared page back once and returns the
+        // frame once.
         {
             XMemVirtualAllocator torn_down(store, metrics);
             void* range = nullptr;
@@ -1205,6 +1216,91 @@ void TestHintless2MBReservationIsCommittable() {
     SX_REQUIRE(allocator.Release(small, kXMemPageBytes).ok());
     SX_REQUIRE(store.UsedPageCount() == 1);
     SX_REQUIRE(allocator.MappedPageCount() == 0);
+}
+
+// Issue #937: a whole 2 MiB cluster maps as one 2 MiB view where the host
+// supports it, and as 32 64 KiB fallback pages where it does not. The counters
+// say which path ran, and the view counter drops when the cluster is dropped.
+void TestTwoMiBClusterView() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+    const bool supported = XMemVirtualAllocator::TwoMiBViewSupported();
+    SX_REQUIRE(supported == XMemVirtualAllocator::ExactHostVaSupported());
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                                 XMemPageSize::Page2MB, &base)
+                   .ok());
+    SX_REQUIRE(reinterpret_cast<uintptr_t>(base) == kHint2MB);
+    SX_REQUIRE(allocator.Commit(base, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages);
+
+    // Identity holds across the whole cluster on both paths.
+    auto* bytes = static_cast<uint8_t*>(base);
+    bytes[0] = 0x5A;
+    bytes[kXMemPageBytes * 17 + 3] = 0xC7;
+    bytes[kXMemClusterBytes - 1] = 0xE1;
+    SX_REQUIRE(bytes[0] == 0x5A);
+    SX_REQUIRE(bytes[kXMemPageBytes * 17 + 3] == 0xC7);
+    SX_REQUIRE(bytes[kXMemClusterBytes - 1] == 0xE1);
+
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.views_2mb == (supported ? 1u : 0u));
+    SX_REQUIRE(snapshot.views_2mb_total == (supported ? 1u : 0u));
+    SX_REQUIRE(snapshot.shared_backing_pages == (supported ? 0u : kXMemClusterPages));
+    SX_REQUIRE(snapshot.shared_backing_pages_total == (supported ? 0u : kXMemClusterPages));
+
+    SX_REQUIRE(allocator.Release(base, kXMemClusterBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == 1);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.views_2mb == 0);
+    SX_REQUIRE(snapshot.views_2mb_total == (supported ? 1u : 0u));
+    SX_REQUIRE(snapshot.shared_backing_pages == 0);
+
+    if (supported) {
+        // On a host that supports the 2 MiB view, the forced copy fallback
+        // proves the 64 KiB fallback path is still there and takes no 2 MiB view.
+        XMemVirtualAllocator::SetForceCopyFallbackForTest(true);
+        void* fallback = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                                     XMemPageSize::Page2MB, &fallback)
+                       .ok());
+        SX_REQUIRE(allocator.Commit(fallback, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.views_2mb == 0);
+        SX_REQUIRE(snapshot.views_2mb_total == 1);
+        SX_REQUIRE(snapshot.shared_backing_pages == kXMemClusterPages);
+        static_cast<uint8_t*>(fallback)[0] = 0x4B;
+        SX_REQUIRE(static_cast<uint8_t*>(fallback)[0] == 0x4B);
+        SX_REQUIRE(allocator.Release(fallback, kXMemClusterBytes).ok());
+        XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        SX_REQUIRE(store.UsedPageCount() == 1);
+
+        // Dropping part of a 2 MiB cluster view splits the rest back into
+        // 64 KiB views, so every remaining page stays mapped and valid.
+        void* split = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                                     XMemPageSize::Page2MB, &split)
+                       .ok());
+        SX_REQUIRE(allocator.Commit(split, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+        static_cast<uint8_t*>(split)[kXMemPageBytes * 2] = 0x6D;
+        static_cast<uint8_t*>(split)[kXMemClusterBytes - 1] = 0x7E;
+        SX_REQUIRE(allocator.Unmap(static_cast<uint8_t*>(split) + kXMemPageBytes, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages - 1);
+        SX_REQUIRE(!allocator.IsMapped(static_cast<uint8_t*>(split) + kXMemPageBytes));
+        SX_REQUIRE(static_cast<uint8_t*>(split)[kXMemPageBytes * 2] == 0x6D);
+        SX_REQUIRE(static_cast<uint8_t*>(split)[kXMemClusterBytes - 1] == 0x7E);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.views_2mb == 0);
+        SX_REQUIRE(snapshot.views_2mb_total == 2);
+        SX_REQUIRE(allocator.Release(split, kXMemClusterBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        SX_REQUIRE(store.UsedPageCount() == 1);
+    }
 }
 
 // The reservation and copy-fallback path has to work where it is the only
@@ -2781,6 +2877,7 @@ int main(int argc, char** argv) {
         {"failed-map-rollback", TestFailedMapRollsBackBindings},
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
+        {"twomib-cluster-view", TestTwoMiBClusterView},
 #if defined(__linux__)
         {"hintless-arena-blocked", TestHintlessReservationEscapesBlockedArena},
 #endif
