@@ -764,6 +764,122 @@ int TestProviderSurface() {
     return 0;
 }
 
+// --- #1022: the sharpening pass is out of place --------------------------
+//
+// RCAS reads a 5-sample cross of the upscaled image and writes the sharpened
+// pixel. Run in place, each pixel would read the already sharpened value of its
+// left and upper neighbour, so the answer would depend on the order the pixels
+// are visited in. This compares the provider's sharpened frame against the same
+// pass computed out of place here over the unsharpened upscale.
+
+float TestRcasSample(const std::vector<uint8_t>& image, uint32_t w, uint32_t h, int32_t x,
+                     int32_t y, int c) {
+    const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int32_t>(w) - 1));
+    const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int32_t>(h) - 1));
+    return static_cast<float>(image[(static_cast<size_t>(cy) * w + cx) * 4ull + static_cast<size_t>(c)]);
+}
+
+int TestOutOfPlaceRcas() {
+    const uint32_t rw = 32;
+    const uint32_t rh = 32;
+    const uint32_t uw = 64;
+    const uint32_t uh = 64;
+    std::vector<uint8_t> color(static_cast<size_t>(rw) * rh * 4u, 0);
+    for (uint32_t y = 0; y < rh; ++y) {
+        for (uint32_t x = 0; x < rw; ++x) {
+            const size_t at = (static_cast<size_t>(y) * rw + x) * 4ull;
+            // Hard vertical and horizontal edges with gradients away from them,
+            // so the sharpen has real lobes to act on.
+            color[at + 0] = static_cast<uint8_t>(x < rw / 2u ? 40u + x * 3u : 210u - y * 2u);
+            color[at + 1] = static_cast<uint8_t>((y < rh / 2u) ? 30u : 200u);
+            color[at + 2] = static_cast<uint8_t>((x + y) * 4u);
+            color[at + 3] = 255u;
+        }
+    }
+
+    ffxContext context = nullptr;
+    ffxCreateContextDescUpscale create{};
+    create.header.type = FFX_API_DESC_TYPE_UPSCALE_CREATE;
+    create.maxRenderWidth = rw;
+    create.maxRenderHeight = rh;
+    create.maxUpscaleWidth = uw;
+    create.maxUpscaleHeight = uh;
+    create.flags = 0;  // the CPU path: no GPU compute flag, no device attached
+    SX_CHECK(ffxUpscalerCreateContext(&context, &create.header) == FFX_API_RETURN_OK);
+
+    const size_t color_bytes = static_cast<size_t>(uw) * uh * 4ull;
+    std::vector<uint8_t> base(color_bytes, 0);
+    std::vector<uint8_t> sharpened(color_bytes, 0);
+    ffxDispatchDescUpscale dispatch{};
+    dispatch.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH;
+    dispatch.colorRgba8 = color.data();
+    dispatch.renderWidth = rw;
+    dispatch.renderHeight = rh;
+    dispatch.upscaleWidth = uw;
+    dispatch.upscaleHeight = uh;
+
+    // The unsharpened upscale first, with sharpening off on the context.
+    ffxConfigureDescUpscale cfg{};
+    cfg.header.type = FFX_API_DESC_TYPE_UPSCALE_CONFIGURE;
+    cfg.sharpness = 0.0f;
+    cfg.enableSharpening = 0;
+    SX_CHECK(ffxUpscalerConfigure(&context, &cfg.header) == FFX_API_RETURN_OK);
+    dispatch.outputRgba8 = base.data();
+    SX_CHECK(ffxUpscalerDispatch(&context, &dispatch.header) == FFX_API_RETURN_OK);
+
+    // Then the same upscale with the sharpen on.
+    cfg.sharpness = 0.5f;
+    cfg.enableSharpening = 1;
+    SX_CHECK(ffxUpscalerConfigure(&context, &cfg.header) == FFX_API_RETURN_OK);
+    dispatch.outputRgba8 = sharpened.data();
+    SX_CHECK(ffxUpscalerDispatch(&context, &dispatch.header) == FFX_API_RETURN_OK);
+    ffxUpscalerDestroyContext(&context);
+
+    // The reference: the same RCAS pass over `base`, computed out of place.
+    const float rcas_limit = 0.25f * 0.5f;
+    std::vector<uint8_t> reference(color_bytes, 0);
+    for (uint32_t y = 0; y < uh; ++y) {
+        for (uint32_t x = 0; x < uw; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * uw + x) * 4ull;
+            for (int c = 0; c < 3; ++c) {
+                const float e = TestRcasSample(base, uw, uh, static_cast<int32_t>(x), static_cast<int32_t>(y), c);
+                const float n = TestRcasSample(base, uw, uh, static_cast<int32_t>(x), static_cast<int32_t>(y) - 1, c);
+                const float s = TestRcasSample(base, uw, uh, static_cast<int32_t>(x), static_cast<int32_t>(y) + 1, c);
+                const float w = TestRcasSample(base, uw, uh, static_cast<int32_t>(x) - 1, static_cast<int32_t>(y), c);
+                const float ea = TestRcasSample(base, uw, uh, static_cast<int32_t>(x) + 1, static_cast<int32_t>(y), c);
+                const float mn = std::min({e, n, s, w, ea});
+                const float mx = std::max({e, n, s, w, ea});
+                const float lobe = std::clamp(
+                    std::min(mn, 255.0f - mx) / std::max(mx - mn, 1.0f), 0.0f, 1.0f) * -rcas_limit;
+                const float value = (e + lobe * (n + s + w + ea)) / (1.0f + 4.0f * lobe);
+                reference[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
+                    std::clamp(static_cast<int>(std::lround(value)), 0, 255));
+            }
+            reference[idx + 3u] = base[idx + 3u];
+        }
+    }
+
+    uint32_t differing = 0;
+    uint32_t changed_alpha = 0;
+    for (size_t i = 0; i < color_bytes; ++i) {
+        if (sharpened[i] != reference[i]) ++differing;
+        if (sharpened[i] != base[i] && (i % 4u) == 3u) ++changed_alpha;
+    }
+    if (differing != 0 || changed_alpha != 0) {
+        std::cerr << "[test_ffx_fsr_temporal] out-of-place RCAS differs from the reference: "
+                  << differing << " byte(s), " << changed_alpha << " alpha changes\n";
+        return 1;
+    }
+    bool any_changed = false;
+    for (size_t i = 0; i < color_bytes; ++i) {
+        if (sharpened[i] != base[i]) any_changed = true;
+    }
+    SX_CHECK(any_changed);
+    std::cout << "  rcas out of place: " << (color_bytes / 4u)
+              << " texels match the reference pass exactly\n";
+    return 0;
+}
+
 #if defined(_WIN32)
 struct DebugCounts {
     bool available = false;
@@ -1199,6 +1315,351 @@ int TestDx12DispatchAbi() {
 #endif  // _WIN32
 }
 
+// --- #1022: the DX12 dispatch with TEXTURE2D planes ------------------------
+//
+// A title's colour and output planes can be textures instead of byte-addressed
+// buffers. A texture has no GPU virtual address, so it cannot be bound by a root
+// SRV/UAV; the shim binds the pair through an SRV and a UAV in a descriptor
+// table instead. This drives that path on a WARP device and compares the read
+// back texels with the CPU path's own answer.
+
+int TestDx12TextureDispatch() {
+#if defined(_WIN32)
+    ffxContext context = nullptr;
+    ffxCreateContextDescUpscale create{};
+    create.header.type = FFX_API_DESC_TYPE_UPSCALE_CREATE;
+    create.maxRenderWidth = 64;
+    create.maxRenderHeight = 64;
+    create.maxUpscaleWidth = 128;
+    create.maxUpscaleHeight = 128;
+    create.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
+    if (ffxUpscalerCreateContext(&context, &create.header) != FFX_API_RETURN_OK) {
+        std::cout << "  dx12 texture dispatch: [SKIP] no upscaler context could be created\n";
+        return 0;
+    }
+
+    ID3D12Device* device = nullptr;
+    if (!CreateWarpDevice(&device, nullptr) || !device) {
+        std::cout << "  dx12 texture dispatch: [SKIP] this host has no D3D12 device\n";
+        ffxUpscalerDestroyContext(&context);
+        return 0;
+    }
+
+    ffxContext owned = nullptr;
+    ffxCreateContextDescUpscale owned_create = create;
+    ffxCreateBackendDX12Desc backend{};
+    backend.header.type = FFX_API_DESC_TYPE_CREATE_BACKEND_DX12;
+    backend.device = device;
+    owned_create.header.pNext = &backend.header;
+    if (ffxUpscalerCreateContext(&owned, &owned_create.header) != FFX_API_RETURN_OK) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 context could not adopt the test's device\n";
+        device->Release();
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+
+    const uint32_t rw = 64;
+    const uint32_t rh = 64;
+    const uint32_t uw = 128;
+    const uint32_t uh = 128;
+    const uint64_t dst_bytes = static_cast<uint64_t>(uw) * uh * 4ull;
+
+    auto make_texture = [&](uint32_t w, uint32_t h, D3D12_RESOURCE_FLAGS flags,
+                            ID3D12Resource** out) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = w;
+        desc.Height = h;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                        IID_PPV_ARGS(out)));
+    };
+    auto make_buffer = [&](D3D12_HEAP_TYPE heap, uint64_t bytes, D3D12_RESOURCE_FLAGS flags,
+                           D3D12_RESOURCE_STATES state, ID3D12Resource** out) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = heap;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state,
+                                                        nullptr, IID_PPV_ARGS(out)));
+    };
+
+    std::vector<uint8_t> color(static_cast<size_t>(rw) * rh * 4u, 0);
+    for (uint32_t y = 0; y < rh; ++y) {
+        for (uint32_t x = 0; x < rw; ++x) {
+            const size_t at = (static_cast<size_t>(y) * rw + x) * 4ull;
+            color[at + 0] = static_cast<uint8_t>(x * 4u);
+            color[at + 1] = static_cast<uint8_t>(y * 4u);
+            color[at + 2] = static_cast<uint8_t>((x ^ y) * 2u);
+            color[at + 3] = 255u;
+        }
+    }
+
+    D3D12_RESOURCE_DESC color_desc{};
+    color_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    color_desc.Width = rw;
+    color_desc.Height = rh;
+    color_desc.DepthOrArraySize = 1;
+    color_desc.MipLevels = 1;
+    color_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    color_desc.SampleDesc.Count = 1;
+    color_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT in_footprint{};
+    UINT in_rows = 0;
+    UINT64 in_row_bytes = 0;
+    UINT64 in_total = 0;
+    device->GetCopyableFootprints(&color_desc, 0, 1, 0, &in_footprint, &in_rows, &in_row_bytes,
+                                  &in_total);
+
+    D3D12_RESOURCE_DESC output_desc = color_desc;
+    output_desc.Width = uw;
+    output_desc.Height = uh;
+    output_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT out_footprint{};
+    UINT out_rows = 0;
+    UINT64 out_row_bytes = 0;
+    UINT64 out_total = 0;
+    device->GetCopyableFootprints(&output_desc, 0, 1, 0, &out_footprint, &out_rows, &out_row_bytes,
+                                  &out_total);
+
+    ID3D12Resource* upload = nullptr;
+    ID3D12Resource* color_texture = nullptr;
+    ID3D12Resource* output_texture = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE fence_event = nullptr;
+    bool ok = make_buffer(D3D12_HEAP_TYPE_UPLOAD, in_total, D3D12_RESOURCE_FLAG_NONE,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, &upload) &&
+              make_texture(rw, rh, D3D12_RESOURCE_FLAG_NONE, &color_texture) &&
+              make_texture(uw, uh, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &output_texture) &&
+              make_buffer(D3D12_HEAP_TYPE_READBACK, out_total, D3D12_RESOURCE_FLAG_NONE,
+                          D3D12_RESOURCE_STATE_COPY_DEST, &readback);
+    if (ok) {
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        ok = SUCCEEDED(upload->Map(0, &none, &mapped)) && mapped != nullptr;
+        if (ok) {
+            for (uint32_t y = 0; y < rh; ++y) {
+                std::memcpy(static_cast<uint8_t*>(mapped) + in_footprint.Offset +
+                                static_cast<size_t>(y) * in_footprint.Footprint.RowPitch,
+                            color.data() + static_cast<size_t>(y) * rw * 4u, rw * 4u);
+            }
+            upload->Unmap(0, nullptr);
+        }
+    }
+    if (ok) {
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ok = SUCCEEDED(device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue))) &&
+             SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                      IID_PPV_ARGS(&allocator))) &&
+             SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                                                nullptr, IID_PPV_ARGS(&list))) &&
+             SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        fence_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        ok = ok && fence_event != nullptr;
+    }
+    if (!ok) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 texture fixture could not be built\n";
+        if (fence_event) CloseHandle(fence_event);
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (allocator) allocator->Release();
+        if (queue) queue->Release();
+        if (readback) readback->Release();
+        if (output_texture) output_texture->Release();
+        if (color_texture) color_texture->Release();
+        if (upload) upload->Release();
+        device->Release();
+        ffxUpscalerDestroyContext(&owned);
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+
+    // The upload buffer fills the colour texture, which is left in COMMON: the
+    // dispatch's own barriers are what put it in the read state.
+    D3D12_RESOURCE_BARRIER to_copy{};
+    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_copy.Transition.pResource = color_texture;
+    to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &to_copy);
+    D3D12_TEXTURE_COPY_LOCATION copy_dst{};
+    copy_dst.pResource = color_texture;
+    copy_dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copy_dst.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION copy_src{};
+    copy_src.pResource = upload;
+    copy_src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    copy_src.PlacedFootprint = in_footprint;
+    list->CopyTextureRegion(&copy_dst, 0, 0, 0, &copy_src, nullptr);
+    D3D12_RESOURCE_BARRIER to_common{};
+    to_common.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_common.Transition.pResource = color_texture;
+    to_common.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_common.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    to_common.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1, &to_common);
+
+    // A texture colour plane and a buffer output plane are not one binding path,
+    // so a mixed pair is refused as a parameter error rather than read as either.
+    ID3D12Resource* stray_buffer = nullptr;
+    const bool have_stray = make_buffer(D3D12_HEAP_TYPE_DEFAULT, dst_bytes,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_COMMON, &stray_buffer);
+    if (have_stray) {
+        ffxDispatchDescUpscaleDx12 mixed{};
+        mixed.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12;
+        mixed.color = color_texture;
+        mixed.output = stray_buffer;
+        mixed.commandList = list;
+        mixed.colorState = D3D12_RESOURCE_STATE_COMMON;
+        mixed.outputState = D3D12_RESOURCE_STATE_COMMON;
+        mixed.renderWidth = rw;
+        mixed.renderHeight = rh;
+        mixed.upscaleWidth = uw;
+        mixed.upscaleHeight = uh;
+        const ffxReturnCode_t mixed_hr = ffxUpscalerDispatch(&owned, &mixed.header);
+        stray_buffer->Release();
+        if (mixed_hr != FFX_API_RETURN_ERROR_PARAMETER) {
+            std::cerr << "[test_ffx_fsr_temporal] a mixed texture/buffer dispatch answered "
+                      << mixed_hr << "\n";
+            return 1;
+        }
+    }
+
+    ffxDispatchDescUpscaleDx12 dx12{};
+    dx12.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12;
+    dx12.color = color_texture;
+    dx12.output = output_texture;
+    dx12.commandList = list;
+    dx12.colorState = D3D12_RESOURCE_STATE_COMMON;
+    dx12.outputState = D3D12_RESOURCE_STATE_COMMON;
+    dx12.renderWidth = rw;
+    dx12.renderHeight = rh;
+    dx12.upscaleWidth = uw;
+    dx12.upscaleHeight = uh;
+    dx12.enableSharpening = 0;
+    const ffxReturnCode_t dispatched = ffxUpscalerDispatch(&owned, &dx12.header);
+    if (dispatched != FFX_API_RETURN_OK) {
+        std::cerr << "[test_ffx_fsr_temporal] the texture DX12 dispatch answered " << dispatched
+                  << "\n";
+        return 1;
+    }
+
+    // The upscale is the only thing on the list: the copy out is recorded after
+    // it, and the whole list is one submission.
+    D3D12_RESOURCE_BARRIER to_src{};
+    to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_src.Transition.pResource = output_texture;
+    to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &to_src);
+    D3D12_TEXTURE_COPY_LOCATION rb_dst{};
+    rb_dst.pResource = readback;
+    rb_dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    rb_dst.PlacedFootprint = out_footprint;
+    D3D12_TEXTURE_COPY_LOCATION tex_src{};
+    tex_src.pResource = output_texture;
+    tex_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    tex_src.SubresourceIndex = 0;
+    list->CopyTextureRegion(&rb_dst, 0, 0, 0, &tex_src, nullptr);
+    if (FAILED(list->Close())) {
+        std::cerr << "[test_ffx_fsr_temporal] the texture DX12 dispatch left the list unclosable\n";
+        return 1;
+    }
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    if (fence->GetCompletedValue() < 1) {
+        fence->SetEventOnCompletion(1, fence_event);
+        WaitForSingleObject(fence_event, 10000);
+    }
+    if (fence->GetCompletedValue() < 1) {
+        std::cerr << "[test_ffx_fsr_temporal] the texture DX12 dispatch never completed\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> gpu(static_cast<size_t>(dst_bytes), 0);
+    void* mapped = nullptr;
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(out_total)};
+    bool read_ok = SUCCEEDED(readback->Map(0, &read_range, &mapped)) && mapped != nullptr;
+    if (read_ok) {
+        for (uint32_t y = 0; y < uh; ++y) {
+            std::memcpy(gpu.data() + static_cast<size_t>(y) * uw * 4u,
+                        static_cast<const uint8_t*>(mapped) + out_footprint.Offset +
+                            static_cast<size_t>(y) * out_footprint.Footprint.RowPitch,
+                        uw * 4u);
+        }
+        const D3D12_RANGE none{0, 0};
+        readback->Unmap(0, &none);
+    }
+
+    // The same upscale on the CPU path: the two must agree, which is what proves
+    // the texture binding ran the same scale as the buffer and CPU paths.
+    std::vector<uint8_t> cpu(static_cast<size_t>(dst_bytes), 0);
+    ffxDispatchDescUpscale cpu_dispatch{};
+    cpu_dispatch.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH;
+    cpu_dispatch.colorRgba8 = color.data();
+    cpu_dispatch.outputRgba8 = cpu.data();
+    cpu_dispatch.renderWidth = rw;
+    cpu_dispatch.renderHeight = rh;
+    cpu_dispatch.upscaleWidth = uw;
+    cpu_dispatch.upscaleHeight = uh;
+    const ffxReturnCode_t cpu_hr = ffxUpscalerDispatch(&owned, &cpu_dispatch.header);
+
+    uint32_t differing = 0;
+    if (read_ok && cpu_hr == FFX_API_RETURN_OK) {
+        for (size_t i = 0; i < gpu.size(); ++i) {
+            if (gpu[i] != cpu[i]) ++differing;
+        }
+    }
+    const DebugCounts counts = DrainDebugMessages(device, "dx12 texture dispatch");
+    std::cout << "  dx12 texture dispatch: " << (gpu.size() / 4) << " texels read back, "
+              << differing << " byte(s) differ from the CPU path (debug layer "
+              << (counts.available ? "clean" : "absent") << ")\n";
+
+    if (fence_event) CloseHandle(fence_event);
+    fence->Release();
+    list->Release();
+    allocator->Release();
+    queue->Release();
+    readback->Release();
+    output_texture->Release();
+    color_texture->Release();
+    upload->Release();
+    device->Release();
+    ffxUpscalerDestroyContext(&owned);
+    ffxUpscalerDestroyContext(&context);
+    return (read_ok && cpu_hr == FFX_API_RETURN_OK && differing == 0 && counts.errors == 0 &&
+            counts.corruptions == 0)
+               ? 0
+               : 1;
+#else
+    return 0;
+#endif  // _WIN32
+}
+
 int main() {
     std::cout << "[test_ffx_fsr_temporal] FSR 2/3 temporal accumulation\n";
     if (TestProviderSurface() != 0) return 1;
@@ -1207,9 +1668,11 @@ int main() {
     if (TestMotionVectorReprojection() != 0) return 1;
     if (TestDisocclusionRejection() != 0) return 1;
     if (TestReactiveMaskBlending() != 0) return 1;
+    if (TestOutOfPlaceRcas() != 0) return 1;
 #if defined(_WIN32)
     if (TestGpuTemporal() != 0) return 1;
     if (TestDx12DispatchAbi() != 0) return 1;
+    if (TestDx12TextureDispatch() != 0) return 1;
 #endif
     std::cout << "[test_ffx_fsr_temporal] PASSED\n";
     return 0;

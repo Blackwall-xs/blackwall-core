@@ -1817,6 +1817,34 @@ struct FloatVoiceFormat {
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
 constexpr uint8_t kIeeeFloatSubFormat[16] = {0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
                                              0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+// KSDATAFORMAT_SUBTYPE_XMA2: the sub-format a WAVEFORMATEXTENSIBLE carries when
+// the container describes an XMA2 packet stream rather than PCM samples.
+constexpr uint8_t kXma2SubFormat[16] = {0x66, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                                        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+// The WAVEFORMATEXTENSIBLE fields that follow the 18-byte WAVEFORMATEX: CbSize
+// at +16, ValidBitsPerSample at +18, ChannelMask at +20 and the SubFormat GUID
+// at +24, so a descriptor that carries any of them has 22 extra bytes.
+constexpr size_t kExtSubFormatOffset = 24;
+constexpr uint16_t kExtMinExtraBytes = 22;
+
+// A speaker mask naming exactly `channels` positions, so a WAVEFORMATEXTENSIBLE
+// the shim writes itself is one the flat-export validator accepts: one bit per
+// channel, in the standard order for 1 to 8 channels. A stereo mask on a six
+// channel voice, or a single front-centre bit for anything but mono, is a
+// descriptor whose channel count and mask contradict each other.
+uint32_t SpeakerMaskForChannels(uint16_t channels) {
+    switch (channels) {
+        case 1: return 0x0004u;   // front centre
+        case 2: return 0x0003u;   // front left, front right
+        case 3: return 0x0007u;   // 2.0 + centre
+        case 4: return 0x0033u;   // quad: FL, FR, BL, BR
+        case 5: return 0x0037u;   // 5.0: FL, FR, FC, SL, SR
+        case 6: return 0x003Fu;   // 5.1: FL, FR, FC, LFE, BL, BR
+        case 7: return 0x013Fu;   // 6.1: 5.1 + back centre
+        case 8: return 0x063Fu;   // 7.1: 5.1 + side left, side right
+        default: return 0u;
+    }
+}
 
 FloatVoiceFormat MakeFloatFormat(uint16_t channels, uint32_t rate) {
     FloatVoiceFormat f{};
@@ -1828,7 +1856,7 @@ FloatVoiceFormat MakeFloatFormat(uint16_t channels, uint32_t rate) {
     f.avg_bytes_per_second = rate * f.block_align;
     f.extra_size = 22;
     f.valid_bits = 32;
-    f.channel_mask = channels == 2 ? 0x3u : 0x4u;
+    f.channel_mask = SpeakerMaskForChannels(channels);
     std::memcpy(f.sub_format, kIeeeFloatSubFormat, sizeof(f.sub_format));
     return f;
 }
@@ -1853,10 +1881,31 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     std::memcpy(&block_align, w + 12, 2);
     std::memcpy(&bits, w + 14, 2);
 
+    // A WAVEFORMATEXTENSIBLE names its real sample layout in the sub-format
+    // GUID, not in the 0xFFFE tag, so an XMA2 stream reaches this voice as an
+    // extensible descriptor with the XMA2 GUID behind it. Reading the resolved
+    // tag here is what routes that voice onto the decoder instead of handing a
+    // packet stream to a host engine that would refuse it.
+    uint16_t resolved_tag = tag;
+    if (tag == kFormatExtensible) {
+        uint16_t extra = 0;
+        std::memcpy(&extra, w + 16, 2);
+        if (extra < kExtMinExtraBytes) return kInvalidArg;
+        uint8_t sub_format[16] = {};
+        std::memcpy(sub_format, w + kExtSubFormatOffset, sizeof(sub_format));
+        if (std::memcmp(sub_format, kXma2SubFormat, sizeof(sub_format)) == 0) {
+            resolved_tag = kFormatXma2;
+        } else {
+            // A PCM or float extensible descriptor keeps its tag for the host,
+            // which reads the sub-format itself.
+            resolved_tag = kFormatExtensible;
+        }
+    }
+
     // An XMA2 source voice is decoded here: the host engine has no XMA decoder,
     // so it is handed 32-bit float PCM instead of a packet stream it would
     // refuse. The voice keeps the console layout it was created with.
-    const bool is_xma2 = tag == kFormatXma2 && channels >= 1 && channels <= 8 && rate != 0;
+    const bool is_xma2 = resolved_tag == kFormatXma2 && channels >= 1 && channels <= 8 && rate != 0;
     FloatVoiceFormat pcm_format{};
     if (is_xma2) {
         pcm_format = MakeFloatFormat(channels, rate);

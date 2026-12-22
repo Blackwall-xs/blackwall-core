@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -174,13 +175,22 @@ void SpatialUpscaleCpu(const uint8_t* src, uint32_t rw, uint32_t rh, uint32_t uw
 
 // RCAS (Robust Contrast-Adaptive Sharpening) over an RGBA8 image. The alpha
 // channel is left as the accumulation wrote it.
-void ApplyRcas(uint8_t* image, uint32_t uw, uint32_t uh, float sharpness) {
-    if (sharpness <= 0.0f) return;
+//
+// The pass is out of place: every sample it reads is a sample of the unsharpened
+// image. Sharpening in place would feed each pixel the already sharpened value
+// of its left and upper neighbour, which walks the whole image down and to the
+// right and makes the result depend on the order the pixels are visited in.
+// `src` and `dst` may not be the same buffer.
+void ApplyRcas(const uint8_t* src, uint8_t* dst, uint32_t uw, uint32_t uh, float sharpness) {
+    if (sharpness <= 0.0f) {
+        if (dst != src) std::memcpy(dst, src, static_cast<size_t>(uw) * uh * 4ull);
+        return;
+    }
     const float rcas_limit = 0.25f * sharpness;
     auto get_u = [&](int32_t x, int32_t y, int c) -> float {
         const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int32_t>(uw) - 1));
         const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int32_t>(uh) - 1));
-        return static_cast<float>(image[(static_cast<size_t>(cy) * uw + cx) * 4ull + static_cast<size_t>(c)]);
+        return static_cast<float>(src[(static_cast<size_t>(cy) * uw + cx) * 4ull + static_cast<size_t>(c)]);
     };
     for (uint32_t y = 0; y < uh; ++y) {
         for (uint32_t x = 0; x < uw; ++x) {
@@ -196,15 +206,18 @@ void ApplyRcas(uint8_t* image, uint32_t uw, uint32_t uh, float sharpness) {
                 const float lobe = std::clamp(
                     std::min(mn, 255.0f - mx) / std::max(mx - mn, 1.0f), 0.0f, 1.0f) * -rcas_limit;
                 const float sharpened = (e + lobe * (n + s + w + ea)) / (1.0f + 4.0f * lobe);
-                image[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
+                dst[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
                     std::clamp(static_cast<int>(std::lround(sharpened)), 0, 255));
             }
+            // The alpha channel is not sharpened, so it passes through untouched.
+            dst[idx + 3u] = src[idx + 3u];
         }
     }
 }
 
 #if defined(_WIN32)
-const char* kFsrComputeHlsl = R"(
+// The cbuffer and the Lanczos kernel, shared by the two binding variants below.
+const char* const kFsrSpatialPreludeHlsl = R"(
 cbuffer Params : register(b0) {
     uint rw;
     uint rh;
@@ -215,15 +228,6 @@ cbuffer Params : register(b0) {
     float sharpness;
     uint enableSharpen;
 };
-ByteAddressBuffer SrcBuf : register(t0);
-RWByteAddressBuffer DstBuf : register(u0);
-
-float4 LoadPixel(int x, int y) {
-    uint cx = (uint)clamp(x, 0, (int)rw - 1);
-    uint cy = (uint)clamp(y, 0, (int)rh - 1);
-    uint p = SrcBuf.Load((cy * rw + cx) * 4u);
-    return float4(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu, (p >> 24) & 0xFFu);
-}
 
 float Lanczos2(float x) {
     float ax = abs(x);
@@ -232,17 +236,24 @@ float Lanczos2(float x) {
     float px = 3.14159265 * ax;
     return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
 }
+)";
 
-[numthreads(8, 8, 1)]
-void CSMain(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= uw || dtid.y >= uh) return;
-    float gx = ((float)dtid.x + 0.5) * (float)rw / (float)uw - 0.5 + jx;
-    float gy = ((float)dtid.y + 0.5) * (float)rh / (float)uh - 0.5 + jy;
+// The pass body, shared by both variants. Upsample() is the whole EASU scale of
+// one upscale pixel; the sharpen reads the four neighbours of the upscaled image
+// one upscale pixel away, the same neighbourhood the CPU pass sharpens. Reading
+// them through Upsample() keeps the sharpen at upscale resolution in a single
+// dispatch: sampling the render image one texel away instead would sharpen at
+// render resolution and mix the two scales on anything but a 1:1 ratio.
+const char* const kFsrSpatialBodyHlsl = R"(
+float4 Upsample(int ux, int uy) {
+    ux = clamp(ux, 0, (int)uw - 1);
+    uy = clamp(uy, 0, (int)uh - 1);
+    float gx = ((float)ux + 0.5) * (float)rw / (float)uw - 0.5 + jx;
+    float gy = ((float)uy + 0.5) * (float)rh / (float)uh - 0.5 + jy;
     int ix = (int)floor(gx);
     int iy = (int)floor(gy);
     float fx = gx - (float)ix;
     float fy = gy - (float)iy;
-
     float4 acc = float4(0, 0, 0, 0);
     float4 mn = float4(255, 255, 255, 255);
     float4 mx = float4(0, 0, 0, 0);
@@ -262,22 +273,72 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
             }
         }
     }
-    float4 res = clamp(acc / max(wsum, 1e-6), mn, mx);
+    return clamp(acc / max(wsum, 1e-6), mn, mx);
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= uw || dtid.y >= uh) return;
+    float4 res = Upsample((int)dtid.x, (int)dtid.y);
     if (enableSharpen != 0u && sharpness > 0.0) {
-        float4 n = LoadPixel(ix, iy - 1);
-        float4 s = LoadPixel(ix, iy + 1);
-        float4 wv = LoadPixel(ix - 1, iy);
-        float4 ev = LoadPixel(ix + 1, iy);
+        float4 n = Upsample((int)dtid.x, (int)dtid.y - 1);
+        float4 s = Upsample((int)dtid.x, (int)dtid.y + 1);
+        float4 wv = Upsample((int)dtid.x - 1, (int)dtid.y);
+        float4 ev = Upsample((int)dtid.x + 1, (int)dtid.y);
         float4 cmin = min(res, min(min(n, s), min(wv, ev)));
         float4 cmax = max(res, max(max(n, s), max(wv, ev)));
         float4 lobe = clamp(min(cmin, 255.0 - cmax) / max(cmax - cmin, 1.0), 0.0, 1.0) * (-0.25 * sharpness);
         res.rgb = (res.rgb + lobe.rgb * (n.rgb + s.rgb + wv.rgb + ev.rgb)) / (1.0 + 4.0 * lobe.rgb);
     }
-    uint4 u8 = (uint4)clamp(round(res), 0.0, 255.0);
-    uint packed = (u8.x & 0xFFu) | ((u8.y & 0xFFu) << 8) | ((u8.z & 0xFFu) << 16) | ((u8.w & 0xFFu) << 24);
-    DstBuf.Store((dtid.y * uw + dtid.x) * 4u, packed);
+    StorePixel((int)dtid.x, (int)dtid.y, clamp(round(res), 0.0, 255.0));
 }
 )";
+
+// The byte-addressed binding: both images are buffers the shader reaches with a
+// root SRV and a root UAV over their GPU virtual addresses. A buffer that holds
+// RGBA8 bytes has no channel format of its own, so LoadPixel and StorePixel do
+// the unpacking.
+std::string FsrSpatialBufferHlsl() {
+    return std::string(kFsrSpatialPreludeHlsl) + R"(
+ByteAddressBuffer SrcBuf : register(t0);
+RWByteAddressBuffer DstBuf : register(u0);
+
+float4 LoadPixel(int x, int y) {
+    uint cx = (uint)clamp(x, 0, (int)rw - 1);
+    uint cy = (uint)clamp(y, 0, (int)rh - 1);
+    uint p = SrcBuf.Load((cy * rw + cx) * 4u);
+    return float4(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu, (p >> 24) & 0xFFu);
+}
+
+void StorePixel(int x, int y, float4 v) {
+    uint4 u8 = (uint4)v;
+    uint packed = (u8.x & 0xFFu) | ((u8.y & 0xFFu) << 8) | ((u8.z & 0xFFu) << 16) | ((u8.w & 0xFFu) << 24);
+    DstBuf.Store((y * uw + x) * 4u, packed);
+}
+)" + kFsrSpatialBodyHlsl;
+}
+
+// The texture binding: both images are TEXTURE2D resources the shader reaches
+// through a Texture2D SRV and an RWTexture2D UAV, which is what a title hands the
+// upscaler when its colour and output planes are textures rather than buffers.
+// The shader works in the same 0..255 units as the CPU pass, so the normalised
+// reads and writes are scaled at the boundary.
+std::string FsrSpatialTextureHlsl() {
+    return std::string(kFsrSpatialPreludeHlsl) + R"(
+Texture2D<float4> SrcTex : register(t0);
+RWTexture2D<float4> DstTex : register(u0);
+
+float4 LoadPixel(int x, int y) {
+    uint cx = (uint)clamp(x, 0, (int)rw - 1);
+    uint cy = (uint)clamp(y, 0, (int)rh - 1);
+    return SrcTex.Load(int3((int)cx, (int)cy, 0)) * 255.0;
+}
+
+void StorePixel(int x, int y, float4 v) {
+    DstTex[uint2((uint)x, (uint)y)] = v / 255.0;
+}
+)" + kFsrSpatialBodyHlsl;
+}
 
 // ---------------------------------------------------------------------------
 // Device plumbing. One root signature and one pipeline state per device and
@@ -329,9 +390,27 @@ struct GpuPipeline {
     bool attempted = false;
 };
 
+// The descriptor slots one device's texture-bound spatial dispatches use. A
+// recorded dispatch runs later on the caller's queue, so the slot it named is not
+// reused until the ring has been round once: 32 pairs of SRV and UAV descriptors
+// is more recorded-but-not-yet-executed dispatches than a title keeps in flight.
+constexpr uint32_t kTextureDescriptorSlots = 32u;
+
+// A CBV/SRV/UAV heap the texture binding creates its views in. A texture has no
+// GPU virtual address, so its SRV and UAV cannot be root descriptors over an
+// address and are named through a root descriptor table instead.
+struct GpuDescriptorRing {
+    ID3D12DescriptorHeap* heap = nullptr;
+    uint32_t descriptor_size = 0;
+    uint32_t next_slot = 0;
+    bool attempted = false;
+};
+
 struct GpuDevicePipelines {
     GpuPipeline spatial;
+    GpuPipeline spatial_texture;
     GpuPipeline temporal;
+    GpuDescriptorRing texture_descriptors;
 };
 
 // A dispatch holds this for its whole GPU section, so the device map and the
@@ -339,9 +418,12 @@ struct GpuDevicePipelines {
 std::mutex g_gpu_mutex;
 std::unordered_map<ID3D12Device*, GpuDevicePipelines> g_gpu_pipelines;
 
+// `table_bindings` builds the root signature with one descriptor table per
+// binding instead of a root SRV/UAV: a root SRV names a buffer by address, which
+// is all a texture cannot be named by.
 bool BuildComputePipeline(ID3D12Device* dev, const char* hlsl, const char* debug_name,
                           uint32_t srv_count, uint32_t uav_count, uint32_t constant_count,
-                          GpuPipeline& pipeline) {
+                          GpuPipeline& pipeline, bool table_bindings = false) {
     if (pipeline.attempted) return pipeline.pso != nullptr;
     pipeline.attempted = true;
 
@@ -356,16 +438,40 @@ bool BuildComputePipeline(ID3D12Device* dev, const char* hlsl, const char* debug
     if (err_blob) err_blob->Release();
 
     std::vector<D3D12_ROOT_PARAMETER> params(1 + srv_count + uav_count);
+    // One descriptor range per table, in a vector of their own so the parameter
+    // points at storage that outlives the serialization call.
+    std::vector<D3D12_DESCRIPTOR_RANGE> ranges(srv_count + uav_count);
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.Num32BitValues = constant_count;
     for (uint32_t i = 0; i < srv_count; ++i) {
-        params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[1 + i].Descriptor.ShaderRegister = i;
+        if (table_bindings) {
+            ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[i].NumDescriptors = 1;
+            ranges[i].BaseShaderRegister = i;
+            ranges[i].OffsetInDescriptorsFromTableStart = 0;
+            params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1 + i].DescriptorTable.NumDescriptorRanges = 1;
+            params[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+        } else {
+            params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            params[1 + i].Descriptor.ShaderRegister = i;
+        }
     }
     for (uint32_t i = 0; i < uav_count; ++i) {
-        params[1 + srv_count + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        params[1 + srv_count + i].Descriptor.ShaderRegister = i;
+        const uint32_t range_index = srv_count + i;
+        if (table_bindings) {
+            ranges[range_index].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            ranges[range_index].NumDescriptors = 1;
+            ranges[range_index].BaseShaderRegister = i;
+            ranges[range_index].OffsetInDescriptorsFromTableStart = 0;
+            params[1 + range_index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1 + range_index].DescriptorTable.NumDescriptorRanges = 1;
+            params[1 + range_index].DescriptorTable.pDescriptorRanges = &ranges[range_index];
+        } else {
+            params[1 + range_index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            params[1 + range_index].Descriptor.ShaderRegister = i;
+        }
     }
 
     D3D12_ROOT_SIGNATURE_DESC rs_desc{};
@@ -457,7 +563,8 @@ bool RunGpuSpatial(ID3D12Device* dev, const uint8_t* color, uint32_t rw, uint32_
                    uint32_t uh, float jitter_x, float jitter_y, bool enable_sharpening,
                    float sharpness, uint8_t* out) {
     GpuPipeline& pipeline = g_gpu_pipelines[dev].spatial;
-    if (!BuildComputePipeline(dev, kFsrComputeHlsl, "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
+    const std::string hlsl = FsrSpatialBufferHlsl();
+    if (!BuildComputePipeline(dev, hlsl.c_str(), "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
         return false;
     }
 
@@ -554,20 +661,77 @@ bool RunGpuSpatial(ID3D12Device* dev, const uint8_t* color, uint32_t rw, uint32_
 // The work is recorded, not submitted, when `list` is the caller's: the title
 // executes the list in its own frame, so the upscale is one more command between
 // its draws instead of a round trip to a second queue.
+// One shader-visible descriptor heap of texture views, created once per device.
+bool EnsureTextureDescriptors(ID3D12Device* dev, GpuDescriptorRing& ring) {
+    if (ring.attempted) return ring.heap != nullptr;
+    ring.attempted = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kTextureDescriptorSlots * 2u;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                                         reinterpret_cast<void**>(&ring.heap))) ||
+        !ring.heap) {
+        return false;
+    }
+    ring.descriptor_size =
+        dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return true;
+}
+
 bool RecordDx12Spatial(ID3D12Device* dev, ID3D12GraphicsCommandList* list,
                        ID3D12Resource* color, uint32_t color_state, int64_t color_offset,
                        ID3D12Resource* output, uint32_t output_state, int64_t output_offset,
                        uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh, float jitter_x,
                        float jitter_y, bool enable_sharpening, float sharpness) {
     if (!dev || !list || !color || !output) return false;
-    if (color->GetGPUVirtualAddress() == 0 || output->GetGPUVirtualAddress() == 0) {
-        // Not a buffer: the effect binds both images as byte-addressed buffers and
-        // refuses to read a texture as one.
-        return false;
+    // The two images are bound the same way: a pair of byte-addressed buffers
+    // through root SRV/UAV descriptors over their GPU virtual addresses, or a pair
+    // of TEXTURE2D resources through an SRV and a UAV in a descriptor table. A
+    // texture's GetGPUVirtualAddress() is zero by definition, which says it is a
+    // texture and not that the resource is unusable.
+    const D3D12_RESOURCE_DESC color_desc = color->GetDesc();
+    const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
+    const bool color_is_buffer = color_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    const bool output_is_buffer = output_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    if (color_is_buffer != output_is_buffer) return false;
+    if (color_is_buffer) {
+        if (color->GetGPUVirtualAddress() == 0 || output->GetGPUVirtualAddress() == 0) {
+            return false;
+        }
+    } else {
+        if (color_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            return false;
+        }
+        // The shader reads and writes the resource's own texels: its extent has
+        // to be the dispatch's extent, and both images have to share a format so
+        // a channel is the same channel on both sides.
+        if (color_desc.Width != rw || color_desc.Height != rh || output_desc.Width != uw ||
+            output_desc.Height != uh) {
+            return false;
+        }
+        if (color_desc.Format != output_desc.Format ||
+            (color_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+             color_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)) {
+            return false;
+        }
     }
-    GpuPipeline& pipeline = g_gpu_pipelines[dev].spatial;
-    if (!BuildComputePipeline(dev, kFsrComputeHlsl, "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
-        return false;
+    GpuDevicePipelines& device_pipelines = g_gpu_pipelines[dev];
+    GpuPipeline& pipeline = color_is_buffer ? device_pipelines.spatial
+                                            : device_pipelines.spatial_texture;
+    if (color_is_buffer) {
+        const std::string hlsl = FsrSpatialBufferHlsl();
+        if (!BuildComputePipeline(dev, hlsl.c_str(), "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
+            return false;
+        }
+    } else {
+        const std::string hlsl = FsrSpatialTextureHlsl();
+        if (!BuildComputePipeline(dev, hlsl.c_str(), "ffx_spatial_tex_cs.hlsl", 1, 1, 8, pipeline,
+                                  true)) {
+            return false;
+        }
+        if (!EnsureTextureDescriptors(dev, device_pipelines.texture_descriptors)) return false;
     }
 
     uint32_t rc_vals[8]{};
@@ -606,10 +770,48 @@ bool RecordDx12Spatial(ID3D12Device* dev, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pipeline.root);
     list->SetPipelineState(pipeline.pso);
     list->SetComputeRoot32BitConstants(0, 8, rc_vals, 0);
-    list->SetComputeRootShaderResourceView(
-        1, color->GetGPUVirtualAddress() + static_cast<UINT64>(color_offset));
-    list->SetComputeRootUnorderedAccessView(
-        2, output->GetGPUVirtualAddress() + static_cast<UINT64>(output_offset));
+    if (color_is_buffer) {
+        list->SetComputeRootShaderResourceView(
+            1, color->GetGPUVirtualAddress() + static_cast<UINT64>(color_offset));
+        list->SetComputeRootUnorderedAccessView(
+            2, output->GetGPUVirtualAddress() + static_cast<UINT64>(output_offset));
+    } else {
+        // The textures are named by descriptor: the source through a Texture2D
+        // SRV, the output through an RWTexture2D UAV. Both views are written
+        // into the ring's next slot so a dispatch already recorded into a
+        // caller's list keeps the descriptors it was recorded with.
+        GpuDescriptorRing& ring = device_pipelines.texture_descriptors;
+        const uint32_t slot = ring.next_slot % kTextureDescriptorSlots;
+        ring.next_slot = (slot + 1u) % kTextureDescriptorSlots;
+        const SIZE_T slot_offset = static_cast<SIZE_T>(slot * 2u) * ring.descriptor_size;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{ring.heap->GetCPUDescriptorHandleForHeapStart()};
+        srv_cpu.ptr += slot_offset;
+        D3D12_CPU_DESCRIPTOR_HANDLE uav_cpu = srv_cpu;
+        uav_cpu.ptr += ring.descriptor_size;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        srv_desc.Format = color_desc.Format;
+        srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv_desc.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(color, &srv_desc, srv_cpu);
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc{};
+        uav_desc.Format = output_desc.Format;
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(output, nullptr, &uav_desc, uav_cpu);
+
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{ring.heap->GetGPUDescriptorHandleForHeapStart()};
+        srv_gpu.ptr += static_cast<UINT64>(slot_offset);
+        D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu = srv_gpu;
+        uav_gpu.ptr += ring.descriptor_size;
+
+        ID3D12DescriptorHeap* heaps[] = {ring.heap};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootDescriptorTable(1, srv_gpu);
+        list->SetComputeRootDescriptorTable(2, uav_gpu);
+    }
     list->Dispatch((uw + 7u) / 8u, (uh + 7u) / 8u, 1u);
 
     // And back again, so the caller's next command sees the state it declared.
@@ -639,7 +841,8 @@ bool RunDx12Spatial(ID3D12Device* dev, ID3D12Resource* color, uint32_t color_sta
                     int64_t output_offset, uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh,
                     float jitter_x, float jitter_y, bool enable_sharpening, float sharpness) {
     GpuPipeline& pipeline = g_gpu_pipelines[dev].spatial;
-    if (!BuildComputePipeline(dev, kFsrComputeHlsl, "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
+    const std::string hlsl = FsrSpatialBufferHlsl();
+    if (!BuildComputePipeline(dev, hlsl.c_str(), "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
         return false;
     }
     GpuSubmission submission;
@@ -1001,7 +1204,13 @@ bool DispatchTemporalFrame(FfxUpscalerContextState& state,
     const bool sharpen = (d.enableSharpening != 0) || state.enable_sharpening ||
                          (d.sharpness > 0.0f);
     const float sharpness = d.sharpness > 0.0f ? d.sharpness : state.sharpness;
-    if (sharpen) ApplyRcas(accumulated.data(), uw, uh, sharpness);
+    if (sharpen) {
+        // The sharpen reads the unsharpened accumulation, so it writes into its
+        // own image and the result is what leaves the pass.
+        std::vector<uint8_t> sharpened(color_bytes, 0);
+        ApplyRcas(accumulated.data(), sharpened.data(), uw, uh, sharpness);
+        accumulated = std::move(sharpened);
+    }
     std::memcpy(d.outputRgba8, accumulated.data(), color_bytes);
 
     if (d.outFrameHash) {
@@ -1073,8 +1282,14 @@ ffxReturnCode_t CreateContextImpl(ffxContext* context, ffxApiHeader* desc, uint3
         if (ext->type != FFX_API_DESC_TYPE_CREATE_BACKEND_DX12) continue;
         auto* backend = reinterpret_cast<const ffxCreateBackendDX12Desc*>(ext);
         if (!backend->device) continue;
-        state->device = static_cast<ID3D12Device*>(backend->device);
-        state->device->AddRef();
+        auto* device = static_cast<ID3D12Device*>(backend->device);
+        // A create description may repeat the backend extension; taking the
+        // reference again for a device the context already holds would leak it
+        // on release, and replacing a different one has to drop the old.
+        if (device == state->device) continue;
+        device->AddRef();
+        if (state->device) state->device->Release();
+        state->device = device;
     }
 #endif
     void* raw = state.get();
@@ -1382,7 +1597,11 @@ ffxReturnCode_t ffxUpscalerDispatch(ffxContext* context, const ffxApiHeader* des
     SpatialUpscaleCpu(d->colorRgba8, d->renderWidth, d->renderHeight, d->upscaleWidth,
                       d->upscaleHeight, d->jitterOffsetX, d->jitterOffsetY, d->outputRgba8);
     if (enable_sharpening && sharpness > 0.0f) {
-        ApplyRcas(d->outputRgba8, d->upscaleWidth, d->upscaleHeight, sharpness);
+        // Out of place: the sharpen reads the upscaled image while it writes
+        // the sharpened one, then the result is copied back over the caller's.
+        std::vector<uint8_t> sharpened(color_bytes, 0);
+        ApplyRcas(d->outputRgba8, sharpened.data(), d->upscaleWidth, d->upscaleHeight, sharpness);
+        std::memcpy(d->outputRgba8, sharpened.data(), color_bytes);
     }
     if (d->outFrameHash) {
         *d->outFrameHash = Fnv1aBytes(d->outputRgba8, color_bytes);

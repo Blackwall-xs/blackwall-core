@@ -98,6 +98,10 @@ struct AudioTrackState {
     uint64_t next_sample = 0;
 };
 
+// Forward declared here: the stream caches the open file the frame decoder
+// reads through, and the class is defined further down beside the decoder.
+class FrameSource;
+
 struct BinkStreamState {
     BINK pub{};
     std::string path;
@@ -152,6 +156,13 @@ struct BinkStreamState {
     uint32_t async_frames_completed = 0;
     uint32_t async_frames_in_flight = 0;
     bool async_wait_expired = false;
+
+    // The open file the frame decoder reads through, opened on the first frame
+    // that needs it and kept for the stream's lifetime so a movie with an
+    // audio track and hundreds of frames does not reopen the file per frame.
+    std::unique_ptr<FrameSource> frame_source;
+
+    ~BinkStreamState();
 };
 
 // A headless bring-up run still opens, seeks and presents the movie; what it
@@ -1047,10 +1058,15 @@ bool DecodeMacroblockFrame(
         // signs of a vector resolve the same way.
         return mv / 2;
     };
-    ReconstructMacroblockRows(field, mb_cols, 0u, mb_rows, kVideoMacroblockSize, 0u, cw, ch, cw,
+    // A chroma plane is subsampled one step in each direction, so one macroblock
+    // covers an 8x8 chroma region: half the 16-sample luma extent. Walking it at
+    // the luma extent would skip every other macroblock's chroma and spread the
+    // first one over four times the region it codes.
+    constexpr uint32_t kChromaMacroblockExtent = 8u;
+    ReconstructMacroblockRows(field, mb_cols, 0u, mb_rows, kChromaMacroblockExtent, 0u, cw, ch, cw,
                               residual_cb, reference_cb, reference_chroma_pitch, picture.cb,
                               chroma_motion);
-    ReconstructMacroblockRows(field, mb_cols, 0u, mb_rows, kVideoMacroblockSize, 0u, cw, ch, cw,
+    ReconstructMacroblockRows(field, mb_cols, 0u, mb_rows, kChromaMacroblockExtent, 0u, cw, ch, cw,
                               residual_cr, reference_cr, reference_chroma_pitch, picture.cr,
                               chroma_motion);
     if (has_alpha) {
@@ -2065,6 +2081,9 @@ private:
     bool use_callbacks_ = false;
 };
 
+// Out of line so the unique_ptr member sees the complete FrameSource type.
+BinkStreamState::~BinkStreamState() = default;
+
 FrameResult TryDecodeFileFrame(BinkStreamState& s) {
     // The planar picture belongs to the frame about to be decoded. A payload
     // that does not produce one leaves it empty, so the plane write falls back
@@ -2102,8 +2121,16 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
         return FrameResult::kCorrupt;
     }
 
-    FrameSource file(s);
-    if (!file.ok()) return FrameResult::kNoFileData;
+    // One open file per stream: the first frame that needs bytes opens it and
+    // every later frame reads through the same handle instead of reopening the
+    // movie once per frame. A stream whose handle could not be opened keeps
+    // answering that there is no file data.
+    if (!s.frame_source) {
+        auto opened = std::make_unique<FrameSource>(s);
+        if (!opened->ok()) return FrameResult::kNoFileData;
+        s.frame_source = std::move(opened);
+    }
+    FrameSource& file = *s.frame_source;
     uint8_t tag[4] = {};
     if (file.ReadAt(raw_off, tag, sizeof(tag)) != sizeof(tag)) {
         s.pub.ReadError = 1u;
@@ -2738,6 +2765,11 @@ int32_t BinkCopyToBuffer(
     const uint32_t fmt = flags & 0x0Fu;
     const bool is_bgra = (fmt == BINKSURFACE32BGRA);
     const uint32_t copy_h = std::min(s.pub.Height, dest_height > dest_y ? dest_height - dest_y : 0u);
+    // Every destination row writes the whole frame width four bytes per pixel,
+    // starting dest_x pixels in: a pitch too narrow for that would run each row
+    // over the next one, and past the end of the caller's buffer on the last.
+    const uint64_t row_end = (static_cast<uint64_t>(dest_x) + static_cast<uint64_t>(s.pub.Width)) * 4ull;
+    if (row_end > static_cast<uint64_t>(dest_pitch)) return -1;
     auto* dst_base = static_cast<uint8_t*>(dest);
 
     for (uint32_t y = 0; y < copy_h; ++y) {
@@ -2858,8 +2890,15 @@ int32_t BinkIsLooping(BINK* bnk) {
 }
 
 const char* BinkGetError(void) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_last_error.c_str();
+    // The message is copied into a thread-local buffer while the lock is held:
+    // returning the shared string's own pointer would hand the caller a buffer
+    // another thread can reallocate or clear the moment the lock is released.
+    thread_local std::string message;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        message = g_last_error;
+    }
+    return message.c_str();
 }
 
 // ---------------------------------------------------------------------------
@@ -2902,6 +2941,12 @@ void BinkSetOSFileCallbacks(
         g_file_open = nullptr;
         g_file_read = nullptr;
         g_file_close = nullptr;
+    }
+    // Cached handles were opened through the hooks in force before this call,
+    // so they are dropped and the next frame reopens through the new ones with
+    // the close that matches the open that produced them.
+    for (auto& kv : g_streams) {
+        kv.second->frame_source.reset();
     }
 }
 
