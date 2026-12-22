@@ -133,6 +133,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_TASK_GRAPH_JOIN_WAKE", "thread scheduling policy, armed through its environment switch"},
     {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "texture streaming policy, armed through its environment switch"},
     {"BLACKWALL_TRIM_DRIVER_CACHE", "host driver shader cache worker, not a title behaviour"},
+    {"BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS", "Vulkan binding path, armed through its environment switch"},
     {"BLACKWALL_WAIT_HOLDER_PROBE", "diagnostic wait-holder attribution probe, not a title behaviour"},
 };
 
