@@ -763,6 +763,185 @@ private:
     uint64_t cap_spilled_ = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #996: constant-specialized PSO twins with runtime assumption guards
+// ---------------------------------------------------------------------------
+//
+// A shader often branches on root constants or constant-buffer words that stay
+// fixed across many draws. A specialized twin is a second compiled PSO kept
+// beside the generic state under a recorded set of constant assumptions. The
+// guard below keeps the recorded assumptions and the values observed on a
+// command list in one plain value type, validates every assumption before a
+// draw or dispatch, and selects the twin only when all of them still hold. A
+// single mismatched assumption selects the generic PSO instead and is counted
+// as a fallback, so the switch cannot change what a frame draws.
+//
+// The whole path is class B behind BLACKWALL_PIPELINE_CONST_SPECIALIZATION
+// (exact "1"); with the switch off no twin is compiled, registered or selected
+// and every counter stays zero. Nothing here names a title or a binding.
+
+inline constexpr std::string_view kPipelineConstSpecializationEnvVar =
+    "BLACKWALL_PIPELINE_CONST_SPECIALIZATION";
+// How many assumption words one specialized twin records.
+inline constexpr uint32_t kMaxConstantTwinAssumptions = 32;
+// How many twins one generic PSO keeps when the caller permits more than one.
+inline constexpr uint32_t kDefaultMaxConstantTwinsPerPso = 1;
+
+// True only for the exact spelling "1"; anything else leaves the twins off.
+bool PipelineConstSpecializationFromValue(const char* value);
+
+// Where one assumed constant word comes from.
+enum class PsoConstantSource : uint8_t {
+    kRootConstant = 0,    // a 32-bit root constant at `slot`, `offset` dwords in
+    kConstantBuffer = 1,  // a dword read from the constant buffer at `slot`
+};
+
+// One recorded constant assumption: the value the twin was compiled under.
+struct PsoConstantAssumption {
+    PsoConstantSource source = PsoConstantSource::kRootConstant;
+    uint32_t slot = 0;
+    uint32_t offset = 0;
+    uint32_t value = 0;
+
+    friend bool operator==(const PsoConstantAssumption&, const PsoConstantAssumption&) = default;
+};
+
+// Orders assumptions by source, slot and dword offset. Used by the snapshot and
+// by normalization, so the same set always hashes to the same twin key.
+bool PsoConstantAssumptionLess(const PsoConstantAssumption& lhs,
+                               const PsoConstantAssumption& rhs) noexcept;
+
+// Sorts and deduplicates assumptions; false when two entries name the same word
+// with different values (a contradictory record is never a valid twin).
+bool NormalizePsoConstantAssumptions(std::vector<PsoConstantAssumption>* assumptions);
+
+// Stable 64-bit digest of a normalized assumption set.
+uint64_t PsoConstantAssumptionDigest(const std::vector<PsoConstantAssumption>& assumptions);
+
+// The key of one specialized twin: the generic state's key folded with the
+// assumption digest. Two assumption sets that differ by one bit give two keys.
+uint64_t PsoConstantTwinKey(uint64_t generic_key,
+                            const std::vector<PsoConstantAssumption>& assumptions);
+
+// The values observed for the constant words a command list has bound. The
+// snapshot is a sorted set keyed by (source, slot, offset); setting a word twice
+// keeps the latest value. Safe to copy and query without a lock.
+class PsoConstantSnapshot {
+public:
+    void Clear();
+    void Set(PsoConstantSource source, uint32_t slot, uint32_t offset, uint32_t value);
+    void SetRange(PsoConstantSource source, uint32_t slot, uint32_t offset,
+                  const uint32_t* values, size_t count);
+
+    bool Read(PsoConstantSource source, uint32_t slot, uint32_t offset, uint32_t* out) const;
+    bool Empty() const noexcept { return values_.empty(); }
+    size_t size() const noexcept { return values_.size(); }
+
+    // True when every assumption holds in this snapshot. On a mismatch, fills
+    // `first_mismatch` with the first assumption whose word is absent or differs.
+    bool Matches(const std::vector<PsoConstantAssumption>& assumptions,
+                 PsoConstantAssumption* first_mismatch = nullptr) const;
+
+    const std::vector<PsoConstantAssumption>& Values() const noexcept { return values_; }
+    // The observed words as an assumption set, in normalized order, capped at
+    // `max_count` (zero keeps every word).
+    std::vector<PsoConstantAssumption> Assumptions(size_t max_count = 0) const;
+
+private:
+    std::vector<PsoConstantAssumption> values_;
+};
+
+// What one selection decided.
+enum class ConstantTwinSelection : uint8_t {
+    kDisabled = 0,      // the switch is off: bind the generic PSO, count nothing
+    kNoTwin = 1,        // no twin is registered for this state
+    kTwinHit = 2,       // every assumption held: bind the specialized twin
+    kTwinFallback = 3,  // an assumption mismatched: bind the generic PSO
+};
+
+// "disabled", "no-twin", "twin-hit" or "twin-fallback".
+const char* ConstantTwinSelectionName(ConstantTwinSelection selection) noexcept;
+
+struct ConstantTwinDecision {
+    ConstantTwinSelection outcome = ConstantTwinSelection::kDisabled;
+    uintptr_t pso = 0;  // the handle the caller binds
+    uint64_t twin_key = 0;
+    bool has_mismatch = false;
+    PsoConstantAssumption mismatch{};
+};
+
+struct ConstantTwinStats {
+    uint64_t twins = 0;             // twins registered
+    uint64_t hits = 0;              // selections that bound the twin
+    uint64_t fallbacks = 0;         // selections that fell back to the generic state
+    uint64_t no_twin = 0;           // selections with no twin registered
+    uint64_t compiles = 0;          // specialized compiles requested
+    uint64_t compile_failures = 0;  // specialized compiles that refused or built nothing
+    uint64_t capacity_refused = 0;  // twins refused because the per-state cap was full
+};
+
+// The specialized twins beside one generic pipeline state.
+//
+// `EnsureTwin` plans a twin from the observed constants, computes its key and
+// invokes the caller's compiler once for that key, registering what it built.
+// `Select` validates the recorded assumptions against a fresh snapshot on every
+// draw or dispatch: all hold selects the twin and counts a hit, any mismatch
+// selects the generic handle and counts a fallback. Thread-safe.
+class PsoConstantTwinSet {
+public:
+    // Builds one specialized twin for `twin_key` under `assumptions`. Answers
+    // true and a non-zero handle when a twin was built.
+    using TwinCompiler = std::function<bool(uint64_t twin_key,
+                                            const std::vector<PsoConstantAssumption>& assumptions,
+                                            uintptr_t* out_twin)>;
+
+    explicit PsoConstantTwinSet(uint64_t generic_key = 0,
+                                uint32_t max_twins = kDefaultMaxConstantTwinsPerPso,
+                                uint32_t max_assumptions = kMaxConstantTwinAssumptions);
+
+    uint64_t generic_key() const noexcept { return generic_key_; }
+    uint32_t max_twins() const noexcept { return max_twins_; }
+    uint32_t max_assumptions() const noexcept { return max_assumptions_; }
+
+    // Records an already-built specialized twin under its assumptions. Replaces
+    // an existing twin with the same key. False when the assumptions are empty,
+    // contradictory or the per-state cap is full.
+    bool Register(std::vector<PsoConstantAssumption> assumptions, uintptr_t twin_pso,
+                  uint64_t* out_twin_key = nullptr);
+
+    // Plans assumptions from `current` and compiles a twin when none is
+    // registered for that key yet. A compile that refuses or returns no handle
+    // is counted and changes no registered twin.
+    bool EnsureTwin(const PsoConstantSnapshot& current, const TwinCompiler& compile,
+                    uint64_t* out_twin_key = nullptr);
+
+    // Validates the recorded assumptions against `current` and answers the
+    // handle to bind. With `armed` false the generic handle is answered and no
+    // counter moves.
+    ConstantTwinDecision Select(uintptr_t generic_pso, const PsoConstantSnapshot& current,
+                                bool armed = true) const;
+
+    bool FindTwin(uint64_t twin_key, uintptr_t* out_pso = nullptr,
+                  std::vector<PsoConstantAssumption>* out_assumptions = nullptr) const;
+    size_t size() const;
+    ConstantTwinStats Stats() const;
+    void Clear();
+
+private:
+    struct TwinEntry {
+        uint64_t key = 0;
+        uintptr_t pso = 0;
+        std::vector<PsoConstantAssumption> assumptions;
+    };
+
+    uint64_t generic_key_ = 0;
+    uint32_t max_twins_ = kDefaultMaxConstantTwinsPerPso;
+    uint32_t max_assumptions_ = kMaxConstantTwinAssumptions;
+    mutable std::mutex mutex_;
+    std::vector<TwinEntry> entries_;
+    mutable ConstantTwinStats stats_{};
+};
+
 // One worker pool over pipeline compiles.
 //
 // The compile a caller submits is its own: no buffer, description or device is

@@ -1523,6 +1523,19 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoPrefetchMisses;
     uint64_t PsoPrefetchedBytes;
     uint64_t PsoPrefetchRefused;
+    // Issue #996: the constant-specialized PSO twins. `PsoConstTwinTwins` is
+    // how many specialized twins this device registered, `PsoConstTwinCompiles`
+    // and `PsoConstTwinCompileFailures` count the specialized compiles requested
+    // and the ones that refused or built nothing, `PsoConstTwinHits` counts the
+    // draw and dispatch selections that bound a twin because every recorded
+    // assumption held, and `PsoConstTwinFallbacks` counts the selections that
+    // fell back to the generic PSO because an assumption mismatched. All zero
+    // while BLACKWALL_PIPELINE_CONST_SPECIALIZATION is off.
+    uint64_t PsoConstTwinTwins;
+    uint64_t PsoConstTwinCompiles;
+    uint64_t PsoConstTwinCompileFailures;
+    uint64_t PsoConstTwinHits;
+    uint64_t PsoConstTwinFallbacks;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

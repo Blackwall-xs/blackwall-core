@@ -1987,6 +1987,16 @@ set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cp
 blackwall_add_test(test_i593_pipeline_frame_gate tests/test_i593_pipeline_frame_gate.cpp)
 blackwall_enable_warnings(test_i593_pipeline_frame_gate)
 set_tests_properties(test_i593_pipeline_frame_gate PROPERTIES LABELS "win32;cpu")
+# Issue #996: constant-specialized PSO twins with runtime assumption guards.
+# The device-free half covers the assumption record, twin key, selection results
+# and hit/fallback counters; the WARP half drives the guest COM dispatch path
+# and checks twin selection, fallback on a changed root constant and the stats.
+blackwall_add_test(test_pso_const_twins tests/test_pso_const_twins.cpp)
+blackwall_enable_warnings(test_pso_const_twins)
+set_tests_properties(test_pso_const_twins PROPERTIES LABELS "win32;cpu")
+blackwall_add_test(test_pso_const_twins_warp tests/test_pso_const_twins_warp.cpp)
+target_link_libraries(test_pso_const_twins_warp PRIVATE d3d12_xs)
+set_tests_properties(test_pso_const_twins_warp PROPERTIES LABELS "win32;gpu")
 # Issue #576: the recorded pipeline book is preloaded at device creation and the
 # synthetic frame on WARP reuses the preloaded state with no duplicate lift and
 # no second driver compile.
