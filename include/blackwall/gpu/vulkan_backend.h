@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -99,6 +101,258 @@ inline bool TimelineSubmitValid(uint64_t current, uint64_t wait_value,
     return wait_value == 0u || wait_value < signal_value;
 }
 
+// Issue #1004: the device-free decisions behind the descriptor-buffer and
+// push-descriptor binding paths. The backend feeds the host's probe into
+// PlanDescriptorBufferBinding, lays out and writes descriptors through the
+// planning helpers below, and falls back to VkDescriptorSet when the path is
+// unavailable. The portable host tests check the same decisions with no Vulkan
+// device.
+
+// The environment switch that arms the new binding path. Only exact "1" arms
+// it; every other value leaves the legacy descriptor-set path in place.
+inline bool DescriptorBufferSwitchArmed(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+struct DescriptorBufferCaps {
+    bool descriptor_buffer_extension = false;
+    bool descriptor_buffer_feature = false;
+    bool push_descriptor_extension = false;
+    bool buffer_device_address = false;
+    bool properties2_supported = false;
+    bool descriptor_buffer_banned = false;
+    bool push_descriptor_banned = false;
+    bool switch_armed = false;
+};
+
+struct DescriptorBufferPlan {
+    bool supports_descriptor_buffer = false;
+    bool supports_push_descriptors = false;
+    bool enable_descriptor_buffer = false;
+    bool enable_push_descriptors = false;
+    bool fallback_to_descriptor_sets = true;
+};
+
+inline DescriptorBufferPlan PlanDescriptorBufferBinding(const DescriptorBufferCaps& caps) {
+    DescriptorBufferPlan plan;
+    plan.supports_descriptor_buffer =
+        caps.properties2_supported && caps.descriptor_buffer_extension &&
+        caps.descriptor_buffer_feature && caps.buffer_device_address &&
+        !caps.descriptor_buffer_banned;
+    plan.supports_push_descriptors =
+        caps.properties2_supported && caps.push_descriptor_extension &&
+        !caps.push_descriptor_banned;
+    plan.enable_descriptor_buffer = caps.switch_armed && plan.supports_descriptor_buffer;
+    plan.enable_push_descriptors = caps.switch_armed && plan.supports_push_descriptors;
+    plan.fallback_to_descriptor_sets =
+        !plan.enable_descriptor_buffer && !plan.enable_push_descriptors;
+    return plan;
+}
+
+// The subset of VkPhysicalDeviceDescriptorBufferPropertiesEXT the binding path
+// uses, in the backend's own form so the planning helpers take no Vulkan ABI.
+struct DescriptorBufferProperties {
+    uint64_t offset_alignment = 0;
+    bool combined_image_sampler_single_array = false;
+    bool bufferless_push_descriptors = false;
+    uint32_t max_descriptor_buffer_bindings = 0;
+    uint32_t max_push_descriptors = 0;
+    uint64_t sampler_size = 0;
+    uint64_t combined_image_sampler_size = 0;
+    uint64_t sampled_image_size = 0;
+    uint64_t storage_image_size = 0;
+    uint64_t uniform_texel_buffer_size = 0;
+    uint64_t storage_texel_buffer_size = 0;
+    uint64_t uniform_buffer_size = 0;
+    uint64_t storage_buffer_size = 0;
+    uint64_t input_attachment_size = 0;
+    uint64_t acceleration_structure_size = 0;
+    uint64_t max_sampler_range = 0;
+    uint64_t max_resource_range = 0;
+    uint64_t address_space_size = 0;
+};
+
+inline uint64_t DescriptorBufferDescriptorSize(const DescriptorBufferProperties& props,
+                                               uint32_t descriptor_type) {
+    switch (descriptor_type) {
+        case 0u:   // VK_DESCRIPTOR_TYPE_SAMPLER
+            return props.sampler_size;
+        case 1u:   // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            return props.combined_image_sampler_size;
+        case 2u:   // VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+            return props.sampled_image_size;
+        case 3u:   // VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            return props.storage_image_size;
+        case 4u:   // VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+            return props.uniform_texel_buffer_size;
+        case 5u:   // VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+            return props.storage_texel_buffer_size;
+        case 6u:   // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        case 8u:   // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+            return props.uniform_buffer_size;
+        case 7u:   // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        case 9u:   // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+            return props.storage_buffer_size;
+        case 10u:  // VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+            return props.input_attachment_size;
+        case 1000150000u:  // VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+            return props.acceleration_structure_size;
+        default:
+            return 0;
+    }
+}
+
+inline uint64_t AlignDescriptorBufferOffset(uint64_t offset, uint64_t alignment) {
+    if (alignment <= 1u) {
+        return offset;
+    }
+    const uint64_t remainder = offset % alignment;
+    if (remainder == 0u) {
+        return offset;
+    }
+    const uint64_t add = alignment - remainder;
+    if (offset > ~uint64_t{0} - add) {
+        return ~uint64_t{0};
+    }
+    return offset + add;
+}
+
+struct DescriptorBufferExtractionPlan {
+    bool valid = false;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+};
+
+inline DescriptorBufferExtractionPlan PlanDescriptorBufferExtraction(
+    uint64_t layout_size, uint64_t binding_offset, uint64_t descriptor_size,
+    uint32_t array_index) {
+    DescriptorBufferExtractionPlan plan;
+    if (layout_size == 0u || descriptor_size == 0u) {
+        return plan;
+    }
+    if (array_index != 0u && descriptor_size > ~uint64_t{0} / array_index) {
+        return plan;
+    }
+    const uint64_t relative = descriptor_size * array_index;
+    if (binding_offset > layout_size || relative > layout_size - binding_offset) {
+        return plan;
+    }
+    const uint64_t offset = binding_offset + relative;
+    if (descriptor_size > layout_size - offset) {
+        return plan;
+    }
+    plan.valid = true;
+    plan.offset = offset;
+    plan.bytes = descriptor_size;
+    return plan;
+}
+
+struct DescriptorBufferSetPlacement {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+struct DescriptorBufferLayoutPlan {
+    bool valid = false;
+    uint64_t total_size = 0;
+    std::vector<DescriptorBufferSetPlacement> sets;
+};
+
+inline DescriptorBufferLayoutPlan PlanDescriptorBufferLayout(
+    uint64_t layout_size, uint64_t alignment, uint32_t set_count,
+    uint64_t base_offset = 0) {
+    DescriptorBufferLayoutPlan plan;
+    if (layout_size == 0u || set_count == 0u) {
+        return plan;
+    }
+    if (alignment == 0u) {
+        alignment = 1u;
+    }
+    const uint64_t first = AlignDescriptorBufferOffset(base_offset, alignment);
+    if (first == ~uint64_t{0}) {
+        return plan;
+    }
+    uint64_t cursor = first;
+    plan.sets.reserve(set_count);
+    for (uint32_t i = 0; i < set_count; ++i) {
+        if (cursor > ~uint64_t{0} - layout_size) {
+            plan.sets.clear();
+            return plan;
+        }
+        plan.sets.push_back(DescriptorBufferSetPlacement{cursor, layout_size});
+        cursor += layout_size;
+        const uint64_t aligned = AlignDescriptorBufferOffset(cursor, alignment);
+        if (aligned == ~uint64_t{0}) {
+            plan.sets.clear();
+            return plan;
+        }
+        cursor = aligned;
+    }
+    plan.valid = true;
+    plan.total_size = cursor;
+    return plan;
+}
+
+// Sampler descriptor byte interning: identical descriptor bytes are stored
+// once and every later write reuses the same byte block.
+class SamplerDescriptorInterner {
+public:
+    static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+
+    uint32_t Intern(const void* bytes, uint32_t byte_count) {
+        if (bytes == nullptr || byte_count == 0u) {
+            return kNoSlot;
+        }
+        const uint32_t existing = Find(bytes, byte_count);
+        if (existing != kNoSlot) {
+            ++hits_;
+            return existing;
+        }
+        const auto* data = static_cast<const uint8_t*>(bytes);
+        entries_.emplace_back(data, data + byte_count);
+        return static_cast<uint32_t>(entries_.size() - 1u);
+    }
+
+    uint32_t Find(const void* bytes, uint32_t byte_count) const {
+        if (bytes == nullptr || byte_count == 0u) {
+            return kNoSlot;
+        }
+        const auto* data = static_cast<const uint8_t*>(bytes);
+        for (uint32_t i = 0; i < entries_.size(); ++i) {
+            const std::vector<uint8_t>& entry = entries_[i];
+            if (entry.size() == byte_count &&
+                std::equal(entry.begin(), entry.end(), data)) {
+                return i;
+            }
+        }
+        return kNoSlot;
+    }
+
+    const uint8_t* Bytes(uint32_t slot) const {
+        if (slot >= entries_.size()) {
+            return nullptr;
+        }
+        return entries_[slot].data();
+    }
+
+    uint32_t ByteCount(uint32_t slot) const {
+        if (slot >= entries_.size()) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(entries_[slot].size());
+    }
+
+    uint32_t InternedCount() const noexcept {
+        return static_cast<uint32_t>(entries_.size());
+    }
+
+    uint32_t HitCount() const noexcept { return hits_; }
+
+private:
+    std::vector<std::vector<uint8_t>> entries_;
+    uint32_t hits_ = 0;
+};
+
 }  // namespace vk
 }  // namespace gpu
 
@@ -124,6 +378,12 @@ struct VulkanAdapterInfo {
     bool supports_graphics_pipeline_library = false;
     bool supports_descriptor_heap = false;
     bool supports_extended_dynamic_state3 = false;
+    // Issue #1004: the descriptor-buffer and push-descriptor binding paths,
+    // probed from the device and enabled only when the switch is armed.
+    bool supports_descriptor_buffer = false;
+    bool descriptor_buffer_enabled = false;
+    bool supports_push_descriptor = false;
+    bool push_descriptor_enabled = false;
     // The same extensions after the quirk table's ban filtering: a probed
     // extension a ban row covers is never enabled, and these are the flags
     // every caller consults.
@@ -374,6 +634,76 @@ public:
                                       uint32_t first_index, const Buffer& buffer, uint64_t offset,
                                       uint64_t range, uint32_t descriptor_type, uint32_t count);
 
+    // --- Descriptor buffers and push descriptors (issue #1004) -----------------
+
+    // A Vulkan buffer used as a host-visible descriptor buffer with its device
+    // address. Created only when the descriptor-buffer path is enabled.
+    class DescriptorBuffer {
+    public:
+        DescriptorBuffer() = default;
+        DescriptorBuffer(const DescriptorBuffer&) = delete;
+        DescriptorBuffer& operator=(const DescriptorBuffer&) = delete;
+        DescriptorBuffer(DescriptorBuffer&& other) noexcept;
+        DescriptorBuffer& operator=(DescriptorBuffer&& other) noexcept;
+        ~DescriptorBuffer();
+
+        uint64_t Size() const noexcept { return size_; }
+        uint64_t DeviceAddress() const noexcept { return address_; }
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* memory_ = nullptr;
+        void* mapped_ = nullptr;
+        uint64_t size_ = 0;
+        uint64_t address_ = 0;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    // The descriptor write of vkCmdPushDescriptorSetKHR.
+    struct PushDescriptorWrite {
+        uint32_t binding = 0;
+        uint32_t descriptor_type = gpu::vk::kDescriptorTypeStorageBuffer;
+        const Buffer* buffer = nullptr;
+        uint64_t offset = 0;
+        uint64_t range = 0;
+        const Image* image = nullptr;
+        const Sampler* sampler = nullptr;
+        uint32_t image_layout = gpu::vk::kImageLayoutUndefined;
+    };
+
+    Status CreateDescriptorBuffer(uint64_t size, DescriptorBuffer& out);
+    // Allocates a descriptor buffer sized for one set of the layout.
+    Status CreateDescriptorBufferForLayout(const DescriptorSetLayout& layout,
+                                           DescriptorBuffer& out);
+    // Creates the layout with VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT.
+    Status CreateDescriptorBufferLayout(const std::vector<DescriptorBinding>& bindings,
+                                        DescriptorSetLayout& out);
+    // Creates the layout with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR.
+    Status CreatePushDescriptorSetLayout(const std::vector<DescriptorBinding>& bindings,
+                                         DescriptorSetLayout& out);
+    Status WriteDescriptorBufferStorage(const DescriptorBuffer& descriptor_buffer,
+                                        const DescriptorSetLayout& layout, uint64_t set_offset,
+                                        uint32_t binding, uint32_t index, const Buffer& buffer,
+                                        uint64_t offset, uint64_t range,
+                                        uint32_t descriptor_type =
+                                            gpu::vk::kDescriptorTypeStorageBuffer);
+    Status WriteDescriptorBufferImage(const DescriptorBuffer& descriptor_buffer,
+                                      const DescriptorSetLayout& layout, uint64_t set_offset,
+                                      uint32_t binding, uint32_t index, const Image& image,
+                                      uint32_t layout_state,
+                                      uint32_t descriptor_type =
+                                          gpu::vk::kDescriptorTypeSampledImage);
+    Status WriteDescriptorBufferSampler(const DescriptorBuffer& descriptor_buffer,
+                                        const DescriptorSetLayout& layout, uint64_t set_offset,
+                                        uint32_t binding, uint32_t index,
+                                        const Sampler& sampler);
+    Status WriteDescriptorBufferCombined(const DescriptorBuffer& descriptor_buffer,
+                                         const DescriptorSetLayout& layout,
+                                         uint64_t set_offset, uint32_t binding, uint32_t index,
+                                         const Image& image, const Sampler& sampler,
+                                         uint32_t layout_state);
     // --- The pipelines ---------------------------------------------------------
 
     // One attribute of the vertex input (the console's input layout).
@@ -497,6 +827,12 @@ public:
     void CmdBindDescriptorSets(CommandList& list, const Pipeline& pipeline,
                                const DescriptorSetLayout& layout, const DescriptorSet& set,
                                uint32_t first_set);
+    void CmdBindDescriptorBuffers(CommandList& list, const DescriptorBuffer& buffer);
+    void CmdSetDescriptorBufferOffsets(CommandList& list, const Pipeline& pipeline,
+                                       uint32_t first_set, uint32_t buffer_index,
+                                       uint64_t offset);
+    void CmdPushDescriptorSet(CommandList& list, const Pipeline& pipeline, uint32_t set,
+                              const std::vector<PushDescriptorWrite>& writes);
     void CmdSetViewport(CommandList& list, float x, float y, float width, float height,
                         float min_depth, float max_depth);
     void CmdSetScissor(CommandList& list, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
@@ -646,6 +982,17 @@ public:
     bool SupportsDescriptorHeaps() const noexcept {
         return adapter_info_.descriptor_heap_enabled;
     }
+
+    // Issue #1004: whether the device enables VK_EXT_descriptor_buffer and
+    // VK_KHR_push_descriptor through the capability and switch gate.
+    bool SupportsDescriptorBuffers() const noexcept {
+        return adapter_info_.descriptor_buffer_enabled;
+    }
+    bool SupportsPushDescriptors() const noexcept {
+        return adapter_info_.push_descriptor_enabled;
+    }
+    uint32_t DescriptorBufferSamplerInternedCount() const noexcept;
+    uint32_t DescriptorBufferSamplerInterningHits() const noexcept;
 
     // Stage F60: records one mesh dispatch (vkCmdDrawMeshTasksEXT). Needs
     // SupportsMeshShaders(); a mesh pipeline has to be bound first.

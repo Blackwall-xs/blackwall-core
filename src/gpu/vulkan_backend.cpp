@@ -113,6 +113,7 @@ using VkFence = VkFence_T*;
 using VkBuffer = VkBuffer_T*;
 using VkDeviceMemory = VkDeviceMemory_T*;
 using VkDeviceSize = uint64_t;
+using VkDeviceAddress = uint64_t;
 
 struct VkApplicationInfo {
     uint32_t sType;
@@ -232,6 +233,116 @@ struct VkPhysicalDeviceDescriptorHeapFeaturesEXT {
     VkBool32 descriptorHeapCaptureReplay;
 };
 
+// Issue #1004: the descriptor-buffer and push-descriptor ABI, and the buffer
+// device address feature and query that VK_EXT_descriptor_buffer depends on.
+struct VkPhysicalDeviceBufferDeviceAddressFeatures {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 bufferDeviceAddress;
+    VkBool32 bufferDeviceAddressCaptureReplay;
+    VkBool32 bufferDeviceAddressMultiDevice;
+};
+
+struct VkPhysicalDeviceDescriptorBufferPropertiesEXT {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 combinedImageSamplerDescriptorSingleArray;
+    VkBool32 bufferlessPushDescriptors;
+    VkBool32 allowSamplerImageViewPostSubmitCreation;
+    VkDeviceSize descriptorBufferOffsetAlignment;
+    uint32_t maxDescriptorBufferBindings;
+    uint32_t maxResourceDescriptorBufferBindings;
+    uint32_t maxSamplerDescriptorBufferBindings;
+    uint32_t maxEmbeddedImmutableSamplerBindings;
+    uint32_t maxEmbeddedImmutableSamplers;
+    size_t bufferCaptureReplayDescriptorDataSize;
+    size_t imageCaptureReplayDescriptorDataSize;
+    size_t imageViewCaptureReplayDescriptorDataSize;
+    size_t samplerCaptureReplayDescriptorDataSize;
+    size_t accelerationStructureCaptureReplayDescriptorDataSize;
+    size_t samplerDescriptorSize;
+    size_t combinedImageSamplerDescriptorSize;
+    size_t sampledImageDescriptorSize;
+    size_t storageImageDescriptorSize;
+    size_t uniformTexelBufferDescriptorSize;
+    size_t robustUniformTexelBufferDescriptorSize;
+    size_t storageTexelBufferDescriptorSize;
+    size_t robustStorageTexelBufferDescriptorSize;
+    size_t uniformBufferDescriptorSize;
+    size_t robustUniformBufferDescriptorSize;
+    size_t storageBufferDescriptorSize;
+    size_t robustStorageBufferDescriptorSize;
+    size_t inputAttachmentDescriptorSize;
+    size_t accelerationStructureDescriptorSize;
+    VkDeviceSize maxSamplerDescriptorBufferRange;
+    VkDeviceSize maxResourceDescriptorBufferRange;
+    VkDeviceSize samplerDescriptorBufferAddressSpaceSize;
+    VkDeviceSize resourceDescriptorBufferAddressSpaceSize;
+    VkDeviceSize descriptorBufferAddressSpaceSize;
+};
+
+struct VkPhysicalDeviceDescriptorBufferFeaturesEXT {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 descriptorBuffer;
+    VkBool32 descriptorBufferCaptureReplay;
+    VkBool32 descriptorBufferImageLayoutIgnored;
+    VkBool32 descriptorBufferPushDescriptors;
+};
+
+struct VkPhysicalDevicePushDescriptorPropertiesKHR {
+    uint32_t sType;
+    void* pNext;
+    uint32_t maxPushDescriptors;
+};
+
+struct VkPhysicalDeviceProperties2 {
+    uint32_t sType;
+    void* pNext;
+    VkPhysicalDeviceProperties properties;
+};
+
+struct VkBufferDeviceAddressInfo {
+    uint32_t sType;
+    const void* pNext;
+    VkBuffer buffer;
+};
+
+struct VkDescriptorAddressInfoEXT {
+    uint32_t sType;
+    const void* pNext;
+    VkDeviceAddress address;
+    VkDeviceSize range;
+    uint32_t format;
+};
+
+union VkDescriptorDataEXT {
+    const void* pSampler;
+    const void* pCombinedImageSampler;
+    const void* pInputAttachmentImage;
+    const void* pSampledImage;
+    const void* pStorageImage;
+    const void* pUniformTexelBuffer;
+    const void* pStorageTexelBuffer;
+    const void* pUniformBuffer;
+    const void* pStorageBuffer;
+    VkDeviceAddress accelerationStructure;
+};
+
+struct VkDescriptorGetInfoEXT {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t type;
+    VkDescriptorDataEXT data;
+};
+
+struct VkDescriptorBufferBindingInfoEXT {
+    uint32_t sType;
+    const void* pNext;
+    VkDeviceAddress address;
+    VkFlags usage;
+};
+
 // VK_EXT_graphics_pipeline_library. The library subsets a pipeline provides.
 constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT =
     1000320000u;
@@ -239,6 +350,24 @@ constexpr uint32_t VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT =
 constexpr uint32_t VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR = 1000290000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT = 1000328000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT = 1000135009u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT =
+    1000316000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT =
+    1000316002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT = 1000316003u;
+constexpr uint32_t VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT = 1000316004u;
+constexpr uint32_t VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT = 1000316011u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR =
+    1000080000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES =
+    1000257000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1000244001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001u;
+constexpr uint32_t VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT = 0x00020000u;
+constexpr uint32_t VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT = 0x00200000u;
+constexpr uint32_t VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT = 0x00400000u;
+constexpr uint32_t VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR = 0x00000001u;
+constexpr uint32_t VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT = 0x00000010u;
 constexpr uint32_t kGraphicsPipelineLibraryVertexInputInterfaceBit = 0x00000001u;
 constexpr uint32_t kGraphicsPipelineLibraryPreRasterizationShadersBit = 0x00000002u;
 constexpr uint32_t kGraphicsPipelineLibraryFragmentShaderBit = 0x00000004u;
@@ -386,6 +515,8 @@ using PFN_vkCmdDrawMeshTasksEXT = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, ui
 using PFN_vkVoidFunction = void(VKAPI_PTR*)(void);
 using PFN_vkGetMemoryFdPropertiesKHR = VkResult(VKAPI_PTR*)(VkDevice, uint32_t, int,
                                                             VkMemoryFdPropertiesKHR*);
+using PFN_vkGetPhysicalDeviceProperties2 = void(VKAPI_PTR*)(VkPhysicalDevice,
+                                                            VkPhysicalDeviceProperties2*);
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkInstance, const char*);
 using PFN_vkEnumerateInstanceVersion = VkResult(VKAPI_PTR*)(uint32_t*);
 using PFN_vkCreateInstance = VkResult(VKAPI_PTR*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
@@ -715,6 +846,24 @@ struct VkWriteDescriptorSet {
     const VkDescriptorBufferInfo* pBufferInfo = nullptr;
     const void* pTexelBufferView = nullptr;
 };
+
+using PFN_vkGetBufferDeviceAddress = VkDeviceAddress(VKAPI_PTR*)(VkDevice,
+                                                                  const VkBufferDeviceAddressInfo*);
+using PFN_vkGetDescriptorSetLayoutSizeEXT = void(VKAPI_PTR*)(VkDevice, VkDescriptorSetLayout,
+                                                             VkDeviceSize*);
+using PFN_vkGetDescriptorSetLayoutBindingOffsetEXT = void(VKAPI_PTR*)(VkDevice,
+                                                                      VkDescriptorSetLayout, uint32_t,
+                                                                      VkDeviceSize*);
+using PFN_vkGetDescriptorEXT = void(VKAPI_PTR*)(VkDevice, const VkDescriptorGetInfoEXT*,
+                                                size_t, void*);
+using PFN_vkCmdBindDescriptorBuffersEXT = void(VKAPI_PTR*)(
+    VkCommandBuffer, uint32_t, const VkDescriptorBufferBindingInfoEXT*);
+using PFN_vkCmdSetDescriptorBufferOffsetsEXT = void(VKAPI_PTR*)(
+    VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const uint32_t*,
+    const VkDeviceSize*);
+using PFN_vkCmdPushDescriptorSetKHR = void(VKAPI_PTR*)(
+    VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t,
+    const VkWriteDescriptorSet*);
 
 // VkPushConstantRange: a window of push constants and the stages that see it.
 struct VkPushConstantRange {
@@ -1296,6 +1445,56 @@ static_assert(offsetof(VkSwapchainCreateInfoKHR, oldSwapchain) == 96, "ABI: oldS
 static_assert(sizeof(VkSwapchainCreateInfoKHR) == 104, "ABI: VkSwapchainCreateInfoKHR");
 static_assert(sizeof(VkPresentInfoKHR) == 64, "ABI: VkPresentInfoKHR");
 static_assert(sizeof(VkSurfaceCapabilitiesKHR) == 52, "ABI: VkSurfaceCapabilitiesKHR");
+static_assert(sizeof(VkPhysicalDeviceBufferDeviceAddressFeatures) == 32,
+              "ABI: VkPhysicalDeviceBufferDeviceAddressFeatures");
+static_assert(offsetof(VkPhysicalDeviceBufferDeviceAddressFeatures, bufferDeviceAddress) == 16,
+              "ABI: bufferDeviceAddress");
+static_assert(sizeof(VkBufferDeviceAddressInfo) == 24,
+              "ABI: VkBufferDeviceAddressInfo");
+static_assert(offsetof(VkBufferDeviceAddressInfo, buffer) == 16,
+              "ABI: VkBufferDeviceAddressInfo buffer");
+static_assert(sizeof(VkPhysicalDeviceDescriptorBufferPropertiesEXT) == 256,
+              "ABI: VkPhysicalDeviceDescriptorBufferPropertiesEXT");
+static_assert(offsetof(VkPhysicalDeviceDescriptorBufferPropertiesEXT,
+                        descriptorBufferOffsetAlignment) == 32,
+              "ABI: descriptorBufferOffsetAlignment");
+static_assert(offsetof(VkPhysicalDeviceDescriptorBufferPropertiesEXT, samplerDescriptorSize) ==
+                  104,
+              "ABI: samplerDescriptorSize");
+static_assert(offsetof(VkPhysicalDeviceDescriptorBufferPropertiesEXT,
+                        storageBufferDescriptorSize) == 184,
+              "ABI: storageBufferDescriptorSize");
+static_assert(offsetof(VkPhysicalDeviceDescriptorBufferPropertiesEXT,
+                        descriptorBufferAddressSpaceSize) == 248,
+              "ABI: descriptorBufferAddressSpaceSize");
+static_assert(sizeof(VkPhysicalDeviceDescriptorBufferFeaturesEXT) == 32,
+              "ABI: VkPhysicalDeviceDescriptorBufferFeaturesEXT");
+static_assert(offsetof(VkPhysicalDeviceDescriptorBufferFeaturesEXT,
+                        descriptorBufferPushDescriptors) == 28,
+              "ABI: descriptorBufferPushDescriptors");
+static_assert(sizeof(VkPhysicalDevicePushDescriptorPropertiesKHR) == 24,
+              "ABI: VkPhysicalDevicePushDescriptorPropertiesKHR");
+static_assert(offsetof(VkPhysicalDevicePushDescriptorPropertiesKHR, maxPushDescriptors) == 16,
+              "ABI: maxPushDescriptors");
+static_assert(sizeof(VkDescriptorAddressInfoEXT) == 40,
+              "ABI: VkDescriptorAddressInfoEXT");
+static_assert(offsetof(VkDescriptorAddressInfoEXT, address) == 16,
+              "ABI: DescriptorAddressInfo address");
+static_assert(offsetof(VkDescriptorAddressInfoEXT, range) == 24,
+              "ABI: DescriptorAddressInfo range");
+static_assert(offsetof(VkDescriptorAddressInfoEXT, format) == 32,
+              "ABI: DescriptorAddressInfo format");
+static_assert(sizeof(VkDescriptorGetInfoEXT) == 32, "ABI: VkDescriptorGetInfoEXT");
+static_assert(offsetof(VkDescriptorGetInfoEXT, type) == 16, "ABI: DescriptorGetInfo type");
+static_assert(offsetof(VkDescriptorGetInfoEXT, data) == 24, "ABI: DescriptorGetInfo data");
+static_assert(sizeof(VkDescriptorBufferBindingInfoEXT) == 32,
+              "ABI: VkDescriptorBufferBindingInfoEXT");
+static_assert(offsetof(VkDescriptorBufferBindingInfoEXT, address) == 16,
+              "ABI: DescriptorBufferBinding address");
+static_assert(offsetof(VkDescriptorBufferBindingInfoEXT, usage) == 24,
+              "ABI: DescriptorBufferBinding usage");
+static_assert(offsetof(VkPhysicalDeviceProperties2, properties) == 16,
+              "ABI: VkPhysicalDeviceProperties2 properties");
 #endif
 
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkDevice, const char*);
@@ -1472,6 +1671,51 @@ struct VulkanBackend::Impl {
     PFN_vkSignalSemaphore signal_semaphore = nullptr;
     VkSemaphore queue_timeline = nullptr;
     uint64_t queue_timeline_value = 0;
+    // Issue #1004: descriptor-buffer and push-descriptor entry points.
+    PFN_vkGetBufferDeviceAddress get_buffer_device_address = nullptr;
+    PFN_vkGetDescriptorSetLayoutSizeEXT get_descriptor_layout_size = nullptr;
+    PFN_vkGetDescriptorSetLayoutBindingOffsetEXT get_descriptor_layout_binding_offset = nullptr;
+    PFN_vkGetDescriptorEXT get_descriptor = nullptr;
+    PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_descriptor_buffers = nullptr;
+    PFN_vkCmdSetDescriptorBufferOffsetsEXT cmd_set_descriptor_buffer_offsets = nullptr;
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set = nullptr;
+    gpu::vk::DescriptorBufferProperties descriptor_buffer_props;
+    gpu::vk::SamplerDescriptorInterner sampler_interner;
+
+    VkDeviceAddress BufferAddress(VkBuffer buffer) {
+        if (!get_buffer_device_address || !device || !buffer) {
+            return 0;
+        }
+        VkBufferDeviceAddressInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        info.buffer = buffer;
+        return get_buffer_device_address(device, &info);
+    }
+
+    bool ResolveDescriptorBufferSlot(VkDescriptorSetLayout layout, uint64_t set_offset,
+                                     uint32_t binding, uint32_t index,
+                                     uint64_t descriptor_size, uint64_t buffer_size,
+                                     uint64_t* out_offset) {
+        if (!get_descriptor_layout_size || !get_descriptor_layout_binding_offset ||
+            !layout || out_offset == nullptr || descriptor_size == 0) {
+            return false;
+        }
+        VkDeviceSize layout_size = 0;
+        get_descriptor_layout_size(device, layout, &layout_size);
+        VkDeviceSize binding_offset = 0;
+        get_descriptor_layout_binding_offset(device, layout, binding, &binding_offset);
+        const gpu::vk::DescriptorBufferExtractionPlan plan =
+            gpu::vk::PlanDescriptorBufferExtraction(layout_size, binding_offset,
+                                                    descriptor_size, index);
+        if (!plan.valid || set_offset > buffer_size || plan.bytes > buffer_size - set_offset) {
+            return false;
+        }
+        if (plan.offset > buffer_size - set_offset - plan.bytes) {
+            return false;
+        }
+        *out_offset = set_offset + plan.offset;
+        return true;
+    }
 
     void RecordMemoryBarrier(VkCommandBuffer cmd, uint32_t src_stage, uint32_t src_access,
                              uint32_t dst_stage, uint32_t dst_access) {
@@ -1753,6 +1997,7 @@ Status VulkanBackend::Initialize() {
     bool has_platform_surface_ext = false;
     bool has_xlib_surface_ext = false;
     bool has_wayland_surface_ext = false;
+    bool has_properties2_ext = false;
     if (enum_inst_exts) {
         uint32_t inst_ext_count = 0;
         if (enum_inst_exts(nullptr, &inst_ext_count, nullptr) == VK_SUCCESS && inst_ext_count > 0) {
@@ -1761,6 +2006,9 @@ Status VulkanBackend::Initialize() {
             for (const auto& ext : inst_exts) {
                 if (std::strcmp(ext.extensionName, "VK_KHR_surface") == 0) {
                     has_surface_ext = true;
+                }
+                if (std::strcmp(ext.extensionName, "VK_KHR_get_physical_device_properties2") == 0) {
+                    has_properties2_ext = true;
                 }
 #if defined(_WIN32)
                 if (std::strcmp(ext.extensionName, "VK_KHR_win32_surface") == 0) {
@@ -1792,6 +2040,12 @@ Status VulkanBackend::Initialize() {
         }
 #endif
     }
+    // Issue #1004: the descriptor-buffer extension needs the properties2 query
+    // when the granted instance API is older than 1.1.
+    if (has_properties2_ext &&
+        requested_version < ((1u << 22) | (1u << 12))) {
+        enabled_inst_exts.push_back("VK_KHR_get_physical_device_properties2");
+    }
 
     VkInstanceCreateInfo inst_info{};
     inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -1818,6 +2072,12 @@ Status VulkanBackend::Initialize() {
     impl_->destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(load("vkDestroyInstance"));
     auto enum_phys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(load("vkEnumeratePhysicalDevices"));
     auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(load("vkGetPhysicalDeviceProperties"));
+    auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        load("vkGetPhysicalDeviceProperties2"));
+    if (!get_props2) {
+        get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            load("vkGetPhysicalDeviceProperties2KHR"));
+    }
     using PFN_vkGetPhysicalDeviceFeatures2 =
         void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
     auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
@@ -1906,6 +2166,9 @@ Status VulkanBackend::Initialize() {
     bool has_dma_buf_ext = false;
     bool has_sync2_ext = false;
     bool has_timeline_ext = false;
+    bool has_descriptor_buffer_ext = false;
+    bool has_push_descriptor_ext = false;
+    bool has_buffer_device_address_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -1940,6 +2203,12 @@ Status VulkanBackend::Initialize() {
                     has_sync2_ext = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_timeline_semaphore") == 0) {
                     has_timeline_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_descriptor_buffer") == 0) {
+                    has_descriptor_buffer_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_push_descriptor") == 0) {
+                    has_push_descriptor_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_buffer_device_address") == 0) {
+                    has_buffer_device_address_ext = true;
                 }
             }
         }
@@ -1972,8 +2241,15 @@ Status VulkanBackend::Initialize() {
     // physical device features query. The effective API version is the lower
     // of the device's own version and the instance version the loader granted,
     // so an older loader falls back to the extension paths.
+    const uint32_t effective_api =
+        props.apiVersion < requested_version ? props.apiVersion : requested_version;
+    const bool properties2_supported =
+        get_props2 != nullptr &&
+        (effective_api >= ((1u << 22) | (1u << 12)) || has_properties2_ext);
     bool sync2_feature = false;
     bool timeline_feature = false;
+    bool descriptor_buffer_feature = false;
+    bool buffer_device_address_feature = false;
     if (get_features2) {
         VkPhysicalDeviceSynchronization2Features sync2_query{};
         sync2_query.sType =
@@ -1981,16 +2257,33 @@ Status VulkanBackend::Initialize() {
         VkPhysicalDeviceTimelineSemaphoreFeatures timeline_query{};
         timeline_query.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        VkPhysicalDeviceBufferDeviceAddressFeatures bda_query{};
+        bda_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        VkPhysicalDeviceDescriptorBufferFeaturesEXT db_query{};
+        db_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         features2.pNext = &sync2_query;
         sync2_query.pNext = &timeline_query;
+        const bool chain_bda = effective_api >= ((1u << 22) | (1u << 12)) ||
+                               has_buffer_device_address_ext ||
+                               has_descriptor_buffer_ext;
+        if (chain_bda) {
+            timeline_query.pNext = &bda_query;
+            if (has_descriptor_buffer_ext) {
+                bda_query.pNext = &db_query;
+            }
+        } else if (has_descriptor_buffer_ext) {
+            timeline_query.pNext = &db_query;
+        }
         get_features2(impl_->physical_device, &features2);
         sync2_feature = sync2_query.synchronization2 != 0;
         timeline_feature = timeline_query.timelineSemaphore != 0;
+        buffer_device_address_feature = bda_query.bufferDeviceAddress != 0;
+        descriptor_buffer_feature = db_query.descriptorBuffer != 0;
     }
-    const uint32_t effective_api =
-        props.apiVersion < requested_version ? props.apiVersion : requested_version;
     gpu::vk::SyncFeatureCaps sync_caps;
     sync_caps.api_version_major = (effective_api >> 22) & 0x7Fu;
     sync_caps.api_version_minor = (effective_api >> 12) & 0x3FFu;
@@ -2003,6 +2296,96 @@ Status VulkanBackend::Initialize() {
     adapter_info_.supports_timeline_semaphore = sync_plan.supports_timeline_semaphore;
     adapter_info_.synchronization2_enabled = sync_plan.enable_synchronization2;
     adapter_info_.timeline_semaphore_enabled = sync_plan.enable_timeline_semaphore;
+
+    // Issue #1004: query the descriptor-buffer and push-descriptor properties
+    // through vkGetPhysicalDeviceProperties2 and decide the binding path from
+    // the effective API, the extension list, the feature bits, the quirk table
+    // and the environment switch.
+    gpu::vk::DescriptorBufferProperties descriptor_buffer_props;
+    if (properties2_supported &&
+        (has_descriptor_buffer_ext || has_push_descriptor_ext)) {
+        VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props_query{};
+        db_props_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+        VkPhysicalDevicePushDescriptorPropertiesKHR push_props_query{};
+        push_props_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
+        void* props_chain = nullptr;
+        if (has_push_descriptor_ext) {
+            push_props_query.pNext = props_chain;
+            props_chain = &push_props_query;
+        }
+        if (has_descriptor_buffer_ext) {
+            db_props_query.pNext = props_chain;
+            props_chain = &db_props_query;
+        }
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = props_chain;
+        get_props2(impl_->physical_device, &props2);
+        descriptor_buffer_props.offset_alignment =
+            db_props_query.descriptorBufferOffsetAlignment;
+        descriptor_buffer_props.combined_image_sampler_single_array =
+            db_props_query.combinedImageSamplerDescriptorSingleArray != 0;
+        descriptor_buffer_props.bufferless_push_descriptors =
+            db_props_query.bufferlessPushDescriptors != 0;
+        descriptor_buffer_props.max_descriptor_buffer_bindings =
+            db_props_query.maxDescriptorBufferBindings;
+        descriptor_buffer_props.sampler_size = db_props_query.samplerDescriptorSize;
+        descriptor_buffer_props.combined_image_sampler_size =
+            db_props_query.combinedImageSamplerDescriptorSize;
+        descriptor_buffer_props.sampled_image_size =
+            db_props_query.sampledImageDescriptorSize;
+        descriptor_buffer_props.storage_image_size =
+            db_props_query.storageImageDescriptorSize;
+        descriptor_buffer_props.uniform_texel_buffer_size =
+            db_props_query.uniformTexelBufferDescriptorSize;
+        descriptor_buffer_props.storage_texel_buffer_size =
+            db_props_query.storageTexelBufferDescriptorSize;
+        descriptor_buffer_props.uniform_buffer_size =
+            db_props_query.uniformBufferDescriptorSize;
+        descriptor_buffer_props.storage_buffer_size =
+            db_props_query.storageBufferDescriptorSize;
+        descriptor_buffer_props.input_attachment_size =
+            db_props_query.inputAttachmentDescriptorSize;
+        descriptor_buffer_props.acceleration_structure_size =
+            db_props_query.accelerationStructureDescriptorSize;
+        descriptor_buffer_props.max_sampler_range =
+            db_props_query.maxSamplerDescriptorBufferRange;
+        descriptor_buffer_props.max_resource_range =
+            db_props_query.maxResourceDescriptorBufferRange;
+        descriptor_buffer_props.address_space_size =
+            db_props_query.descriptorBufferAddressSpaceSize;
+        descriptor_buffer_props.max_push_descriptors =
+            has_push_descriptor_ext ? push_props_query.maxPushDescriptors : 0u;
+    }
+    const bool descriptor_buffer_props_ok =
+        descriptor_buffer_props.address_space_size > 0u &&
+        descriptor_buffer_props.storage_buffer_size > 0u;
+    gpu::vk::DescriptorBufferCaps descriptor_buffer_caps;
+    descriptor_buffer_caps.descriptor_buffer_extension = has_descriptor_buffer_ext;
+    descriptor_buffer_caps.descriptor_buffer_feature =
+        descriptor_buffer_feature && descriptor_buffer_props_ok;
+    descriptor_buffer_caps.push_descriptor_extension = has_push_descriptor_ext;
+    descriptor_buffer_caps.buffer_device_address = buffer_device_address_feature;
+    descriptor_buffer_caps.properties2_supported = properties2_supported;
+    descriptor_buffer_caps.descriptor_buffer_banned =
+        gpu::ExtensionBanned("VK_EXT_descriptor_buffer", vendor, driver);
+    descriptor_buffer_caps.push_descriptor_banned =
+        gpu::ExtensionBanned("VK_KHR_push_descriptor", vendor, driver);
+    descriptor_buffer_caps.switch_armed = gpu::vk::DescriptorBufferSwitchArmed(
+        std::getenv("BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS"));
+    const gpu::vk::DescriptorBufferPlan descriptor_buffer_plan =
+        gpu::vk::PlanDescriptorBufferBinding(descriptor_buffer_caps);
+    adapter_info_.supports_descriptor_buffer =
+        descriptor_buffer_plan.supports_descriptor_buffer;
+    adapter_info_.descriptor_buffer_enabled =
+        descriptor_buffer_plan.enable_descriptor_buffer;
+    adapter_info_.supports_push_descriptor =
+        descriptor_buffer_plan.supports_push_descriptors;
+    adapter_info_.push_descriptor_enabled =
+        descriptor_buffer_plan.enable_push_descriptors;
+    impl_->descriptor_buffer_props = descriptor_buffer_props;
 
     // Presentation requires both instance surface extensions and device swapchain extension.
 #if defined(_WIN32)
@@ -2093,6 +2476,17 @@ Status VulkanBackend::Initialize() {
     if (sync_plan.enable_timeline_semaphore_extension) {
         enabled_dev_exts.push_back("VK_KHR_timeline_semaphore");
     }
+    // Issue #1004: the descriptor-buffer and push-descriptor extensions join
+    // the enabled set only when the capability and switch gate left them on.
+    if (adapter_info_.descriptor_buffer_enabled) {
+        enabled_dev_exts.push_back("VK_EXT_descriptor_buffer");
+        if (effective_api < ((1u << 22) | (2u << 12)) && has_buffer_device_address_ext) {
+            enabled_dev_exts.push_back("VK_KHR_buffer_device_address");
+        }
+    }
+    if (adapter_info_.push_descriptor_enabled) {
+        enabled_dev_exts.push_back("VK_KHR_push_descriptor");
+    }
 #if !defined(_WIN32)
     // Stage F60: the dma-buf import the /dev/udmabuf guest regions feed. The
     // external-memory handle types are core in 1.1; the dma-buf one is the
@@ -2125,6 +2519,14 @@ Status VulkanBackend::Initialize() {
     timeline_features.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
     timeline_features.timelineSemaphore = 1u;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_features{};
+    bda_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    bda_features.bufferDeviceAddress = 1u;
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer_features{};
+    descriptor_buffer_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+    descriptor_buffer_features.descriptorBuffer = 1u;
 
     // VK_KHR_dynamic_rendering is an extension of Vulkan 1.1 that builds on
     // the render pass 2 and the depth stencil resolve extensions, so they are
@@ -2145,6 +2547,14 @@ Status VulkanBackend::Initialize() {
     // The feature chain: dynamic rendering first (the present path records
     // into it), then the F60 features behind it.
     void* feature_chain = nullptr;
+    if (adapter_info_.descriptor_buffer_enabled) {
+        descriptor_buffer_features.pNext = feature_chain;
+        feature_chain = &descriptor_buffer_features;
+    }
+    if (adapter_info_.descriptor_buffer_enabled) {
+        bda_features.pNext = feature_chain;
+        feature_chain = &bda_features;
+    }
     if (adapter_info_.descriptor_heap_enabled) {
         heap_features.pNext = feature_chain;
         feature_chain = &heap_features;
@@ -2191,7 +2601,10 @@ Status VulkanBackend::Initialize() {
                                return std::strcmp(e, "VK_EXT_mesh_shader") == 0 ||
                                       std::strcmp(e, "VK_EXT_graphics_pipeline_library") == 0 ||
                                       std::strcmp(e, "VK_EXT_descriptor_heap") == 0 ||
-                                      std::strcmp(e, "VK_EXT_extended_dynamic_state3") == 0;
+                                      std::strcmp(e, "VK_EXT_extended_dynamic_state3") == 0 ||
+                                      std::strcmp(e, "VK_EXT_descriptor_buffer") == 0 ||
+                                      std::strcmp(e, "VK_KHR_push_descriptor") == 0 ||
+                                      std::strcmp(e, "VK_KHR_buffer_device_address") == 0;
                            }),
             enabled_dev_exts.end());
         mesh_features.pNext = nullptr;
@@ -2200,6 +2613,8 @@ Status VulkanBackend::Initialize() {
         timeline_features.pNext = nullptr;
         sync2_features.pNext = nullptr;
         dyn_rendering.pNext = nullptr;
+        bda_features.pNext = nullptr;
+        descriptor_buffer_features.pNext = nullptr;
         // The first retry keeps the dynamic rendering, synchronization2 and
         // timeline features when their extensions were probed and stay
         // enabled: a feature struct for an extension the request does not
@@ -2223,6 +2638,8 @@ Status VulkanBackend::Initialize() {
         adapter_info_.graphics_pipeline_library_enabled = false;
         adapter_info_.descriptor_heap_enabled = false;
         adapter_info_.extended_dynamic_state3_enabled = false;
+        adapter_info_.descriptor_buffer_enabled = false;
+        adapter_info_.push_descriptor_enabled = false;
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
         dci.ppEnabledExtensionNames =
             enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
@@ -2277,6 +2694,8 @@ Status VulkanBackend::Initialize() {
         adapter_info_.extended_dynamic_state3_enabled = false;
         adapter_info_.synchronization2_enabled = false;
         adapter_info_.timeline_semaphore_enabled = false;
+        adapter_info_.descriptor_buffer_enabled = false;
+        adapter_info_.push_descriptor_enabled = false;
         vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     }
     if (vr != VK_SUCCESS || !impl_->device) {
@@ -2373,6 +2792,43 @@ Status VulkanBackend::Initialize() {
                 adapter_info_.timeline_semaphore_enabled = false;
             }
         }
+        if (adapter_info_.descriptor_buffer_enabled) {
+            impl_->get_buffer_device_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                load_device_any("vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR"));
+            if (!impl_->get_buffer_device_address) {
+                impl_->get_buffer_device_address =
+                    reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                        load_device("vkGetBufferDeviceAddressEXT"));
+            }
+            impl_->get_descriptor_layout_size =
+                reinterpret_cast<PFN_vkGetDescriptorSetLayoutSizeEXT>(
+                    load_device("vkGetDescriptorSetLayoutSizeEXT"));
+            impl_->get_descriptor_layout_binding_offset =
+                reinterpret_cast<PFN_vkGetDescriptorSetLayoutBindingOffsetEXT>(
+                    load_device("vkGetDescriptorSetLayoutBindingOffsetEXT"));
+            impl_->get_descriptor = reinterpret_cast<PFN_vkGetDescriptorEXT>(
+                load_device("vkGetDescriptorEXT"));
+            impl_->cmd_bind_descriptor_buffers =
+                reinterpret_cast<PFN_vkCmdBindDescriptorBuffersEXT>(
+                    load_device("vkCmdBindDescriptorBuffersEXT"));
+            impl_->cmd_set_descriptor_buffer_offsets =
+                reinterpret_cast<PFN_vkCmdSetDescriptorBufferOffsetsEXT>(
+                    load_device("vkCmdSetDescriptorBufferOffsetsEXT"));
+            if (!impl_->get_buffer_device_address || !impl_->get_descriptor_layout_size ||
+                !impl_->get_descriptor_layout_binding_offset || !impl_->get_descriptor ||
+                !impl_->cmd_bind_descriptor_buffers ||
+                !impl_->cmd_set_descriptor_buffer_offsets) {
+                adapter_info_.descriptor_buffer_enabled = false;
+            }
+        }
+        if (adapter_info_.push_descriptor_enabled) {
+            impl_->cmd_push_descriptor_set =
+                reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+                    load_device_any("vkCmdPushDescriptorSet", "vkCmdPushDescriptorSetKHR"));
+            if (!impl_->cmd_push_descriptor_set) {
+                adapter_info_.push_descriptor_enabled = false;
+            }
+        }
         impl_->cmd_bind_pipeline =
             reinterpret_cast<PFN_vkCmdBindPipeline>(load_device("vkCmdBindPipeline"));
         impl_->cmd_bind_descriptor_sets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
@@ -2444,6 +2900,8 @@ Status VulkanBackend::Initialize() {
     } else {
         adapter_info_.synchronization2_enabled = false;
         adapter_info_.timeline_semaphore_enabled = false;
+        adapter_info_.descriptor_buffer_enabled = false;
+        adapter_info_.push_descriptor_enabled = false;
     }
 
     // Issue #1003: one monotonic timeline semaphore per queue. It starts at 0
@@ -2489,6 +2947,15 @@ void VulkanBackend::Shutdown() {
     impl_->get_semaphore_counter_value = nullptr;
     impl_->wait_semaphores = nullptr;
     impl_->signal_semaphore = nullptr;
+    impl_->get_buffer_device_address = nullptr;
+    impl_->get_descriptor_layout_size = nullptr;
+    impl_->get_descriptor_layout_binding_offset = nullptr;
+    impl_->get_descriptor = nullptr;
+    impl_->cmd_bind_descriptor_buffers = nullptr;
+    impl_->cmd_set_descriptor_buffer_offsets = nullptr;
+    impl_->cmd_push_descriptor_set = nullptr;
+    impl_->descriptor_buffer_props = {};
+    impl_->sampler_interner = gpu::vk::SamplerDescriptorInterner{};
     if (impl_->instance && impl_->destroy_instance) {
         impl_->destroy_instance(impl_->instance, nullptr);
     }
@@ -2873,6 +3340,9 @@ Status VulkanBackend::CreateBuffer(const BufferDesc& desc, Buffer& out) {
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = desc.size;
     bci.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (adapter_info_.descriptor_buffer_enabled) {
+        bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
     VkBuffer buffer = nullptr;
     if (impl.create_buffer(impl.device, &bci, nullptr, &buffer) != VK_SUCCESS || !buffer) {
         return Status::Error(StatusCode::DeviceError, "vkCreateBuffer failed");
@@ -2939,6 +3409,9 @@ Status VulkanBackend::CreateBufferFromDmaBuf(const BufferDesc& desc, int fd, Buf
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = desc.size;
     bci.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (adapter_info_.descriptor_buffer_enabled) {
+        bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
     VkBuffer buffer = nullptr;
     if (impl.create_buffer(impl.device, &bci, nullptr, &buffer) != VK_SUCCESS || !buffer) {
         return Status::Error(StatusCode::DeviceError, "vkCreateBuffer failed");
@@ -3400,6 +3873,501 @@ Status VulkanBackend::WriteDescriptorBufferRange(const DescriptorSet& set, uint3
     write.pBufferInfo = infos.data();
     impl.update_descriptor_sets(impl.device, 1, &write, 0, nullptr);
     return Status::Ok();
+}
+
+// --- Descriptor buffers and push descriptors (issue #1004) -------------------
+
+VulkanBackend::DescriptorBuffer::DescriptorBuffer(DescriptorBuffer&& other) noexcept
+    : handle_(other.handle_),
+      memory_(other.memory_),
+      mapped_(other.mapped_),
+      size_(other.size_),
+      address_(other.address_),
+      owner_(other.owner_) {
+    other.handle_ = nullptr;
+    other.memory_ = nullptr;
+    other.mapped_ = nullptr;
+    other.size_ = 0;
+    other.address_ = 0;
+    other.owner_ = nullptr;
+}
+
+VulkanBackend::DescriptorBuffer& VulkanBackend::DescriptorBuffer::operator=(
+    DescriptorBuffer&& other) noexcept {
+    if (this != &other) {
+        handle_ = other.handle_;
+        memory_ = other.memory_;
+        mapped_ = other.mapped_;
+        size_ = other.size_;
+        address_ = other.address_;
+        owner_ = other.owner_;
+        other.handle_ = nullptr;
+        other.memory_ = nullptr;
+        other.mapped_ = nullptr;
+        other.size_ = 0;
+        other.address_ = 0;
+        other.owner_ = nullptr;
+    }
+    return *this;
+}
+
+VulkanBackend::DescriptorBuffer::~DescriptorBuffer() {
+    if (!owner_ || !owner_->impl_) {
+        return;
+    }
+    Impl& impl = *owner_->impl_;
+    if (impl.device && impl.unmap_mem && mapped_ && memory_) {
+        impl.unmap_mem(impl.device, static_cast<VkDeviceMemory>(memory_));
+    }
+    if (impl.device && impl.destroy_buffer && handle_) {
+        impl.destroy_buffer(impl.device, static_cast<VkBuffer>(handle_), nullptr);
+    }
+    if (impl.device && impl.free_mem && memory_) {
+        impl.free_mem(impl.device, static_cast<VkDeviceMemory>(memory_), nullptr);
+    }
+}
+
+Status VulkanBackend::CreateDescriptorBuffer(uint64_t size, DescriptorBuffer& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    if (!adapter_info_.descriptor_buffer_enabled) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device does not enable VK_EXT_descriptor_buffer");
+    }
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "the descriptor buffer has no size");
+    }
+    Impl& impl = *impl_;
+    if (!impl.create_buffer || !impl.get_buf_mem_reqs || !impl.alloc_mem ||
+        !impl.bind_buf_mem || !impl.map_mem || !impl.get_buffer_device_address) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan descriptor buffer functions");
+    }
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = nullptr;
+    if (impl.create_buffer(impl.device, &bci, nullptr, &buffer) != VK_SUCCESS || !buffer) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateBuffer failed");
+    }
+    VkMemoryRequirements reqs{};
+    impl.get_buf_mem_reqs(impl.device, buffer, &reqs);
+    const int32_t mtype = FindMemoryType(
+        impl.physical_device, impl.get_mem_props, reqs.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mtype < 0) {
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "no host-visible descriptor memory type");
+    }
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = reqs.size;
+    mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
+    VkDeviceMemory memory = nullptr;
+    if (impl.alloc_mem(impl.device, &mai, nullptr, &memory) != VK_SUCCESS || !memory) {
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkAllocateMemory failed");
+    }
+    if (impl.bind_buf_mem(impl.device, buffer, memory, 0) != VK_SUCCESS) {
+        impl.free_mem(impl.device, memory, nullptr);
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkBindBufferMemory failed");
+    }
+    void* mapped = nullptr;
+    if (impl.map_mem(impl.device, memory, 0, size, 0, &mapped) != VK_SUCCESS || !mapped) {
+        impl.free_mem(impl.device, memory, nullptr);
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkMapMemory failed");
+    }
+    const VkDeviceAddress address = impl.BufferAddress(buffer);
+    if (address == 0) {
+        if (impl.unmap_mem) impl.unmap_mem(impl.device, memory);
+        impl.free_mem(impl.device, memory, nullptr);
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkGetBufferDeviceAddress failed");
+    }
+    out.handle_ = buffer;
+    out.memory_ = memory;
+    out.mapped_ = mapped;
+    out.size_ = size;
+    out.address_ = address;
+    out.owner_ = this;
+    return Status::Ok();
+}
+
+Status VulkanBackend::CreateDescriptorBufferForLayout(const DescriptorSetLayout& layout,
+                                                      DescriptorBuffer& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.get_descriptor_layout_size ||
+        !layout.NativeHandle()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "missing Vulkan descriptor-buffer layout functions");
+    }
+    VkDeviceSize layout_size = 0;
+    impl.get_descriptor_layout_size(impl.device,
+                                    static_cast<VkDescriptorSetLayout>(layout.NativeHandle()),
+                                    &layout_size);
+    const gpu::vk::DescriptorBufferLayoutPlan plan = gpu::vk::PlanDescriptorBufferLayout(
+        layout_size, impl.descriptor_buffer_props.offset_alignment, 1u, 0u);
+    if (!plan.valid) {
+        return Status::Error(StatusCode::DeviceError, "descriptor buffer layout has no size");
+    }
+    return CreateDescriptorBuffer(plan.total_size, out);
+}
+
+Status VulkanBackend::CreateDescriptorBufferLayout(
+    const std::vector<DescriptorBinding>& bindings, DescriptorSetLayout& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.create_descriptor_set_layout) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device does not enable VK_EXT_descriptor_buffer");
+    }
+    std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
+    layout_bindings.reserve(bindings.size());
+    for (const DescriptorBinding& binding : bindings) {
+        VkDescriptorSetLayoutBinding entry{};
+        entry.binding = binding.binding;
+        entry.descriptorType = binding.descriptor_type;
+        entry.descriptorCount = binding.count;
+        entry.stageFlags = binding.stages;
+        layout_bindings.push_back(entry);
+    }
+    VkDescriptorSetLayoutCreateInfo lci{};
+    lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    lci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    lci.bindingCount = static_cast<uint32_t>(layout_bindings.size());
+    lci.pBindings = layout_bindings.data();
+    VkDescriptorSetLayout layout = nullptr;
+    if (impl.create_descriptor_set_layout(impl.device, &lci, nullptr, &layout) != VK_SUCCESS ||
+        !layout) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateDescriptorSetLayout failed");
+    }
+    out.handle_ = layout;
+    out.owner_ = this;
+    return Status::Ok();
+}
+
+Status VulkanBackend::CreatePushDescriptorSetLayout(
+    const std::vector<DescriptorBinding>& bindings, DescriptorSetLayout& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.push_descriptor_enabled || !impl.create_descriptor_set_layout) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device does not enable VK_KHR_push_descriptor");
+    }
+    std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
+    layout_bindings.reserve(bindings.size());
+    for (const DescriptorBinding& binding : bindings) {
+        VkDescriptorSetLayoutBinding entry{};
+        entry.binding = binding.binding;
+        entry.descriptorType = binding.descriptor_type;
+        entry.descriptorCount = binding.count;
+        entry.stageFlags = binding.stages;
+        layout_bindings.push_back(entry);
+    }
+    VkDescriptorSetLayoutCreateInfo lci{};
+    lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    lci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    lci.bindingCount = static_cast<uint32_t>(layout_bindings.size());
+    lci.pBindings = layout_bindings.data();
+    VkDescriptorSetLayout layout = nullptr;
+    if (impl.create_descriptor_set_layout(impl.device, &lci, nullptr, &layout) != VK_SUCCESS ||
+        !layout) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateDescriptorSetLayout failed");
+    }
+    out.handle_ = layout;
+    out.owner_ = this;
+    return Status::Ok();
+}
+
+Status VulkanBackend::WriteDescriptorBufferStorage(
+    const DescriptorBuffer& descriptor_buffer, const DescriptorSetLayout& layout,
+    uint64_t set_offset, uint32_t binding, uint32_t index, const Buffer& buffer,
+    uint64_t offset, uint64_t range, uint32_t descriptor_type) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.get_descriptor ||
+        !descriptor_buffer.mapped_ || !buffer.NativeHandle()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "missing Vulkan descriptor-buffer write functions");
+    }
+    const uint64_t descriptor_size =
+        gpu::vk::DescriptorBufferDescriptorSize(impl.descriptor_buffer_props, descriptor_type);
+    if (descriptor_type != gpu::vk::kDescriptorTypeStorageBuffer &&
+        descriptor_type != gpu::vk::kDescriptorTypeUniformBuffer &&
+        descriptor_type != gpu::vk::kDescriptorTypeStorageBufferDynamic &&
+        descriptor_type != gpu::vk::kDescriptorTypeUniformBufferDynamic) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer storage write needs a buffer type");
+    }
+    uint64_t target_offset = 0;
+    if (!impl.ResolveDescriptorBufferSlot(
+            static_cast<VkDescriptorSetLayout>(layout.NativeHandle()), set_offset, binding,
+            index, descriptor_size, descriptor_buffer.Size(), &target_offset)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer slot lies outside the layout or buffer");
+    }
+    const VkDeviceAddress address =
+        impl.BufferAddress(static_cast<VkBuffer>(buffer.NativeHandle()));
+    if (address == 0) {
+        return Status::Error(StatusCode::DeviceError, "vkGetBufferDeviceAddress failed");
+    }
+    VkDescriptorAddressInfoEXT address_info{};
+    address_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+    address_info.address = address + offset;
+    address_info.range = range;
+    address_info.format = 0;
+    VkDescriptorGetInfoEXT get{};
+    get.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    get.type = descriptor_type;
+    if (descriptor_type == gpu::vk::kDescriptorTypeUniformBuffer ||
+        descriptor_type == gpu::vk::kDescriptorTypeUniformBufferDynamic) {
+        get.data.pUniformBuffer = &address_info;
+    } else {
+        get.data.pStorageBuffer = &address_info;
+    }
+    auto* destination = static_cast<uint8_t*>(descriptor_buffer.mapped_) + target_offset;
+    impl.get_descriptor(impl.device, &get, static_cast<size_t>(descriptor_size), destination);
+    return Status::Ok();
+}
+
+Status VulkanBackend::WriteDescriptorBufferImage(
+    const DescriptorBuffer& descriptor_buffer, const DescriptorSetLayout& layout,
+    uint64_t set_offset, uint32_t binding, uint32_t index, const Image& image,
+    uint32_t layout_state, uint32_t descriptor_type) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.get_descriptor ||
+        !descriptor_buffer.mapped_ || !image.NativeView()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "missing Vulkan descriptor-buffer write functions");
+    }
+    const uint64_t descriptor_size =
+        gpu::vk::DescriptorBufferDescriptorSize(impl.descriptor_buffer_props, descriptor_type);
+    if (descriptor_type != gpu::vk::kDescriptorTypeSampledImage &&
+        descriptor_type != gpu::vk::kDescriptorTypeStorageImage) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer image write needs an image type");
+    }
+    uint64_t target_offset = 0;
+    if (!impl.ResolveDescriptorBufferSlot(
+            static_cast<VkDescriptorSetLayout>(layout.NativeHandle()), set_offset, binding,
+            index, descriptor_size, descriptor_buffer.Size(), &target_offset)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer slot lies outside the layout or buffer");
+    }
+    VkDescriptorImageInfo image_info{};
+    image_info.sampler = nullptr;
+    image_info.imageView = static_cast<VkImageView>(image.NativeView());
+    image_info.imageLayout = layout_state;
+    VkDescriptorGetInfoEXT get{};
+    get.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    get.type = descriptor_type;
+    if (descriptor_type == gpu::vk::kDescriptorTypeStorageImage) {
+        get.data.pStorageImage = &image_info;
+    } else {
+        get.data.pSampledImage = &image_info;
+    }
+    auto* destination = static_cast<uint8_t*>(descriptor_buffer.mapped_) + target_offset;
+    impl.get_descriptor(impl.device, &get, static_cast<size_t>(descriptor_size), destination);
+    return Status::Ok();
+}
+
+Status VulkanBackend::WriteDescriptorBufferSampler(
+    const DescriptorBuffer& descriptor_buffer, const DescriptorSetLayout& layout,
+    uint64_t set_offset, uint32_t binding, uint32_t index, const Sampler& sampler) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.get_descriptor ||
+        !descriptor_buffer.mapped_ || !sampler.NativeHandle()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "missing Vulkan descriptor-buffer sampler functions");
+    }
+    const uint64_t descriptor_size = impl.descriptor_buffer_props.sampler_size;
+    uint64_t target_offset = 0;
+    if (!impl.ResolveDescriptorBufferSlot(
+            static_cast<VkDescriptorSetLayout>(layout.NativeHandle()), set_offset, binding,
+            index, descriptor_size, descriptor_buffer.Size(), &target_offset)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer slot lies outside the layout or buffer");
+    }
+    if (descriptor_size > 0x7FFFFFFFu) {
+        return Status::Error(StatusCode::DeviceError, "sampler descriptor is too large to intern");
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(descriptor_size));
+    VkSampler native_sampler = static_cast<VkSampler>(sampler.NativeHandle());
+    VkDescriptorGetInfoEXT get{};
+    get.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    get.type = gpu::vk::kDescriptorTypeSampler;
+    get.data.pSampler = &native_sampler;
+    impl.get_descriptor(impl.device, &get, bytes.size(), bytes.data());
+    const uint32_t slot =
+        impl.sampler_interner.Intern(bytes.data(), static_cast<uint32_t>(bytes.size()));
+    const uint8_t* interned = impl.sampler_interner.Bytes(slot);
+    if (slot == gpu::vk::SamplerDescriptorInterner::kNoSlot || !interned) {
+        return Status::Error(StatusCode::DeviceError, "sampler descriptor interning failed");
+    }
+    std::memcpy(static_cast<uint8_t*>(descriptor_buffer.mapped_) + target_offset, interned,
+                static_cast<size_t>(descriptor_size));
+    return Status::Ok();
+}
+
+Status VulkanBackend::WriteDescriptorBufferCombined(
+    const DescriptorBuffer& descriptor_buffer, const DescriptorSetLayout& layout,
+    uint64_t set_offset, uint32_t binding, uint32_t index, const Image& image,
+    const Sampler& sampler, uint32_t layout_state) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.get_descriptor ||
+        !descriptor_buffer.mapped_ || !image.NativeView() || !sampler.NativeHandle()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "missing Vulkan descriptor-buffer combined functions");
+    }
+    const uint64_t descriptor_size =
+        impl.descriptor_buffer_props.combined_image_sampler_size;
+    uint64_t target_offset = 0;
+    if (!impl.ResolveDescriptorBufferSlot(
+            static_cast<VkDescriptorSetLayout>(layout.NativeHandle()), set_offset, binding,
+            index, descriptor_size, descriptor_buffer.Size(), &target_offset)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the descriptor buffer slot lies outside the layout or buffer");
+    }
+    VkDescriptorImageInfo image_info{};
+    image_info.sampler = static_cast<VkSampler>(sampler.NativeHandle());
+    image_info.imageView = static_cast<VkImageView>(image.NativeView());
+    image_info.imageLayout = layout_state;
+    VkDescriptorGetInfoEXT get{};
+    get.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    get.type = gpu::vk::kDescriptorTypeCombinedImageSampler;
+    get.data.pCombinedImageSampler = &image_info;
+    auto* destination = static_cast<uint8_t*>(descriptor_buffer.mapped_) + target_offset;
+    impl.get_descriptor(impl.device, &get, static_cast<size_t>(descriptor_size), destination);
+    return Status::Ok();
+}
+
+void VulkanBackend::CmdBindDescriptorBuffers(CommandList& list, const DescriptorBuffer& buffer) {
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled || !impl.cmd_bind_descriptor_buffers ||
+        !list.handle_ || !buffer.handle_ || buffer.address_ == 0) {
+        return;
+    }
+    VkDescriptorBufferBindingInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+    info.address = buffer.address_;
+    info.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                 VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+    impl.cmd_bind_descriptor_buffers(static_cast<VkCommandBuffer>(list.handle_), 1u, &info);
+}
+
+void VulkanBackend::CmdSetDescriptorBufferOffsets(CommandList& list, const Pipeline& pipeline,
+                                                  uint32_t first_set, uint32_t buffer_index,
+                                                  uint64_t offset) {
+    Impl& impl = *impl_;
+    if (!adapter_info_.descriptor_buffer_enabled ||
+        !impl.cmd_set_descriptor_buffer_offsets || !list.handle_ ||
+        !pipeline.NativeLayout()) {
+        return;
+    }
+    const uint32_t bind_point = pipeline.IsCompute() ? 1u : 0u;
+    const VkDeviceSize vk_offset = offset;
+    impl.cmd_set_descriptor_buffer_offsets(
+        static_cast<VkCommandBuffer>(list.handle_), bind_point,
+        static_cast<VkPipelineLayout>(pipeline.NativeLayout()), first_set, 1u,
+        &buffer_index, &vk_offset);
+}
+
+void VulkanBackend::CmdPushDescriptorSet(CommandList& list, const Pipeline& pipeline,
+                                         uint32_t set,
+                                         const std::vector<PushDescriptorWrite>& writes) {
+    Impl& impl = *impl_;
+    if (!adapter_info_.push_descriptor_enabled || !impl.cmd_push_descriptor_set ||
+        !list.handle_ || !pipeline.NativeLayout() || writes.empty()) {
+        return;
+    }
+    std::vector<VkDescriptorBufferInfo> buffer_infos(writes.size());
+    std::vector<VkDescriptorImageInfo> image_infos(writes.size());
+    std::vector<VkWriteDescriptorSet> vk_writes;
+    vk_writes.reserve(writes.size());
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const PushDescriptorWrite& source = writes[i];
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstBinding = source.binding;
+        write.dstArrayElement = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = source.descriptor_type;
+        const bool buffer_type =
+            source.descriptor_type == gpu::vk::kDescriptorTypeUniformBuffer ||
+            source.descriptor_type == gpu::vk::kDescriptorTypeStorageBuffer ||
+            source.descriptor_type == gpu::vk::kDescriptorTypeUniformBufferDynamic ||
+            source.descriptor_type == gpu::vk::kDescriptorTypeStorageBufferDynamic;
+        if (buffer_type) {
+            if (!source.buffer || !source.buffer->NativeHandle()) continue;
+            buffer_infos[i].buffer = static_cast<VkBuffer>(source.buffer->NativeHandle());
+            buffer_infos[i].offset = source.offset;
+            buffer_infos[i].range = source.range;
+            write.pBufferInfo = &buffer_infos[i];
+        } else if (source.descriptor_type == gpu::vk::kDescriptorTypeSampler) {
+            if (!source.sampler || !source.sampler->NativeHandle()) continue;
+            image_infos[i].sampler = static_cast<VkSampler>(source.sampler->NativeHandle());
+            image_infos[i].imageView = nullptr;
+            image_infos[i].imageLayout = gpu::vk::kImageLayoutUndefined;
+            write.pImageInfo = &image_infos[i];
+        } else if (source.descriptor_type == gpu::vk::kDescriptorTypeSampledImage ||
+                   source.descriptor_type == gpu::vk::kDescriptorTypeStorageImage ||
+                   source.descriptor_type == gpu::vk::kDescriptorTypeCombinedImageSampler) {
+            if (!source.image || !source.image->NativeView()) continue;
+            if (source.descriptor_type == gpu::vk::kDescriptorTypeCombinedImageSampler) {
+                if (!source.sampler || !source.sampler->NativeHandle()) continue;
+                image_infos[i].sampler =
+                    static_cast<VkSampler>(source.sampler->NativeHandle());
+            } else {
+                image_infos[i].sampler = nullptr;
+            }
+            image_infos[i].imageView = static_cast<VkImageView>(source.image->NativeView());
+            image_infos[i].imageLayout = source.image_layout;
+            write.pImageInfo = &image_infos[i];
+        } else {
+            continue;
+        }
+        vk_writes.push_back(write);
+    }
+    if (vk_writes.empty()) {
+        return;
+    }
+    const uint32_t bind_point = pipeline.IsCompute() ? 1u : 0u;
+    impl.cmd_push_descriptor_set(
+        static_cast<VkCommandBuffer>(list.handle_), bind_point,
+        static_cast<VkPipelineLayout>(pipeline.NativeLayout()), set,
+        static_cast<uint32_t>(vk_writes.size()), vk_writes.data());
+}
+
+uint32_t VulkanBackend::DescriptorBufferSamplerInternedCount() const noexcept {
+    return impl_ ? impl_->sampler_interner.InternedCount() : 0u;
+}
+
+uint32_t VulkanBackend::DescriptorBufferSamplerInterningHits() const noexcept {
+    return impl_ ? impl_->sampler_interner.HitCount() : 0u;
 }
 
 // --- The pipelines -----------------------------------------------------------

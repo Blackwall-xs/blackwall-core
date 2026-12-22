@@ -148,6 +148,7 @@ constexpr uint32_t kImageUsageTransferSrc = 0x00000001u;
 constexpr uint32_t kImageUsageColorAttachment = 0x00000010u;          // COLOR_ATTACHMENT_BIT
 constexpr uint32_t kImageUsageDepthStencilAttachment = 0x00000020u;   // DEPTH_STENCIL_ATTACHMENT_BIT
 constexpr uint32_t kFormatR8G8B8A8Unorm = 37u;
+constexpr uint32_t kDescriptorTypeSampler = 0u;
 constexpr uint32_t kDescriptorTypeStorageBuffer = 7u;
 constexpr uint32_t kShaderStageCompute = 0x00000020u;
 
@@ -1055,6 +1056,225 @@ void RunTimelineStage(blackwall::VulkanBackend& vk) {
     std::cout << "[PASS] timeline semaphore queue: host signal/wait and device submit ordering\n";
 }
 
+// --- Issue #1004: descriptor buffers and push descriptors -------------------
+
+// Dispatches the compute stage through VK_EXT_descriptor_buffer: the input and
+// output storage-buffer descriptors are extracted with vkGetDescriptorEXT into
+// one host-visible descriptor buffer, bound with vkCmdBindDescriptorBuffersEXT
+// and selected with vkCmdSetDescriptorBufferOffsetsEXT. The readback must match
+// the same 3*x+7 values the legacy descriptor-set stage checks.
+void RunDescriptorBufferStage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsDescriptorBuffers()) {
+        std::cout << "[SKIP] descriptor buffer binding (not enabled on this device or switch)\n";
+        return;
+    }
+    constexpr uint32_t kElementCount = 256;
+    constexpr uint32_t kGroupSize = 64;
+    constexpr uint64_t kByteSize = kElementCount * sizeof(uint32_t);
+
+    std::vector<uint32_t> input(kElementCount);
+    for (uint32_t i = 0; i < kElementCount; ++i) {
+        input[i] = i * 13u + 9u;
+    }
+    blackwall::VulkanBackend::BufferDesc input_desc;
+    input_desc.size = kByteSize;
+    input_desc.usage = kBufferUsageStorage;
+    input_desc.host_visible = true;
+    input_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer input_buffer;
+    SX_REQUIRE(vk.CreateBuffer(input_desc, input_buffer).ok());
+    SX_REQUIRE(input_buffer.Write(input.data(), kByteSize));
+
+    blackwall::VulkanBackend::BufferDesc output_desc;
+    output_desc.size = kByteSize;
+    output_desc.usage = kBufferUsageStorage;
+    output_desc.host_visible = false;
+    output_desc.device_local = true;
+    blackwall::VulkanBackend::Buffer output_buffer;
+    SX_REQUIRE(vk.CreateBuffer(output_desc, output_buffer).ok());
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = kByteSize;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback_buffer;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback_buffer).ok());
+
+    std::vector<blackwall::VulkanBackend::DescriptorBinding> bindings(2);
+    bindings[0].binding = 0;
+    bindings[0].count = 1;
+    bindings[0].descriptor_type = kDescriptorTypeStorageBuffer;
+    bindings[0].stages = kShaderStageCompute;
+    bindings[1].binding = 1;
+    bindings[1].count = 1;
+    bindings[1].descriptor_type = kDescriptorTypeStorageBuffer;
+    bindings[1].stages = kShaderStageCompute;
+
+    blackwall::VulkanBackend::DescriptorSetLayout set_layout;
+    SX_REQUIRE(vk.CreateDescriptorBufferLayout(bindings, set_layout).ok());
+    blackwall::VulkanBackend::DescriptorBuffer descriptor_buffer;
+    SX_REQUIRE(vk.CreateDescriptorBufferForLayout(set_layout, descriptor_buffer).ok());
+    SX_REQUIRE(descriptor_buffer.NativeHandle() != nullptr);
+    SX_REQUIRE(descriptor_buffer.Size() > 0u);
+    SX_REQUIRE(descriptor_buffer.DeviceAddress() != 0u);
+    SX_REQUIRE(vk.WriteDescriptorBufferStorage(descriptor_buffer, set_layout, 0u, 0u, 0u,
+                                               input_buffer, 0u, kByteSize)
+                   .ok());
+    SX_REQUIRE(vk.WriteDescriptorBufferStorage(descriptor_buffer, set_layout, 0u, 1u, 0u,
+                                               output_buffer, 0u, kByteSize)
+                   .ok());
+
+    blackwall::VulkanBackend::GraphicsPipelineDesc pipeline_desc;
+    pipeline_desc.compute_spirv.assign(kComputeSpirv,
+                                       kComputeSpirv + sizeof(kComputeSpirv) / sizeof(uint32_t));
+    blackwall::VulkanBackend::Pipeline pipeline;
+    SX_REQUIRE(vk.CreateComputePipeline(pipeline_desc, set_layout, pipeline).ok());
+
+    blackwall::VulkanBackend::CommandList list;
+    SX_REQUIRE(vk.BeginCommandList(list).ok());
+    vk.CmdBindDescriptorBuffers(list, descriptor_buffer);
+    vk.CmdBindPipeline(list, pipeline);
+    vk.CmdSetDescriptorBufferOffsets(list, pipeline, 0u, 0u, 0u);
+    vk.CmdDispatch(list, kElementCount / kGroupSize, 1, 1);
+    vk.CmdTransitionBuffer(list, output_buffer,
+                           blackwall::gpu::vk::ResourceState::kUnorderedAccess,
+                           blackwall::gpu::vk::ResourceState::kCopySource);
+    vk.CmdCopyBuffer(list, output_buffer, readback_buffer, 0, 0, kByteSize);
+    SX_REQUIRE(vk.EndCommandList(list).ok());
+    SX_REQUIRE(vk.SubmitAndWait(list).ok());
+
+    const void* mapped = readback_buffer.Map();
+    SX_REQUIRE(mapped != nullptr);
+    const auto* results = static_cast<const uint32_t*>(mapped);
+    uint32_t mismatches = 0;
+    for (uint32_t i = 0; i < kElementCount; ++i) {
+        if (results[i] != input[i] * 3u + 7u) {
+            ++mismatches;
+        }
+    }
+    readback_buffer.Unmap();
+    SX_REQUIRE(mismatches == 0);
+
+    // Sampler descriptors go through vkGetDescriptorEXT and byte interning:
+    // writing the same sampler twice must reuse the stored descriptor bytes.
+    blackwall::VulkanBackend::Sampler sampler;
+    SX_REQUIRE(vk.CreateSampler(1u, 1u, sampler).ok());
+    std::vector<blackwall::VulkanBackend::DescriptorBinding> sampler_bindings(1);
+    sampler_bindings[0].binding = 0;
+    sampler_bindings[0].count = 2;
+    sampler_bindings[0].descriptor_type = kDescriptorTypeSampler;
+    sampler_bindings[0].stages = kShaderStageCompute;
+    blackwall::VulkanBackend::DescriptorSetLayout sampler_layout;
+    SX_REQUIRE(vk.CreateDescriptorBufferLayout(sampler_bindings, sampler_layout).ok());
+    blackwall::VulkanBackend::DescriptorBuffer sampler_buffer;
+    SX_REQUIRE(vk.CreateDescriptorBufferForLayout(sampler_layout, sampler_buffer).ok());
+    const uint32_t interned_before = vk.DescriptorBufferSamplerInternedCount();
+    const uint32_t hits_before = vk.DescriptorBufferSamplerInterningHits();
+    SX_REQUIRE(vk.WriteDescriptorBufferSampler(sampler_buffer, sampler_layout, 0u, 0u, 0u,
+                                               sampler)
+                   .ok());
+    SX_REQUIRE(vk.WriteDescriptorBufferSampler(sampler_buffer, sampler_layout, 0u, 0u, 1u,
+                                               sampler)
+                   .ok());
+    SX_REQUIRE(vk.DescriptorBufferSamplerInternedCount() == interned_before + 1u);
+    SX_REQUIRE(vk.DescriptorBufferSamplerInterningHits() == hits_before + 1u);
+    std::cout << "[PASS] descriptor buffer binding: compute dispatch and sampler interning\n";
+}
+
+// Dispatches the same compute shader through VK_KHR_push_descriptor: the two
+// storage buffers are written with vkCmdPushDescriptorSetKHR against a layout
+// created with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR.
+void RunPushDescriptorStage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsPushDescriptors()) {
+        std::cout << "[SKIP] push descriptors (not enabled on this device or switch)\n";
+        return;
+    }
+    constexpr uint32_t kElementCount = 256;
+    constexpr uint32_t kGroupSize = 64;
+    constexpr uint64_t kByteSize = kElementCount * sizeof(uint32_t);
+
+    std::vector<uint32_t> input(kElementCount);
+    for (uint32_t i = 0; i < kElementCount; ++i) {
+        input[i] = i * 19u + 5u;
+    }
+    blackwall::VulkanBackend::BufferDesc input_desc;
+    input_desc.size = kByteSize;
+    input_desc.usage = kBufferUsageStorage;
+    input_desc.host_visible = true;
+    input_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer input_buffer;
+    SX_REQUIRE(vk.CreateBuffer(input_desc, input_buffer).ok());
+    SX_REQUIRE(input_buffer.Write(input.data(), kByteSize));
+
+    blackwall::VulkanBackend::BufferDesc output_desc;
+    output_desc.size = kByteSize;
+    output_desc.usage = kBufferUsageStorage;
+    output_desc.host_visible = false;
+    output_desc.device_local = true;
+    blackwall::VulkanBackend::Buffer output_buffer;
+    SX_REQUIRE(vk.CreateBuffer(output_desc, output_buffer).ok());
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = kByteSize;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback_buffer;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback_buffer).ok());
+
+    std::vector<blackwall::VulkanBackend::DescriptorBinding> bindings(2);
+    bindings[0].binding = 0;
+    bindings[0].count = 1;
+    bindings[0].descriptor_type = kDescriptorTypeStorageBuffer;
+    bindings[0].stages = kShaderStageCompute;
+    bindings[1].binding = 1;
+    bindings[1].count = 1;
+    bindings[1].descriptor_type = kDescriptorTypeStorageBuffer;
+    bindings[1].stages = kShaderStageCompute;
+
+    blackwall::VulkanBackend::DescriptorSetLayout push_layout;
+    SX_REQUIRE(vk.CreatePushDescriptorSetLayout(bindings, push_layout).ok());
+    blackwall::VulkanBackend::GraphicsPipelineDesc pipeline_desc;
+    pipeline_desc.compute_spirv.assign(kComputeSpirv,
+                                       kComputeSpirv + sizeof(kComputeSpirv) / sizeof(uint32_t));
+    blackwall::VulkanBackend::Pipeline pipeline;
+    SX_REQUIRE(vk.CreateComputePipeline(pipeline_desc, push_layout, pipeline).ok());
+
+    std::vector<blackwall::VulkanBackend::PushDescriptorWrite> writes(2);
+    writes[0].binding = 0;
+    writes[0].descriptor_type = kDescriptorTypeStorageBuffer;
+    writes[0].buffer = &input_buffer;
+    writes[0].range = kByteSize;
+    writes[1].binding = 1;
+    writes[1].descriptor_type = kDescriptorTypeStorageBuffer;
+    writes[1].buffer = &output_buffer;
+    writes[1].range = kByteSize;
+
+    blackwall::VulkanBackend::CommandList list;
+    SX_REQUIRE(vk.BeginCommandList(list).ok());
+    vk.CmdBindPipeline(list, pipeline);
+    vk.CmdPushDescriptorSet(list, pipeline, 0u, writes);
+    vk.CmdDispatch(list, kElementCount / kGroupSize, 1, 1);
+    vk.CmdTransitionBuffer(list, output_buffer,
+                           blackwall::gpu::vk::ResourceState::kUnorderedAccess,
+                           blackwall::gpu::vk::ResourceState::kCopySource);
+    vk.CmdCopyBuffer(list, output_buffer, readback_buffer, 0, 0, kByteSize);
+    SX_REQUIRE(vk.EndCommandList(list).ok());
+    SX_REQUIRE(vk.SubmitAndWait(list).ok());
+
+    const void* mapped = readback_buffer.Map();
+    SX_REQUIRE(mapped != nullptr);
+    const auto* results = static_cast<const uint32_t*>(mapped);
+    uint32_t mismatches = 0;
+    for (uint32_t i = 0; i < kElementCount; ++i) {
+        if (results[i] != input[i] * 3u + 7u) {
+            ++mismatches;
+        }
+    }
+    readback_buffer.Unmap();
+    SX_REQUIRE(mismatches == 0);
+    std::cout << "[PASS] push descriptors: compute dispatch verified\n";
+}
+
 int main() {
     // The stage reports must reach the log even when a driver call dies, which
     // is why the test does not rely on the stream's own buffering.
@@ -1075,6 +1295,8 @@ int main() {
     SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
     RunSynchronization2Stage(vk);
     RunTimelineStage(vk);
+    RunDescriptorBufferStage(vk);
+    RunPushDescriptorStage(vk);
 
     // The live pipelines and the swap chain need the same device, so every
     // stage runs before it is shut down.
@@ -1178,6 +1400,10 @@ int main() {
               << info.synchronization2_enabled
               << ", timeline=" << info.supports_timeline_semaphore << "/"
               << info.timeline_semaphore_enabled
+              << ", descriptor_buffer=" << info.supports_descriptor_buffer << "/"
+              << info.descriptor_buffer_enabled
+              << ", push_descriptor=" << info.supports_push_descriptor << "/"
+              << info.push_descriptor_enabled
               << ", vkd3d_proton=" << info.vkd3d_proton_available << ")\n";
     return 0;
 }

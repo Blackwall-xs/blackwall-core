@@ -38,6 +38,9 @@ struct ExtensionBan {
 };
 
 // True when the extension is banned for this vendor and driver version.
+// The descriptor-buffer and push-descriptor paths (issue #1004) consult the
+// same table for VK_EXT_descriptor_buffer and VK_KHR_push_descriptor before
+// either extension joins the device create request.
 bool ExtensionBanned(std::string_view extension, uint32_t vendor_id,
                      uint32_t driver_version);
 

@@ -830,6 +830,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_USER_XUID", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1004: the descriptor buffer and push descriptor binding paths
+        // change runtime binding work only; no cached bytes or identity change.
+        {"BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WAIT_HOLDER_PROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
