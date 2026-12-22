@@ -688,6 +688,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // manifest; arming it changes no cached bytes and no cache identity.
         // Issue #642: the shader-family pre-request only queues work on the
         // pool; it changes no cached bytes and no cache identity.
+        // Issue #996: the constant-specialized PSO twins are built beside the
+        // generic state at draw time and change no cached bytes or cache identity.
+        {"BLACKWALL_PIPELINE_CONST_SPECIALIZATION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #593: the per-frame compile wait budget and the free-memory gate

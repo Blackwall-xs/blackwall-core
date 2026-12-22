@@ -104,6 +104,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_LOOP_PHI_WIRING", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_LOOP_REPORT", "shader translation report, not a title behaviour"},
     {"BLACKWALL_LOOP_SHAPE", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_PIPELINE_CONST_SPECIALIZATION", "PSO specialization policy, armed through its environment switch"},
     {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", "warm-cache pre-request policy, armed through its environment switch"},
     {"BLACKWALL_PIPELINE_WARMUP", "warm-cache preload policy, armed through its environment switch"},
     {"BLACKWALL_PIX3_EVENTS", "PIX3 marker emission, not a title behaviour"},

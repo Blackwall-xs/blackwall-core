@@ -1266,6 +1266,14 @@ struct D3D12XsDeviceState {
     std::unordered_map<uint64_t, std::unique_ptr<PipelineStateEntry>> psos;
     uint64_t pso_cache_hits = 0;
     uint64_t pso_cache_misses = 0;
+    // Issue #996: the constant-specialized PSO twin counters this device
+    // reports through D3D12XboxGetPipelineCacheStats. They move only while the
+    // switch is armed; with it off every one stays zero.
+    uint64_t pso_const_twin_twins = 0;
+    uint64_t pso_const_twin_compiles = 0;
+    uint64_t pso_const_twin_compile_failures = 0;
+    uint64_t pso_const_twin_hits = 0;
+    uint64_t pso_const_twin_fallbacks = 0;
     // F29: the stable digest of each cached state, so a sweep can name a state by
     // the digest both the blob cache and the residency tracker use and find the
     // device's own cache entry for it. A state the device holds without an entry
@@ -2440,6 +2448,18 @@ bool MemoryWaitWatcherEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BLACKWALL_MEMORY_WAIT_WATCHER");
         return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// Issue #996: constant-specialized PSO twins. Class B and off unless the run
+// passes exact "1"; with it off no description is kept for a twin, no twin is
+// compiled or registered, and every draw and dispatch binds the generic PSO
+// exactly as it did before.
+bool ConstSpecializationArmed() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_PIPELINE_CONST_SPECIALIZATION");
+        return blackwall::gpu::PipelineConstSpecializationFromValue(v);
     }();
     return enabled;
 }
@@ -4839,6 +4859,53 @@ struct KeptGraphicsState {
     bool has_geometry_shader() const { return desc.GS.BytecodeLength != 0; }
     bool has_pixel_shader() const { return desc.PS.BytecodeLength != 0; }
 };
+
+// Issue #996: the translated description a specialized twin is rebuilt from.
+// It owns the stage bytecode copies and holds a reference to the host root
+// signature, so a twin built at draw time reads memory the title may already
+// have released.
+struct KeptTwinGraphicsState {
+    KeptGraphicsState kept;
+    ID3D12RootSignature* root_sig = nullptr;
+
+    ~KeptTwinGraphicsState() {
+        if (root_sig) root_sig->Release();
+    }
+
+    void Keep(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source) {
+        kept.Keep(source);
+        if (source.pRootSignature) {
+            root_sig = source.pRootSignature;
+            root_sig->AddRef();
+            kept.desc.pRootSignature = root_sig;
+        }
+    }
+};
+
+struct KeptTwinComputeState {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    std::vector<uint8_t> cs;
+    ID3D12RootSignature* root_sig = nullptr;
+
+    ~KeptTwinComputeState() {
+        if (root_sig) root_sig->Release();
+    }
+
+    void Keep(const D3D12_COMPUTE_PIPELINE_STATE_DESC& source) {
+        desc = source;
+        if (source.pRootSignature) {
+            root_sig = source.pRootSignature;
+            root_sig->AddRef();
+            desc.pRootSignature = root_sig;
+        }
+        if (source.CS.pShaderBytecode && source.CS.BytecodeLength != 0) {
+            const auto* bytes = static_cast<const uint8_t*>(source.CS.pShaderBytecode);
+            cs.assign(bytes, bytes + source.CS.BytecodeLength);
+            desc.CS = {cs.data(), cs.size()};
+        }
+        desc.CachedPSO = {nullptr, 0};
+    }
+};
 #endif
 
 struct XboxD3D12SimpleObjectProxy {
@@ -4922,7 +4989,17 @@ struct XboxD3D12SimpleObjectProxy {
     // slot switch was off or is not a graphics state. The derived-state entry
     // point reads the retained description through it.
     std::uint32_t retained_pso_id = 0;
+    // Issue #996: the constant-specialized twins beside this generic state.
+    // Built on the first draw or dispatch with the switch armed; null with it
+    // off. The state's own translated description is kept beside it so a twin
+    // can be rebuilt under the assumptions observed on the command list.
+    std::shared_ptr<blackwall::gpu::PsoConstantTwinSet> constant_twins;
 #if defined(_WIN32)
+    std::shared_ptr<KeptTwinGraphicsState> twin_graphics_state;
+    std::shared_ptr<KeptTwinComputeState> twin_compute_state;
+    uint32_t twin_compute_shape = 0;
+    std::mutex constant_twin_mutex;
+    std::vector<ID3D12PipelineState*> constant_twin_psos;
     // F8: the graphics state this one was built from, kept only while the
     // extended-slot switch is on. A derived state and a masked variant of this
     // state are rebuilt from it, because the host has neither call. The pointer
@@ -4972,6 +5049,16 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_
             if (variant.second) variant.second->Release();
         }
         obj->mask_variants.clear();
+        {
+            std::lock_guard<std::mutex> lock(obj->constant_twin_mutex);
+            for (ID3D12PipelineState* twin : obj->constant_twin_psos) {
+                if (twin) twin->Release();
+            }
+            obj->constant_twin_psos.clear();
+        }
+        if (obj->constant_twins) obj->constant_twins->Clear();
+        obj->twin_graphics_state.reset();
+        obj->twin_compute_state.reset();
         if (obj->pc_obj_extended) obj->pc_obj_extended->Release();
         if (obj->pc_obj) obj->pc_obj->Release();
 #endif
@@ -14456,6 +14543,129 @@ void SpeculativelyPrepareGpuVaPages(XboxD3D12GraphicsCommandListProxy* obj, bool
     }
 }
 
+#if defined(_WIN32)
+// Issue #996: the constant words the list has bound for this draw or dispatch,
+// keyed by root constant slot and dword offset. The snapshot is rebuilt from
+// the list's own root argument record at every call, so it always names the
+// values the command that follows will read.
+void BuildConstantSpecializationSnapshot(const XboxD3D12GraphicsCommandListProxy* obj,
+                                        bool compute,
+                                        blackwall::gpu::PsoConstantSnapshot* out) {
+    if (!obj || !out) return;
+    out->Clear();
+    const std::vector<ComputeRootArgument>& args =
+        compute ? obj->compute_root_args : obj->graphics_root_args;
+    for (const ComputeRootArgument& arg : args) {
+        if (arg.kind != 0 || arg.constants.empty()) continue;
+        for (size_t i = 0; i < arg.constants.size(); ++i) {
+            if (out->size() >= blackwall::gpu::kMaxConstantTwinAssumptions) return;
+            out->Set(blackwall::gpu::PsoConstantSource::kRootConstant, arg.slot,
+                     static_cast<uint32_t>(i), arg.constants[i]);
+        }
+    }
+}
+
+// Folds the twin set's own counter movement into the device state the stats
+// API reads. Called with no device lock held.
+void PublishConstantTwinCounters(uint64_t device_handle,
+                                 const blackwall::gpu::ConstantTwinStats& before,
+                                 const blackwall::gpu::ConstantTwinStats& after) {
+    if (device_handle == 0) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return;
+    D3D12XsDeviceState& dev = *it->second;
+    dev.pso_const_twin_twins += after.twins - before.twins;
+    dev.pso_const_twin_compiles += after.compiles - before.compiles;
+    dev.pso_const_twin_compile_failures += after.compile_failures - before.compile_failures;
+}
+
+void NoteConstantTwinOutcome(uint64_t device_handle,
+                             blackwall::gpu::ConstantTwinSelection outcome) {
+    if (device_handle == 0) return;
+    if (outcome != blackwall::gpu::ConstantTwinSelection::kTwinHit &&
+        outcome != blackwall::gpu::ConstantTwinSelection::kTwinFallback) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return;
+    D3D12XsDeviceState& dev = *it->second;
+    if (outcome == blackwall::gpu::ConstantTwinSelection::kTwinHit) {
+        dev.pso_const_twin_hits += 1;
+    } else {
+        dev.pso_const_twin_fallbacks += 1;
+    }
+}
+
+// Validates the active state's recorded constant assumptions against the list's
+// current constants right before a draw or dispatch. Every assumption holds
+// selects the specialized twin; any mismatch selects the generic PSO and counts
+// a fallback, so the command always runs under the state the guest selected.
+// With the switch off, or before any twin is registered, the generic PSO the
+// list already bound stays in place.
+void ApplyConstantSpecializedPipeline(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
+    if (!obj || !obj->pc_list || !ConstSpecializationArmed()) return;
+    if (obj->last_pso_token == 0) return;
+    auto* pso = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(obj->last_pso_token);
+    if (!pso || !pso->pc_obj || !pso->constant_twins) return;
+
+    blackwall::gpu::PsoConstantSnapshot snapshot;
+    BuildConstantSpecializationSnapshot(obj, compute, &snapshot);
+
+    {
+        std::lock_guard<std::mutex> lock(pso->constant_twin_mutex);
+        blackwall::gpu::ConstantTwinStats before = pso->constant_twins->Stats();
+        const auto compile = [pso, obj, compute](
+                                  uint64_t twin_key,
+                                  const std::vector<blackwall::gpu::PsoConstantAssumption>&,
+                                  uintptr_t* out_twin) -> bool {
+            if (!out_twin) return false;
+            *out_twin = 0;
+            ID3D12PipelineState* twin = nullptr;
+            if (compute) {
+                if (!pso->twin_compute_state) return false;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC desc = pso->twin_compute_state->desc;
+                desc.CachedPSO = {nullptr, 0};
+                const HRESULT hr = GuardedCreateComputePipeline(
+                    obj->pc_device, desc, &twin, twin_key, 0, pso->twin_compute_shape, nullptr);
+                if (FAILED(hr) || !twin) return false;
+            } else {
+                if (!pso->twin_graphics_state) return false;
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC desc =
+                    pso->twin_graphics_state->kept.desc;
+                desc.CachedPSO = {nullptr, 0};
+                const HRESULT hr = GuardedCreateGraphicsPipeline(
+                    obj->pc_device, desc, &twin, twin_key, 0, /*count_compile=*/false);
+                if (FAILED(hr) || !twin) return false;
+            }
+            pso->constant_twin_psos.push_back(twin);
+            *out_twin = reinterpret_cast<uintptr_t>(twin);
+            return true;
+        };
+        // An empty snapshot has no assumptions to specialize on; a twin an
+        // earlier draw registered still gets validated below and mismatches.
+        if (!snapshot.Empty()) {
+            (void)pso->constant_twins->EnsureTwin(snapshot, compile);
+        }
+        blackwall::gpu::ConstantTwinStats after = pso->constant_twins->Stats();
+        PublishConstantTwinCounters(pso->owner_device_handle, before, after);
+    }
+
+    const uintptr_t generic = reinterpret_cast<uintptr_t>(pso->pc_obj);
+    const blackwall::gpu::ConstantTwinDecision decision =
+        pso->constant_twins->Select(generic, snapshot, /*armed=*/true);
+    NoteConstantTwinOutcome(pso->owner_device_handle, decision.outcome);
+    const uintptr_t chosen = decision.pso != 0 ? decision.pso : generic;
+    if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kPipeline, 0u, chosen)) {
+        // The waiting draws and dispatches reach the host list first, so the
+        // state change stays in command order.
+        DrainDeferredShimCalls(obj);
+        obj->pc_list->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(chosen));
+    }
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     void* self, uintptr_t vCount, uintptr_t iCount, uintptr_t startV, uintptr_t startI) {
     g_draw_instanced_count.fetch_add(1, std::memory_order_relaxed);
@@ -14471,6 +14681,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
         ApplyGuestRootBindings(obj, /*compute=*/false);
         BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        ApplyConstantSpecializedPipeline(obj, /*compute=*/false);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         // i443: the draw writes every target bound for writing, so a fast clear
         // the table held for one of them ends here.
@@ -14579,6 +14790,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         ApplyGuestRootBindings(obj, /*compute=*/false);
         BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        ApplyConstantSpecializedPipeline(obj, /*compute=*/false);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         NoteBoundWriteTargets(obj);
         // F8: an indexed rectangle list names four indices per rectangle, which
@@ -14642,6 +14854,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
         ApplyGuestRootBindings(obj, /*compute=*/true);
         BindRuntimeCoverageTable(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
+        ApplyConstantSpecializedPipeline(obj, /*compute=*/true);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/true);
         // i443: a dispatch writes the bound targets too, so the table ends
         // their fast clear the same way a draw does.
@@ -21886,6 +22099,17 @@ intptr_t CreateGraphicsPipelineStateBody(
     proxy->shader_heap_bytes = shader_bytes;
     // F8: what a derived state or a masked variant of this one is rebuilt from.
     proxy->graphics_state = std::move(kept_state);
+    // Issue #996: with the switch armed, keep the translated description and an
+    // empty twin set beside the generic state. No twin is compiled until a draw
+    // or dispatch shows the constants the state runs under.
+    if (ConstSpecializationArmed()) {
+        proxy->twin_graphics_state = std::make_shared<KeptTwinGraphicsState>();
+        proxy->twin_graphics_state->Keep(desc);
+        proxy->constant_twins = std::make_shared<blackwall::gpu::PsoConstantTwinSet>(
+            state_digest != 0 ? state_digest : manifest_key,
+            blackwall::gpu::kDefaultMaxConstantTwinsPerPso,
+            blackwall::gpu::kMaxConstantTwinAssumptions);
+    }
     // F71: the description and its shader blobs are retained here, so the
     // derived-state entry point can rebuild from a description the title may
     // already have freed. Identical descriptions and identical blobs retain
@@ -22420,6 +22644,17 @@ intptr_t CreateComputePipelineStateBody(
     // switch is off, 0 when the library answered it, and 0 while the switch is
     // on and no compute shader was translated.
     proxy->shader_heap_bytes = shader_bytes;
+    // Issue #996: the same twin setup as the graphics path, over the compute
+    // state's translated description.
+    if (ConstSpecializationArmed()) {
+        proxy->twin_compute_state = std::make_shared<KeptTwinComputeState>();
+        proxy->twin_compute_state->Keep(desc);
+        proxy->twin_compute_shape = compute_shape;
+        proxy->constant_twins = std::make_shared<blackwall::gpu::PsoConstantTwinSet>(
+            state_digest != 0 ? state_digest : manifest_key,
+            blackwall::gpu::kDefaultMaxConstantTwinsPerPso,
+            blackwall::gpu::kMaxConstantTwinAssumptions);
+    }
     *out = proxy;
     return 0;
 #else
@@ -34214,6 +34449,12 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoPrefetchMisses = blob_stats.prefetch_misses;
     out_stats->PsoPrefetchedBytes = blob_stats.prefetched_bytes;
     out_stats->PsoPrefetchRefused = blob_stats.prefetch_refused;
+    // Issue #996: the constant-specialized PSO twin counters.
+    out_stats->PsoConstTwinTwins = dev.pso_const_twin_twins;
+    out_stats->PsoConstTwinCompiles = dev.pso_const_twin_compiles;
+    out_stats->PsoConstTwinCompileFailures = dev.pso_const_twin_compile_failures;
+    out_stats->PsoConstTwinHits = dev.pso_const_twin_hits;
+    out_stats->PsoConstTwinFallbacks = dev.pso_const_twin_fallbacks;
     out_stats->PsoColdEvictions = dev.pso_cold_evictions;
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);

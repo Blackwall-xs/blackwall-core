@@ -280,6 +280,11 @@ bool PipelineFamilyPrefetchFromValue(const char* value) {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// Issue #996: constant-specialized PSO twins are off unless the switch is "1".
+bool PipelineConstSpecializationFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 // ---------------------------------------------------------------------------
 // Issue #753: the faulted-pipeline store
 // ---------------------------------------------------------------------------
@@ -2002,6 +2007,328 @@ void PipelineFamilyIndex::Clear() {
     families_.clear();
     shader_of_.clear();
     cap_spilled_ = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #996: constant-specialized PSO twins with runtime assumption guards
+// ---------------------------------------------------------------------------
+
+bool PsoConstantAssumptionLess(const PsoConstantAssumption& lhs,
+                               const PsoConstantAssumption& rhs) noexcept {
+    if (lhs.source != rhs.source) {
+        return static_cast<uint8_t>(lhs.source) < static_cast<uint8_t>(rhs.source);
+    }
+    if (lhs.slot != rhs.slot) return lhs.slot < rhs.slot;
+    return lhs.offset < rhs.offset;
+}
+
+namespace {
+
+bool SamePsoConstantWord(const PsoConstantAssumption& lhs,
+                         const PsoConstantAssumption& rhs) noexcept {
+    return lhs.source == rhs.source && lhs.slot == rhs.slot && lhs.offset == rhs.offset;
+}
+
+uint64_t MixConstantBytes(uint64_t hash, const void* data, size_t size) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+uint64_t PsoConstantAssumptionFingerprint(const PsoConstantAssumption& assumption) noexcept {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const uint8_t source = static_cast<uint8_t>(assumption.source);
+    hash = MixConstantBytes(hash, &source, sizeof(source));
+    hash = MixConstantBytes(hash, &assumption.slot, sizeof(assumption.slot));
+    hash = MixConstantBytes(hash, &assumption.offset, sizeof(assumption.offset));
+    return hash;
+}
+
+}  // namespace
+
+bool NormalizePsoConstantAssumptions(std::vector<PsoConstantAssumption>* assumptions) {
+    if (assumptions == nullptr) return false;
+    std::vector<PsoConstantAssumption>& list = *assumptions;
+    std::sort(list.begin(), list.end(), PsoConstantAssumptionLess);
+    std::vector<PsoConstantAssumption> deduped;
+    deduped.reserve(list.size());
+    for (const PsoConstantAssumption& entry : list) {
+        if (!deduped.empty() && SamePsoConstantWord(deduped.back(), entry)) {
+            if (deduped.back().value != entry.value) return false;
+            continue;
+        }
+        deduped.push_back(entry);
+    }
+    list.swap(deduped);
+    return true;
+}
+
+uint64_t PsoConstantAssumptionDigest(const std::vector<PsoConstantAssumption>& assumptions) {
+    // The digest is order independent: it folds one independent fingerprint per
+    // word, so callers need not normalize first and repeated words still count
+    // once. The empty set has digest zero.
+    uint64_t digest = 0;
+    std::vector<uint64_t> fingerprints;
+    fingerprints.reserve(assumptions.size());
+    for (const PsoConstantAssumption& entry : assumptions) {
+        uint64_t fingerprint = PsoConstantAssumptionFingerprint(entry);
+        fingerprint = MixConstantBytes(fingerprint, &entry.value, sizeof(entry.value));
+        fingerprints.push_back(fingerprint);
+    }
+    std::sort(fingerprints.begin(), fingerprints.end());
+    fingerprints.erase(std::unique(fingerprints.begin(), fingerprints.end()), fingerprints.end());
+    for (uint64_t fingerprint : fingerprints) {
+        digest += fingerprint;
+        digest ^= digest >> 29;
+        digest *= 0x9e3779b97f4a7c15ull;
+    }
+    return digest == 0 ? (fingerprints.empty() ? 0 : 1) : digest;
+}
+
+uint64_t PsoConstantTwinKey(uint64_t generic_key,
+                            const std::vector<PsoConstantAssumption>& assumptions) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const uint64_t digest = PsoConstantAssumptionDigest(assumptions);
+    hash = MixConstantBytes(hash, &generic_key, sizeof(generic_key));
+    hash = MixConstantBytes(hash, &digest, sizeof(digest));
+    hash ^= hash >> 33;
+    hash *= 0xff51afd7ed558ccdull;
+    hash ^= hash >> 33;
+    return hash == 0 ? 1 : hash;
+}
+
+void PsoConstantSnapshot::Clear() {
+    values_.clear();
+}
+
+void PsoConstantSnapshot::Set(PsoConstantSource source, uint32_t slot, uint32_t offset,
+                              uint32_t value) {
+    PsoConstantAssumption key;
+    key.source = source;
+    key.slot = slot;
+    key.offset = offset;
+    auto it = std::lower_bound(values_.begin(), values_.end(), key, PsoConstantAssumptionLess);
+    if (it != values_.end() && SamePsoConstantWord(*it, key)) {
+        it->value = value;
+        return;
+    }
+    key.value = value;
+    values_.insert(it, key);
+}
+
+void PsoConstantSnapshot::SetRange(PsoConstantSource source, uint32_t slot, uint32_t offset,
+                                   const uint32_t* values, size_t count) {
+    if (values == nullptr) return;
+    for (size_t i = 0; i < count; ++i) {
+        Set(source, slot, offset + static_cast<uint32_t>(i), values[i]);
+    }
+}
+
+bool PsoConstantSnapshot::Read(PsoConstantSource source, uint32_t slot, uint32_t offset,
+                               uint32_t* out) const {
+    PsoConstantAssumption key;
+    key.source = source;
+    key.slot = slot;
+    key.offset = offset;
+    auto it = std::lower_bound(values_.begin(), values_.end(), key, PsoConstantAssumptionLess);
+    if (it == values_.end() || !SamePsoConstantWord(*it, key)) return false;
+    if (out != nullptr) *out = it->value;
+    return true;
+}
+
+bool PsoConstantSnapshot::Matches(const std::vector<PsoConstantAssumption>& assumptions,
+                                  PsoConstantAssumption* first_mismatch) const {
+    for (const PsoConstantAssumption& expected : assumptions) {
+        uint32_t actual = 0;
+        if (Read(expected.source, expected.slot, expected.offset, &actual) &&
+            actual == expected.value) {
+            continue;
+        }
+        if (first_mismatch != nullptr) *first_mismatch = expected;
+        return false;
+    }
+    return true;
+}
+
+std::vector<PsoConstantAssumption> PsoConstantSnapshot::Assumptions(size_t max_count) const {
+    std::vector<PsoConstantAssumption> out = values_;
+    if (max_count != 0 && out.size() > max_count) out.resize(max_count);
+    return out;
+}
+
+const char* ConstantTwinSelectionName(ConstantTwinSelection selection) noexcept {
+    switch (selection) {
+        case ConstantTwinSelection::kDisabled:
+            return "disabled";
+        case ConstantTwinSelection::kNoTwin:
+            return "no-twin";
+        case ConstantTwinSelection::kTwinHit:
+            return "twin-hit";
+        case ConstantTwinSelection::kTwinFallback:
+            return "twin-fallback";
+    }
+    return "disabled";
+}
+
+PsoConstantTwinSet::PsoConstantTwinSet(uint64_t generic_key, uint32_t max_twins,
+                                       uint32_t max_assumptions)
+    : generic_key_(generic_key),
+      max_twins_(max_twins == 0 ? kDefaultMaxConstantTwinsPerPso : max_twins),
+      max_assumptions_(max_assumptions == 0 ? kMaxConstantTwinAssumptions : max_assumptions) {}
+
+bool PsoConstantTwinSet::Register(std::vector<PsoConstantAssumption> assumptions,
+                                  uintptr_t twin_pso, uint64_t* out_twin_key) {
+    if (twin_pso == 0) return false;
+    if (!NormalizePsoConstantAssumptions(&assumptions) || assumptions.empty()) return false;
+    if (assumptions.size() > max_assumptions_) return false;
+    const uint64_t key = PsoConstantTwinKey(generic_key_, assumptions);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (TwinEntry& entry : entries_) {
+        if (entry.key == key) {
+            entry.pso = twin_pso;
+            entry.assumptions = std::move(assumptions);
+            if (out_twin_key != nullptr) *out_twin_key = key;
+            return true;
+        }
+    }
+    if (entries_.size() >= max_twins_) {
+        stats_.capacity_refused += 1;
+        return false;
+    }
+    TwinEntry entry;
+    entry.key = key;
+    entry.pso = twin_pso;
+    entry.assumptions = std::move(assumptions);
+    entries_.push_back(std::move(entry));
+    stats_.twins += 1;
+    if (out_twin_key != nullptr) *out_twin_key = key;
+    return true;
+}
+
+bool PsoConstantTwinSet::EnsureTwin(const PsoConstantSnapshot& current,
+                                    const TwinCompiler& compile, uint64_t* out_twin_key) {
+    std::vector<PsoConstantAssumption> assumptions = current.Assumptions(max_assumptions_);
+    if (assumptions.empty()) return false;
+    // Drop words from the end until the record is valid under the cap. The
+    // snapshot is already sorted, so truncation keeps a stable prefix.
+    if (!NormalizePsoConstantAssumptions(&assumptions) || assumptions.empty()) return false;
+    const uint64_t key = PsoConstantTwinKey(generic_key_, assumptions);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const TwinEntry& entry : entries_) {
+            if (entry.key == key) {
+                if (out_twin_key != nullptr) *out_twin_key = key;
+                return true;
+            }
+        }
+        if (entries_.size() >= max_twins_) {
+            stats_.capacity_refused += 1;
+            return false;
+        }
+        stats_.compiles += 1;
+    }
+    uintptr_t twin_pso = 0;
+    bool built = false;
+    if (compile) {
+        built = compile(key, assumptions, &twin_pso);
+    }
+    if (!built || twin_pso == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.compile_failures += 1;
+        return false;
+    }
+    // Another caller may have compiled the same key while this one ran. Keep
+    // the first registered handle and do not double-count the twin.
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const TwinEntry& entry : entries_) {
+        if (entry.key == key) {
+            if (out_twin_key != nullptr) *out_twin_key = key;
+            return true;
+        }
+    }
+    if (entries_.size() >= max_twins_) {
+        stats_.capacity_refused += 1;
+        return false;
+    }
+    TwinEntry entry;
+    entry.key = key;
+    entry.pso = twin_pso;
+    entry.assumptions = std::move(assumptions);
+    entries_.push_back(std::move(entry));
+    stats_.twins += 1;
+    if (out_twin_key != nullptr) *out_twin_key = key;
+    return true;
+}
+
+ConstantTwinDecision PsoConstantTwinSet::Select(uintptr_t generic_pso,
+                                                const PsoConstantSnapshot& current,
+                                                bool armed) const {
+    ConstantTwinDecision decision;
+    decision.pso = generic_pso;
+    if (!armed) {
+        decision.outcome = ConstantTwinSelection::kDisabled;
+        return decision;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (entries_.empty()) {
+        decision.outcome = ConstantTwinSelection::kNoTwin;
+        stats_.no_twin += 1;
+        return decision;
+    }
+    // One twin per generic state is the default. If several are kept, the
+    // first whose assumptions all hold is bound; a mismatch is only counted as
+    // a fallback when no registered twin matches the current snapshot.
+    bool saw_candidate = false;
+    for (const TwinEntry& entry : entries_) {
+        PsoConstantAssumption mismatch;
+        if (current.Matches(entry.assumptions, &mismatch)) {
+            decision.outcome = ConstantTwinSelection::kTwinHit;
+            decision.pso = entry.pso;
+            decision.twin_key = entry.key;
+            stats_.hits += 1;
+            return decision;
+        }
+        if (!saw_candidate) {
+            saw_candidate = true;
+            decision.twin_key = entry.key;
+            decision.has_mismatch = true;
+            decision.mismatch = mismatch;
+        }
+    }
+    decision.outcome = ConstantTwinSelection::kTwinFallback;
+    stats_.fallbacks += 1;
+    return decision;
+}
+
+bool PsoConstantTwinSet::FindTwin(uint64_t twin_key, uintptr_t* out_pso,
+                                  std::vector<PsoConstantAssumption>* out_assumptions) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const TwinEntry& entry : entries_) {
+        if (entry.key != twin_key) continue;
+        if (out_pso != nullptr) *out_pso = entry.pso;
+        if (out_assumptions != nullptr) *out_assumptions = entry.assumptions;
+        return true;
+    }
+    return false;
+}
+
+size_t PsoConstantTwinSet::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.size();
+}
+
+ConstantTwinStats PsoConstantTwinSet::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void PsoConstantTwinSet::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+    stats_ = {};
 }
 
 // Issue #746: record one compute pipeline state in the book.
