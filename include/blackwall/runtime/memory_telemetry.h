@@ -40,6 +40,10 @@ struct MemoryTelemetry {
     // GPU allocation bytes the runner tracks through the shared XMem page
     // registry (ranges registered as GPU-visible).
     uint64_t tracked_gpu_bytes = 0;
+    // Issue #1015: the largest tracked GPU allocation reading observed over the
+    // run. A sampler that keeps no running maximum leaves it zero and the
+    // memory document falls back to the instantaneous reading.
+    uint64_t peak_tracked_gpu_bytes = 0;
 };
 
 // Samples the host figures from the operating system. A figure the host cannot

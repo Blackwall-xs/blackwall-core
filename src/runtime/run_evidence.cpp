@@ -569,9 +569,19 @@ std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t bud
     if (telemetry.commit_bytes > 0) {
         out += ",\"commit_bytes\":" + std::to_string(telemetry.commit_bytes);
     }
-    if (telemetry.tracked_gpu_bytes > 0) {
-        out += ",\"tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
-        out += ",\"peak_tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+    // Issue #1015: the peak is the running maximum the sampler observed, never
+    // the instantaneous reading unless no higher reading was recorded. A
+    // sampler that keeps no peak leaves the field zero and the instantaneous
+    // reading is the only figure available.
+    const uint64_t peak_tracked_gpu =
+        telemetry.peak_tracked_gpu_bytes > telemetry.tracked_gpu_bytes
+            ? telemetry.peak_tracked_gpu_bytes
+            : telemetry.tracked_gpu_bytes;
+    if (telemetry.tracked_gpu_bytes > 0 || peak_tracked_gpu > 0) {
+        if (telemetry.tracked_gpu_bytes > 0) {
+            out += ",\"tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+        }
+        out += ",\"peak_tracked_gpu_bytes\":" + std::to_string(peak_tracked_gpu);
     }
     if (dedicated_video_memory_bytes > 0) {
         out += ",\"dedicated_video_memory_bytes\":" +
@@ -784,12 +794,23 @@ RunEvidenceAccumulator::RunEvidenceAccumulator(RunEvidenceConfig config)
 
 void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
                                                uint64_t private_commit_bytes) {
-    SampleMemoryBytes(working_set_bytes, private_commit_bytes, tracked_gpu_bytes_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    SampleMemoryBytesLocked(working_set_bytes, private_commit_bytes, tracked_gpu_bytes_,
+                            peak_tracked_gpu_bytes_);
 }
 
 void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
                                                uint64_t private_commit_bytes,
                                                uint64_t tracked_gpu_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SampleMemoryBytesLocked(working_set_bytes, private_commit_bytes, tracked_gpu_bytes,
+                            std::max(peak_tracked_gpu_bytes_, tracked_gpu_bytes));
+}
+
+void RunEvidenceAccumulator::SampleMemoryBytesLocked(uint64_t working_set_bytes,
+                                                     uint64_t private_commit_bytes,
+                                                     uint64_t tracked_gpu_bytes,
+                                                     uint64_t peak_tracked_gpu_bytes) {
     ++memory_samples_;
     memory_measured_ = true;
     rss_bytes_ = working_set_bytes;
@@ -798,7 +819,7 @@ void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
     peak_rss_bytes_ = std::max(peak_rss_bytes_, working_set_bytes);
     peak_working_set_bytes_ = std::max(peak_working_set_bytes_, working_set_bytes);
     peak_private_commit_bytes_ = std::max(peak_private_commit_bytes_, private_commit_bytes);
-    peak_tracked_gpu_bytes_ = std::max(peak_tracked_gpu_bytes_, tracked_gpu_bytes);
+    peak_tracked_gpu_bytes_ = std::max(peak_tracked_gpu_bytes_, peak_tracked_gpu_bytes);
     MemoryGrowthSample sample;
     sample.rss_bytes = working_set_bytes;
     sample.commit_bytes = private_commit_bytes;
@@ -813,10 +834,14 @@ void RunEvidenceAccumulator::SampleMemory(const MemoryTelemetry& telemetry) {
     const uint64_t commit = telemetry.commit_bytes > 0
                                 ? telemetry.commit_bytes
                                 : telemetry.committed_mb * kBytesPerMiB;
-    SampleMemoryBytes(rss, commit, telemetry.tracked_gpu_bytes);
+    const uint64_t peak_tracked = std::max(telemetry.tracked_gpu_bytes,
+                                           telemetry.peak_tracked_gpu_bytes);
+    std::lock_guard<std::mutex> lock(mutex_);
+    SampleMemoryBytesLocked(rss, commit, telemetry.tracked_gpu_bytes, peak_tracked);
 }
 
 void RunEvidenceAccumulator::RecordPacerFrame(int64_t timestamp_us, bool presented) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!presented) {
         ++frames_refused_;
         return;
@@ -864,71 +889,96 @@ void RunEvidenceAccumulator::RecordPacerFrame(int64_t timestamp_us, bool present
 }
 
 void RunEvidenceAccumulator::MarkRunStart(int64_t timestamp_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
     run_started_ = true;
     run_start_us_ = timestamp_us;
 }
 
 void RunEvidenceAccumulator::NoteObservedFramesPresented(uint64_t frames_presented) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (frames_presented > frames_presented_) {
         frames_presented_ = frames_presented;
     }
 }
 
 void RunEvidenceAccumulator::SetExitClass(std::string exit_class) {
+    std::lock_guard<std::mutex> lock(mutex_);
     exit_class_ = std::move(exit_class);
 }
 
-void RunEvidenceAccumulator::SetDeviceLost(bool device_lost) { device_lost_ = device_lost; }
+void RunEvidenceAccumulator::SetDeviceLost(bool device_lost) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    device_lost_ = device_lost;
+}
 
-void RunEvidenceAccumulator::SetFault(std::string fault) { fault_ = std::move(fault); }
+void RunEvidenceAccumulator::SetFault(std::string fault) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fault_ = std::move(fault);
+}
 
-void RunEvidenceAccumulator::SetInputPresent(bool present) { input_present_ = present; }
+void RunEvidenceAccumulator::SetInputPresent(bool present) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    input_present_ = present;
+}
 
 void RunEvidenceAccumulator::SetInputEvidenceJson(std::string json) {
+    std::lock_guard<std::mutex> lock(mutex_);
     input_json_ = std::move(json);
 }
 
-void RunEvidenceAccumulator::SetAudioPresent(bool present) { audio_present_ = present; }
+void RunEvidenceAccumulator::SetAudioPresent(bool present) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audio_present_ = present;
+}
 
 void RunEvidenceAccumulator::SetAudioEvidenceJson(std::string json) {
+    std::lock_guard<std::mutex> lock(mutex_);
     audio_json_ = std::move(json);
 }
 
 void RunEvidenceAccumulator::SetSaveEvidenceJson(std::string json) {
+    std::lock_guard<std::mutex> lock(mutex_);
     save_json_ = std::move(json);
 }
 
 void RunEvidenceAccumulator::SetMemoryBudgetBytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_.memory_budget_bytes = bytes;
 }
 
 void RunEvidenceAccumulator::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_.dedicated_video_memory_bytes = bytes;
 }
 
 void RunEvidenceAccumulator::SetAdapter(std::string adapter) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_.adapter = std::move(adapter);
     record_.adapter = config_.adapter;
     record_.has_adapter = !config_.adapter.empty();
 }
 
 void RunEvidenceAccumulator::SetHostClass(std::string host_class) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_.host_class = std::move(host_class);
     record_.host_class = config_.host_class;
     record_.has_host_class = !config_.host_class.empty();
 }
 
 void RunEvidenceAccumulator::SetDate(std::string date) {
+    std::lock_guard<std::mutex> lock(mutex_);
     record_.has_date = !date.empty();
     record_.date = std::move(date);
 }
 
 void RunEvidenceAccumulator::SetRunnerVersion(std::string runner_version) {
+    std::lock_guard<std::mutex> lock(mutex_);
     record_.has_runner_version = !runner_version.empty();
     record_.runner_version = std::move(runner_version);
 }
 
 double RunEvidenceAccumulator::first_frame_ms() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!first_frame_seen_ || !run_started_ || first_frame_us_ < run_start_us_) {
         return 0.0;
     }
@@ -936,6 +986,11 @@ double RunEvidenceAccumulator::first_frame_ms() const noexcept {
 }
 
 RunEvidenceWindow RunEvidenceAccumulator::SustainedWindow() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SustainedWindowLocked();
+}
+
+RunEvidenceWindow RunEvidenceAccumulator::SustainedWindowLocked() const {
     RunEvidenceWindow window;
     if (window_.empty()) {
         return window;
@@ -983,6 +1038,11 @@ RunEvidenceWindow RunEvidenceAccumulator::SustainedWindow() const {
 }
 
 RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return BuildRecordLocked();
+}
+
+RunEvidenceRecord RunEvidenceAccumulator::BuildRecordLocked() const {
     RunEvidenceRecord record;
     record.title_id = config_.title_id;
     record.tier = config_.tier;
@@ -1001,7 +1061,7 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
     record.boot_has_device_lost = true;
     record.boot_device_lost = device_lost_;
     record.boot_fault = fault_;
-    const RunEvidenceWindow window = SustainedWindow();
+    const RunEvidenceWindow window = SustainedWindowLocked();
     record.presented_fps = window.presented_fps;
     record.sustained_seconds = window.seconds;
     // Issue #741: the pacing sample over the retained timestamps: the periods
@@ -1097,7 +1157,8 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
 }
 
 std::string RunEvidenceAccumulator::RecordJson() const {
-    return RunEvidenceRecordJson(BuildRecord());
+    std::lock_guard<std::mutex> lock(mutex_);
+    return RunEvidenceRecordJson(BuildRecordLocked());
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,7 +1349,12 @@ RunEvidenceSession::RunEvidenceSession(RunEvidenceConfig config, std::string out
     : accumulator_(std::move(config)), output_path_(std::move(output_path)) {}
 
 RunEvidenceSession::~RunEvidenceSession() {
-    if (finished_ || !observed()) {
+    bool finished = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        finished = finished_;
+    }
+    if (finished || !observed()) {
         // A run that never closed a frame writes no record, so a module that
         // merely created the session cannot overwrite another module's record.
         return;
@@ -1307,10 +1373,12 @@ RunEvidenceSession::~RunEvidenceSession() {
 }
 
 bool RunEvidenceSession::observed() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
     return accumulator_.frames_presented() + accumulator_.frames_refused() > 0u;
 }
 
 void RunEvidenceSession::MarkRunStart(int64_t timestamp_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (finished_ || run_started_) {
         return;
     }
@@ -1349,63 +1417,116 @@ void RunEvidenceSession::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
     accumulator_.SetDedicatedVideoMemoryBytes(bytes);
 }
 
+namespace {
+
+// Issue #1015: the process-wide live session and the switch set it was built
+// from. A repeated in-process boot either calls ResetRunEvidenceSession or
+// changes the switches, and either way the cached session is dropped and a new
+// one is armed from the current switches instead of keeping the first boot's
+// session for the life of the process.
+std::mutex g_env_session_mutex;
+std::unique_ptr<RunEvidenceSession> g_env_session;
+std::string g_env_session_key;
+
+std::string RunEvidenceEnvironmentKey(const char* out_path, const char* title,
+                                      const char* tier, const char* budget,
+                                      const char* vram) {
+    std::string key;
+    const auto append = [&key](const char* value) {
+        if (value != nullptr) key += value;
+        key.push_back('\0');
+    };
+    append(out_path);
+    append(title);
+    append(tier);
+    append(budget);
+    append(vram);
+    return key;
+}
+
+}  // namespace
+
+void ResetRunEvidenceSession() {
+    std::lock_guard<std::mutex> lock(g_env_session_mutex);
+    g_env_session.reset();
+    g_env_session_key.clear();
+}
+
 RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
-    // The switches are read once: a run either writes one record or none. With
-    // BLACKWALL_EVIDENCE_OUT unset the cached answer is nullptr and nothing
-    // else changes.
-    static std::unique_ptr<RunEvidenceSession> session =
-        []() -> std::unique_ptr<RunEvidenceSession> {
-        const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
-        if (out_path == nullptr || out_path[0] == '\0') {
-            return nullptr;
-        }
-        const char* title = std::getenv(kRunEvidenceTitleIdSwitchName);
-        if (title == nullptr || title[0] == '\0') {
+    // The switches are read once per session: a run either writes one record or
+    // none. With BLACKWALL_EVIDENCE_OUT unset no session exists, and any
+    // session an earlier in-process boot armed is dropped so the next boot
+    // reads its own switches.
+    std::lock_guard<std::mutex> lock(g_env_session_mutex);
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        g_env_session.reset();
+        g_env_session_key.clear();
+        return nullptr;
+    }
+    const char* title = std::getenv(kRunEvidenceTitleIdSwitchName);
+    const char* tier_text = std::getenv(kRunEvidenceTierSwitchName);
+    const char* budget_text = std::getenv(kRunEvidenceBudgetSwitchName);
+    const char* vram_text = std::getenv(kRunEvidenceDedicatedVramSwitchName);
+    const std::string key =
+        RunEvidenceEnvironmentKey(out_path, title, tier_text, budget_text, vram_text);
+    if (g_env_session != nullptr && g_env_session_key == key) {
+        return g_env_session.get();
+    }
+    // A different switch set (or no session yet): drop the previous session
+    // first. Its destructor still writes the fallback record of a session that
+    // observed frames and was never finished, so an earlier boot is not lost.
+    g_env_session.reset();
+    g_env_session_key.clear();
+    if (title == nullptr || title[0] == '\0') {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] no record written: %s is unset\n",
+                     kRunEvidenceTitleIdSwitchName);
+        std::fflush(stderr);
+        return nullptr;
+    }
+    RunEvidenceConfig config;
+    config.title_id = title;
+    if (tier_text != nullptr && tier_text[0] != '\0') {
+        if (!bench::ParsePlayabilityTier(tier_text, &config.tier)) {
             std::fprintf(stderr,
-                         "[Blackwall][run-evidence] no record written: %s is unset\n",
-                         kRunEvidenceTitleIdSwitchName);
+                         "[Blackwall][run-evidence] no record written: unknown tier id "
+                         "'%s' (expected 30fps or 60fps)\n",
+                         tier_text);
             std::fflush(stderr);
             return nullptr;
         }
-        RunEvidenceConfig config;
-        config.title_id = title;
-        const char* tier_text = std::getenv(kRunEvidenceTierSwitchName);
-        if (tier_text != nullptr && tier_text[0] != '\0') {
-            if (!bench::ParsePlayabilityTier(tier_text, &config.tier)) {
-                std::fprintf(stderr,
-                             "[Blackwall][run-evidence] no record written: unknown tier id "
-                             "'%s' (expected 30fps or 60fps)\n",
-                             tier_text);
-                std::fflush(stderr);
-                return nullptr;
-            }
-        }
-        const char* budget_text = std::getenv(kRunEvidenceBudgetSwitchName);
-        uint64_t budget = 0;
-        if (budget_text != nullptr && budget_text[0] != '\0' &&
-            ParseDecimalUint64(budget_text, &budget)) {
-            config.memory_budget_bytes = budget;
-        }
-        const char* vram_text = std::getenv(kRunEvidenceDedicatedVramSwitchName);
-        uint64_t dedicated_vram = 0;
-        if (vram_text != nullptr && vram_text[0] != '\0' &&
-            ParseDecimalUint64(vram_text, &dedicated_vram)) {
-            config.dedicated_video_memory_bytes = dedicated_vram;
-        }
-        return std::make_unique<RunEvidenceSession>(std::move(config), out_path);
-    }();
-    return session.get();
+    }
+    uint64_t budget = 0;
+    if (budget_text != nullptr && budget_text[0] != '\0' &&
+        ParseDecimalUint64(budget_text, &budget)) {
+        config.memory_budget_bytes = budget;
+    }
+    uint64_t dedicated_vram = 0;
+    if (vram_text != nullptr && vram_text[0] != '\0' &&
+        ParseDecimalUint64(vram_text, &dedicated_vram)) {
+        config.dedicated_video_memory_bytes = dedicated_vram;
+    }
+    g_env_session = std::make_unique<RunEvidenceSession>(std::move(config), out_path);
+    g_env_session_key = key;
+    return g_env_session.get();
 }
 
 void RunEvidenceSession::OnPresent(int64_t timestamp_us, bool presented) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (finished_) {
         return;
     }
     accumulator_.RecordPacerFrame(timestamp_us, presented);
-    SampleMemoryIfDue(timestamp_us);
+    SampleMemoryIfDueLocked(timestamp_us);
 }
 
 void RunEvidenceSession::SampleMemoryIfDue(int64_t timestamp_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SampleMemoryIfDueLocked(timestamp_us);
+}
+
+void RunEvidenceSession::SampleMemoryIfDueLocked(int64_t timestamp_us) {
     if (finished_) {
         return;
     }
@@ -1420,7 +1541,8 @@ void RunEvidenceSession::SampleMemoryIfDue(int64_t timestamp_us) {
 
 bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
                                 const std::string& fault) {
-    return FinishInternal(exit_class, device_lost, fault, nullptr, true);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FinishInternalLocked(exit_class, device_lost, fault, nullptr, true);
 }
 
 // Issue #925: the shared finalization used by Finish and the termination flush.
@@ -1431,6 +1553,15 @@ bool RunEvidenceSession::FinishInternal(const std::string& exit_class, bool devi
                                         const std::string& fault,
                                         const MemoryTelemetry* memory_sample,
                                         bool take_live_memory_sample) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FinishInternalLocked(exit_class, device_lost, fault, memory_sample,
+                                take_live_memory_sample);
+}
+
+bool RunEvidenceSession::FinishInternalLocked(const std::string& exit_class, bool device_lost,
+                                              const std::string& fault,
+                                              const MemoryTelemetry* memory_sample,
+                                              bool take_live_memory_sample) {
     if (finished_) {
         return wrote_;
     }
@@ -1515,6 +1646,7 @@ bool RunEvidenceSession::FinishInternal(const std::string& exit_class, bool devi
 // is idempotent with Finish, so a run writes one record whichever path reaches
 // it first. A second flush only answers whether the record reached the file.
 bool RunEvidenceSession::FlushOnExit(const RunEvidenceExitFlush& observation) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (finished_) {
         return wrote_;
     }
@@ -1523,8 +1655,8 @@ bool RunEvidenceSession::FlushOnExit(const RunEvidenceExitFlush& observation) {
     }
     const MemoryTelemetry* supplied =
         observation.has_memory_sample ? &observation.memory_sample : nullptr;
-    return FinishInternal(observation.exit_class, observation.device_lost, observation.fault,
-                          supplied, false);
+    return FinishInternalLocked(observation.exit_class, observation.device_lost,
+                                observation.fault, supplied, false);
 }
 
 bool FlushRunEvidenceOnExit(const RunEvidenceExitFlush& observation) {

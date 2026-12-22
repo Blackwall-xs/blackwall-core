@@ -21,6 +21,8 @@
 // without a path.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/bench/playability.h"
@@ -1099,6 +1102,49 @@ void TestAccumulatorPeakCommitMonotone() {
     SX_REQUIRE(acc.memory_samples() == 6u);
 }
 
+// Issue #1015: the accumulator reports the true running maximum of the tracked
+// GPU bytes, not the instantaneous reading, and the memory document states
+// both: the peak comes from the sampler's peak when it has one and falls back
+// to the instantaneous reading only when no peak was recorded.
+void TestAccumulatorPeakTrackedGpuBytes() {
+    RunEvidenceAccumulator acc(PassConfig());
+    acc.SetExitClass("clean");
+    acc.SampleMemoryBytes(64ull * kMiB, 256ull * kMiB, 100ull * kMiB);
+    SX_REQUIRE(acc.tracked_gpu_bytes() == 100ull * kMiB);
+    SX_REQUIRE(acc.peak_tracked_gpu_bytes() == 100ull * kMiB);
+    acc.SampleMemoryBytes(64ull * kMiB, 256ull * kMiB, 400ull * kMiB);
+    acc.SampleMemoryBytes(64ull * kMiB, 256ull * kMiB, 150ull * kMiB);
+    SX_REQUIRE(acc.tracked_gpu_bytes() == 150ull * kMiB);
+    SX_REQUIRE(acc.peak_tracked_gpu_bytes() == 400ull * kMiB);
+    const std::string json = acc.RecordJson();
+    SX_REQUIRE(Contains(json, "\"tracked_gpu_bytes\":157286400"));
+    SX_REQUIRE(Contains(json, "\"peak_tracked_gpu_bytes\":419430400"));
+
+    MemoryTelemetry telemetry;
+    telemetry.rss_bytes = 1000;
+    telemetry.peak_rss_bytes = 2000;
+    telemetry.commit_bytes = 500;
+    telemetry.peak_commit_bytes = 4000;
+    telemetry.tracked_gpu_bytes = 150;
+    telemetry.peak_tracked_gpu_bytes = 400;
+    const std::string doc = RunEvidenceMemoryJson(telemetry, 8000, 0);
+    SX_REQUIRE(Contains(doc, "\"tracked_gpu_bytes\":150"));
+    SX_REQUIRE(Contains(doc, "\"peak_tracked_gpu_bytes\":400"));
+    telemetry.peak_tracked_gpu_bytes = 0;
+    const std::string fallback = RunEvidenceMemoryJson(telemetry, 8000, 0);
+    SX_REQUIRE(Contains(fallback, "\"peak_tracked_gpu_bytes\":150"));
+
+    // A telemetry sample carrying an explicit peak raises the accumulator's
+    // running maximum without overwriting the instantaneous reading.
+    RunEvidenceAccumulator telemetry_acc(PassConfig());
+    telemetry_acc.SampleMemory(telemetry);
+    telemetry.tracked_gpu_bytes = 300;
+    telemetry.peak_tracked_gpu_bytes = 900;
+    telemetry_acc.SampleMemory(telemetry);
+    SX_REQUIRE(telemetry_acc.tracked_gpu_bytes() == 300u);
+    SX_REQUIRE(telemetry_acc.peak_tracked_gpu_bytes() == 900u);
+}
+
 void TestAccumulatorWindowSlidesOverLastMinute() {
     RunEvidenceAccumulator acc(PassConfig());
     acc.MarkRunStart(0);
@@ -1335,6 +1381,126 @@ void TestSessionFirstFrameTimingUsesFirstSlot() {
     SX_REQUIRE(session.accumulator().first_frame_ms() == 16.5);
     SX_REQUIRE(session.accumulator().frames_refused() == 1u);
     SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));
+}
+
+// Issue #1015: the process-wide live session re-arms per boot. A second
+// in-process boot with its own record path builds a new session instead of
+// keeping the first boot's session, the explicit reset drops the session, and
+// the output switch unset leaves no session at all.
+void TestSessionReArmsPerEnvironment() {
+    TempDirectory temp("bw-run-evidence-rearm");
+    const std::string first_path = temp.file("first.json").string();
+    const std::string second_path = temp.file("second.json").string();
+    SetEnvText(blackwall::kRunEvidenceTitleIdSwitchName, "synthetic-playable-run");
+    SetEnvText(blackwall::kRunEvidenceTierSwitchName, "60fps");
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, first_path.c_str());
+    blackwall::ResetRunEvidenceDeviceLost();
+    blackwall::ResetRunEvidenceSession();
+
+    RunEvidenceSession* first = RunEvidenceSession::FromEnvironment();
+    SX_REQUIRE(first != nullptr);
+    SX_REQUIRE(first->output_path() == first_path);
+    first->MarkRunStart(0);
+    for (int i = 0; i <= 30; ++i) {
+        first->OnPresent(static_cast<int64_t>(i) * 1000000 / 60, true);
+    }
+    SX_REQUIRE(first->Finish(blackwall::kRunEvidenceExitClean));
+    // The same switches answer the same session.
+    SX_REQUIRE(RunEvidenceSession::FromEnvironment() == first);
+
+    // A second boot with a new output path re-arms on its own.
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, second_path.c_str());
+    RunEvidenceSession* second = RunEvidenceSession::FromEnvironment();
+    SX_REQUIRE(second != nullptr);
+    SX_REQUIRE(second->output_path() == second_path);
+    second->MarkRunStart(0);
+    for (int i = 0; i <= 12; ++i) {
+        second->OnPresent(static_cast<int64_t>(i) * 16667, true);
+    }
+    SX_REQUIRE(second->Finish(blackwall::kRunEvidenceExitGuestNonZero));
+    SX_REQUIRE(RunEvidenceSession::FromEnvironment() == second);
+
+    // Each record keeps its own exit class, frame count and output path.
+    const std::string first_written = ReadFile(first_path);
+    SX_REQUIRE(Contains(first_written, "\"exit_class\":\"clean\""));
+    SX_REQUIRE(Contains(first_written, "\"frames_presented\":31"));
+    const std::string second_written = ReadFile(second_path);
+    SX_REQUIRE(Contains(second_written, "\"exit_class\":\"guest_exit_nonzero\""));
+    SX_REQUIRE(Contains(second_written, "\"frames_presented\":13"));
+    SX_REQUIRE(!Contains(first_written, second_path));
+
+    // The explicit reset drops the cached session so a third boot arms its own.
+    blackwall::ResetRunEvidenceSession();
+    const std::string third_path = temp.file("third.json").string();
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, third_path.c_str());
+    RunEvidenceSession* third = RunEvidenceSession::FromEnvironment();
+    SX_REQUIRE(third != nullptr);
+    SX_REQUIRE(third->output_path() == third_path);
+    third->MarkRunStart(0);
+    third->OnPresent(16667, true);
+    SX_REQUIRE(third->Finish(blackwall::kRunEvidenceExitClean));
+    SX_REQUIRE(Contains(ReadFile(third_path), "\"exit_class\":\"clean\""));
+
+    // With the output switch unset no session exists and the cached one is gone.
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, "");
+    SX_REQUIRE(RunEvidenceSession::FromEnvironment() == nullptr);
+    SX_REQUIRE(RunEvidenceSession::FromEnvironment() == nullptr);
+    SetEnvText(blackwall::kRunEvidenceTitleIdSwitchName, "");
+    SetEnvText(blackwall::kRunEvidenceTierSwitchName, "");
+    blackwall::ResetRunEvidenceSession();
+}
+
+// Issue #1015: the presenter feed and a terminating flush run on different
+// threads and share the accumulator. The session mutex keeps the frame window,
+// the bucket ring, the growth tracker and the record write consistent; the
+// record states the terminating class and the supplied peak GPU reading.
+void TestSessionConcurrentFeedAndFlush() {
+    TempDirectory temp("bw-run-evidence-concurrent");
+    const std::string out_path = temp.file("concurrent.json").string();
+    SetEnvText(blackwall::kRunEvidenceTitleIdSwitchName, "synthetic-playable-run");
+    SetEnvText(blackwall::kRunEvidenceTierSwitchName, "60fps");
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, out_path.c_str());
+    blackwall::ResetRunEvidenceDeviceLost();
+    blackwall::ResetRunEvidenceSession();
+    RunEvidenceSession* session = RunEvidenceSession::FromEnvironment();
+    SX_REQUIRE(session != nullptr);
+    session->MarkRunStart(0);
+
+    std::atomic<bool> flush_ok{false};
+    std::thread feeder([session]() {
+        for (int i = 0; i < 5000; ++i) {
+            session->OnPresent(static_cast<int64_t>(i + 1) * 16667, true);
+        }
+    });
+    std::thread flusher([&flush_ok]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        RunEvidenceExitFlush observation;
+        observation.exit_class = blackwall::kRunEvidenceExitStall;
+        observation.observed_frames_presented = 4000;
+        observation.has_memory_sample = true;
+        observation.memory_sample.commit_bytes = 512ull * 1024ull * 1024ull;
+        observation.memory_sample.peak_commit_bytes = 512ull * 1024ull * 1024ull;
+        observation.memory_sample.tracked_gpu_bytes = 64ull * 1024ull * 1024ull;
+        observation.memory_sample.peak_tracked_gpu_bytes = 128ull * 1024ull * 1024ull;
+        flush_ok.store(FlushRunEvidenceOnExit(observation), std::memory_order_release);
+    });
+    feeder.join();
+    flusher.join();
+    SX_REQUIRE(flush_ok.load(std::memory_order_acquire));
+    SX_REQUIRE(session->Finish(blackwall::kRunEvidenceExitClean));
+
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"exit_class\":\"stall\""));
+    SX_REQUIRE(Contains(written, "\"tracked_gpu_bytes\":67108864"));
+    SX_REQUIRE(Contains(written, "\"peak_tracked_gpu_bytes\":134217728"));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::Boot));
+    SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+
+    SetEnvText(blackwall::kRunEvidenceOutSwitchName, "");
+    SetEnvText(blackwall::kRunEvidenceTitleIdSwitchName, "");
+    SetEnvText(blackwall::kRunEvidenceTierSwitchName, "");
+    blackwall::ResetRunEvidenceSession();
 }
 
 // Issue #744: one short synthetic session finished cleanly, with optional
@@ -2490,6 +2656,7 @@ int main(int argc, char** argv) {
     TestAccumulatorSynthetic60sPassesAt60Fps();
     TestAccumulatorShortRunFailsSustained();
     TestAccumulatorPeakCommitMonotone();
+    TestAccumulatorPeakTrackedGpuBytes();
     TestAccumulatorWindowSlidesOverLastMinute();
     TestAccumulatorMemoryIsBounded();
     TestAccumulatorFirstFrameTimingAndRefusals();
@@ -2498,6 +2665,8 @@ int main(int argc, char** argv) {
     TestSessionNonZeroExitDoesNotClaimClean();
     TestSessionDestructorFallbackNeverClaimsClean();
     TestSessionFirstFrameTimingUsesFirstSlot();
+    TestSessionReArmsPerEnvironment();
+    TestSessionConcurrentFeedAndFlush();
     TestSessionFoldsArmedInputEvidence();
     TestSessionFoldsArmedAudioEvidence();
     TestSessionDeviceLostFlagAndFault();

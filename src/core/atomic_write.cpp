@@ -71,6 +71,34 @@ bool RemoveQuietly(const std::string& path) {
     return !ec;
 }
 
+#if defined(_WIN32)
+// Issue #1015: std::fopen reports a failure through errno (EACCES is 13, EBUSY
+// is 16), while IsTransientReplaceError on Windows switches on Win32 codes
+// (ERROR_ACCESS_DENIED is 5, ERROR_SHARING_VIOLATION is 32). Translate the
+// errno values an open raises to the Win32 code so the temporary file shares
+// the replace retry budget and last_error is the documented platform code.
+unsigned long OpenErrorCode(int error_number) {
+    switch (error_number) {
+        case EACCES:
+        case EPERM:
+            return ERROR_ACCESS_DENIED;
+        case EBUSY:
+        case EAGAIN:
+            return ERROR_SHARING_VIOLATION;
+        case EEXIST:
+            return ERROR_FILE_EXISTS;
+        case ENOENT:
+            return ERROR_FILE_NOT_FOUND;
+        case ENOSPC:
+            return ERROR_DISK_FULL;
+        case EROFS:
+            return ERROR_WRITE_PROTECT;
+        default:
+            return ERROR_GEN_FAILURE;
+    }
+}
+#endif
+
 }  // namespace
 
 bool IsTransientReplaceError(unsigned long platform_error) {
@@ -125,7 +153,12 @@ AtomicWriteOutcome WriteFileAtomicWithRetry(const std::string& final_path,
     for (unsigned attempt = 1; attempt <= max_attempts; ++attempt) {
         std::FILE* file = std::fopen(temp_path.c_str(), "wb");
         if (file == nullptr) {
+#if defined(_WIN32)
+            outcome.last_error = OpenErrorCode(errno);
+#else
             outcome.last_error = static_cast<unsigned long>(errno);
+#endif
+            outcome.attempts = attempt;
             if (!IsTransientReplaceError(outcome.last_error) || attempt == max_attempts) {
                 return outcome;
             }
@@ -140,11 +173,15 @@ AtomicWriteOutcome WriteFileAtomicWithRetry(const std::string& final_path,
         if (std::fclose(file) != 0) ok = false;
         if (!ok) {
             outcome.last_error = static_cast<unsigned long>(errno);
+            outcome.attempts = attempt;
             RemoveQuietly(temp_path);
             return outcome;
         }
         const AtomicWriteOutcome replaced = ReplaceFileWithRetry(temp_path, final_path, options);
-        outcome.attempts = replaced.attempts;
+        // Issue #1015: the retries the open loop already spent count toward the
+        // call's attempts, so a call that fails the open twice and the replace
+        // four times reports six.
+        outcome.attempts = (attempt - 1u) + replaced.attempts;
         outcome.last_error = replaced.last_error;
         if (replaced.ok) {
             outcome.ok = true;

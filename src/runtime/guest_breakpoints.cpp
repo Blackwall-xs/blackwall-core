@@ -4,6 +4,7 @@
 #include "blackwall/runtime/guest_breakpoints.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 #if defined(_WIN32)
@@ -63,7 +64,31 @@ struct Pending {
 };
 Pending g_pending[kMaxThreads];
 
+// Issue #1015: the pending table and the VirtualProtect/write/restore cycles
+// run inside the vectored handler on whatever thread faulted, so several
+// threads can reach them at once. Both are serialized by an atomic_flag spin:
+// the fault path must not allocate, sleep or wait on a kernel object, and the
+// critical sections are a few instructions plus one short WriteByte cycle.
+std::atomic_flag g_pending_lock = ATOMIC_FLAG_INIT;
+std::atomic_flag g_write_lock = ATOMIC_FLAG_INIT;
+
+class SpinLockGuard {
+  public:
+    explicit SpinLockGuard(std::atomic_flag& flag) : flag_(flag) {
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+            YieldProcessor();
+        }
+    }
+    ~SpinLockGuard() { flag_.clear(std::memory_order_release); }
+    SpinLockGuard(const SpinLockGuard&) = delete;
+    SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+
+  private:
+    std::atomic_flag& flag_;
+};
+
 Site* PendingFor(uint32_t thread) {
+    SpinLockGuard lock(g_pending_lock);
     for (unsigned i = 0; i < kMaxThreads; ++i) {
         if (g_pending[i].thread == thread) return g_pending[i].site;
     }
@@ -71,6 +96,7 @@ Site* PendingFor(uint32_t thread) {
 }
 
 void SetPending(uint32_t thread, Site* site) {
+    SpinLockGuard lock(g_pending_lock);
     for (unsigned i = 0; i < kMaxThreads; ++i) {
         if (g_pending[i].thread == thread || g_pending[i].thread == 0) {
             g_pending[i].thread = thread;
@@ -81,6 +107,7 @@ void SetPending(uint32_t thread, Site* site) {
 }
 
 void ClearPending(uint32_t thread) {
+    SpinLockGuard lock(g_pending_lock);
     for (unsigned i = 0; i < kMaxThreads; ++i) {
         if (g_pending[i].thread == thread) {
             g_pending[i].thread = 0;
@@ -101,6 +128,10 @@ unsigned long long NowMs() {
 // page the guest runs from is normally PAGE_EXECUTE_READ; both directions
 // restore whatever protection the page carried.
 bool WriteByte(uint8_t* address, uint8_t value) {
+    // Issue #1015: serialize the protect/write/restore cycle so two threads
+    // patching or restoring the same page never interleave and leave it with
+    // the wrong protection or a half-applied byte.
+    SpinLockGuard lock(g_write_lock);
     DWORD old = 0;
     if (!VirtualProtect(address, 1, PAGE_EXECUTE_READWRITE, &old)) return false;
     *address = value;

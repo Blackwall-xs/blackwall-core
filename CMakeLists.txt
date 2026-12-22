@@ -1171,6 +1171,18 @@ add_dependencies(test_run_evidence blackwall_playability_verify)
 blackwall_enable_warnings(test_run_evidence)
 set_tests_properties(test_run_evidence PROPERTIES LABELS "win32;cpu")
 
+# Issue #1015: the atomic writer's Windows transient open-retry classification
+# and attempt accounting. Device-free, CPU lane.
+blackwall_add_test(test_atomic_write tests/test_atomic_write.cpp)
+blackwall_enable_warnings(test_atomic_write)
+set_tests_properties(test_atomic_write PROPERTIES LABELS "win32;cpu")
+
+# Issue #1015: the child run-state page's sequence lock under concurrent
+# multi-field input and save writes. Device-free, CPU lane.
+blackwall_add_test(test_child_run_state tests/test_child_run_state.cpp)
+blackwall_enable_warnings(test_child_run_state)
+set_tests_properties(test_child_run_state PROPERTIES LABELS "win32;cpu")
+
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
