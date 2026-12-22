@@ -1447,9 +1447,9 @@ if(NOT WIN32)
         src/gpu/rdna2_wave.cpp
         src/gpu/rdna2_waterfall.cpp
         src/gpu/rdna2_lifter.cpp
+        src/gpu/rdna2_dxil_opt.cpp
         src/gpu/lift_cache.cpp
         src/gpu/dxil_bitcode.cpp
-        src/gpu/rdna2_dxil_opt.cpp
         src/gpu/dxil_validator.cpp
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
@@ -2242,6 +2242,7 @@ blackwall_enable_warnings(test_rdna2_alu_parity)
 blackwall_add_test(test_rdna2_f64_softops tests/test_rdna2_f64_softops.cpp)
 blackwall_enable_warnings(test_rdna2_f64_softops)
 blackwall_add_test(test_rdna2_dxil_opt_mesh tests/test_rdna2_dxil_opt_mesh.cpp)
+target_sources(test_rdna2_dxil_opt_mesh PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_dxil_opt_mesh)
 blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
 blackwall_enable_warnings(test_rdna2_as_mesh_flat)

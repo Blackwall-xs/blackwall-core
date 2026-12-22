@@ -11,6 +11,21 @@
 #include <vector>
 
 namespace blackwall::dxil {
+class BitcodeModule;
+}
+
+namespace blackwall::gpu {
+struct DxilBarrierLdsReport;
+struct DxilBarrierLdsAccess;
+size_t ElideRedundantBarriers(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+size_t ElideMonotonicWaveAnyTrue(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+size_t HoistUniformLaneBroadcasts(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+size_t FuseCrossHalfWaveExchanges(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+size_t ParallelizeSerialLdsClears(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+size_t RunDxilBarrierLdsPasses(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
+}  // namespace blackwall::gpu
+
+namespace blackwall::dxil {
 
 class DxilRegPressureOptimizer;
 
@@ -211,6 +226,14 @@ public:
 
     /// Returns true if a named metadata node with the given name exists.
     bool HasNamedMd(const std::string& name) const;
+
+    friend struct gpu::DxilBarrierLdsAccess;
+    friend size_t gpu::ElideRedundantBarriers(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
+    friend size_t gpu::ElideMonotonicWaveAnyTrue(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
+    friend size_t gpu::HoistUniformLaneBroadcasts(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
+    friend size_t gpu::FuseCrossHalfWaveExchanges(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
+    friend size_t gpu::ParallelizeSerialLdsClears(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
+    friend size_t gpu::RunDxilBarrierLdsPasses(BitcodeModule& mod, gpu::DxilBarrierLdsReport* report);
 
     /// Runs the optimization pipeline over the module and returns how many
     /// changes it made (a change is a folded instruction, a simplified phi or

@@ -599,6 +599,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DUMP_FRAME", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DUMP_FRAME_AT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DXIL", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #994: the opt-in DXIL barrier/LDS passes change the lifted
+        // compute module bytes and are folded into the lift key.
+        {"BLACKWALL_DXIL_BARRIER_LDS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
         // Issue #993: the register-pressure and wave-uniform passes change the

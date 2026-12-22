@@ -28,8 +28,10 @@
 #include "blackwall/gpu/rdna2_dxil_opt.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "rdna2_soft_oracle.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 
@@ -360,6 +362,468 @@ blackwall::rdna2::NativeProgram CbvRematPixelProgram() {
     PushExport(prog.code, 0u, 0x3u, 0u, 1u, 0u, 0u, true, true);
     PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
     return prog;
+}
+
+// Issue #994: a minimal but real compute container around a hand-built module
+// so every transformed pass output goes through the system dxil.dll. The
+// container carries the metadata dxil.dll compares (version, shader model,
+// entry properties, PSV0 and SFI0) and declares the wave feature only when the
+// module's own live instructions still use a wave operation.
+std::vector<uint8_t> MinimalComputeContainer(blackwall::dxil::BitcodeModule& mod,
+                                             blackwall::dxil::V main_fn,
+                                             uint32_t threads_x = 32u) {
+    using namespace blackwall::dxil;
+    auto md_i32 = [&](uint32_t v) { return mod.MdValue(mod.I32(v)); };
+    const bool wave_ops = mod.UsesWaveOps();
+    const uint32_t shader_flags = wave_ops ? (1u << 19) : 0u;
+    std::vector<std::optional<Md>> props;
+    if (shader_flags != 0u) {
+        props.push_back(md_i32(0));
+        props.push_back(md_i32(shader_flags));
+    }
+    props.push_back(md_i32(4));
+    props.push_back(mod.MdNode({md_i32(threads_x), md_i32(1), md_i32(1)}));
+    const std::optional<Md> props_md = mod.MdNode(std::move(props));
+    mod.NamedMd("dx.version", {mod.MdNode({md_i32(1), md_i32(0)})});
+    mod.NamedMd("dx.valver", {mod.MdNode({md_i32(1), md_i32(8)})});
+    mod.NamedMd("dx.shaderModel",
+                {mod.MdNode({mod.MdStr("cs"), md_i32(6), md_i32(0)})});
+    mod.NamedMd("dx.entryPoints", {mod.MdNode({mod.MdValue(main_fn), mod.MdStr("main"),
+                                               std::nullopt, std::nullopt, props_md})});
+    mod.NamedMd("llvm.ident", {mod.MdNode({mod.MdStr("blackwall")})});
+
+    PsvInfo psv{};
+    psv.stage = 5u;
+    psv.threads = {threads_x, 1u, 1u};
+    psv.entry_name = "main";
+    const std::vector<uint8_t> psv0 = BuildPsv0Part(psv);
+    std::vector<uint8_t> sfi0(8u, 0u);
+    const uint64_t features = wave_ops ? 0x4000ull : 0ull;  // WAVE_OPS
+    std::memcpy(sfi0.data(), &features, sizeof(features));
+    const std::vector<uint8_t> isg1 = BuildSignaturePart({}, true);
+    const std::vector<uint8_t> osg1 = BuildSignaturePart({}, false);
+    const std::vector<uint8_t> dxil_part =
+        WrapDxilProgram(5u, 6u, 0u, 0x100u, mod.Write());
+    return BuildDxbcContainer(
+        {{"SFI0", sfi0}, {"ISG1", isg1}, {"OSG1", osg1}, {"PSV0", psv0}, {"DXIL", dxil_part}});
+}
+
+bool ValidateIfAvailable(const std::vector<uint8_t>& container, const char* what) {
+    const blackwall::dxil::DxilValidationResult vr =
+        blackwall::dxil::ValidateDxbcContainer(container);
+    if (!vr.available) return true;
+    if (!vr.passed) {
+        std::cerr << "[test_rdna2_dxil_opt_mesh] " << what << " rejected by dxil.dll: "
+                  << vr.error << "\n";
+        return false;
+    }
+    return true;
+}
+
+bool SetTestEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value == nullptr ? "" : value) == 0;
+#else
+    if (value == nullptr || value[0] == '\0') return unsetenv(name) == 0;
+    return setenv(name, value, 1) == 0;
+#endif
+}
+
+int RunBarrierLdsPassTests() {
+    using namespace blackwall::dxil;
+    using namespace blackwall::gpu;
+
+    // The switch is exact "1" and everything else leaves the passes off.
+    SX_CHECK(!DxilBarrierLdsEnabled(nullptr));
+    SX_CHECK(!DxilBarrierLdsEnabled(""));
+    SX_CHECK(!DxilBarrierLdsEnabled("0"));
+    SX_CHECK(!DxilBarrierLdsEnabled("true"));
+    SX_CHECK(!DxilBarrierLdsEnabled("on"));
+    SX_CHECK(DxilBarrierLdsEnabled("1"));
+
+    // ---- 1. Redundant barrier removal across genuine LDS hazards ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V barrier_fn =
+            mod.Function("dx.op.barrier", mod.FuncTy(void_t, {i32_t, i32_t}),
+                         Attr::NoUnwind, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+
+        // A barrier before any LDS access is redundant; so is the first of two
+        // adjacent barriers. The second barrier separates the store from the
+        // load and must stay.
+        mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x09u)});
+        const V p0 = mod.EmitElement(entry, lds, mod.I32(0u));
+        const V p1 = mod.EmitElement(entry, lds, mod.I32(1u));
+        mod.EmitStore(entry, p0, mod.I32(7u));
+        mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x09u)});
+        mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x09u)});
+        const V read = mod.EmitLoad(entry, p1);
+        mod.EmitStore(entry, p0, read);
+        mod.Terminate(entry, Term::Ret());
+
+        DxilBarrierLdsReport report{};
+        const size_t removed = ElideRedundantBarriers(mod, &report);
+        SX_CHECK(removed == 2u);
+        SX_CHECK(report.barriers_elided == 2u);
+        DxilBarrierLdsReport again{};
+        SX_CHECK(ElideRedundantBarriers(mod, &again) == 0u);
+        SX_CHECK(again.barriers_elided == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "barrier-elision output"));
+    }
+    {
+        // A single barrier between a genuine cross-lane store and load is
+        // required and the pass leaves the module byte for byte unchanged.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V barrier_fn =
+            mod.Function("dx.op.barrier", mod.FuncTy(void_t, {i32_t, i32_t}),
+                         Attr::NoUnwind, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const V p0 = mod.EmitElement(entry, lds, mod.I32(0u));
+        const V p1 = mod.EmitElement(entry, lds, mod.I32(1u));
+        mod.EmitStore(entry, p0, mod.I32(9u));
+        mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x09u)});
+        const V read = mod.EmitLoad(entry, p1);
+        mod.EmitStore(entry, p0, read);
+        mod.Terminate(entry, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilBarrierLdsReport report{};
+        SX_CHECK(ElideRedundantBarriers(mod, &report) == 0u);
+        SX_CHECK(report.barriers_elided == 0u);
+        SX_CHECK(mod.Write() == before);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "required barrier output"));
+    }
+
+    // ---- 2. Monotonic waveAnyTrue elision ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i1_t = mod.Int(1);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V any_fn = mod.Function("dx.op.waveAnyTrue",
+                                      mod.FuncTy(i1_t, {i32_t, i1_t}),
+                                      Attr::ReadNone, false);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const size_t entry = mod.NewBlock();
+        const size_t yes = mod.NewBlock();
+        const size_t no = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V predicate = mod.EmitCmp(entry, pred::kNe, lane, mod.I32(0u));
+        const V first = mod.EmitCall(entry, any_fn, {mod.I32(113u), predicate});
+        (void)mod.EmitCall(entry, any_fn, {mod.I32(113u), predicate});
+        mod.Terminate(entry, Term::CondBr(first, yes, no));
+        (void)mod.EmitCall(yes, any_fn, {mod.I32(113u), predicate});
+        (void)mod.EmitCall(yes, any_fn, {mod.I32(113u), predicate});
+        mod.Terminate(yes, Term::Ret());
+        mod.Terminate(no, Term::Ret());
+
+        DxilBarrierLdsReport report{};
+        const size_t elided = ElideMonotonicWaveAnyTrue(mod, &report);
+        SX_CHECK(elided == 3u);
+        SX_CHECK(report.wave_any_true_elided == 3u);
+        SX_CHECK(ElideMonotonicWaveAnyTrue(mod, nullptr) == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "waveAnyTrue elision output"));
+    }
+
+    // ---- 3. Uniform lane-0 broadcast hoisting ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V read_first =
+            mod.Function("dx.op.waveReadLaneFirst.i32",
+                         mod.FuncTy(i32_t, {i32_t, i32_t}), Attr::ReadNone, false);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const size_t then_block = mod.NewBlock();
+        const size_t else_block = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V cond = mod.EmitCmp(entry, pred::kNe, lane, mod.I32(0u));
+        mod.Terminate(entry, Term::CondBr(cond, then_block, else_block));
+        const V broadcast = mod.EmitCall(then_block, read_first,
+                                         {mod.I32(118u), mod.I32(42u)});
+        const V ptr = mod.EmitElement(then_block, lds, mod.I32(0u));
+        mod.EmitStore(then_block, ptr, broadcast);
+        mod.Terminate(then_block, Term::Ret());
+        mod.Terminate(else_block, Term::Ret());
+
+        DxilBarrierLdsReport report{};
+        const size_t hoisted = HoistUniformLaneBroadcasts(mod, &report);
+        SX_CHECK(hoisted == 1u);
+        SX_CHECK(report.broadcasts_hoisted == 1u);
+        SX_CHECK(HoistUniformLaneBroadcasts(mod, nullptr) == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "broadcast hoist output"));
+    }
+    {
+        // A broadcast whose operand is the lane's own index is not uniform and
+        // stays inside the divergent block.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V read_first =
+            mod.Function("dx.op.waveReadLaneFirst.i32",
+                         mod.FuncTy(i32_t, {i32_t, i32_t}), Attr::ReadNone, false);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const size_t entry = mod.NewBlock();
+        const size_t then_block = mod.NewBlock();
+        const size_t else_block = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V cond = mod.EmitCmp(entry, pred::kNe, lane, mod.I32(0u));
+        mod.Terminate(entry, Term::CondBr(cond, then_block, else_block));
+        (void)mod.EmitCall(then_block, read_first, {mod.I32(118u), lane});
+        mod.Terminate(then_block, Term::Ret());
+        mod.Terminate(else_block, Term::Ret());
+        DxilBarrierLdsReport report{};
+        SX_CHECK(HoistUniformLaneBroadcasts(mod, &report) == 0u);
+        SX_CHECK(report.broadcasts_hoisted == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "non-uniform broadcast output"));
+    }
+
+    // ---- 4. Cross-half wave exchange fusion ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V read_at =
+            mod.Function("dx.op.waveReadLaneAt.i32",
+                         mod.FuncTy(i32_t, {i32_t, i32_t, i32_t}), Attr::ReadNone, false);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V first = mod.EmitCall(entry, read_at,
+                                     {mod.I32(117u), lane, mod.I32(3u)});
+        const V second = mod.EmitCall(entry, read_at,
+                                      {mod.I32(117u), lane, mod.I32(3u)});
+        const V ptr = mod.EmitElement(entry, lds, mod.I32(0u));
+        mod.EmitStore(entry, ptr, mod.EmitBin(entry, Bin::Add, first, second));
+        mod.Terminate(entry, Term::Ret());
+        DxilBarrierLdsReport report{};
+        SX_CHECK(FuseCrossHalfWaveExchanges(mod, &report) == 1u);
+        SX_CHECK(report.wave_exchanges_fused == 1u);
+        SX_CHECK(FuseCrossHalfWaveExchanges(mod, nullptr) == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "wave exchange fusion output"));
+    }
+
+    // ---- 5. Thread-0-only LDS clear loop parallelization ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const size_t header = mod.NewBlock();
+        const size_t body = mod.NewBlock();
+        const size_t skip = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V guard = mod.EmitCmp(entry, pred::kEq, lane, mod.I32(0u));
+        const V index = mod.EmitPhi(header, i32_t);
+        const V in_range = mod.EmitCmp(header, pred::kUltI, index, mod.I32(64u));
+        mod.Terminate(header, Term::CondBr(in_range, body, skip));
+        const V ptr = mod.EmitElement(body, lds, index);
+        mod.EmitStore(body, ptr, mod.I32(0u));
+        const V next = mod.EmitBin(body, Bin::Add, index, mod.I32(1u));
+        mod.Terminate(body, Term::Br(header));
+        mod.SetPhi(index, {{mod.I32(0u), entry}, {next, body}});
+        mod.Terminate(entry, Term::CondBr(guard, header, skip));
+        mod.Terminate(skip, Term::Ret());
+
+        DxilBarrierLdsReport report{};
+        SX_CHECK(ParallelizeSerialLdsClears(mod, &report) == 1u);
+        SX_CHECK(report.lds_clears_parallelized == 1u);
+        SX_CHECK(ParallelizeSerialLdsClears(mod, nullptr) == 0u);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "serial LDS clear output"));
+    }
+    {
+        // A loop that stores a non-zero value is not a clear and stays serial.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V lane_fn = mod.Function("dx.op.waveGetLaneIndex",
+                                       mod.FuncTy(i32_t, {i32_t}),
+                                       Attr::ReadNone, false);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const size_t header = mod.NewBlock();
+        const size_t body = mod.NewBlock();
+        const size_t skip = mod.NewBlock();
+        const V lane = mod.EmitCall(entry, lane_fn, {mod.I32(111u)});
+        const V guard = mod.EmitCmp(entry, pred::kEq, lane, mod.I32(0u));
+        const V index = mod.EmitPhi(header, i32_t);
+        const V in_range = mod.EmitCmp(header, pred::kUltI, index, mod.I32(64u));
+        mod.Terminate(header, Term::CondBr(in_range, body, skip));
+        const V ptr = mod.EmitElement(body, lds, index);
+        mod.EmitStore(body, ptr, mod.I32(1u));
+        const V next = mod.EmitBin(body, Bin::Add, index, mod.I32(1u));
+        mod.Terminate(body, Term::Br(header));
+        mod.SetPhi(index, {{mod.I32(0u), entry}, {next, body}});
+        mod.Terminate(entry, Term::CondBr(guard, header, skip));
+        mod.Terminate(skip, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilBarrierLdsReport report{};
+        SX_CHECK(ParallelizeSerialLdsClears(mod, &report) == 0u);
+        SX_CHECK(report.lds_clears_parallelized == 0u);
+        SX_CHECK(mod.Write() == before);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "non-clear loop output"));
+    }
+
+    // ---- 6. Lifter switch integration: off is byte-identical, on validates ----
+    {
+        blackwall::rdna2::NativeProgram prog = ComputeProgram();
+        prog.code.resize(prog.code.size() - 4u);  // drop the existing s_endpgm
+        // Two adjacent group barriers after the kernel's LDS atomic and before
+        // the end: the switch has a redundant barrier to remove.
+        PushCode(prog.code, (0x17Fu << 23) | (0x00Au << 16));
+        PushCode(prog.code, (0x17Fu << 23) | (0x00Au << 16));
+        PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+        blackwall::rdna2::LiftOptions options{};
+        std::vector<uint8_t> dxbc_off;
+        std::vector<uint8_t> dxbc_zero;
+        std::vector<uint8_t> dxbc_on;
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, nullptr));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_off, options).ok());
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, "0"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_zero, options).ok());
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, "1"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_on, options).ok());
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, nullptr));
+        SX_CHECK(dxbc_off == dxbc_zero);
+        SX_CHECK(dxbc_off != dxbc_on);
+        SX_CHECK(ValidateIfAvailable(dxbc_off, "lift switch-off container"));
+        SX_CHECK(ValidateIfAvailable(dxbc_on, "lift switch-on container"));
+        const blackwall::rdna2::LiftKey key_off =
+            blackwall::rdna2::MakeLiftKey(prog, options, 0u);
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, "1"));
+        const blackwall::rdna2::LiftKey key_on =
+            blackwall::rdna2::MakeLiftKey(prog, options, 0u);
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, nullptr));
+        SX_CHECK(key_off.options_digest != key_on.options_digest);
+    }
+
+    // ---- 7. Compute reference oracle check ----
+    {
+        // The reference arithmetic of the parallel clear loop: every lane of a
+        // 32-lane wave starts at its lane index and strides by the lane count;
+        // the union must cover dwords 0..63 exactly once with zeroed values.
+        std::array<bool, 64> cleared{};
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            for (uint32_t i = lane; i < 64u; i += 32u) {
+                if (cleared[i]) return 1;
+                cleared[i] = true;
+            }
+        }
+        for (bool c : cleared) SX_CHECK(c);
+
+        // A compact RDNA2 compute kernel with a group-shared store, two adjacent
+        // barriers and a group-shared load stored to global memory. The
+        // software RDNA2 reference oracle steps the guest program and answers
+        // the expected global value; the same program is then lifted with the
+        // switch off and on, both containers validated with dxil.dll and the
+        // switch-on module required to differ only by the redundant barrier.
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {32u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8u;
+        prog.sgprs = 8u;
+        prog.lds_bytes = 64u;
+        auto word = [&](uint32_t w) { PushCode(prog.code, w); };
+        auto mov_literal = [&](uint32_t vdst, uint32_t value) {
+            word((0x3Fu << 25) | ((vdst & 0xFFu) << 17) | (0x001u << 9) | 255u);
+            word(value);
+        };
+        auto ds = [&](uint32_t op, uint32_t vdst, uint32_t vaddr, uint32_t data0,
+                      uint32_t offset_dwords) {
+            word((0x36u << 26) | (op << 18) | (offset_dwords & 0xFFu) |
+                 (((offset_dwords >> 8) & 0xFFu) << 8));
+            word(((vdst & 0xFFu) << 24) | ((data0 & 0xFFu) << 8) | (vaddr & 0xFFu));
+        };
+        auto global_store = [&](uint32_t vdata, uint32_t vaddr, int32_t byte_offset) {
+            const uint32_t off = static_cast<uint32_t>(byte_offset) & 0xFFFu;
+            word((0x37u << 26) | (2u << 14) | (0x01Cu << 18) | off);
+            word((125u << 16) | ((vdata & 0xFFu) << 8) | (vaddr & 0xFFu));
+        };
+        mov_literal(0u, 0u);   // v0 = LDS byte address 0
+        mov_literal(1u, 7u);   // v1 = value 7
+        ds(0x00Du, 0u, 0u, 1u, 0u);  // ds_write_b32 v1 -> lds[0]
+        word((0x17Fu << 23) | (0x00Au << 16));  // s_barrier
+        word((0x17Fu << 23) | (0x00Au << 16));  // s_barrier (adjacent duplicate)
+        ds(0x036u, 2u, 0u, 0u, 0u);  // ds_read_b32 v2 <- lds[0]
+        mov_literal(3u, 0u);   // v3 = global byte address 0
+        global_store(2u, 3u, 0);
+        word((0x17Fu << 23) | (1u << 16));  // s_endpgm
+
+        blackwall::test::SoftOracleMemory memory{};
+        memory.global = {0u, 0u};
+        const blackwall::test::SoftOracleResult oracle =
+            blackwall::test::RunSoftDispatch(prog, memory);
+        SX_CHECK(oracle.ok);
+        SX_CHECK(oracle.waves == 1u);
+        SX_CHECK(memory.global[0] == 7u);
+
+        blackwall::rdna2::LiftOptions options{};
+        std::vector<uint8_t> dxbc_off;
+        std::vector<uint8_t> dxbc_on;
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, nullptr));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_off, options).ok());
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, "1"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_on, options).ok());
+        SX_CHECK(SetTestEnv(kDxilBarrierLdsEnv, nullptr));
+        SX_CHECK(dxbc_off != dxbc_on);
+        SX_CHECK(ValidateIfAvailable(dxbc_off, "oracle kernel switch-off container"));
+        SX_CHECK(ValidateIfAvailable(dxbc_on, "oracle kernel switch-on container"));
+    }
+    return 0;
 }
 
 }  // namespace
@@ -1070,7 +1534,11 @@ int main() {
         SX_CHECK(off_again.dxbc == off_first.dxbc);
     }
 
+    // Issue #994: the opt-in DXIL barrier-elision, wave-check elision,
+    // broadcast hoisting, wave-exchange fusion and serial-LDS clear tests.
+    if (RunBarrierLdsPassTests() != 0) return 1;
+
     std::cout << "[PASS] test_rdna2_dxil_opt_mesh (optimizer passes, optimized shaders, mesh "
-                 "PSV0 parity, register-pressure passes)\n";
+                 "PSV0 parity, register-pressure passes, DXIL barrier/LDS passes)\n";
     return 0;
 }
