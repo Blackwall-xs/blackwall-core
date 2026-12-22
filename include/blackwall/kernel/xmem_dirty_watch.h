@@ -11,6 +11,29 @@
 
 namespace blackwall {
 
+// Issue #1009: which host mechanism serves the dirty-page watch. Windows puts
+// the watched pages under a read-only protection and answers the write fault
+// in a vectored exception handler. Linux probes userfaultfd asynchronous
+// write-protect (`UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED`) with
+// the pagemap `PAGEMAP_SCAN` ioctl, and falls back to `mprotect` plus a
+// `SA_SIGINFO` `SIGSEGV` handler with the same radix dirty bitmaps when the
+// kernel or the process cannot use userfaultfd.
+enum class XMemDirtyWatchBackend : uint32_t {
+    None = 0,
+    SignalMprotect = 1,
+    UserfaultfdAsyncWriteProtect = 2,
+    WindowsVehReadOnly = 3,
+};
+
+// Issue #1009: what the host offers the watch, probed once per process.
+struct XMemDirtyWatchProbe {
+    bool signal_mprotect = false;
+    bool userfaultfd_async_wp = false;
+    bool pagemap_scan = false;
+    bool huge_page_collapse = false;
+    XMemDirtyWatchBackend backend = XMemDirtyWatchBackend::None;
+};
+
 // A read-only write watch for section views.
 //
 // The host's `MEM_WRITE_WATCH` flag belongs to `VirtualAlloc`, so it cannot be
@@ -53,6 +76,13 @@ public:
 
     // Whether the host can serve the watch at all.
     static bool Supported() noexcept;
+
+    // Issue #1009: the host probe behind the watch and the backend that
+    // serves it. The probe runs once per process and both calls return the
+    // cached answer.
+    static XMemDirtyWatchProbe Probe() noexcept;
+    static XMemDirtyWatchBackend Backend() noexcept;
+    static const char* BackendName(XMemDirtyWatchBackend backend) noexcept;
 
     // Watches every host page of `[address, address + bytes)` under `token`
     // and `index`. The pages are protected read-only, so a write to any of
@@ -98,6 +128,15 @@ public:
     uint64_t ProtectedRangeCount() const;
     uint64_t WatchedByteCount() const;
 
+    // Issue #1009: collapse a read-execute mapped code range to 2 MiB huge
+    // pages with madvise(MADV_COLLAPSE). Opt-in: the call is refused unless
+    // BLACKWALL_XMEM_HUGE_CODE_PAGES is exactly `1` and the host supports
+    // collapse, and the range must be 2 MiB aligned, 2 MiB sized and mapped
+    // read-execute. Linux only; Windows refuses with NotImplemented.
+    Status PromoteCodePages(void* address, size_t bytes);
+    uint64_t CollapsedRangeCount() const;
+    uint64_t CollapsedByteCount() const;
+
 private:
     XMemDirtyPageWatch() = default;
 };
@@ -113,5 +152,11 @@ struct XMemDirtyWatchSharedView {
 };
 
 XMemDirtyWatchSharedView ReadXMemDirtyWatchSharedViewForTest();
+
+// Issue #1009 test seam: force the signal fallback backend (mprotect plus a
+// SA_SIGINFO SIGSEGV handler) so the fallback path is exercised even on a host
+// whose kernel offers userfaultfd asynchronous write-protect. Call before the
+// first Watch of the process.
+void ForceXMemDirtyWatchSignalBackendForTest(bool force) noexcept;
 
 }  // namespace blackwall
