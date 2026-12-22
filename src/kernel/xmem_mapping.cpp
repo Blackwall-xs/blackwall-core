@@ -84,6 +84,28 @@ uintptr_t AlignUpPtr(uintptr_t value, uint64_t alignment) {
     return static_cast<uintptr_t>(aligned);
 }
 
+// Issue #1013: rounds `value` up to `alignment` and refuses a rounded address
+// that would wrap past UINTPTR_MAX or a `size` byte range placed at it that
+// would wrap past the top of the address space. The address arithmetic in a
+// free-range search is otherwise unchecked: a wrap would hand the caller a
+// candidate below its own `next_va_` or a range that overlaps what is already
+// reserved.
+bool AlignUpRangeChecked(uintptr_t value, uint64_t alignment, size_t size, uintptr_t& out) {
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(value), alignment, aligned)) {
+        return false;
+    }
+    if (aligned == 0 || aligned > static_cast<uint64_t>(std::numeric_limits<uintptr_t>::max())) {
+        return false;
+    }
+    const uintptr_t base = static_cast<uintptr_t>(aligned);
+    if (size > std::numeric_limits<uintptr_t>::max() - base) {
+        return false;
+    }
+    out = base;
+    return true;
+}
+
 uint64_t NowNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
@@ -1114,7 +1136,6 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
     }
     shared_backings_.clear();
     cluster_views_.clear();
-    split_cluster_placeholders_.clear();
 
     for (const auto& entry : regions_) {
         const uintptr_t base = entry.second.base;
@@ -1145,6 +1166,12 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         munmap(reinterpret_cast<void*>(base), size);
 #endif
     }
+    // Issue #1013: the split-cluster bases are what the region walk above
+    // reads to release a demoted 2 MiB cluster as its 32 64 KiB placeholders,
+    // so the table is cleared after the walk and not before it. Clearing it
+    // first made the lookup miss every time and leaked the 31 placeholders of
+    // every partially unmapped cluster.
+    split_cluster_placeholders_.clear();
 
     MarkLingeringFrames(outcomes);
     const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
@@ -1210,17 +1237,43 @@ const char* XMemVirtualAllocator::MappingModeName() noexcept {
 }
 
 Status XMemVirtualAllocator::DescribeSpan(uintptr_t base, size_t bytes,
-                                          std::vector<XMemSpanPage>& out) const {
+                                          std::vector<XMemSpanPage>& out) {
     out.clear();
     if (base % kXMemPageBytes != 0 || bytes == 0 || bytes % kXMemPageBytes != 0) {
         return Status::Error(StatusCode::InvalidArgument,
                              "A span is a non-zero run of 64 KiB pages at a 64 KiB address");
     }
+    if (bytes > std::numeric_limits<uintptr_t>::max() - base) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The span wraps past the top of the address space");
+    }
     std::lock_guard<std::mutex> lock(mutex_);
+    // Issue #1013: a span committed at 2 MiB page size is backed by one whole
+    // 2 MiB cluster view whose 32 pages are bound as cluster_view pages. A
+    // span is answered one 64 KiB page per entry and a section promotion swaps
+    // each page's view with its own 64 KiB placeholder, which a single 2 MiB
+    // view cannot give per page, so a cluster view the span touches is
+    // expanded into its 32 individual 64 KiB views first. A cluster view that
+    // cannot be expanded leaves the span undescribed and the cluster view as
+    // it was, because DemoteClusterView rolls a refused split back whole.
+    for (uintptr_t va = base; va < base + bytes; va += kXMemPageBytes) {
+        auto it = pages_.find(va);
+        if (it == pages_.end() || !it->second.cluster_view) {
+            continue;
+        }
+        const uintptr_t cluster_base = it->second.cluster_base;
+        // kXMemClusterPages as the skipped page: no page of the cluster is
+        // being unbound here, all 32 are expanded.
+        const Status expanded = DemoteClusterView(cluster_base, kXMemClusterPages);
+        if (!expanded.ok()) {
+            out.clear();
+            return expanded;
+        }
+    }
     const uintptr_t end = base + bytes;
     for (uintptr_t va = base; va < end; va += kXMemPageBytes) {
         auto it = pages_.find(va);
-        if (it == pages_.end() || !it->second.exact_view || it->second.cluster_view ||
+        if (it == pages_.end() || !it->second.exact_view ||
             it->second.pfn == kXMemInvalidPfn) {
             out.clear();
             return Status::Error(StatusCode::NotFound,
@@ -1240,14 +1293,25 @@ uintptr_t XMemVirtualAllocator::ChooseFreeVa(size_t size, uint64_t alignment) co
     // address to be aligned to the page size it is asked for, so an allocator
     // that handed out a 2 MiB reservation at a 64 KiB aligned address would
     // hand out a range it refuses to commit.
-    uintptr_t candidate = AlignUpPtr(next_va_, alignment);
+    //
+    // Issue #1013: both the rounded candidate and the range it starts are
+    // checked against the top of the address space, and 0 is returned when
+    // either one wraps. Reserve reads 0 as "no address is free" and refuses
+    // the request; an unchecked wrap would have returned a low address that
+    // overlaps a live reservation or sits below next_va_.
+    uintptr_t candidate = 0;
+    if (!AlignUpRangeChecked(next_va_, alignment, size, candidate)) {
+        return 0;
+    }
     while (true) {
         bool overlaps = false;
         for (const auto& [base, region] : regions_) {
             const uintptr_t end = base + region.size;
             if (candidate < end && base < candidate + size) {
                 overlaps = true;
-                candidate = AlignUpPtr(end, alignment);
+                if (!AlignUpRangeChecked(end, alignment, size, candidate)) {
+                    return 0;
+                }
                 break;
             }
         }
@@ -1329,6 +1393,13 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
             }
         } else {
             base = ChooseFreeVa(aligned_size, alignment);
+            if (base == 0) {
+                // Issue #1013: the free-range search refused because the next
+                // aligned candidate, or the range at it, would wrap past the
+                // top of the address space.
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "No address below the top of the address space is free for the reservation");
+            }
         }
 
         bool ok = true;
@@ -1640,6 +1711,15 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
                              "The 2 MiB placeholder could not be split into 64 KiB placeholders");
     }
     split_cluster_placeholders_.insert(cluster_base);
+    // Issue #1013: the 2 MiB placeholder is 32 64 KiB placeholders now, and
+    // every page of the cluster other than the skipped one is mapped onto its
+    // own. The binding records and the cluster_views_ entry keep describing
+    // the 2 MiB cluster view until every page that can be mapped is mapped, so
+    // a refusal part-way can put the whole cluster view back instead of
+    // leaving bindings that claim a cluster view while cluster_views_ has
+    // already forgotten it.
+    std::vector<uint32_t> mapped_pages;
+    mapped_pages.reserve(kXMemClusterPages);
     Status first_error = Status::Ok();
     for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
         if (i == skip_page) {
@@ -1652,9 +1732,64 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
         }
         const Status mapped = store_.MapPageAtIdentity(pit->second.pfn, reinterpret_cast<void*>(page));
         if (!mapped.ok()) {
-            if (first_error.ok()) {
-                first_error = mapped;
+            first_error = mapped;
+            break;
+        }
+        mapped_pages.push_back(i);
+    }
+    if (first_error.ok()) {
+        for (uint32_t i : mapped_pages) {
+            const uintptr_t page = cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes;
+            auto pit = pages_.find(page);
+            if (pit == pages_.end()) {
+                continue;
             }
+            pit->second.cluster_view = false;
+            pit->second.cluster_base = 0;
+            pit->second.exact_view = true;
+        }
+        cluster_views_.erase(cv_it);
+        metrics_.RecordTwoMiBViewReleased();
+        InvalidateHostPermissionCache();
+        return Status::Ok();
+    }
+    // A page refused its view. Roll back: every page this call already mapped
+    // onto its own placeholder goes back to a bare placeholder, the 32
+    // placeholders become one 2 MiB placeholder again, and the cluster view is
+    // mapped back over it. The bindings were never changed, so the cluster
+    // view is exactly what it was before the call and its frames and the
+    // address keep describing the same mapping.
+    bool rollback_ok = true;
+    for (uint32_t i : mapped_pages) {
+        const uintptr_t page = cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes;
+        store_.ForgetDirtyWatch(reinterpret_cast<void*>(page), static_cast<size_t>(kXMemPageBytes));
+        if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(page),
+                                      MEM_PRESERVE_PLACEHOLDER)) {
+            rollback_ok = false;
+        }
+    }
+    if (rollback_ok) {
+        for (size_t p = 0; p < kXMemClusterPages; ++p) {
+            ReleasePlaceholder(cluster_base + p * kXMemPageBytes);
+        }
+        if (ReservePlaceholder(cluster_base, kXMemClusterBytes) &&
+            store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base)).ok()) {
+            InvalidateHostPermissionCache();
+            return first_error;
+        }
+    }
+    // The cluster view could not be put back. No 2 MiB view stands at the
+    // cluster base any more, so cluster_views_ no longer names one and no
+    // binding of the cluster still claims a cluster view: the per-page state
+    // names only the views that were actually made, and the region stays in
+    // split_cluster_placeholders_ so its release walks the 64 KiB placeholders
+    // that are there. The frame outcomes still belong to the caller, which
+    // reads the refused call as what it was and leaves the frames allocated.
+    split_cluster_placeholders_.insert(cluster_base);
+    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+        const uintptr_t page = cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes;
+        auto pit = pages_.find(page);
+        if (pit == pages_.end()) {
             continue;
         }
         pit->second.cluster_view = false;
@@ -3339,7 +3474,11 @@ XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
             continue;
         }
         if (va - range.base >= range.size) {
-            break;
+            // Issue #1013: a smaller range registered inside a larger one ends
+            // before `va` while the enclosing range starting at an earlier
+            // base still covers it, so the walk keeps going instead of
+            // stopping at the first range that does not reach `va`.
+            continue;
         }
         const uint64_t index = (va - range.base) / range.frame_bytes;
         if (index >= range.frames.size()) {

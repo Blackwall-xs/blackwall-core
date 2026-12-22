@@ -124,7 +124,7 @@ struct PromotedSpan {
         SX_REQUIRE(st.ok());
     }
 
-    XMemPromotionRequest Request() const {
+    XMemPromotionRequest Request() {
         std::vector<XMemVirtualAllocator::XMemSpanPage> span_pages;
         Status st = allocator.DescribeSpan(reinterpret_cast<uintptr_t>(base), bytes, span_pages);
         SX_REQUIRE(st.ok());
