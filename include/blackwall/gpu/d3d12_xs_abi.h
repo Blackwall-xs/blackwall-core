@@ -741,6 +741,21 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t StreamedRangeSlabs;
     uint64_t StreamedRangeSlabCreates;
     uint64_t StreamedRangeSlabReleases;
+    // Issue #998: generation-tagged immutable range tracking and list-close
+    // transient constant fills. `ImmutableRangeFinalized` is the finalized
+    // range count, `ImmutableRangeInvalidations` the invalidation calls that
+    // dropped a tracked range, and `ImmutableRangeSkips` the submission-side
+    // write-watch queries or copies bypassed for immutable bytes.
+    // `TransientConstFills` and `TransientConstFillBytes` are the constant
+    // table fills and bytes copied on the recording thread at list close, and
+    // `TransientConstCloses` the list closes that committed them. All stay zero
+    // while their class B switches are off.
+    uint64_t ImmutableRangeFinalized;
+    uint64_t ImmutableRangeInvalidations;
+    uint64_t ImmutableRangeSkips;
+    uint64_t TransientConstFills;
+    uint64_t TransientConstFillBytes;
+    uint64_t TransientConstCloses;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(

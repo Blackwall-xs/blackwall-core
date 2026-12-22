@@ -969,6 +969,173 @@ private:
     std::string value_;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #998: generation-tagged immutable range tracking and list-close
+// transient constant fills
+// ---------------------------------------------------------------------------
+int TestImmutableRangeTracker() {
+    using blackwall::gpu::DirtyRange;
+    using blackwall::gpu::ImmutableRangeTracker;
+
+    ScopedEnvVar env(blackwall::gpu::kImmutableRangeTrackingEnvVar);
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::ImmutableRangeTrackingEnabled());
+    env.Set("0");
+    SX_CHECK(!blackwall::gpu::ImmutableRangeTrackingEnabled());
+    env.Set("true");
+    SX_CHECK(!blackwall::gpu::ImmutableRangeTrackingEnabled());
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::ImmutableRangeTrackingEnabled());
+
+    ImmutableRangeTracker tracker(4096);
+    SX_CHECK_EQ(tracker.region_bytes(), uint64_t{4096});
+    SX_CHECK_EQ(tracker.generation(), uint64_t{1});
+    SX_CHECK(!tracker.IsImmutable(0, 4096));
+    // Nothing is finalized yet, so the write watch still has to be queried.
+    SX_CHECK(tracker.ShouldQueryWriteWatch(0, 4096));
+    SX_CHECK_EQ(tracker.GetStats().skipped_queries, uint64_t{0});
+
+    // Finalize one range at the current generation tag.
+    uint64_t tag = 0;
+    SX_CHECK(tracker.Finalize(1024, 1024, &tag).ok());
+    SX_CHECK_EQ(tag, uint64_t{1});
+    SX_CHECK(tracker.IsImmutable(1024, 1024));
+    SX_CHECK(!tracker.IsImmutable(0, 4096));
+    uint64_t range_tag = 0;
+    SX_CHECK(tracker.RangeGeneration(1024, 1024, &range_tag));
+    SX_CHECK_EQ(range_tag, uint64_t{1});
+    // A finalized immutable range bypasses the write-watch query.
+    SX_CHECK(!tracker.ShouldQueryWriteWatch(1024, 1024));
+    SX_CHECK_EQ(tracker.GetStats().skipped_queries, uint64_t{1});
+    SX_CHECK(tracker.ShouldQueryWriteWatch(0, 4096));
+
+    // Touching finalizations merge into one immutable span.
+    SX_CHECK(tracker.Finalize(0, 1024).ok());
+    SX_CHECK(tracker.IsImmutable(0, 2048));
+    SX_CHECK_EQ(tracker.Ranges().size(), size_t{1});
+    SX_CHECK_EQ(tracker.Ranges()[0].offset, uint64_t{0});
+    SX_CHECK_EQ(tracker.Ranges()[0].size, uint64_t{2048});
+
+    // Filtering drops fully immutable dirty bytes and keeps only mutable pieces.
+    std::vector<DirtyRange> dirty = {DirtyRange{0, 2048}, DirtyRange{2048, 512},
+                                     DirtyRange{2560, 1024}};
+    std::vector<DirtyRange> filtered;
+    SX_CHECK(tracker.FilterDirtyRanges(dirty, filtered).ok());
+    SX_CHECK_EQ(filtered.size(), size_t{2});
+    SX_CHECK_EQ(filtered[0].offset, uint64_t{2048});
+    SX_CHECK_EQ(filtered[0].size, uint64_t{512});
+    SX_CHECK_EQ(filtered[1].offset, uint64_t{2560});
+    SX_CHECK_EQ(filtered[1].size, uint64_t{1024});
+    SX_CHECK_EQ(tracker.GetStats().filtered_ranges, uint64_t{1});
+    SX_CHECK_EQ(tracker.GetStats().filtered_bytes, uint64_t{2048});
+
+    // Invalidation splits the span, bumps the generation and resumes syncing.
+    const uint64_t before_invalidation = tracker.generation();
+    SX_CHECK(tracker.Invalidate(512, 512));
+    SX_CHECK_EQ(tracker.generation(), before_invalidation + uint64_t{1});
+    SX_CHECK(!tracker.IsImmutable(512, 512));
+    SX_CHECK(tracker.IsImmutable(0, 512));
+    SX_CHECK(tracker.IsImmutable(1024, 1024));
+    SX_CHECK(tracker.ShouldQueryWriteWatch(512, 512));
+    SX_CHECK(tracker.ShouldQueryWriteWatch(0, 4096));
+
+    // Re-finalizing the invalidated range tags it with the new generation.
+    SX_CHECK(tracker.Finalize(512, 512, &tag).ok());
+    SX_CHECK_EQ(tag, before_invalidation + uint64_t{1});
+    SX_CHECK(tracker.IsImmutable(0, 2048));
+
+    // InvalidateAll drops every tracked span and bumps the generation again.
+    const uint64_t before_all = tracker.generation();
+    SX_CHECK(tracker.InvalidateAll());
+    SX_CHECK_EQ(tracker.generation(), before_all + uint64_t{1});
+    SX_CHECK(!tracker.IsImmutable(0, 4096));
+    SX_CHECK(tracker.ShouldQueryWriteWatch(0, 4096));
+
+    // Invalid requests are refused, and a past-the-end finalize is clipped.
+    SX_CHECK(!tracker.Finalize(0, 0).ok());
+    SX_CHECK(!tracker.Finalize(4096, 64).ok());
+    SX_CHECK(tracker.Finalize(3500, 1024).ok());
+    SX_CHECK(tracker.IsImmutable(3500, 596));
+    return 0;
+}
+
+int TestListCloseTransientConstantFills() {
+    using blackwall::gpu::ListCloseTransientConstantFills;
+    using blackwall::gpu::StagedTransientConstantFill;
+
+    ScopedEnvVar env(blackwall::gpu::kListCloseTransientConstEnvVar);
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::ListCloseTransientConstEnabled());
+    env.Set("0");
+    SX_CHECK(!blackwall::gpu::ListCloseTransientConstEnabled());
+    env.Set("true");
+    SX_CHECK(!blackwall::gpu::ListCloseTransientConstEnabled());
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::ListCloseTransientConstEnabled());
+
+    ListCloseTransientConstantFills fills;
+    uint32_t table_a[4] = {11u, 22u, 33u, 44u};
+    uint32_t table_b[2] = {55u, 66u};
+    SX_CHECK(fills.Enqueue(2, 0, 0x2000, table_a, sizeof(table_a)).ok());
+    SX_CHECK(fills.Enqueue(3, 4, 0x3000, table_b, sizeof(table_b)).ok());
+    SX_CHECK_EQ(fills.pending_count(), size_t{2});
+    // Nothing is copied while the list is still recording.
+    SX_CHECK_EQ(fills.staged_bytes(), uint64_t{0});
+    SX_CHECK(fills.staged_data() == nullptr);
+
+    // The transient pool may change before the list closes; the close copy sees
+    // the bytes as they stand at close, not as they stood at record time.
+    table_a[0] = 101u;
+    table_a[1] = 102u;
+    table_b[1] = 202u;
+    std::vector<StagedTransientConstantFill> copies;
+    SX_CHECK(fills.Commit(copies).ok());
+    SX_CHECK_EQ(copies.size(), size_t{2});
+    SX_CHECK_EQ(copies[0].slot, uint32_t{2});
+    SX_CHECK_EQ(copies[0].dest_dword_offset, uint32_t{0});
+    SX_CHECK_EQ(copies[0].destination, uint64_t{0x2000});
+    SX_CHECK_EQ(copies[0].staging_offset, uint64_t{0});
+    SX_CHECK_EQ(copies[0].bytes, uint64_t{16});
+    SX_CHECK_EQ(copies[1].slot, uint32_t{3});
+    SX_CHECK_EQ(copies[1].dest_dword_offset, uint32_t{4});
+    SX_CHECK_EQ(copies[1].destination, uint64_t{0x3000});
+    SX_CHECK_EQ(copies[1].staging_offset, uint64_t{16});
+    SX_CHECK_EQ(copies[1].bytes, uint64_t{8});
+    SX_CHECK_EQ(fills.pending_count(), size_t{0});
+    SX_CHECK_EQ(fills.staged_bytes(), uint64_t{24});
+    SX_CHECK(fills.staged_data() != nullptr);
+    const auto* staged = static_cast<const uint8_t*>(fills.staged_data());
+    uint32_t expected[6] = {101u, 102u, 33u, 44u, 55u, 202u};
+    SX_CHECK(std::memcmp(staged, expected, sizeof(expected)) == 0);
+
+    auto stats = fills.GetStats();
+    SX_CHECK_EQ(stats.enqueued, uint64_t{2});
+    SX_CHECK_EQ(stats.closes, uint64_t{1});
+    SX_CHECK_EQ(stats.committed_fills, uint64_t{2});
+    SX_CHECK_EQ(stats.committed_bytes, uint64_t{24});
+
+    // A second close with nothing pending commits no new fill.
+    SX_CHECK(fills.Commit(copies).ok());
+    SX_CHECK(copies.empty());
+    SX_CHECK_EQ(fills.staged_bytes(), uint64_t{0});
+    stats = fills.GetStats();
+    SX_CHECK_EQ(stats.closes, uint64_t{2});
+    SX_CHECK_EQ(stats.committed_fills, uint64_t{2});
+
+    // Invalid fills are refused and counted.
+    SX_CHECK(!fills.Enqueue(0, 0, 0, nullptr, 8).ok());
+    SX_CHECK(!fills.Enqueue(0, 0, 0, table_a, 0).ok());
+    SX_CHECK_EQ(fills.GetStats().refused, uint64_t{2});
+
+    // Reset drops pending and staged data while counters stay cumulative.
+    SX_CHECK(fills.Enqueue(0, 0, 0x4000, table_a, sizeof(table_a)).ok());
+    fills.Reset();
+    SX_CHECK_EQ(fills.pending_count(), size_t{0});
+    SX_CHECK_EQ(fills.staged_bytes(), uint64_t{0});
+    SX_CHECK(fills.empty());
+    return 0;
+}
+
 int TestLiveShadowSlabWiring() {
     // Every live case before this one ran with the switch off: the slab lanes
     // were never armed and none of their counters moved.
@@ -1241,10 +1408,16 @@ int main() {
     if (result != 0) return result;
     result = TestDxilStage();
     if (result != 0) return result;
+    result = TestImmutableRangeTracker();
+    if (result != 0) return result;
+    result = TestListCloseTransientConstantFills();
+    if (result != 0) return result;
 #if defined(_WIN32)
     // The live cases below start with the shadow slab and deferred release
     // switches off, so the first three pin the unchanged per-buffer path before
     // Issue #765 arms the slab lane and Issue #581 arms the deferred release.
+    _putenv_s("BLACKWALL_IMMUTABLE_RANGE_TRACKING", "");
+    _putenv_s("BLACKWALL_LIST_CLOSE_TRANSIENT_CONST", "");
     _putenv_s("BLACKWALL_SHADOW_SLAB_ALLOCATOR", "");
     _putenv_s("BLACKWALL_DEFERRED_RELEASE_QUEUE", "");
     result = TestLiveShadowSync();
