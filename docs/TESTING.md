@@ -236,17 +236,17 @@ contract; the suite history for it is at the top of
 ### Linux host targets
 
 The runner and `blackwall_core` are Windows-only, so a Linux configure builds
-only the standalone host targets: the ten targets below are excluded from the
+only the standalone host targets: the eleven targets below are excluded from the
 default build and built by name. (CMake still writes a CTest entry for every
 target the file registers, so select the host ones by name or with
-`-R '_host$'`.) They carry `linux-safe`; the five CPU host tests also carry
+`-R '_host$'`.) They carry `linux-safe`; the six CPU host tests also carry
 `cpu` and the five Vulkan host tests also carry `vulkan`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-# The five CPU host targets (xmem mapping, the RDNA2 CPU hosts and the placed shadow slab allocator)
-cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host
+# The six CPU host targets (xmem mapping, the RDNA2 CPU hosts, the SPIR-V host and the placed shadow slab allocator)
+cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_rdna2_spirv_host test_placed_shadow_slab_allocator_host
 ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
 
 # The five portable Vulkan host targets
@@ -256,7 +256,7 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the nine CTest targets needs a display.
+`WAYLAND_DISPLAY` may be empty: none of the eleven CTest targets needs a display.
 The `cpu-shader-linux` job also builds
 `test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly.
 Since issue #1023 it is registered as a CTest target with the `linux-safe;cpu`
@@ -359,7 +359,7 @@ cmake -S . -B build-sanitize -G Ninja \
   -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_placed_shadow_slab_allocator_host
+cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_rdna2_spirv_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_placed_shadow_slab_allocator_host
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 DISPLAY= WAYLAND_DISPLAY= \
   ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \

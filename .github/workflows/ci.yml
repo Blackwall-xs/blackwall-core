@@ -567,11 +567,15 @@ jobs:
 
       - name: Build the RDNA2 CPU host tests and the shadow slab allocator host test
         if: steps.changes.outputs.docs_only != 'true'
-        run: cmake --build build --target test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host
+        run: cmake --build build --target test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host test_rdna2_spirv_host
 
       - name: Run the RDNA2 CPU host tests
         if: steps.changes.outputs.docs_only != 'true'
         run: ctest --test-dir build -R '^test_rdna2_(cpu|cfg|isa_coverage)_host$' --output-on-failure
+
+      - name: Run the RDNA2 SPIR-V host test
+        if: steps.changes.outputs.docs_only != 'true'
+        run: ctest --test-dir build -R '^test_rdna2_spirv_host$' --output-on-failure
 
       - name: Run the shadow slab allocator host test
         if: steps.changes.outputs.docs_only != 'true'
@@ -790,6 +794,7 @@ jobs:
             test_xmem_mapping_host \
             test_rdna2_cpu_host \
             test_rdna2_cfg_host \
+            test_rdna2_spirv_host \
             test_rdna2_isa_coverage_host \
             test_vulkan_quirks_host \
             test_vulkan_descriptor_heap_host \

@@ -1,0 +1,1263 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/gpu/rdna2_spirv.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "blackwall/gpu/rdna2_cfg.h"
+
+namespace blackwall::rdna2 {
+
+namespace {
+
+constexpr uint32_t kSpirvMagic = 0x07230203u;
+constexpr uint32_t kSpirvVersion15 = 0x00010500u;
+
+// SPIR-V opcodes used by the emitter.
+constexpr uint32_t OpName = 5;
+constexpr uint32_t OpMemoryModel = 14;
+constexpr uint32_t OpEntryPoint = 15;
+constexpr uint32_t OpExecutionMode = 16;
+constexpr uint32_t OpCapability = 17;
+constexpr uint32_t OpTypeVoid = 19;
+constexpr uint32_t OpTypeBool = 20;
+constexpr uint32_t OpTypeInt = 21;
+constexpr uint32_t OpTypeFloat = 22;
+constexpr uint32_t OpTypeVector = 23;
+constexpr uint32_t OpTypeRuntimeArray = 29;
+constexpr uint32_t OpTypeStruct = 30;
+constexpr uint32_t OpTypePointer = 32;
+constexpr uint32_t OpTypeFunction = 33;
+constexpr uint32_t OpConstantTrue = 41;
+constexpr uint32_t OpConstantFalse = 42;
+constexpr uint32_t OpConstant = 43;
+constexpr uint32_t OpFunction = 54;
+constexpr uint32_t OpFunctionEnd = 56;
+constexpr uint32_t OpVariable = 59;
+constexpr uint32_t OpLoad = 61;
+constexpr uint32_t OpStore = 62;
+constexpr uint32_t OpAccessChain = 65;
+constexpr uint32_t OpDecorate = 71;
+constexpr uint32_t OpMemberDecorate = 72;
+constexpr uint32_t OpCompositeExtract = 81;
+constexpr uint32_t OpCopyObject = 83;
+constexpr uint32_t OpConvertFToU = 109;
+constexpr uint32_t OpConvertFToS = 110;
+constexpr uint32_t OpConvertSToF = 111;
+constexpr uint32_t OpConvertUToF = 112;
+constexpr uint32_t OpBitcast = 124;
+constexpr uint32_t OpIAdd = 128;
+constexpr uint32_t OpFAdd = 129;
+constexpr uint32_t OpISub = 130;
+constexpr uint32_t OpFSub = 131;
+constexpr uint32_t OpIMul = 132;
+constexpr uint32_t OpFMul = 133;
+constexpr uint32_t OpLogicalNot = 168;
+constexpr uint32_t OpSelect = 169;
+constexpr uint32_t OpIEqual = 170;
+constexpr uint32_t OpINotEqual = 171;
+constexpr uint32_t OpUGreaterThan = 172;
+constexpr uint32_t OpSGreaterThan = 173;
+constexpr uint32_t OpUGreaterThanEqual = 174;
+constexpr uint32_t OpSGreaterThanEqual = 175;
+constexpr uint32_t OpULessThan = 176;
+constexpr uint32_t OpSLessThan = 177;
+constexpr uint32_t OpULessThanEqual = 178;
+constexpr uint32_t OpSLessThanEqual = 179;
+constexpr uint32_t OpFOrdEqual = 180;
+constexpr uint32_t OpFOrdNotEqual = 182;
+constexpr uint32_t OpFOrdLessThan = 184;
+constexpr uint32_t OpFOrdGreaterThan = 186;
+constexpr uint32_t OpFOrdLessThanEqual = 188;
+constexpr uint32_t OpFOrdGreaterThanEqual = 190;
+constexpr uint32_t OpShiftRightLogical = 194;
+constexpr uint32_t OpShiftRightArithmetic = 195;
+constexpr uint32_t OpShiftLeftLogical = 196;
+constexpr uint32_t OpBitwiseOr = 197;
+constexpr uint32_t OpBitwiseXor = 198;
+constexpr uint32_t OpBitwiseAnd = 199;
+constexpr uint32_t OpNot = 200;
+constexpr uint32_t OpLoopMerge = 246;
+constexpr uint32_t OpSelectionMerge = 247;
+constexpr uint32_t OpLabel = 248;
+constexpr uint32_t OpBranch = 249;
+constexpr uint32_t OpBranchConditional = 250;
+constexpr uint32_t OpReturn = 253;
+constexpr uint32_t OpGroupNonUniformBallot = 339;
+constexpr uint32_t OpPhi = 245;
+constexpr uint32_t OpGroupNonUniformShuffle = 345;
+
+constexpr uint32_t CapShader = 1;
+constexpr uint32_t CapFloat16 = 9;
+constexpr uint32_t CapGroupNonUniformBallot = 64;
+constexpr uint32_t CapGroupNonUniformShuffle = 65;
+
+constexpr uint32_t DecBlock = 2;
+constexpr uint32_t DecArrayStride = 6;
+constexpr uint32_t DecBuiltIn = 11;
+constexpr uint32_t DecBinding = 33;
+constexpr uint32_t DecDescriptorSet = 34;
+constexpr uint32_t DecOffset = 35;
+
+constexpr uint32_t BuiltInGlobalInvocationId = 28;
+constexpr uint32_t StorageClassInput = 1;
+constexpr uint32_t StorageClassStorageBuffer = 12;
+
+constexpr uint32_t ExecutionModelVertex = 0;
+constexpr uint32_t ExecutionModelFragment = 4;
+constexpr uint32_t ExecutionModelGLCompute = 5;
+constexpr uint32_t ModeOriginUpperLeft = 7;
+constexpr uint32_t ModeLocalSize = 17;
+constexpr uint32_t ModeDenormPreserve = 4459;
+constexpr uint32_t ModeDenormFlushToZero = 4460;
+constexpr uint32_t ModeSignedZeroInfNanPreserve = 4462;
+constexpr uint32_t ModeRoundingModeRTZ = 4464;
+
+enum class SpvType : uint8_t { kInt32, kFloat32, kBool };
+
+struct SpvValue {
+    uint32_t id = 0;
+    SpvType type = SpvType::kInt32;
+};
+
+void EmitWords(std::vector<uint32_t>& out, uint32_t opcode,
+               std::initializer_list<uint32_t> operands) {
+    out.push_back((static_cast<uint32_t>(operands.size() + 1u) << 16u) | opcode);
+    out.insert(out.end(), operands.begin(), operands.end());
+}
+
+void EmitWords(std::vector<uint32_t>& out, uint32_t opcode,
+               const std::vector<uint32_t>& operands) {
+    out.push_back((static_cast<uint32_t>(operands.size() + 1u) << 16u) | opcode);
+    out.insert(out.end(), operands.begin(), operands.end());
+}
+
+void AppendString(std::vector<uint32_t>& out, std::string_view text) {
+    size_t cursor = 0;
+    while (cursor < text.size()) {
+        const size_t count = std::min<size_t>(4u, text.size() - cursor);
+        uint32_t word = 0;
+        for (size_t i = 0; i < count; ++i) {
+            word |= static_cast<uint32_t>(static_cast<uint8_t>(text[cursor + i]))
+                    << (8u * i);
+        }
+        out.push_back(word);
+        cursor += count;
+    }
+    if (text.size() % 4u == 0u) out.push_back(0u);
+}
+
+uint32_t FloatBits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+bool StartsWith(std::string_view text, std::string_view prefix) {
+    return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+bool Contains(std::string_view text, std::string_view needle) {
+    return text.find(needle) != std::string_view::npos;
+}
+
+bool IsBranchName(std::string_view name) {
+    return name == "s_branch" || StartsWith(name, "s_cbranch_");
+}
+
+bool IsStopName(std::string_view name) {
+    return name == "s_endpgm" || name == "s_endpgm_saved" ||
+           name == "s_endpgm_ordered_ps_done" || name == "s_code_end";
+}
+
+struct SpirvWriter {
+    uint32_t next_id = 1;
+    std::vector<uint32_t> capabilities;
+    std::vector<uint32_t> entry_points;
+    std::vector<uint32_t> execution_modes;
+    std::vector<uint32_t> debug;
+    std::vector<uint32_t> annotations;
+    std::vector<uint32_t> globals;
+    std::vector<uint32_t> code;
+
+    uint32_t NewId() { return next_id++; }
+
+    void AddCapability(uint32_t capability) {
+        if (std::find(capabilities.begin(), capabilities.end(), capability) ==
+            capabilities.end()) {
+            capabilities.push_back(capability);
+        }
+    }
+    void Name(uint32_t id, std::string_view text) {
+        std::vector<uint32_t> ops{id};
+        AppendString(ops, text);
+        EmitWords(debug, OpName, ops);
+    }
+    void EntryPoint(uint32_t model, uint32_t id, std::string_view name,
+                    const std::vector<uint32_t>& interfaces) {
+        std::vector<uint32_t> ops{model, id};
+        AppendString(ops, name);
+        ops.insert(ops.end(), interfaces.begin(), interfaces.end());
+        EmitWords(entry_points, OpEntryPoint, ops);
+    }
+    std::vector<uint32_t> Assemble() const {
+        std::vector<uint32_t> out;
+        out.reserve(5u + capabilities.size() * 2u + entry_points.size() +
+                    execution_modes.size() + debug.size() + annotations.size() +
+                    globals.size() + code.size() + 3u);
+        out.push_back(kSpirvMagic);
+        out.push_back(kSpirvVersion15);
+        out.push_back(0u);
+        out.push_back(next_id);
+        out.push_back(0u);
+        for (uint32_t capability : capabilities) {
+            EmitWords(out, OpCapability, {capability});
+        }
+        EmitWords(out, OpMemoryModel, {0u, 1u});
+        out.insert(out.end(), entry_points.begin(), entry_points.end());
+        out.insert(out.end(), execution_modes.begin(), execution_modes.end());
+        out.insert(out.end(), debug.begin(), debug.end());
+        out.insert(out.end(), annotations.begin(), annotations.end());
+        out.insert(out.end(), globals.begin(), globals.end());
+        out.insert(out.end(), code.begin(), code.end());
+        return out;
+    }
+};
+
+class Emitter {
+public:
+    Emitter(const IrProgram& program, const SpirvEmitOptions& options)
+        : program_(program), options_(options) {}
+
+    Status Build(std::vector<uint32_t>& out) {
+        if (program_.blocks.empty()) {
+            return Status::Error(StatusCode::ShaderError, "SPIR-V: empty IR program");
+        }
+        if (options_.stage == SpirvStage::kCompute &&
+            (options_.local_size_x == 0u || options_.local_size_y == 0u ||
+             options_.local_size_z == 0u)) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "SPIR-V: compute local sizes must be non-zero");
+        }
+        if (options_.storage_io.enabled && options_.stage != SpirvStage::kCompute) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "SPIR-V: storage I/O is compute-only");
+        }
+        Status st = AnalyzeControlFlow(program_, flow_);
+        if (!st.ok()) return st;
+        st = PrepareValues();
+        if (!st.ok()) return st;
+        PrepareTypesAndIo();
+        st = EmitFunction();
+        if (!st.ok()) return st;
+        out = writer_.Assemble();
+        return Status::Ok();
+    }
+
+private:
+    void AddCapability(uint32_t capability) { writer_.AddCapability(capability); }
+    uint32_t TypeId(SpvType type) const {
+        switch (type) {
+            case SpvType::kInt32: return uint_type_;
+            case SpvType::kFloat32: return float_type_;
+            case SpvType::kBool: return bool_type_;
+        }
+        return uint_type_;
+    }
+    uint32_t ConstUint(uint32_t value) {
+        auto it = int_constants_.find(value);
+        if (it != int_constants_.end()) return it->second;
+        const uint32_t id = writer_.NewId();
+        EmitWords(writer_.globals, OpConstant, {uint_type_, id, value});
+        int_constants_.emplace(value, id);
+        return id;
+    }
+    uint32_t ConstFloat(float value) { return ConstFloatBits(FloatBits(value)); }
+    uint32_t ConstFloatBits(uint32_t bits) {
+        auto it = float_constants_.find(bits);
+        if (it != float_constants_.end()) return it->second;
+        const uint32_t id = writer_.NewId();
+        EmitWords(writer_.globals, OpConstant, {float_type_, id, bits});
+        float_constants_.emplace(bits, id);
+        return id;
+    }
+    uint32_t ConstBool(bool value) {
+        if (value) {
+            if (true_constant_ == 0u) {
+                true_constant_ = writer_.NewId();
+                EmitWords(writer_.globals, OpConstantTrue,
+                          {bool_type_, true_constant_});
+            }
+            return true_constant_;
+        }
+        if (false_constant_ == 0u) {
+            false_constant_ = writer_.NewId();
+            EmitWords(writer_.globals, OpConstantFalse,
+                      {bool_type_, false_constant_});
+        }
+        return false_constant_;
+    }
+    uint32_t ZeroOf(SpvType type) {
+        if (type == SpvType::kBool) return ConstBool(false);
+        if (type == SpvType::kFloat32) return ConstFloatBits(0u);
+        return ConstUint(0u);
+    }
+
+    void PrepareTypesAndIo() {
+        writer_.AddCapability(CapShader);
+        void_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeVoid, {void_type_});
+        bool_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeBool, {bool_type_});
+        uint_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeInt, {uint_type_, 32u, 0u});
+        float_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeFloat, {float_type_, 32u});
+        fn_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeFunction, {fn_type_, void_type_});
+
+        bool needs_ballot_type = false;
+        for (const IrBlock& block : program_.blocks) {
+            for (const IrInst& inst : block.insts) {
+                const std::string_view name =
+                    inst.machine.name ? std::string_view(inst.machine.name)
+                                      : std::string_view{};
+                if (StartsWith(name, "v_cmpx_")) needs_ballot_type = true;
+            }
+        }
+        if (needs_ballot_type) {
+            vec4_uint_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeVector,
+                      {vec4_uint_type_, uint_type_, 4u});
+        }
+
+        if (options_.storage_io.enabled) {
+            vec3_uint_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeVector,
+                      {vec3_uint_type_, uint_type_, 3u});
+            ptr_input_vec3_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_input_vec3_, StorageClassInput, vec3_uint_type_});
+            gl_invocation_id_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_input_vec3_, gl_invocation_id_, StorageClassInput});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {gl_invocation_id_, DecBuiltIn, BuiltInGlobalInvocationId});
+
+            const uint32_t runtime_array = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeRuntimeArray,
+                      {runtime_array, uint_type_});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {runtime_array, DecArrayStride, 4u});
+            const uint32_t struct_type = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeStruct, {struct_type, runtime_array});
+            EmitWords(writer_.annotations, OpMemberDecorate,
+                      {struct_type, 0u, DecOffset, 0u});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {struct_type, DecBlock});
+            const uint32_t ptr_struct = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_struct, StorageClassStorageBuffer, struct_type});
+            ptr_uint_storage_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_uint_storage_, StorageClassStorageBuffer, uint_type_});
+
+            input_buffer_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_struct, input_buffer_, StorageClassStorageBuffer});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {input_buffer_, DecDescriptorSet, options_.storage_io.descriptor_set});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {input_buffer_, DecBinding, options_.storage_io.input_binding});
+            output_buffer_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_struct, output_buffer_, StorageClassStorageBuffer});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {output_buffer_, DecDescriptorSet, options_.storage_io.descriptor_set});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {output_buffer_, DecBinding, options_.storage_io.output_binding});
+        }
+    }
+
+    static SpvType ResultTypeFor(std::string_view name, size_t write_index) {
+        if (StartsWith(name, "v_cmpx_")) return SpvType::kInt32;
+        if (StartsWith(name, "v_cmp_") || StartsWith(name, "s_cmp"))
+            return SpvType::kBool;
+        if (write_index > 0u) return SpvType::kBool;
+        if (StartsWith(name, "v_cvt_f32_")) return SpvType::kFloat32;
+        if (StartsWith(name, "v_cvt_u32_") || StartsWith(name, "v_cvt_i32_"))
+            return SpvType::kInt32;
+        if (Contains(name, "_f32") && name != "v_cvt_f32_u32" &&
+            name != "v_cvt_f32_i32") {
+            return SpvType::kFloat32;
+        }
+        return SpvType::kInt32;
+    }
+
+    Status PrepareValues() {
+        for (const auto& [reg, value] : program_.inputs) {
+            (void)reg;
+            if (value == kNoValue || values_.count(value) != 0u) continue;
+            values_.emplace(value, SpvValue{writer_.NewId(), SpvType::kInt32});
+        }
+        for (const IrBlock& block : program_.blocks) {
+            for (const Phi& phi : block.phis) {
+                if (phi.value == kNoValue || values_.count(phi.value) != 0u) continue;
+                values_.emplace(phi.value, SpvValue{writer_.NewId(), SpvType::kInt32});
+            }
+            for (const IrInst& inst : block.insts) {
+                const std::string_view name =
+                    inst.machine.name ? std::string_view(inst.machine.name)
+                                      : std::string_view{};
+                for (size_t i = 0; i < inst.writes.size(); ++i) {
+                    const Value value = inst.writes[i].second;
+                    if (value == kNoValue || values_.count(value) != 0u) continue;
+                    values_.emplace(value,
+                                    SpvValue{writer_.NewId(),
+                                             ResultTypeFor(name, i)});
+                }
+            }
+        }
+        for (size_t i = 0; i < program_.blocks.size(); ++i) {
+            block_labels_.push_back(writer_.NewId());
+        }
+        emitted_.assign(program_.blocks.size(), false);
+        for (const LoopRegion& loop : flow_.loops) {
+            if (loop.header != kNoBlock) header_loops_[loop.header] = &loop;
+        }
+        ComputePostdominators();
+        return Status::Ok();
+    }
+
+    void ComputePostdominators() {
+        const size_t count = program_.blocks.size();
+        const size_t exit_node = count;
+        postdom_.assign(count + 1u, std::vector<uint8_t>(count + 1u, 0u));
+        for (size_t b = 0; b < count; ++b) {
+            for (size_t x = 0; x <= count; ++x) postdom_[b][x] = 1u;
+        }
+        postdom_[exit_node][exit_node] = 1u;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t b = count; b-- > 0u;) {
+                std::vector<size_t> successors;
+                CollectSuccessors(program_.blocks[b], successors);
+                std::vector<uint8_t> next(count + 1u, 1u);
+                if (successors.empty()) {
+                    next.assign(count + 1u, 0u);
+                    next[exit_node] = 1u;
+                } else {
+                    for (size_t succ : successors) {
+                        const size_t mapped = succ < count ? succ : exit_node;
+                        for (size_t x = 0; x <= count; ++x) {
+                            next[x] = static_cast<uint8_t>(
+                                next[x] && postdom_[mapped][x]);
+                        }
+                    }
+                }
+                next[b] = 1u;
+                if (next != postdom_[b]) {
+                    postdom_[b] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    static void CollectSuccessors(const IrBlock& block,
+                                  std::vector<size_t>& out) {
+        out.clear();
+        switch (block.exit.kind) {
+            case Exit::Kind::Jump:
+                out.push_back(block.exit.taken);
+                break;
+            case Exit::Kind::Branch:
+                out.push_back(block.exit.taken);
+                out.push_back(block.exit.not_taken);
+                break;
+            case Exit::Kind::Indirect:
+                out.insert(out.end(), block.exit.targets.begin(),
+                           block.exit.targets.end());
+                break;
+            case Exit::Kind::End:
+                break;
+        }
+    }
+
+    size_t ImmediatePostdominator(size_t block) const {
+        const size_t exit_node = program_.blocks.size();
+        size_t best = exit_node;
+        size_t best_weight = 0;
+        for (size_t candidate = 0; candidate <= program_.blocks.size(); ++candidate) {
+            if (candidate == block || postdom_[block][candidate] == 0u) continue;
+            if (candidate == block) continue;
+            if (candidate == exit_node) {
+                if (best == exit_node) best = exit_node;
+                continue;
+            }
+            size_t weight = 0;
+            for (uint8_t bit : postdom_[candidate]) weight += bit;
+            if (best == exit_node || weight > best_weight) {
+                best = candidate;
+                best_weight = weight;
+            }
+        }
+        return best;
+    }
+
+    std::optional<SpvValue> WriteValue(const IrInst& inst, size_t index = 0u) const {
+        if (index >= inst.writes.size()) return std::nullopt;
+        const Value value = inst.writes[index].second;
+        if (value == kNoValue) return std::nullopt;
+        auto it = values_.find(value);
+        if (it == values_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    std::optional<SpvValue> ReadRegister(const IrInst& inst, Reg reg) const {
+        for (const auto& [candidate, value] : inst.reads) {
+            if (candidate != reg || value == kNoValue) continue;
+            auto it = values_.find(value);
+            if (it != values_.end()) return it->second;
+        }
+        return std::nullopt;
+    }
+
+    uint32_t Coerce(uint32_t id, SpvType have, SpvType want) {
+        if (have == want) return id;
+        if ((have == SpvType::kInt32 && want == SpvType::kFloat32) ||
+            (have == SpvType::kFloat32 && want == SpvType::kInt32)) {
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpBitcast,
+                      {TypeId(want), result, id});
+            return result;
+        }
+        if (have == SpvType::kBool && want == SpvType::kInt32) {
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpSelect,
+                      {uint_type_, result, id, ConstUint(1u), ConstUint(0u)});
+            return result;
+        }
+        if (have == SpvType::kInt32 && want == SpvType::kBool) {
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpINotEqual,
+                      {bool_type_, result, id, ConstUint(0u)});
+            return result;
+        }
+        return id;
+    }
+
+    SpvValue Coerce(SpvValue value, SpvType want) {
+        value.id = Coerce(value.id, value.type, want);
+        value.type = want;
+        return value;
+    }
+
+    SpvValue ZeroOfValue(SpvType type) {
+        return SpvValue{ZeroOf(type), type};
+    }
+
+    SpvValue ResolveOperand(const IrInst& inst, const Operand& operand,
+                            SpvType want) {
+        if (operand.kind == Operand::Kind::Literal) {
+            if (want == SpvType::kFloat32) {
+                return SpvValue{ConstFloatBits(operand.literal), want};
+            }
+            return SpvValue{ConstUint(operand.literal), want};
+        }
+        if (operand.kind == Operand::Kind::Const) {
+            if (operand.code >= 128u && operand.code <= 192u) {
+                const uint32_t value = operand.code - 128u;
+                if (want == SpvType::kFloat32) {
+                    return SpvValue{ConstFloat(static_cast<float>(value)), want};
+                }
+                return SpvValue{ConstUint(value), want};
+            }
+            if (operand.code >= 193u && operand.code <= 208u) {
+                const int32_t value = -static_cast<int32_t>(operand.code - 192u);
+                if (want == SpvType::kFloat32) {
+                    return SpvValue{ConstFloat(static_cast<float>(value)), want};
+                }
+                return SpvValue{ConstUint(static_cast<uint32_t>(value)), want};
+            }
+            Reg reg = Reg::S(kOperandNull);
+            if (operand.code == 251u) reg = Reg::S(kOperandVcc);
+            else if (operand.code == 252u) reg = Reg::S(kOperandExec);
+            else if (operand.code == 253u) reg = Reg::Scc();
+            else if (operand.code == 254u) reg = Reg::S(kRegM0);
+            else return ZeroOfValue(want);
+            auto found = ReadRegister(inst, reg);
+            if (!found.has_value()) return ZeroOfValue(want);
+            return Coerce(*found, want);
+        }
+        if (operand.kind == Operand::Kind::Scalar) {
+            if (operand.code == kOperandNull) return ZeroOfValue(want);
+            auto found = ReadRegister(inst, Reg::S(operand.code));
+            if (!found.has_value()) return ZeroOfValue(want);
+            return Coerce(*found, want);
+        }
+        if (operand.kind == Operand::Kind::Vector) {
+            auto found = ReadRegister(inst, Reg::V(operand.code));
+            if (!found.has_value()) return ZeroOfValue(want);
+            return Coerce(*found, want);
+        }
+        return ZeroOfValue(want);
+    }
+
+    static std::vector<Operand> Sources(const IrInst& inst) {
+        if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
+            return valu->src;
+        }
+        if (const auto* sop = std::get_if<SopFields>(&inst.fields)) {
+            return sop->src;
+        }
+        if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
+            std::vector<Operand> out;
+            if (ds->addr.has_value()) out.push_back(*ds->addr);
+            for (const Operand& op : ds->data) out.push_back(op);
+            return out;
+        }
+        return {};
+    }
+
+    std::optional<uint32_t> BranchCondition(const IrBlock& block) {
+        if (block.insts.empty()) return std::nullopt;
+        const IrInst& branch = block.insts.back();
+        const std::string_view name =
+            branch.machine.name ? std::string_view(branch.machine.name)
+                                : std::string_view{};
+        if (!StartsWith(name, "s_cbranch_")) return std::nullopt;
+        bool invert = name == "s_cbranch_scc0" || name == "s_cbranch_vccz" ||
+                      name == "s_cbranch_execz";
+        Reg reg = Reg::Scc();
+        if (name == "s_cbranch_vccz" || name == "s_cbranch_vccnz") {
+            reg = Reg::S(kOperandVcc);
+        } else if (name == "s_cbranch_execz" || name == "s_cbranch_execnz") {
+            reg = Reg::S(kOperandExec);
+        }
+        auto found = ReadRegister(branch, reg);
+        if (!found.has_value()) {
+            // The EXEC/VCC condition may be represented by the first read.
+            for (const auto& [read_reg, value] : branch.reads) {
+                (void)read_reg;
+                if (value == kNoValue) continue;
+                auto it = values_.find(value);
+                if (it != values_.end()) {
+                    found = it->second;
+                    break;
+                }
+            }
+        }
+        if (!found.has_value()) return ConstBool(false);
+        SpvValue cond = Coerce(*found, SpvType::kBool);
+        if (invert) {
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpLogicalNot,
+                      {bool_type_, result, cond.id});
+            return result;
+        }
+        return cond.id;
+    }
+
+    void EmitStoragePrologue() {
+        const uint32_t loaded_vec = writer_.NewId();
+        EmitWords(writer_.code, OpLoad,
+                  {vec3_uint_type_, loaded_vec, gl_invocation_id_});
+        gid_value_ = writer_.NewId();
+        EmitWords(writer_.code, OpCompositeExtract,
+                  {uint_type_, gid_value_, loaded_vec, 0u});
+        const uint32_t zero = ConstUint(0u);
+        const uint32_t ptr = writer_.NewId();
+        EmitWords(writer_.code, OpAccessChain,
+                  {ptr_uint_storage_, ptr, input_buffer_, zero, gid_value_});
+        Value input_value = kNoValue;
+        for (const auto& [reg, value] : program_.inputs) {
+            if (reg == options_.storage_io.input_register && value != kNoValue) {
+                input_value = value;
+                break;
+            }
+        }
+        if (input_value != kNoValue) {
+            auto it = values_.find(input_value);
+            if (it != values_.end()) {
+                EmitWords(writer_.code, OpLoad, {uint_type_, it->second.id, ptr});
+                return;
+            }
+        }
+        const uint32_t ignored = writer_.NewId();
+        EmitWords(writer_.code, OpLoad, {uint_type_, ignored, ptr});
+    }
+
+    Value FindOutputValue() const {
+        Value last = kNoValue;
+        for (size_t b : flow_.order) {
+            if (b >= program_.blocks.size()) continue;
+            const IrBlock& block = program_.blocks[b];
+            for (const Phi& phi : block.phis) {
+                if (phi.reg == options_.storage_io.output_register) last = phi.value;
+            }
+            for (const IrInst& inst : block.insts) {
+                for (const auto& [reg, value] : inst.writes) {
+                    if (reg == options_.storage_io.output_register &&
+                        value != kNoValue) {
+                        last = value;
+                    }
+                }
+            }
+        }
+        if (last != kNoValue) return last;
+        for (const auto& [reg, value] : program_.inputs) {
+            if (reg == options_.storage_io.output_register && value != kNoValue) {
+                return value;
+            }
+        }
+        return kNoValue;
+    }
+
+    void EmitStorageEpilogue() {
+        if (gid_value_ == 0u || output_buffer_ == 0u) return;
+        uint32_t value_id = ZeroOf(SpvType::kInt32);
+        const Value output = FindOutputValue();
+        if (output != kNoValue) {
+            auto it = values_.find(output);
+            if (it != values_.end()) {
+                SpvValue coerced = Coerce(it->second, SpvType::kInt32);
+                value_id = coerced.id;
+            }
+        }
+        const uint32_t zero = ConstUint(0u);
+        const uint32_t ptr = writer_.NewId();
+        EmitWords(writer_.code, OpAccessChain,
+                  {ptr_uint_storage_, ptr, output_buffer_, zero, gid_value_});
+        EmitWords(writer_.code, OpStore, {ptr, value_id});
+    }
+
+    struct CompareSpec {
+        uint32_t opcode = 0;
+        bool float_operands = false;
+    };
+
+    std::optional<CompareSpec> CompareOf(std::string_view name) const {
+        const bool is_float = Contains(name, "_f32");
+        const bool is_unsigned = Contains(name, "_u32");
+        CompareSpec spec{};
+        spec.float_operands = is_float;
+        if (Contains(name, "_eq_")) {
+            spec.opcode = is_float ? OpFOrdEqual
+                                   : OpIEqual;
+        } else if (Contains(name, "_ne_") || Contains(name, "_neq_") ||
+                   Contains(name, "_lg_")) {
+            spec.opcode = is_float ? OpFOrdNotEqual
+                                   : OpINotEqual;
+        } else if (Contains(name, "_lt_") || Contains(name, "_nge_")) {
+            spec.opcode = is_float ? OpFOrdLessThan
+                                   : (is_unsigned ? OpULessThan : OpSLessThan);
+        } else if (Contains(name, "_le_") || Contains(name, "_ngt_")) {
+            spec.opcode = is_float ? OpFOrdLessThanEqual
+                                   : (is_unsigned ? OpULessThanEqual
+                                                  : OpSLessThanEqual);
+        } else if (Contains(name, "_gt_") || Contains(name, "_nle_")) {
+            spec.opcode = is_float ? OpFOrdGreaterThan
+                                   : (is_unsigned ? OpUGreaterThan
+                                                  : OpSGreaterThan);
+        } else if (Contains(name, "_ge_") || Contains(name, "_nlt_")) {
+            spec.opcode = is_float ? OpFOrdGreaterThanEqual
+                                   : (is_unsigned ? OpUGreaterThanEqual
+                                                  : OpSGreaterThanEqual);
+        } else {
+            return std::nullopt;
+        }
+        return spec;
+    }
+
+    Status EmitInstruction(const IrInst& inst) {
+        const std::string_view name =
+            inst.machine.name ? std::string_view(inst.machine.name)
+                              : std::string_view{};
+        if (name.empty()) return Status::Ok();
+        if (IsBranchName(name) || IsStopName(name)) return Status::Ok();
+        if (name == "s_nop" || name == "s_waitcnt" || name == "v_nop") {
+            return Status::Ok();
+        }
+
+        const std::vector<Operand> sources = Sources(inst);
+        auto write = WriteValue(inst);
+
+        if (name == "s_mov_b32" || name == "v_mov_b32") {
+            if (!write.has_value() || sources.empty()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: mov form is incomplete");
+            }
+            SpvValue src = ResolveOperand(inst, sources[0], write->type);
+            EmitWords(writer_.code, OpCopyObject,
+                      {TypeId(write->type), write->id, src.id});
+            return Status::Ok();
+        }
+
+        const bool is_int_add =
+            name == "v_add_u32" || name == "v_add_nc_u32" ||
+            name == "v_add_i32" || name == "s_add_u32" || name == "s_add_i32";
+        const bool is_int_sub =
+            name == "v_sub_u32" || name == "v_sub_nc_u32" ||
+            name == "v_sub_i32" || name == "s_sub_u32" || name == "s_sub_i32";
+        const bool is_int_mul =
+            name == "v_mul_lo_u32" || name == "v_mul_i32_i24" ||
+            name == "s_mul_i32";
+        const bool is_float_add =
+            name == "v_add_f32" || name == "v_add_f32_dx9";
+        const bool is_float_sub =
+            name == "v_sub_f32" || name == "v_subrev_f32";
+        const bool is_float_mul = name == "v_mul_f32";
+        if (is_int_add || is_int_sub || is_int_mul || is_float_add ||
+            is_float_sub || is_float_mul) {
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: binary ALU form is incomplete");
+            }
+            const SpvType operand_type =
+                (is_float_add || is_float_sub || is_float_mul)
+                    ? SpvType::kFloat32
+                    : SpvType::kInt32;
+            SpvValue a = ResolveOperand(inst, sources[0], operand_type);
+            SpvValue b = ResolveOperand(inst, sources[1], operand_type);
+            if (name == "v_subrev_f32") std::swap(a, b);
+            uint32_t opcode = OpIAdd;
+            if (is_int_add) opcode = OpIAdd;
+            else if (is_int_sub) opcode = OpISub;
+            else if (is_int_mul) opcode = OpIMul;
+            else if (is_float_add) opcode = OpFAdd;
+            else if (is_float_sub) opcode = OpFSub;
+            else opcode = OpFMul;
+            EmitWords(writer_.code, opcode,
+                      {TypeId(operand_type), write->id, a.id, b.id});
+            return Status::Ok();
+        }
+
+        if (StartsWith(name, "s_cmp") || StartsWith(name, "v_cmp_") ||
+            StartsWith(name, "v_cmpx_")) {
+            const auto spec = CompareOf(name);
+            if (!spec.has_value()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: unsupported compare predicate: " +
+                                         std::string(name));
+            }
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: compare form is incomplete");
+            }
+            const SpvType operand_type =
+                spec->float_operands ? SpvType::kFloat32 : SpvType::kInt32;
+            SpvValue a = ResolveOperand(inst, sources[0], operand_type);
+            SpvValue b = ResolveOperand(inst, sources[1], operand_type);
+            if (StartsWith(name, "v_cmpx_")) {
+                const uint32_t cond = writer_.NewId();
+                EmitWords(writer_.code, spec->opcode,
+                          {bool_type_, cond, a.id, b.id});
+                const uint32_t ballot = writer_.NewId();
+                const uint32_t scope = ConstUint(3u);  // Subgroup
+                EmitWords(writer_.code, OpGroupNonUniformBallot,
+                          {vec4_uint_type_, ballot, scope, cond});
+                EmitWords(writer_.code, OpCompositeExtract,
+                          {uint_type_, write->id, ballot, 0u});
+                AddCapability(CapGroupNonUniformBallot);
+                return Status::Ok();
+            }
+            EmitWords(writer_.code, spec->opcode,
+                      {bool_type_, write->id, a.id, b.id});
+            return Status::Ok();
+        }
+
+        if (StartsWith(name, "v_min_") || StartsWith(name, "v_max_") ||
+            StartsWith(name, "s_min_") || StartsWith(name, "s_max_")) {
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: min/max form is incomplete");
+            }
+            const bool is_float = Contains(name, "_f32");
+            const bool is_unsigned = Contains(name, "_u32");
+            const SpvType operand_type =
+                is_float ? SpvType::kFloat32 : SpvType::kInt32;
+            SpvValue a = ResolveOperand(inst, sources[0], operand_type);
+            SpvValue b = ResolveOperand(inst, sources[1], operand_type);
+            const bool is_min = Contains(name, "_min_");
+            uint32_t compare_op = OpSLessThan;
+            if (is_float) compare_op = is_min ? OpFOrdLessThan : OpFOrdGreaterThan;
+            else if (is_unsigned) compare_op = is_min ? OpULessThan : OpUGreaterThan;
+            else compare_op = is_min ? OpSLessThan : OpSGreaterThan;
+            const uint32_t cond = writer_.NewId();
+            EmitWords(writer_.code, compare_op,
+                      {bool_type_, cond, a.id, b.id});
+            EmitWords(writer_.code, OpSelect,
+                      {TypeId(write->type), write->id, cond, a.id, b.id});
+            return Status::Ok();
+        }
+
+        if (name == "s_abs_i32" || name == "v_abs_i32") {
+            if (!write.has_value() || sources.empty()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: abs form is incomplete");
+            }
+            SpvValue src = ResolveOperand(inst, sources[0], SpvType::kInt32);
+            if (options_.target.integer_abs_select) {
+                const uint32_t lt = writer_.NewId();
+                EmitWords(writer_.code, OpSLessThan,
+                          {bool_type_, lt, src.id, ConstUint(0u)});
+                const uint32_t neg = writer_.NewId();
+                EmitWords(writer_.code, OpISub,
+                          {uint_type_, neg, ConstUint(0u), src.id});
+                EmitWords(writer_.code, OpSelect,
+                          {uint_type_, write->id, lt, neg, src.id});
+            } else {
+                const uint32_t mask = writer_.NewId();
+                EmitWords(writer_.code, OpShiftRightArithmetic,
+                          {uint_type_, mask, src.id, ConstUint(31u)});
+                const uint32_t sum = writer_.NewId();
+                EmitWords(writer_.code, OpIAdd,
+                          {uint_type_, sum, src.id, mask});
+                EmitWords(writer_.code, OpBitwiseXor,
+                          {uint_type_, write->id, sum, mask});
+            }
+            return Status::Ok();
+        }
+
+        const bool is_and = name == "v_and_b32" || name == "s_and_b32";
+        const bool is_or = name == "v_or_b32" || name == "s_or_b32";
+        const bool is_xor = name == "v_xor_b32" || name == "s_xor_b32";
+        const bool is_not = name == "v_not_b32" || name == "s_not_b32";
+        if (is_and || is_or || is_xor || is_not) {
+            if (!write.has_value() || sources.empty()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: bitwise form is incomplete");
+            }
+            SpvValue a = ResolveOperand(inst, sources[0], SpvType::kInt32);
+            if (is_not) {
+                EmitWords(writer_.code, OpNot,
+                          {uint_type_, write->id, a.id});
+                return Status::Ok();
+            }
+            if (sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: bitwise form is incomplete");
+            }
+            SpvValue b = ResolveOperand(inst, sources[1], SpvType::kInt32);
+            const uint32_t op = is_and ? OpBitwiseAnd
+                                       : (is_or ? OpBitwiseOr : OpBitwiseXor);
+            EmitWords(writer_.code, op,
+                      {uint_type_, write->id, a.id, b.id});
+            return Status::Ok();
+        }
+
+        const bool is_lshl_rev = name == "v_lshlrev_b32";
+        const bool is_lshr_rev = name == "v_lshrrev_b32";
+        const bool is_ashr_rev = name == "v_ashrrev_i32";
+        const bool is_lshl = is_lshl_rev || name == "s_lshl_b32";
+        const bool is_lshr = is_lshr_rev || name == "s_lshr_b32";
+        const bool is_ashr = is_ashr_rev || name == "s_ashr_i32";
+        if (is_lshl || is_lshr || is_ashr) {
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: shift form is incomplete");
+            }
+            SpvValue a = ResolveOperand(inst, sources[0], SpvType::kInt32);
+            SpvValue b = ResolveOperand(inst, sources[1], SpvType::kInt32);
+            SpvValue value = (is_lshl_rev || is_lshr_rev || is_ashr_rev) ? b : a;
+            SpvValue amount = (is_lshl_rev || is_lshr_rev || is_ashr_rev) ? a : b;
+            const uint32_t op = is_lshl ? OpShiftLeftLogical
+                                        : (is_lshr ? OpShiftRightLogical
+                                                   : OpShiftRightArithmetic);
+            EmitWords(writer_.code, op,
+                      {uint_type_, write->id, value.id, amount.id});
+            return Status::Ok();
+        }
+
+        if (name == "v_cvt_f32_u32" || name == "v_cvt_f32_i32" ||
+            name == "v_cvt_u32_f32" || name == "v_cvt_i32_f32") {
+            if (!write.has_value() || sources.empty()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: conversion form is incomplete");
+            }
+            const bool to_float = StartsWith(name, "v_cvt_f32_");
+            const bool unsigned_form =
+                name == "v_cvt_f32_u32" || name == "v_cvt_u32_f32";
+            const SpvType source_type =
+                to_float ? SpvType::kInt32 : SpvType::kFloat32;
+            SpvValue src = ResolveOperand(inst, sources[0], source_type);
+            uint32_t op = OpConvertUToF;
+            if (to_float) op = unsigned_form ? OpConvertUToF : OpConvertSToF;
+            else op = unsigned_form ? OpConvertFToU : OpConvertFToS;
+            EmitWords(writer_.code, op,
+                      {TypeId(write->type), write->id, src.id});
+            return Status::Ok();
+        }
+
+        if (name == "v_readlane_b32") {
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: readlane form is incomplete");
+            }
+            SpvValue value = ResolveOperand(inst, sources[0], SpvType::kInt32);
+            SpvValue lane = ResolveOperand(inst, sources[1], SpvType::kInt32);
+            const uint32_t scope = ConstUint(3u);  // Subgroup
+            EmitWords(writer_.code, OpGroupNonUniformShuffle,
+                      {uint_type_, write->id, scope, value.id, lane.id});
+            AddCapability(CapGroupNonUniformShuffle);
+            return Status::Ok();
+        }
+
+        if (name == "s_cselect_b32" || name == "v_cndmask_b32") {
+            if (!write.has_value() || sources.size() < 2u) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: select form is incomplete");
+            }
+            SpvValue a = ResolveOperand(inst, sources[0], write->type);
+            SpvValue b = ResolveOperand(inst, sources[1], write->type);
+            Reg condition_reg = Reg::Scc();
+            if (name == "v_cndmask_b32") condition_reg = Reg::S(kOperandVcc);
+            auto cond = ReadRegister(inst, condition_reg);
+            if (!cond.has_value()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: select has no condition value");
+            }
+            SpvValue condition = Coerce(*cond, SpvType::kBool);
+            EmitWords(writer_.code, OpSelect,
+                      {TypeId(write->type), write->id, condition.id, a.id, b.id});
+            return Status::Ok();
+        }
+
+        if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
+            (void)exp;
+            return Status::Ok();
+        }
+        return Status::Error(StatusCode::UnsupportedFormat,
+                             "SPIR-V: unsupported RDNA2 instruction: " +
+                                 std::string(name));
+    }
+
+    Status EmitBlock(size_t block_index, size_t stop_block) {
+        if (block_index >= program_.blocks.size()) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "SPIR-V: branch names a missing block");
+        }
+        if (emitted_[block_index]) return Status::Ok();
+        emitted_[block_index] = true;
+        const IrBlock& block = program_.blocks[block_index];
+        EmitWords(writer_.code, OpLabel, {block_labels_[block_index]});
+
+        // OpPhi instructions must precede all non-phi instructions in a block.
+        for (const Phi& phi : block.phis) {
+            auto result = values_.find(phi.value);
+            if (result == values_.end()) continue;
+            std::vector<uint32_t> ops{TypeId(result->second.type),
+                                      result->second.id};
+            for (size_t i = 0; i < block.preds.size(); ++i) {
+                const size_t pred = block.preds[i];
+                uint32_t incoming = ZeroOf(result->second.type);
+                const Value arg = i < phi.args.size() ? phi.args[i] : kNoValue;
+                if (arg != kNoValue) {
+                    auto it = values_.find(arg);
+                    if (it != values_.end()) {
+                        SpvValue coerced =
+                            Coerce(it->second, result->second.type);
+                        incoming = coerced.id;
+                    }
+                }
+                ops.push_back(incoming);
+                ops.push_back(block_labels_[pred]);
+            }
+            EmitWords(writer_.code, OpPhi, ops);
+        }
+        if (block_index == 0u && options_.storage_io.enabled) {
+            EmitStoragePrologue();
+        }
+        for (const IrInst& inst : block.insts) {
+            Status st = EmitInstruction(inst);
+            if (!st.ok()) return st;
+        }
+
+        switch (block.exit.kind) {
+            case Exit::Kind::End:
+                if (options_.storage_io.enabled) EmitStorageEpilogue();
+                EmitWords(writer_.code, OpReturn, {});
+                return Status::Ok();
+            case Exit::Kind::Jump: {
+                const size_t target = block.exit.taken;
+                EmitWords(writer_.code, OpBranch, {block_labels_[target]});
+                if (target != stop_block && !emitted_[target]) {
+                    return EmitBlock(target, stop_block);
+                }
+                return Status::Ok();
+            }
+            case Exit::Kind::Branch: {
+                const size_t taken = block.exit.taken;
+                const size_t not_taken = block.exit.not_taken;
+                size_t merge = ImmediatePostdominator(block_index);
+                const size_t exit_node = program_.blocks.size();
+                const auto loop_it = header_loops_.find(block_index);
+                const bool is_loop_header = loop_it != header_loops_.end();
+                if (is_loop_header) {
+                    const LoopRegion& loop = *loop_it->second;
+                    if (loop.latches.size() != 1u) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "SPIR-V: loop with multiple latches is not structured");
+                    }
+                    const size_t continue_target = loop.latches[0];
+                    size_t exit_target = exit_node;
+                    for (size_t body_block : loop.blocks) {
+                        std::vector<size_t> succ;
+                        CollectSuccessors(program_.blocks[body_block], succ);
+                        for (size_t s : succ) {
+                            if (std::find(loop.blocks.begin(), loop.blocks.end(), s) ==
+                                loop.blocks.end()) {
+                                if (exit_target == exit_node) {
+                                    exit_target = s;
+                                } else if (exit_target != s) {
+                                    return Status::Error(
+                                        StatusCode::UnsupportedFormat,
+                                        "SPIR-V: loop with multiple exits is not structured");
+                                }
+                            }
+                        }
+                    }
+                    if (exit_target == exit_node) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "SPIR-V: loop has no exit block");
+                    }
+                    merge = exit_target;
+                    EmitWords(writer_.code, OpLoopMerge,
+                              {block_labels_[merge],
+                               block_labels_[continue_target], 0u});
+                } else {
+                    if (merge == exit_node) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "SPIR-V: conditional branch has no merge block");
+                    }
+                    EmitWords(writer_.code, OpSelectionMerge,
+                              {block_labels_[merge], 0u});
+                }
+                const auto cond = BranchCondition(block);
+                if (!cond.has_value()) {
+                    return Status::Error(
+                        StatusCode::UnsupportedFormat,
+                        "SPIR-V: branch has no supported condition");
+                }
+                EmitWords(writer_.code, OpBranchConditional,
+                          {*cond, block_labels_[taken], block_labels_[not_taken]});
+                if (taken != merge) {
+                    Status st = EmitBlock(taken, merge);
+                    if (!st.ok()) return st;
+                }
+                if (not_taken != merge) {
+                    Status st = EmitBlock(not_taken, merge);
+                    if (!st.ok()) return st;
+                }
+                if (merge != stop_block) {
+                    Status st = EmitBlock(merge, stop_block);
+                    if (!st.ok()) return st;
+                }
+                return Status::Ok();
+            }
+            case Exit::Kind::Indirect:
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: indirect branches are not emitted");
+        }
+        return Status::Error(StatusCode::ShaderError,
+                             "SPIR-V: malformed block exit");
+    }
+
+    Status EmitFunction() {
+        entry_function_ = writer_.NewId();
+        writer_.Name(entry_function_, "main");
+        uint32_t model = ExecutionModelGLCompute;
+        if (options_.stage == SpirvStage::kVertex) model = ExecutionModelVertex;
+        else if (options_.stage == SpirvStage::kFragment) model = ExecutionModelFragment;
+        std::vector<uint32_t> interfaces;
+        if (options_.storage_io.enabled) {
+            interfaces.push_back(gl_invocation_id_);
+            interfaces.push_back(input_buffer_);
+            interfaces.push_back(output_buffer_);
+        }
+        writer_.EntryPoint(model, entry_function_, "main", interfaces);
+        if (options_.stage == SpirvStage::kCompute) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeLocalSize, options_.local_size_x,
+                       options_.local_size_y, options_.local_size_z});
+        } else if (options_.stage == SpirvStage::kFragment) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeOriginUpperLeft});
+        }
+        if (options_.target.flush_to_zero) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeDenormFlushToZero, 32u});
+        } else if (options_.target.denormal_preserve) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeDenormPreserve, 32u});
+        }
+        if (options_.target.preserve_nan_payload) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeSignedZeroInfNanPreserve, 32u});
+        }
+        if (options_.target.half_float_rtz) {
+            AddCapability(CapFloat16);
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeRoundingModeRTZ, 16u});
+        }
+
+        EmitWords(writer_.code, OpFunction,
+                  {void_type_, entry_function_, 0u, fn_type_});
+        Status st = EmitBlock(0u, kNoBlock);
+        if (!st.ok()) return st;
+        EmitWords(writer_.code, OpFunctionEnd, {});
+        return Status::Ok();
+    }
+
+    const IrProgram& program_;
+    const SpirvEmitOptions& options_;
+    SpirvWriter writer_;
+    ControlFlow flow_;
+    std::unordered_map<Value, SpvValue> values_;
+    std::unordered_map<size_t, const LoopRegion*> header_loops_;
+    std::vector<uint32_t> block_labels_;
+    std::vector<uint8_t> emitted_;
+    std::vector<std::vector<uint8_t>> postdom_;
+    std::unordered_map<uint32_t, uint32_t> int_constants_;
+    std::unordered_map<uint32_t, uint32_t> float_constants_;
+    uint32_t void_type_ = 0;
+    uint32_t bool_type_ = 0;
+    uint32_t uint_type_ = 0;
+    uint32_t float_type_ = 0;
+    uint32_t fn_type_ = 0;
+    uint32_t vec4_uint_type_ = 0;
+    uint32_t true_constant_ = 0;
+    uint32_t false_constant_ = 0;
+    uint32_t entry_function_ = 0;
+    uint32_t gl_invocation_id_ = 0;
+    uint32_t gid_value_ = 0;
+    uint32_t input_buffer_ = 0;
+    uint32_t output_buffer_ = 0;
+    uint32_t vec3_uint_type_ = 0;
+    uint32_t ptr_input_vec3_ = 0;
+    uint32_t ptr_uint_storage_ = 0;
+};
+
+}  // namespace
+
+Status EmitRdna2Spirv(const IrProgram& program, const SpirvEmitOptions& options,
+                      std::vector<uint32_t>& out_words) {
+    Emitter emitter(program, options);
+    return emitter.Build(out_words);
+}
+
+}  // namespace blackwall::rdna2
