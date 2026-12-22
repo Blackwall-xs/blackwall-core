@@ -41,7 +41,9 @@
 #  include <windows.h>
 #endif
 
+#include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/kernel/xmem_sections_detail.h"
 #include "blackwall/kernel/xruntime.h"
 #include "xgr_api_tables.h"
 #include "xgr_task_queue.h"
@@ -2818,19 +2820,27 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
 
 namespace {
 
-// Issue #847: the section options the guest XMem allocator builds once from
-// the environment switches (BLACKWALL_XMEM_VEH_WATCH, BLACKWALL_XMEM_FILEBACKED
-// and BLACKWALL_XMEM_SECTION_DIR). The unified manager and every routed guest
-// allocation's range descriptor share these options.
-const blackwall::XMemSectionOptions& GuestXMemSectionOptions() {
-    static const blackwall::XMemSectionOptions options =
-        blackwall::XMemSectionOptionsFromEnvironment();
-    return options;
+// Issue #847: the section options the guest XMem allocator reads from the
+// environment switches (BLACKWALL_XMEM_VEH_WATCH, BLACKWALL_XMEM_FILEBACKED
+// and BLACKWALL_XMEM_SECTION_DIR). The unified manager builds its own options
+// once, while every guest allocation and its range descriptor read the
+// switches in effect for that allocation (issue #942), so a run that flips a
+// switch observes the change on its next guest allocation.
+void LoadGuestXMemSectionOptions(blackwall::XMemSectionOptions& out) {
+    out = blackwall::XMemSectionOptionsFromEnvironment();
 }
 
 blackwall::UnifiedMemoryManager& GetUnifiedMem() {
-    static blackwall::UnifiedMemoryManager mgr(GuestXMemSectionOptions());
+    static blackwall::UnifiedMemoryManager mgr = []() {
+        blackwall::XMemSectionOptions options;
+        LoadGuestXMemSectionOptions(options);
+        return blackwall::UnifiedMemoryManager(options);
+    }();
     return mgr;
+}
+
+blackwall::XMemGuestAllocationRouter& GuestXMemRouter() {
+    return blackwall::SharedXMemRuntime().GuestAllocations();
 }
 
 std::mutex g_xmem_map_mutex;
@@ -2847,6 +2857,54 @@ blackwall::MemoryPageSize ParseXMemPageSize(uint64_t page_bytes) {
 }
 
 }  // namespace
+
+// Issue #942: the guest section statistics path. The counters are the shim's
+// report of the watch protections and the file-backed backing it applied on
+// the routed guest allocation path, beside the live state of the dirty watch.
+extern "C" BLACKWALL_XGR_API XGameResult BlackwallXMemGuestSectionStats(
+    XMEM_GUEST_SECTION_STATS* pOutStats) {
+    if (!pOutStats) {
+        return XGR_E_POINTER;
+    }
+    std::memset(pOutStats, 0, sizeof(*pOutStats));
+    const blackwall::XMemGuestAllocationRouter::Stats stats =
+        GuestXMemRouter().GetStats();
+    const blackwall::XMemDirtyPageWatch& watch =
+        blackwall::XMemDirtyPageWatch::Instance();
+    pOutStats->FileBackedSections = stats.file_backed_sections;
+    pOutStats->FileBackedFallbacks = stats.file_backed_fallbacks;
+    pOutStats->ProtectedRanges = stats.protected_ranges;
+    pOutStats->WatchedBytes = stats.watched_bytes;
+    pOutStats->ProtectionFailures = stats.protection_failures;
+    pOutStats->RegisteredRanges = watch.RegisteredRangeCount();
+    pOutStats->WatchedPages = watch.WatchedPageCount();
+    pOutStats->HandledFaults = watch.HandledFaultCount();
+    return XGR_S_OK;
+}
+
+extern "C" BLACKWALL_XGR_API XGameResult BlackwallXMemGuestTakeDirty(
+    uint64_t token,
+    uint32_t* outIndices,
+    uint32_t capacity,
+    uint32_t* outCount) {
+    if (!outCount || (capacity != 0 && !outIndices)) {
+        return XGR_E_INVALIDARG;
+    }
+    *outCount = 0;
+    std::vector<uint32_t> indices;
+    const blackwall::Status taken =
+        blackwall::XMemDirtyPageWatch::Instance().TakeDirty(token, indices);
+    if (!taken.ok()) {
+        return XGR_E_FAIL;
+    }
+    const uint32_t count =
+        static_cast<uint32_t>(std::min<size_t>(indices.size(), capacity));
+    for (uint32_t i = 0; i < count; ++i) {
+        outIndices[i] = indices[i];
+    }
+    *outCount = count;
+    return XGR_S_OK;
+}
 
 XGameResult XMemAllocatePhysical(
     size_t dwSize,
@@ -2965,14 +3023,27 @@ constexpr uint64_t kXMemStandardBytes = 3584ull * 1024ull * 1024ull;            
 struct XMemSection {
 #if defined(_WIN32)
     HANDLE handle = nullptr;
+    std::string file_path;  // set when the section came from the file-backed directory
 #endif
     size_t num_pages = 0;
+    // Issue #942: the routed guest allocation's watch state. The token is the
+    // guest frame base of the allocation (the same base its range descriptor
+    // carries), the base and size are the registered allocation range, and
+    // watch_armed is true only when the routed descriptor carried the watch.
+    uint64_t watch_token = 0;
+    uint64_t watch_base = 0;
+    uint64_t watch_size = 0;
+    bool watch_armed = false;
     std::vector<uint8_t> fallback_storage;
     ~XMemSection() {
 #if defined(_WIN32)
-        if (handle) {
-            CloseHandle(handle);
+        if (handle || !file_path.empty()) {
+            blackwall::detail::XMemSectionBacking backing;
+            backing.section = static_cast<void*>(handle);
+            backing.path = std::move(file_path);
+            blackwall::detail::CloseSectionBacking(backing);
             handle = nullptr;
+            file_path.clear();
         }
 #endif
     }
@@ -2987,6 +3058,11 @@ struct XMemMappedView {
     size_t pages = 0;
     bool placeholder_view = false;  // backed by MapViewOfFile3, keeps a placeholder
     bool plain_commit = false;      // committed private pages, decommit on unmap
+    // Issue #942: the view's mapped range is registered with the dirty watch
+    // and its frames are protected while watch_registered holds. The sections
+    // keep their backing (and file) alive for as long as the view names them.
+    bool watch_registered = false;
+    std::vector<std::shared_ptr<XMemSection>> sections;
 };
 
 struct XMemPageTable {
@@ -2999,6 +3075,21 @@ struct XMemPageTable {
 XMemPageTable& GetXMemPageTable() {
     static XMemPageTable table;
     return table;
+}
+
+// Issue #942: drops a mapped view's watch registration and read-only
+// protection. The pages go back to writable before the view is unmapped or
+// its section is freed; a watch that cannot be dropped still leaves the
+// mapping path working, because nothing here throws.
+void ReleaseMappedViewWatchLocked(uintptr_t base, XMemMappedView& view) {
+    if (!view.watch_registered) {
+        return;
+    }
+    const size_t view_bytes = view.pages * kXMemPageSize;
+    blackwall::XMemDirtyPageWatch& watch = blackwall::XMemDirtyPageWatch::Instance();
+    watch.Unwatch(reinterpret_cast<void*>(base), view_bytes);
+    watch.UnregisterRange(static_cast<uint64_t>(base), static_cast<uint64_t>(view_bytes));
+    view.watch_registered = false;
 }
 
 std::atomic<size_t> g_xmem_transferred_bytes{0};
@@ -3064,16 +3155,36 @@ int32_t XMemAllocatePhysicalPages(
     // The record is keyed by the first frame the call reports, so the free below
     // can name it without keeping a second table.
     const uint64_t total_bytes = static_cast<uint64_t>(n) * kXMemPageSize;
+    // Issue #942: the guest physical-page section uses the unified manager's
+    // section options (the file-backed directory when the switch armed). A
+    // refused file-backed section falls back to the pagefile and counts the
+    // fallback; with the switch off this is the pagefile-backed call it was.
+    blackwall::XMemSectionOptions guest_options;
+    LoadGuestXMemSectionOptions(guest_options);
 #if defined(_WIN32)
     if (total_bytes <= kXMemSectionBackedMaxBytes) {
-        section->handle = CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            nullptr,
-            PAGE_READWRITE | SEC_COMMIT,
-            static_cast<DWORD>(total_bytes >> 32),
-            static_cast<DWORD>(total_bytes & 0xFFFFFFFFu),
-            nullptr);
-        if (!section->handle) {
+        blackwall::detail::XMemSectionBacking backing;
+        blackwall::Status made = blackwall::detail::CreateSectionBacking(
+            static_cast<size_t>(total_bytes), guest_options, backing);
+        bool file_backed_fell_back = false;
+        if (!made.ok() && guest_options.file_backed_sections) {
+            blackwall::XMemSectionOptions pagefile_options;
+            made = blackwall::detail::CreateSectionBacking(
+                static_cast<size_t>(total_bytes), pagefile_options, backing);
+            if (made.ok()) {
+                file_backed_fell_back = true;
+                if (TraceEnabled()) {
+                    char line[224] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "[Blackwall][xmem] AllocatePhysicalPages file-backed refused, "
+                                  "pagefile fallback bytes=0x%llX\n",
+                                  static_cast<unsigned long long>(total_bytes));
+                    std::fputs(line, stderr);
+                    std::fflush(stderr);
+                }
+            }
+        }
+        if (!made.ok()) {
             if (TraceEnabled()) {
                 char line[192] = {};
                 std::snprintf(line, sizeof(line),
@@ -3083,6 +3194,11 @@ int32_t XMemAllocatePhysicalPages(
                 std::fflush(stderr);
             }
             return 0;
+        }
+        section->handle = static_cast<HANDLE>(backing.section);
+        section->file_path = std::move(backing.path);
+        if (guest_options.file_backed_sections) {
+            GuestXMemRouter().RecordFileBackedSection(file_backed_fell_back);
         }
     } else if (TraceEnabled()) {
         char line[192] = {};
@@ -3112,6 +3228,12 @@ int32_t XMemAllocatePhysicalPages(
     blackwall::SharedXMemPageRegistry().Register(
         static_cast<uint64_t>(pPageArray[0]), static_cast<uint64_t>(n) * kXMemPageSize,
         blackwall::kXMemPageRegistryKindHostPages, /*gpu_visible=*/true);
+    // Issue #942: the allocation's guest frame base is both its watch token
+    // and the base of the range the router registers with the dirty watch.
+    section->watch_token =
+        static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage);
+    section->watch_base = section->watch_token;
+    section->watch_size = total_bytes;
     // The plan the adapter gets is the plan these pages are served under; asking
     // for the shared runtime initializes it once, from DXGI, for both DLLs.
     blackwall::XMemRuntime& xmem_runtime = blackwall::SharedXMemRuntime();
@@ -3138,7 +3260,7 @@ int32_t XMemAllocatePhysicalPages(
         }
         blackwall::XMemRangeDescriptor range = blackwall::MakeXMemGuestAllocationDescriptor(
             static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage), total_bytes,
-            blackwall::XMemRangeClass::R2CpuAndGpu, GuestXMemSectionOptions());
+            blackwall::XMemRangeClass::R2CpuAndGpu, guest_options);
 #if defined(_WIN32)
         range.committed = section->handle != nullptr;
 #else
@@ -3160,6 +3282,9 @@ int32_t XMemAllocatePhysicalPages(
             std::fflush(stderr);
         });
         const blackwall::XMemGuestAllocationRoute route = router.Route(range);
+        // Issue #942: only a routed allocation whose descriptor carried the
+        // watch arms protection for the section views mapped from it.
+        section->watch_armed = route.observed && range.dirty_page_watch;
         if (TraceEnabled()) {
             char line[384] = {};
             std::snprintf(line, sizeof(line),
@@ -3218,6 +3343,56 @@ int32_t XMemFreePhysicalPages(size_t numberOfPages, const size_t* pPageArray) {
                 tbl.pages.erase(it);
             }
         }
+        // Issue #942: a freed routed allocation unregisters its watch range
+        // and any mapped view that still names its section loses its watch
+        // protection and view registration. Nothing here throws.
+        std::vector<std::shared_ptr<XMemSection>> freed_sections;
+        for (const XMemPageSlice& slice : removed) {
+            if (!slice.section) {
+                continue;
+            }
+            bool seen = false;
+            for (const auto& existing : freed_sections) {
+                if (existing.get() == slice.section.get()) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                freed_sections.push_back(slice.section);
+            }
+        }
+        blackwall::XMemDirtyPageWatch& watch = blackwall::XMemDirtyPageWatch::Instance();
+        for (const auto& section : freed_sections) {
+            bool still_live = false;
+            for (const auto& entry : tbl.pages) {
+                if (entry.second.section.get() == section.get()) {
+                    still_live = true;
+                    break;
+                }
+            }
+            if (!still_live && section->watch_armed && section->watch_size != 0) {
+                watch.UnregisterRange(section->watch_base, section->watch_size);
+                section->watch_armed = false;
+            }
+        }
+        for (auto& entry : tbl.mapped_views) {
+            bool touches = false;
+            for (const auto& view_section : entry.second.sections) {
+                for (const auto& freed : freed_sections) {
+                    if (view_section.get() == freed.get()) {
+                        touches = true;
+                        break;
+                    }
+                }
+                if (touches) {
+                    break;
+                }
+            }
+            if (touches) {
+                ReleaseMappedViewWatchLocked(entry.first, entry.second);
+            }
+        }
     }
     return 1;
 }
@@ -3246,6 +3421,7 @@ void* XMemMapPhysicalPages(
             std::lock_guard<std::mutex> lock(tbl.mutex);
             auto it = tbl.mapped_views.find(base);
             if (it != tbl.mapped_views.end()) {
+                ReleaseMappedViewWatchLocked(base, it->second);
 #if defined(_WIN32)
                 if (it->second.placeholder_view && GetXMemWin32Ext().unmap_view2) {
                     constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
@@ -3500,8 +3676,56 @@ void* XMemMapPhysicalPages(
     }
 
     {
+        XMemMappedView view{};
+        view.pages = numberOfPages;
+        view.placeholder_view = mapped_placeholder;
+        view.plain_commit = committed_plain;
+        bool any_watch_armed = false;
+        for (const XMemPageSlice& slice : slices) {
+            if (!slice.section) {
+                continue;
+            }
+            bool seen = false;
+            for (const auto& existing : view.sections) {
+                if (existing.get() == slice.section.get()) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                view.sections.push_back(slice.section);
+            }
+            any_watch_armed = any_watch_armed || slice.section->watch_armed;
+        }
+        // Issue #942: after the section view exists, register its mapped range
+        // with the dirty watch and protect each 64 KiB frame page by page.
+        // A refused protection leaves the view writable and is counted; the
+        // mapping itself still succeeds.
+        if (any_watch_armed && (mapped_placeholder || committed_plain)) {
+            blackwall::XMemDirtyPageWatch& watch = blackwall::XMemDirtyPageWatch::Instance();
+            const size_t view_bytes = numberOfPages * kXMemPageSize;
+            if (watch.RegisterRange(static_cast<uint64_t>(base),
+                                    static_cast<uint64_t>(view_bytes)).ok()) {
+                view.watch_registered = true;
+            }
+            blackwall::XMemGuestAllocationRouter& router = GuestXMemRouter();
+            for (size_t i = 0; i < numberOfPages; ++i) {
+                const XMemPageSlice& slice = slices[i];
+                if (!slice.section || !slice.section->watch_armed) {
+                    continue;
+                }
+                const blackwall::Status watched = watch.Watch(
+                    reinterpret_cast<void*>(base + i * kXMemPageSize), kXMemPageSize,
+                    slice.section->watch_token, static_cast<uint32_t>(slice.index));
+                if (watched.ok()) {
+                    router.RecordProtectedRange(kXMemPageSize);
+                } else {
+                    router.RecordProtectionFailure();
+                }
+            }
+        }
         std::lock_guard<std::mutex> lock(tbl.mutex);
-        tbl.mapped_views[base] = XMemMappedView{numberOfPages, mapped_placeholder, committed_plain};
+        tbl.mapped_views[base] = std::move(view);
     }
     // Issue #310: the map succeeded, so the window received committed bytes.
     NoteAllocatorWindowServed(lpAddress, numberOfPages * kXMemPageSize);
@@ -3636,6 +3860,16 @@ int32_t XMemUnmapPhysicalPages(void* lpVirtualAddress, size_t numberOfPages) {
         return 0;
     }
 #if defined(_WIN32)
+    {
+        auto& tbl = GetXMemPageTable();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(lpVirtualAddress);
+        auto it = tbl.mapped_views.find(base);
+        if (it != tbl.mapped_views.end()) {
+            ReleaseMappedViewWatchLocked(base, it->second);
+            tbl.mapped_views.erase(it);
+        }
+    }
     const bool freed = VirtualFree(lpVirtualAddress, 0, MEM_RELEASE) != 0;
     if (freed) {
         // Issue #697: the released range no longer answers as committed.

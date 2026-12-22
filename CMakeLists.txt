@@ -1165,6 +1165,10 @@ blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 # Issue #767: Part B drives the placed-resource path through the d3d12_xs shim.
 target_link_libraries(test_xmem_existing_heaps PRIVATE d3d12_xs)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
+if(WIN32)
+    # Issue #942: the shim guest allocation route's watch and file-backed checks.
+    target_link_libraries(test_xmem_filebacked_veh PRIVATE xgameruntime)
+endif()
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 # Issue #683: a bounded 16-slot cache of host VirtualQuery answers; device-free

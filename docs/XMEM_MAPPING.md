@@ -502,16 +502,24 @@ set, print their stderr line, and leave the test working directory empty.
   the unwatched behaviour.
 - `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
   and the unified manager when they are constructed, and by the guest XMem
-  allocator when it builds `XMemSectionOptions` once (issue #847). The switches
-  are stamped on each routed guest allocation's range descriptor only when set,
-  the armed state is logged once, and armed allocations are counted in the
-  router stats: the watched range is registered with the dirty watch and
-  reported as `watched_ranges` and `watched_range_bytes`, and the file-backed
-  flag as `armed_file_backed`. What is not done yet: the guest allocation's
-  mapped section views are not protected page by page by the watch, and the
-  shim's own guest physical-page section is still pagefile-backed, so the
-  file-backed flag on a guest allocation is carried and counted rather than
-  changing that section's backing.
+  allocator per guest allocation (issues #847 and #942). The switches are
+  stamped on each routed guest allocation's range descriptor only when set, the
+  armed state is logged once, and armed allocations are counted in the router
+  stats: the watched range is registered with the dirty watch and reported as
+  `watched_ranges` and `watched_range_bytes`, and the file-backed flag as
+  `armed_file_backed`. A routed guest allocation with the watch armed now
+  protects each mapped section view's 64 KiB frames page by page under the
+  dirty watch, counts `protected_ranges`, `watched_bytes` and
+  `protection_failures` in the router stats, and unwatches and unregisters on
+  unmap and free; a refused protection leaves the view writable and counted
+  rather than failing the mapping. With the file-backed switch armed the guest
+  physical-page section is created in the unified manager's configured
+  directory and a refused file-backed section falls back to the pagefile and
+  counts `file_backed_fallbacks`. Still not covered: a retail title run, a
+  directory refusal caused by a full disk rather than an unusable path, and
+  hardware measurements of the watch's fault cost on the guest path; the guest
+  frame address remains synthetic, so the live probe still refuses it and the
+  shim page table serves the allocation.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place and
   still answers every guest XMem call. Issue #638 wires a guest allocation's
   range descriptor into the per-range policy behind `BLACKWALL_XMEM_OPEN_HEAP`
@@ -591,17 +599,38 @@ no platform call: the existing-heaps probe is injected as an
   table serves it, including a refused probe and a refused rung 4 range. The
   shim's `guest-route` trace line carries the placement (`placement=base+size`,
   `heap=yes|no`), the rung and the action beside the armed watch and backing.
-- **The section options (issue #847).** `MakeXMemGuestAllocationDescriptor`
+- **The section options (issues #847 and #942).** `MakeXMemGuestAllocationDescriptor`
   takes an `XMemSectionOptions` and stamps `dirty_page_watch` and
   `file_backed_sections` on the descriptor only when the options set them. The
-  shim builds those options once from `XMemSectionOptionsFromEnvironment()`,
-  shares them with the unified manager, logs the armed state once
+  shim reads those options per guest allocation from
+  `XMemSectionOptionsFromEnvironment()` (the unified manager keeps its own
+  once-built options), logs the armed state once
   (`guest-allocation options watch=... backing=...`) when either is set, and the
   router counts an armed allocation in `armed_dirty_page_watch` and
   `armed_file_backed`. An allocation with the watch option registers its range
   with `XMemDirtyPageWatch` and reports it on the existing `Stats` as
   `watched_ranges` and `watched_range_bytes`; the router answers
   `WatchedRangeCount()` and `IsRangeWatched(base, size)`.
+- **Guest section protection and backing (issue #942).** A routed guest
+  allocation whose descriptor carried the watch arms its `XMemSection`. After
+  `XMemMapPhysicalPages` creates a section view, it registers the mapped view
+  range with `XMemDirtyPageWatch` and protects each 64 KiB guest frame page by
+  page under the allocation's frame base token and the frame's section index;
+  the router counts each protected range and its bytes as `protected_ranges`
+  and `watched_bytes`, and a refused `Watch` leaves the view writable, counts
+  `protection_failures` and still returns the mapped view (the no-throw
+  degradation). Unmap, `XMemUnmapPhysicalPages` and `XMemFreePhysicalPages`
+  unwatch the view and unregister both the view range and the allocation range,
+  and a free with the view still mapped drops the view's watch registration as
+  well. With the file-backed switch armed, `XMemAllocatePhysicalPages` creates
+  the guest physical-page section through the same `CreateSectionBacking`
+  options and directory the unified manager uses; a refused file-backed section
+  falls back to pagefile backing and counts `file_backed_fallbacks`, while a
+  successful file-backed section counts `file_backed_sections`. With both
+  switches off the section is the pagefile-backed, unwatched section it was and
+  no new counter moves. `BlackwallXMemGuestSectionStats` and
+  `BlackwallXMemGuestTakeDirty` in `src/shims/xgameruntime_shim.cpp` expose the
+  counters and the dirty frame indices.
 - **The guest call.** `XMemAllocatePhysicalPages` in
   `src/shims/xgameruntime_shim.cpp` calls the router when the switch is on, with
   a descriptor built from the allocation's page range and section commitment;
@@ -623,7 +652,17 @@ range falls through with a count), `guest-route-descriptor-options` (the
 `XMemSwitchIsOn` spelling and the descriptor flags on, off and both) and
 `guest-route-armed-watch` (an armed allocation registers its range with the
 dirty watch and reports it in the router stats, while an unarmed descriptor
-arms and counts nothing). The Linux
+arms and counts nothing), `guest-route-protection-counters` (the router's
+protected range, watched byte, protection failure and file-backed counters)
+and `dirty-watch-protection-counters` (a protected range counts, a write
+faults and is reported and re-armed, a refused protection counts a page
+failure, and a range registers and unregisters). `test_xmem_filebacked_veh`
+covers the shim route itself: a watch-armed routed allocation protects its
+mapped section view, a write faults and is reported and re-armed, an unmap and
+a free unregister and unwatch the ranges with the counters moving; a
+file-backed section lands in the configured directory, a refused directory
+falls back to the pagefile and counts the fallback, and switches off leave
+every counter unchanged. The Linux
 `test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
 too because the router reads the probe outcome names. `tests/test_xmem_existing_heaps.cpp`
 covers the placed-resource path over the opened heap and the counted fallback

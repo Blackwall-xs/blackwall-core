@@ -106,6 +106,16 @@ std::atomic<uint64_t>& PageFailures() {
     return failures;
 }
 
+std::atomic<uint64_t>& ProtectedRanges() {
+    static std::atomic<uint64_t> ranges{0};
+    return ranges;
+}
+
+std::atomic<uint64_t>& WatchedBytes() {
+    static std::atomic<uint64_t> bytes{0};
+    return bytes;
+}
+
 uintptr_t PageBase(uintptr_t address) {
     return address & ~(static_cast<uintptr_t>(kWatchPageBytes) - 1);
 }
@@ -308,6 +318,11 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
             done.emplace_back(DonePage{shard_index, page, previous, inserted});
         }
     }
+    // Issue #942: the range took the watch; count it beside the bytes the
+    // protected host pages cover. A refused range returns above and leaves
+    // these two counters untouched while PageFailureCount records the miss.
+    ProtectedRanges().fetch_add(1, std::memory_order_relaxed);
+    WatchedBytes().fetch_add(bytes, std::memory_order_relaxed);
     // The watched pages just went read-only under every thread's feet.
     blackwall::console_insn::InvalidatePermissionCache();
     return Status::Ok();
@@ -553,6 +568,22 @@ uint64_t XMemDirtyPageWatch::RejectedFaultCount() const {
 uint64_t XMemDirtyPageWatch::PageFailureCount() const {
 #if defined(_WIN32)
     return PageFailures().load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+uint64_t XMemDirtyPageWatch::ProtectedRangeCount() const {
+#if defined(_WIN32)
+    return ProtectedRanges().load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+uint64_t XMemDirtyPageWatch::WatchedByteCount() const {
+#if defined(_WIN32)
+    return WatchedBytes().load(std::memory_order_relaxed);
 #else
     return 0;
 #endif
