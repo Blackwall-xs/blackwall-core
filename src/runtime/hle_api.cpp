@@ -45,6 +45,125 @@ namespace {
 // The virtual drives over the title's folders
 // ---------------------------------------------------------------------------
 
+#if defined(_WIN32)
+
+// The virtual drives live in one page mapped by every module of the process
+// (named by the process id), because each shim links its own static copy of
+// this library: a drive mounted by the runner or a test in the executable must
+// resolve inside xcrdapi.dll and every other shim too. The spin lock is held
+// only across a short fixed-size table copy.
+constexpr size_t kSharedDriveRootChars = 2048;
+
+struct SharedDriveSlot {
+    volatile LONG present;
+    uint32_t length;
+    wchar_t root[kSharedDriveRootChars];
+};
+
+struct SharedDrivesPage {
+    volatile LONG lock;
+    SharedDriveSlot slots[26];
+};
+
+SharedDrivesPage* SharedDrivesPageForProcess() {
+    static SharedDrivesPage* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t name[64] = L"Local\\BlackwallHleDrives-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        unsigned long value = pid;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedDrivesPage), name);
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedDrivesPage));
+            if (view != nullptr) page = static_cast<SharedDrivesPage*>(view);
+        }
+    });
+    static SharedDrivesPage local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockSharedDrives(SharedDrivesPage& page) {
+    while (InterlockedCompareExchange(&page.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockSharedDrives(SharedDrivesPage& page) { InterlockedExchange(&page.lock, 0); }
+
+bool LookupMountedDrive(wchar_t upper, std::wstring* root) {
+    if (upper < L'A' || upper > L'Z') return false;
+    SharedDrivesPage& page = *SharedDrivesPageForProcess();
+    LockSharedDrives(page);
+    const SharedDriveSlot& slot = page.slots[upper - L'A'];
+    const bool found = slot.present != 0;
+    if (found && root) {
+        const size_t length = slot.length < kSharedDriveRootChars ? slot.length : 0;
+        root->assign(slot.root, length);
+    }
+    UnlockSharedDrives(page);
+    return found;
+}
+
+bool HasMountedDrive(wchar_t upper) {
+    if (upper < L'A' || upper > L'Z') return false;
+    SharedDrivesPage& page = *SharedDrivesPageForProcess();
+    LockSharedDrives(page);
+    const bool found = page.slots[upper - L'A'].present != 0;
+    UnlockSharedDrives(page);
+    return found;
+}
+
+void StoreMountedDrive(wchar_t upper, const std::wstring& root) {
+    if (upper < L'A' || upper > L'Z') return;
+    SharedDrivesPage& page = *SharedDrivesPageForProcess();
+    LockSharedDrives(page);
+    SharedDriveSlot& slot = page.slots[upper - L'A'];
+    const size_t length = root.size() < kSharedDriveRootChars ? root.size() : kSharedDriveRootChars - 1;
+    if (length != 0) std::memcpy(slot.root, root.data(), length * sizeof(wchar_t));
+    slot.root[length] = L'\0';
+    slot.length = static_cast<uint32_t>(length);
+    slot.present = 1;
+    UnlockSharedDrives(page);
+}
+
+void EraseMountedDrive(wchar_t upper) {
+    if (upper < L'A' || upper > L'Z') return;
+    SharedDrivesPage& page = *SharedDrivesPageForProcess();
+    LockSharedDrives(page);
+    SharedDriveSlot& slot = page.slots[upper - L'A'];
+    slot.present = 0;
+    slot.length = 0;
+    slot.root[0] = L'\0';
+    UnlockSharedDrives(page);
+}
+
+void ClearMountedDrives() {
+    SharedDrivesPage& page = *SharedDrivesPageForProcess();
+    LockSharedDrives(page);
+    for (SharedDriveSlot& slot : page.slots) {
+        slot.present = 0;
+        slot.length = 0;
+        slot.root[0] = L'\0';
+    }
+    UnlockSharedDrives(page);
+}
+
+#else
+
 struct MountedDrive {
     char letter = 0;
     // The host folder, absolute, without a trailing separator.
@@ -60,6 +179,47 @@ std::vector<MountedDrive>& Drives() {
     static std::vector<MountedDrive> drives;
     return drives;
 }
+
+bool LookupMountedDrive(wchar_t upper, std::wstring* root) {
+    std::lock_guard<std::mutex> lock(DrivesMutex());
+    for (const MountedDrive& drive : Drives()) {
+        if (drive.letter == static_cast<char>(upper)) {
+            if (root) *root = drive.root;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasMountedDrive(wchar_t upper) { return LookupMountedDrive(upper, nullptr); }
+
+void StoreMountedDrive(wchar_t upper, const std::wstring& root) {
+    std::lock_guard<std::mutex> lock(DrivesMutex());
+    std::vector<MountedDrive>& drives = Drives();
+    drives.erase(std::remove_if(drives.begin(), drives.end(),
+                                [&](const MountedDrive& d) {
+                                    return d.letter == static_cast<char>(upper);
+                                }),
+                 drives.end());
+    drives.push_back(MountedDrive{static_cast<char>(upper), root});
+}
+
+void EraseMountedDrive(wchar_t upper) {
+    std::lock_guard<std::mutex> lock(DrivesMutex());
+    std::vector<MountedDrive>& drives = Drives();
+    drives.erase(std::remove_if(drives.begin(), drives.end(),
+                                [&](const MountedDrive& d) {
+                                    return d.letter == static_cast<char>(upper);
+                                }),
+                 drives.end());
+}
+
+void ClearMountedDrives() {
+    std::lock_guard<std::mutex> lock(DrivesMutex());
+    Drives().clear();
+}
+
+#endif
 
 bool g_series_x = true;
 
@@ -181,18 +341,7 @@ std::wstring TranslateOnto(const std::wstring& path) {
                               : letter;
     const std::wstring tail = rest.substr(2);
     std::wstring root;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(DrivesMutex());
-        for (const MountedDrive& drive : Drives()) {
-            if (drive.letter == upper) {
-                root = drive.root;
-                found = true;
-                break;
-            }
-        }
-    }
-    if (!found) {
+    if (!LookupMountedDrive(upper, &root)) {
         return std::wstring();
     }
     // A long path takes the `\\?\` form, cleaned up as the host would.
@@ -465,6 +614,9 @@ extern "C" HANDLE WINAPI HleCreateFileA(LPCSTR path, DWORD access, DWORD share,
             fn ? fn(host->c_str(), access, share, security, disposition, flags, template_file)
                : INVALID_HANDLE_VALUE;
         TraceFileOpen(host->c_str(), handle);
+        if (handle != INVALID_HANDLE_VALUE) {
+            runtime::unbuffered_file::NoteGuestOpen(handle, access, share, flags);
+        }
         return handle;
     }
     CreateFileAFn fn = HostCreateFileA();
@@ -3086,11 +3238,8 @@ bool MountDrive(char letter, const std::wstring& root) {
         return false;
     }
     const std::wstring wide = RootWide(root);
-    std::lock_guard<std::mutex> lock(DrivesMutex());
-    for (const MountedDrive& drive : Drives()) {
-        if (drive.letter == letter) {
-            return false;
-        }
+    if (HasMountedDrive(static_cast<wchar_t>(letter))) {
+        return false;
     }
     // A letter the host uses itself is not taken.
 #if defined(_WIN32)
@@ -3099,7 +3248,7 @@ bool MountDrive(char letter, const std::wstring& root) {
         return false;
     }
 #endif
-    Drives().push_back(MountedDrive{letter, wide});
+    StoreMountedDrive(static_cast<wchar_t>(letter), wide);
     return true;
 }
 
@@ -3108,18 +3257,11 @@ void MountDriveAt(char letter, const std::wstring& root) {
         return;
     }
     const std::wstring wide = RootWide(root);
-    std::lock_guard<std::mutex> lock(DrivesMutex());
-    std::vector<MountedDrive>& drives = Drives();
-    drives.erase(std::remove_if(drives.begin(), drives.end(),
-                                [&](const MountedDrive& d) { return d.letter == letter; }),
-                 drives.end());
-    drives.push_back(MountedDrive{letter, wide});
+    EraseMountedDrive(static_cast<wchar_t>(letter));
+    StoreMountedDrive(static_cast<wchar_t>(letter), wide);
 }
 
-void UnmountAll() {
-    std::lock_guard<std::mutex> lock(DrivesMutex());
-    Drives().clear();
-}
+void UnmountAll() { ClearMountedDrives(); }
 
 std::wstring TranslatePath(const wchar_t* path) {
     if (!path) {

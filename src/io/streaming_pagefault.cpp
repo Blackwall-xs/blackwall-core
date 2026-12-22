@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace blackwall::io {
@@ -85,6 +86,9 @@ bool StreamingPageFaultTracker::CopyResident(uint64_t page, uint64_t offset, uin
     if (it == pages_.end()) {
         return false;
     }
+    if (size > (std::numeric_limits<uint64_t>::max)() - offset) {
+        return false;
+    }
     const std::vector<uint8_t>& bytes = it->second.bytes;
     const uint64_t page_start = page * kPageSize;
     const uint64_t first = std::max(offset, page_start);
@@ -110,6 +114,11 @@ Status StreamingPageFaultTracker::Read(
     if (!reader) {
         return Status::Error(StatusCode::InvalidArgument,
                              "a demand-paged stream needs a page reader");
+    }
+
+    if (size != 0 && offset > (std::numeric_limits<uint64_t>::max)() - size) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the demand-paged range wraps past the address space");
     }
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -179,13 +188,27 @@ void StreamingPageFaultTracker::EvictLocked() {
     stats_.resident_pages = pages_.size();
 }
 
-const std::vector<uint8_t>* StreamingPageFaultTracker::ResidentPage(uint64_t offset) const {
+bool StreamingPageFaultTracker::ReadResidentPage(uint64_t offset,
+                                                 std::vector<uint8_t>* out) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = pages_.find(PageIndex(offset));
     if (it == pages_.end()) {
+        return false;
+    }
+    if (out) {
+        *out = it->second.bytes;
+    }
+    return true;
+}
+
+const std::vector<uint8_t>* StreamingPageFaultTracker::ResidentPage(uint64_t offset) const {
+    // Kept for callers that want a view: the view is a per-thread copy taken
+    // under the tracker lock, so eviction or Reset cannot make it dangle.
+    thread_local std::vector<uint8_t> copy;
+    if (!ReadResidentPage(offset, &copy)) {
         return nullptr;
     }
-    return &it->second.bytes;
+    return &copy;
 }
 
 StreamingPageFaultStats StreamingPageFaultTracker::Stats() const {

@@ -111,34 +111,34 @@ struct GDeflateBitReader {
         return true;
     }
 
-    bool Ensure(uint32_t lane, int needed) {
+    // A lane takes the next unclaimed 32-bit packet when its bit buffer drops
+    // below 32 bits after a field. Callers process lanes in round order, so
+    // packets are claimed in that same order.
+    void MaybeRefill(uint32_t lane) {
         Lane& l = lanes[lane];
-        if (l.count >= needed) return true;
-        if ((word_cursor + 1u) * 4u > byte_len) return false;
+        if (l.count >= 32) return;
+        if (word_cursor >= byte_len / 4u) return;
         const uint64_t w = ReadU32Le(base + word_cursor * 4u);
         ++word_cursor;
         l.bits |= (w << l.count);
         l.count += 32;
-        return l.count >= needed;
     }
 
-    bool ReadBits(uint32_t lane, int n, uint32_t& out) {
+    // Reads bits inside one field. A field never refills in the middle: the
+    // lane's buffer had at least 32 bits when the field began and a field is at
+    // most 31 bits. MaybeRefill runs once the field has been consumed.
+    bool ReadRawBits(uint32_t lane, int n, uint32_t& out) {
         if (n == 0) {
             out = 0;
             return true;
         }
-        if (!Ensure(lane, n)) return false;
         Lane& l = lanes[lane];
-        out = static_cast<uint32_t>(l.bits & ((1ull << n) - 1ull));
+        if (n < 0 || n > 32 || l.count < n) return false;
+        const uint64_t mask = n == 32 ? 0xFFFFFFFFull : ((1ull << n) - 1ull);
+        out = static_cast<uint32_t>(l.bits & mask);
         l.bits >>= n;
         l.count -= n;
         return true;
-    }
-
-    void AlignByte(uint32_t lane) {
-        const int drop = lanes[lane].count & 7;
-        lanes[lane].bits >>= drop;
-        lanes[lane].count -= drop;
     }
 };
 
@@ -147,14 +147,27 @@ struct HuffTable {
     int counts[kMaxBits + 1]{};
     int symbols[288]{};
     int num_symbols = 0;
+    int single_symbol = -1;
+    bool empty = true;
 
     bool Build(const int* lengths, int n) {
         std::memset(counts, 0, sizeof(counts));
+        int nonzero = 0;
+        int last_symbol = -1;
+        int last_length = 0;
         for (int i = 0; i < n; ++i) {
             if (lengths[i] < 0 || lengths[i] > kMaxBits) return false;
             ++counts[lengths[i]];
+            if (lengths[i] != 0) {
+                ++nonzero;
+                last_symbol = i;
+                last_length = lengths[i];
+            }
         }
-        if (counts[0] == n) return true;
+        single_symbol = -1;
+        num_symbols = n;
+        empty = nonzero == 0;
+        if (empty) return true;
 
         int left = 1;
         for (int len = 1; len <= kMaxBits; ++len) {
@@ -162,6 +175,10 @@ struct HuffTable {
             left -= counts[len];
             if (left < 0) return false;
         }
+        // GDeflate requires a complete code, except an empty distance code and
+        // a single-symbol length-one code (where both bit values decode it).
+        if (left != 0 && !(nonzero == 1 && last_length == 1)) return false;
+        if (nonzero == 1 && last_length == 1) single_symbol = last_symbol;
 
         int offs[kMaxBits + 1]{};
         for (int len = 1; len < kMaxBits; ++len) {
@@ -172,17 +189,23 @@ struct HuffTable {
                 symbols[offs[lengths[sym]]++] = sym;
             }
         }
-        num_symbols = n;
         return true;
     }
 
     bool Decode(GDeflateBitReader& br, uint32_t lane, int& out_sym) const {
+        if (single_symbol >= 0) {
+            uint32_t bit = 0;
+            if (!br.ReadRawBits(lane, 1, bit)) return false;
+            out_sym = single_symbol;
+            return true;
+        }
+        if (empty) return false;
         int code = 0;
         int first = 0;
         int index = 0;
         for (int len = 1; len <= kMaxBits; ++len) {
             uint32_t bit = 0;
-            if (!br.ReadBits(lane, 1, bit)) return false;
+            if (!br.ReadRawBits(lane, 1, bit)) return false;
             code |= static_cast<int>(bit);
             const int count = counts[len];
             if (code - count < first) {
@@ -211,52 +234,66 @@ void BuildFixedTables(HuffTable& litlen, HuffTable& dist) {
     dist.Build(dl, 32);
 }
 
-bool DecodeDynamicTables(GDeflateBitReader& br, uint32_t lane, HuffTable& litlen, HuffTable& dist) {
+bool DecodeDynamicTables(GDeflateBitReader& br, HuffTable& litlen, HuffTable& dist) {
     constexpr int kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-    uint32_t hlit = 0, hdist = 0, hclen = 0;
-    if (!br.ReadBits(lane, 5, hlit) || !br.ReadBits(lane, 5, hdist) || !br.ReadBits(lane, 4, hclen)) {
-        return false;
-    }
+    uint32_t header = 0;
+    if (!br.ReadRawBits(0, 14, header)) return false;
+    br.MaybeRefill(0);
+    const uint32_t hlit = header & 31u;
+    const uint32_t hdist = (header >> 5) & 31u;
+    const uint32_t hclen = (header >> 10) & 15u;
     const int nlit = static_cast<int>(hlit) + 257;
     const int ndist = static_cast<int>(hdist) + 1;
     const int nclen = static_cast<int>(hclen) + 4;
-    if (nlit > 286 || ndist > 30) return false;
+    if (nlit > 288 || ndist > 32) return false;
 
     int cl_lens[19]{};
     for (int i = 0; i < nclen; ++i) {
         uint32_t v = 0;
-        if (!br.ReadBits(lane, 3, v)) return false;
+        if (!br.ReadRawBits(static_cast<uint32_t>(i), 3, v)) return false;
+        br.MaybeRefill(static_cast<uint32_t>(i));
         cl_lens[kOrder[i]] = static_cast<int>(v);
     }
     HuffTable cl_table;
     if (!cl_table.Build(cl_lens, 19)) return false;
 
-    int all_lens[286 + 30]{};
+    int all_lens[288 + 32]{};
+    const int total = nlit + ndist;
     int idx = 0;
-    while (idx < nlit + ndist) {
-        int sym = 0;
-        if (!cl_table.Decode(br, lane, sym)) return false;
-        if (sym < 16) {
-            all_lens[idx++] = sym;
-        } else {
+    while (idx < total) {
+        // One precode symbol per lane in lane order. Higher lanes do not read
+        // once the lengths produced before them already fill the table.
+        for (uint32_t lane = 0; lane < kGDeflateNumStreams && idx < total; ++lane) {
+            int sym = 0;
+            if (!cl_table.Decode(br, lane, sym)) return false;
+            if (sym < 0 || sym > 18) return false;
             int rep_val = 0;
-            int rep_cnt = 0;
-            uint32_t extra = 0;
-            if (sym == 16) {
-                if (idx == 0 || !br.ReadBits(lane, 2, extra)) return false;
+            int rep_cnt = 1;
+            if (sym < 16) {
+                rep_val = sym;
+            } else if (sym == 16) {
+                if (idx == 0) return false;
+                uint32_t extra = 0;
+                if (!br.ReadRawBits(lane, 2, extra)) return false;
                 rep_val = all_lens[idx - 1];
                 rep_cnt = 3 + static_cast<int>(extra);
             } else if (sym == 17) {
-                if (!br.ReadBits(lane, 3, extra)) return false;
+                uint32_t extra = 0;
+                if (!br.ReadRawBits(lane, 3, extra)) return false;
                 rep_cnt = 3 + static_cast<int>(extra);
             } else {
-                if (!br.ReadBits(lane, 7, extra)) return false;
+                uint32_t extra = 0;
+                if (!br.ReadRawBits(lane, 7, extra)) return false;
                 rep_cnt = 11 + static_cast<int>(extra);
             }
-            if (idx + rep_cnt > nlit + ndist) return false;
+            br.MaybeRefill(lane);
+            if (idx + rep_cnt > total) return false;
             for (int r = 0; r < rep_cnt; ++r) all_lens[idx++] = rep_val;
         }
     }
+    if (nlit > 286 && all_lens[286] != 0) return false;
+    if (nlit > 287 && all_lens[287] != 0) return false;
+    if (all_lens[256] == 0) return false;
     return litlen.Build(all_lens, nlit) && dist.Build(all_lens + nlit, ndist);
 }
 
@@ -264,45 +301,50 @@ bool DecodeGDeflateTile(const uint8_t* tile_data, size_t tile_len, uint8_t* out,
     GDeflateBitReader br;
     if (!br.Init(tile_data, tile_len)) return false;
 
+    // GDeflate's DEFLATE64 length alphabet: 257-284 as RFC 1951, and 285 is a
+    // long match of 3-65538 bytes with 16 extra bits.
     static const uint16_t kLenBase[29] = {
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 3};
     static const uint8_t kLenExtra[29] = {
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-    static const uint16_t kDistBase[30] = {
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16};
+    static const uint16_t kDistBase[32] = {
         1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-    static const uint8_t kDistExtra[30] = {
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+        32769, 49153};
+    static const uint8_t kDistExtra[32] = {
         0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14};
 
     size_t out_pos = 0;
     bool bfinal = false;
-    uint32_t lane = 0;
     HuffTable fixed_ll, fixed_dist;
     BuildFixedTables(fixed_ll, fixed_dist);
 
     while (!bfinal) {
-        uint32_t fin = 0, btype = 0;
-        if (!br.ReadBits(0, 1, fin) || !br.ReadBits(0, 2, btype)) return false;
-        bfinal = (fin != 0);
+        uint32_t header = 0;
+        if (!br.ReadRawBits(0, 3, header)) return false;
+        br.MaybeRefill(0);
+        bfinal = (header & 1u) != 0;
+        const uint32_t btype = (header >> 1) & 3u;
+        if (btype == 3) return false;
 
         if (btype == 0) {
-            br.AlignByte(0);
-            uint32_t len_lo = 0, len_hi = 0, nlen_lo = 0, nlen_hi = 0;
-            if (!br.ReadBits(0, 8, len_lo) || !br.ReadBits(0, 8, len_hi) ||
-                !br.ReadBits(0, 8, nlen_lo) || !br.ReadBits(0, 8, nlen_hi)) {
-                return false;
+            uint32_t len = 0;
+            if (!br.ReadRawBits(0, 16, len)) return false;
+            br.MaybeRefill(0);
+            if (out_pos + len > expected_out) return false;
+            for (uint32_t i = 0; i < len; i += kGDeflateNumStreams) {
+                const uint32_t lanes = std::min<uint32_t>(kGDeflateNumStreams, len - i);
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    uint32_t byte = 0;
+                    if (!br.ReadRawBits(lane, 8, byte)) return false;
+                    br.MaybeRefill(lane);
+                    out[out_pos + i + lane] = static_cast<uint8_t>(byte);
+                }
             }
-            const uint32_t len = len_lo | (len_hi << 8);
-            const uint32_t nlen = nlen_lo | (nlen_hi << 8);
-            if ((len ^ 0xFFFFu) != nlen || out_pos + len > expected_out) return false;
-            for (uint32_t i = 0; i < len; ++i) {
-                uint32_t b = 0;
-                if (!br.ReadBits(0, 8, b)) return false;
-                out[out_pos++] = static_cast<uint8_t>(b);
-            }
+            out_pos += len;
             continue;
         }
 
@@ -310,42 +352,84 @@ bool DecodeGDeflateTile(const uint8_t* tile_data, size_t tile_len, uint8_t* out,
         const HuffTable* ll = &fixed_ll;
         const HuffTable* dl = &fixed_dist;
         if (btype == 2) {
-            if (!DecodeDynamicTables(br, 0, dyn_ll, dyn_dist)) return false;
+            if (!DecodeDynamicTables(br, dyn_ll, dyn_dist)) return false;
             ll = &dyn_ll;
             dl = &dyn_dist;
         } else if (btype != 1) {
             return false;
         }
 
+        struct LaneState {
+            bool in_dist = false;
+            uint32_t len = 0;
+            size_t pos = 0;
+        };
+        LaneState state[kGDeflateNumStreams]{};
+        bool ended = false;
+        bool final_round = false;
         for (;;) {
-            int sym = 0;
-            if (!ll->Decode(br, lane, sym)) return false;
-            if (sym < 256) {
-                if (out_pos >= expected_out) return false;
-                out[out_pos++] = static_cast<uint8_t>(sym);
-            } else if (sym == 256) {
-                lane = (lane + 1u) % kGDeflateNumStreams;
-                break;
-            } else {
-                const int lidx = sym - 257;
-                if (lidx < 0 || lidx >= 29) return false;
-                uint32_t extra = 0;
-                if (!br.ReadBits(lane, kLenExtra[lidx], extra)) return false;
-                const uint32_t match_len = kLenBase[lidx] + extra;
-
-                int dsym = 0;
-                if (!dl->Decode(br, lane, dsym) || dsym < 0 || dsym >= 30) return false;
-                uint32_t dextra = 0;
-                if (!br.ReadBits(lane, kDistExtra[dsym], dextra)) return false;
-                const uint32_t match_dist = kDistBase[dsym] + dextra;
-                if (match_dist == 0 || match_dist > out_pos || out_pos + match_len > expected_out) return false;
-
-                for (uint32_t k = 0; k < match_len; ++k) {
-                    out[out_pos] = out[out_pos - match_dist];
-                    ++out_pos;
+            size_t round_pos = out_pos;
+            for (uint32_t lane = 0; lane < kGDeflateNumStreams; ++lane) {
+                LaneState& lane_state = state[lane];
+                if (lane_state.in_dist) {
+                    int dsym = 0;
+                    if (!dl->Decode(br, lane, dsym)) return false;
+                    if (dsym < 0 || dsym >= 32) return false;
+                    uint32_t dextra = 0;
+                    if (!br.ReadRawBits(lane, kDistExtra[dsym], dextra)) return false;
+                    br.MaybeRefill(lane);
+                    const uint32_t dist = kDistBase[dsym] + dextra;
+                    if (dist == 0 || dist > lane_state.pos ||
+                        lane_state.pos + lane_state.len > expected_out) {
+                        return false;
+                    }
+                    for (uint32_t k = 0; k < lane_state.len; ++k) {
+                        out[lane_state.pos + k] = out[lane_state.pos + k - dist];
+                    }
+                    lane_state.in_dist = false;
+                    lane_state.len = 0;
+                    continue;
+                }
+                if (ended) continue;
+                int sym = 0;
+                if (!ll->Decode(br, lane, sym)) return false;
+                if (sym < 0 || sym > 285) return false;
+                if (sym < 256) {
+                    br.MaybeRefill(lane);
+                    if (round_pos >= expected_out) return false;
+                    out[round_pos++] = static_cast<uint8_t>(sym);
+                } else if (sym == 256) {
+                    br.MaybeRefill(lane);
+                    ended = true;
+                } else {
+                    const int lidx = sym - 257;
+                    if (lidx < 0 || lidx >= 29) return false;
+                    uint32_t extra = 0;
+                    if (!br.ReadRawBits(lane, kLenExtra[lidx], extra)) return false;
+                    br.MaybeRefill(lane);
+                    const uint32_t match_len = kLenBase[lidx] + extra;
+                    if (match_len == 0 || round_pos + match_len > expected_out) return false;
+                    lane_state.in_dist = true;
+                    lane_state.len = match_len;
+                    lane_state.pos = round_pos;
+                    round_pos += match_len;
                 }
             }
-            lane = (lane + 1u) % kGDeflateNumStreams;
+            out_pos = round_pos;
+            if (ended) {
+                if (final_round) break;
+                bool any_pending = false;
+                for (uint32_t lane = 0; lane < kGDeflateNumStreams; ++lane) {
+                    if (state[lane].in_dist) {
+                        any_pending = true;
+                        break;
+                    }
+                }
+                if (!any_pending) break;
+                // After the end-of-block round one more round reads the pending
+                // distances; lanes still in LIT read nothing.
+                final_round = true;
+            }
         }
     }
     return out_pos == expected_out;

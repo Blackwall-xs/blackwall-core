@@ -6,6 +6,8 @@
 // zlib source, a GDeflate tile stream, a BCPack block source, a swizzled
 // destination, physical-memory views, and the queue's fence signals,
 // cancellation, query and error record.
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +22,7 @@
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/dstorage_scheduler.h"
+#include "blackwall/runtime/hle_api.h"
 
 extern "C" __declspec(dllimport) int32_t WINAPI DStorageGetFactory(const void* riid, void** out);
 // The shim's own scheduling and BCPack cache counters, so this test drives the
@@ -240,29 +243,145 @@ std::vector<uint8_t> ZlibStored(const std::vector<uint8_t>& raw) {
     return out;
 }
 
-// One GDeflate tile holding the same stored DEFLATE block: the tile is 32
-// lanes' worth of initial words followed by the lane-0 stream, and a stored
-// block is read from lane 0 alone.
-std::vector<uint8_t> GDeflateStored(const std::vector<uint8_t>& raw) {
-    const uint16_t len = static_cast<uint16_t>(raw.size());
-    const uint16_t nlen = static_cast<uint16_t>(~len);
-    std::vector<uint8_t> tile(132 + raw.size(), 0);
-    tile[0] = 0x01;  // bfinal = 1, btype = 00
-    tile[1] = static_cast<uint8_t>(len & 0xFFu);
-    tile[2] = static_cast<uint8_t>(len >> 8);
-    tile[3] = static_cast<uint8_t>(nlen & 0xFFu);
-    tile[128] = static_cast<uint8_t>(nlen >> 8);
-    std::memcpy(tile.data() + 129, raw.data(), raw.size());
+// Builds a GDeflate tile the way the console's format lays its bits out: 32
+// interleaved lane packets, fields read in lane order, and a lane that drops
+// below 32 buffered bits after a field claims the next unclaimed packet.
+struct GDeflateTileBuilder {
+    std::vector<uint32_t> packets;
+    std::vector<std::vector<size_t>> lane_words;
+    std::vector<size_t> lane_bitpos;
 
+    GDeflateTileBuilder() : lane_words(32), lane_bitpos(32, 0) {
+        packets.assign(32, 0);
+        for (uint32_t i = 0; i < 32; ++i) lane_words[i].push_back(i);
+    }
+
+    void WriteBit(uint32_t lane, uint32_t bit) {
+        const size_t pos = lane_bitpos[lane]++;
+        const size_t word_index = pos / 32u;
+        const uint32_t offset = static_cast<uint32_t>(pos % 32u);
+        if (bit & 1u) packets[lane_words[lane][word_index]] |= (1u << offset);
+    }
+
+    void MaybeClaim(uint32_t lane) {
+        const size_t capacity = lane_words[lane].size() * 32u;
+        if (capacity - lane_bitpos[lane] < 32u) {
+            const size_t index = packets.size();
+            packets.push_back(0);
+            lane_words[lane].push_back(index);
+        }
+    }
+
+    void WriteNumericField(uint32_t lane, uint32_t value, int bits) {
+        for (int i = 0; i < bits; ++i) WriteBit(lane, (value >> i) & 1u);
+        MaybeClaim(lane);
+    }
+
+    void AppendCode(uint32_t lane, uint32_t code, int bits) {
+        for (int i = bits - 1; i >= 0; --i) WriteBit(lane, (code >> i) & 1u);
+    }
+
+    void AppendExtra(uint32_t lane, uint32_t extra, int bits) {
+        for (int i = 0; i < bits; ++i) WriteBit(lane, (extra >> i) & 1u);
+    }
+
+    void EndField(uint32_t lane) { MaybeClaim(lane); }
+
+    std::vector<uint8_t> Bytes() const {
+        std::vector<uint8_t> out;
+        out.reserve(packets.size() * 4u);
+        for (uint32_t word : packets) PushU32Le(out, word);
+        return out;
+    }
+};
+
+std::vector<uint8_t> GDeflateStream(const std::vector<uint8_t>& tile, size_t out_size) {
     std::vector<uint8_t> stream;
     stream.push_back(0x04);  // 'G'
     stream.push_back(0xFB);  // 'D'
     stream.push_back(1);     // one tile
     stream.push_back(0);
-    PushU32Le(stream, static_cast<uint32_t>(raw.size()) << 2);  // 64 KiB tiles, last tile's size
-    PushU32Le(stream, static_cast<uint32_t>(tile.size()));      // the tile table
+    PushU32Le(stream, static_cast<uint32_t>(out_size) << 2);  // 64 KiB tiles, last tile's size
+    PushU32Le(stream, static_cast<uint32_t>(tile.size()));    // the tile table
     stream.insert(stream.end(), tile.begin(), tile.end());
     return stream;
+}
+
+// One stored GDeflate tile: no NLEN and no byte alignment, and the stored bytes
+// are read in rounds across all 32 lanes.
+std::vector<uint8_t> GDeflateStored(const std::vector<uint8_t>& raw) {
+    GDeflateTileBuilder builder;
+    builder.WriteNumericField(0, 1, 3);  // bfinal = 1, btype = 00
+    builder.WriteNumericField(0, static_cast<uint32_t>(raw.size()), 16);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        builder.WriteNumericField(static_cast<uint32_t>(i % 32u), raw[i], 8);
+    }
+    return GDeflateStream(builder.Bytes(), raw.size());
+}
+
+// A dynamic-Huffman GDeflate tile whose header, precode and literal symbols all
+// span lanes, rather than living in lane 0 alone.
+std::vector<uint8_t> GDeflateDynamicLiterals(const std::vector<uint8_t>& raw) {
+    GDeflateTileBuilder builder;
+    builder.WriteNumericField(0, 5, 3);  // bfinal = 1, btype = 10
+    // HLIT = 0 (257 litlen symbols), HDIST = 0 (1 distance symbol), HCLEN = 12
+    // (16 precode lengths).
+    builder.WriteNumericField(0, 12u << 10, 14);
+
+    // Precode symbols 0, 2, 17 and 18 all have length 2, in canonical order.
+    constexpr int kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    for (int i = 0; i < 16; ++i) {
+        int len = 0;
+        if (kOrder[i] == 17 || kOrder[i] == 18 || kOrder[i] == 0 || kOrder[i] == 2) len = 2;
+        builder.WriteNumericField(static_cast<uint32_t>(i), static_cast<uint32_t>(len), 3);
+    }
+
+    // Canonical codes for length 2: symbol 0 = 00, symbol 2 = 01, symbol 17 =
+    // 10, symbol 18 = 11. Encode the length tables: 65 zeros, lengths 2 for
+    // symbols 65-67, 188 zeros, length 2 for 256, and length 0 for the single
+    // distance symbol.
+    struct PrecodeSymbol {
+        uint32_t code;
+        uint32_t extra;
+        int extra_bits;
+    };
+    const PrecodeSymbol symbols[8] = {
+        {3, 54, 7},  // symbol 18: repeat zero 65 times
+        {1, 0, 0},   // symbol 2
+        {1, 0, 0},
+        {1, 0, 0},
+        {3, 127, 7},  // symbol 18: repeat zero 138 times
+        {3, 39, 7},   // symbol 18: repeat zero 50 times
+        {1, 0, 0},    // symbol 2 for symbol 256
+        {0, 0, 0},    // symbol 0 for the distance code length
+    };
+    for (uint32_t lane = 0; lane < 8; ++lane) {
+        builder.AppendCode(lane, symbols[lane].code, 2);
+        builder.AppendExtra(lane, symbols[lane].extra, symbols[lane].extra_bits);
+        builder.EndField(lane);
+    }
+
+    // Litlen canonical codes of length 2: 65 = 00, 66 = 01, 67 = 10, 256 = 11.
+    uint32_t offset = 0;
+    while (offset < raw.size()) {
+        const uint32_t round_bytes = std::min<uint32_t>(32u, static_cast<uint32_t>(raw.size() - offset));
+        for (uint32_t lane = 0; lane < round_bytes; ++lane) {
+            const uint8_t ch = raw[offset + lane];
+            const uint32_t code = ch == 65 ? 0u : ch == 66 ? 1u : 2u;
+            builder.AppendCode(lane, code, 2);
+            builder.EndField(lane);
+        }
+        offset += round_bytes;
+        if (offset >= raw.size()) {
+            // End of block on the next free lane of the last round (or lane 0 of
+            // a new round when the last round was full).
+            const uint32_t eob_lane = round_bytes < 32u ? round_bytes : 0u;
+            builder.AppendCode(eob_lane, 3, 2);
+            builder.EndField(eob_lane);
+            break;
+        }
+    }
+    return GDeflateStream(builder.Bytes(), raw.size());
 }
 
 // The 'BCPK' container the shim's own compressor writes, for a stream of
@@ -431,9 +550,24 @@ int TestBcPackDecodeCache(const std::wstring& directory) {
 // vtable, with ID3D12Fence's Signal in slot 5.
 struct StubFence {
     void* const* vtable;
+    std::atomic<int32_t> refs;
     uint64_t value;
     int32_t signals;
+    int32_t addrefs;
+    int32_t releases;
 };
+
+uint32_t WINAPI StubFenceAddRef(void* self) {
+    auto* fence = static_cast<StubFence*>(self);
+    fence->addrefs++;
+    return static_cast<uint32_t>(fence->refs.fetch_add(1) + 1);
+}
+
+uint32_t WINAPI StubFenceRelease(void* self) {
+    auto* fence = static_cast<StubFence*>(self);
+    fence->releases++;
+    return static_cast<uint32_t>(fence->refs.fetch_sub(1) - 1);
+}
 
 int32_t WINAPI StubFenceSignal(void* self, uint64_t value) {
     auto* fence = static_cast<StubFence*>(self);
@@ -442,7 +576,8 @@ int32_t WINAPI StubFenceSignal(void* self, uint64_t value) {
     return 0;
 }
 
-void* kStubFenceVtbl[6] = {nullptr, nullptr, nullptr, nullptr, nullptr,
+void* kStubFenceVtbl[6] = {nullptr, reinterpret_cast<void*>(&StubFenceAddRef),
+                           reinterpret_cast<void*>(&StubFenceRelease), nullptr, nullptr,
                            reinterpret_cast<void*>(&StubFenceSignal)};
 
 }  // namespace
@@ -780,6 +915,38 @@ int main() {
         SX_CHECK(WaitComplete(status, 3));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == 0);
         SX_CHECK(out == raw);
+
+        // Multi-lane stored and dynamic-Huffman vectors: the stored bytes and
+        // the dynamic precode/literal symbols live across the 32 lanes, not in
+        // lane 0 alone.
+        std::vector<uint8_t> stored_raw(96);
+        for (size_t i = 0; i < stored_raw.size(); ++i) stored_raw[i] = Pattern(i + 33);
+        const std::vector<uint8_t> stored_stream = GDeflateStored(stored_raw);
+        std::vector<uint8_t> stored_decoded;
+        SX_CHECK(blackwall::io::DsDecodeGDeflate(stored_stream.data(), stored_stream.size(),
+                                                 stored_decoded).ok());
+        SX_CHECK(stored_decoded == stored_raw);
+
+        std::vector<uint8_t> dynamic_raw(40);
+        const uint8_t letters[3] = {'A', 'B', 'C'};
+        for (size_t i = 0; i < dynamic_raw.size(); ++i) dynamic_raw[i] = letters[i % 3u];
+        const std::vector<uint8_t> dynamic_stream = GDeflateDynamicLiterals(dynamic_raw);
+        std::vector<uint8_t> dynamic_decoded;
+        SX_CHECK(blackwall::io::DsDecodeGDeflate(dynamic_stream.data(), dynamic_stream.size(),
+                                                 dynamic_decoded).ok());
+        SX_CHECK(dynamic_decoded == dynamic_raw);
+        std::vector<uint8_t> dynamic_out(40, 0);
+        Request rdyn = MemoryWrite(const_cast<uint8_t*>(dynamic_stream.data()),
+                                   static_cast<uint32_t>(dynamic_stream.size()), dynamic_out.data(),
+                                   static_cast<uint32_t>(dynamic_out.size()));
+        rdyn.options |= kGDeflate;
+        rdyn.name = "dynamic multi-lane gdeflate request";
+        VCall<void>(mem_queue, kEnqueueRequest, &rdyn);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 3u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 3));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == 0);
+        SX_CHECK(dynamic_out == dynamic_raw);
     }
 
     // A BCPack request reaches the block decoder: the container the shim's own
@@ -877,6 +1044,38 @@ int main() {
         SX_CHECK(bwxg::CopyFromSubresource(layout, texture.data(), 0, 0, back.data(), width_elements * 8));
         SX_CHECK(back == linear);
 
+        // With no box word, the standard default placement treats the decoded
+        // blocks as one linear row of blocks instead of refusing the request.
+        {
+            const uint32_t default_blocks = static_cast<uint32_t>(linear.size() / 8u);
+            XG_TEXTURE2D_DESC default_desc{};
+            default_desc.Width = default_blocks * 4u;
+            default_desc.Height = 4u;
+            default_desc.MipLevels = 1;
+            default_desc.ArraySize = 1;
+            default_desc.Format = 71;
+            default_desc.SampleDesc.Count = 1;
+            default_desc.SwizzleMode = XG_SWIZZLE_MODE_4KB_S;
+            XG_RESOURCE_LAYOUT default_layout{};
+            bwxg::ComputeTexture2DLayout(default_desc, &default_layout);
+            SX_CHECK(bwxg::IsAddressable(default_layout));
+            std::vector<uint8_t> default_texture(default_layout.SizeBytes, 0);
+            Request rdefault = rsw;
+            rdefault.destination = default_texture.data();
+            rdefault.destination_size = static_cast<uint32_t>(default_texture.size());
+            rdefault.reserved = 0;
+            rdefault.name = "default swizzle placement";
+            VCall<void>(mem_queue, kEnqueueRequest, &rdefault);
+            VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
+            VCall<void>(mem_queue, kSubmit);
+            SX_CHECK(WaitComplete(status, 1));
+            SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
+            std::vector<uint8_t> default_back(linear.size(), 0);
+            SX_CHECK(bwxg::CopyFromSubresource(default_layout, default_texture.data(), 0, 0,
+                                               default_back.data(), default_blocks * 8u));
+            SX_CHECK(default_back == linear);
+        }
+
         // A swizzle mode with no texel addressing is refused, and so is a
         // swizzled destination that names no BC format.
         Request rbad = rsw;
@@ -961,19 +1160,25 @@ int main() {
 
     // A fence signal retires in queue order: nothing is signalled before the
     // queue is submitted, and the requests ahead of it have run when it is.
+    // The queue holds its own fence reference, so the caller may release its
+    // reference before the signal entry runs.
     {
-        StubFence fence{const_cast<void* const*>(kStubFenceVtbl), 0, 0};
+        StubFence fence{const_cast<void* const*>(kStubFenceVtbl), 1, 0, 0, 0, 0};
         std::vector<uint8_t> out(1024, 0);
         Request rf = MemoryWrite(src.data(), 1024, out.data(), 1024);
         VCall<void>(mem_queue, kEnqueueRequest, &rf);
         VCall<void>(mem_queue, kEnqueueSignal, static_cast<void*>(&fence), 500ull);
         VCall<void>(mem_queue, kEnqueueStatus, status, 2u);
+        SX_CHECK(fence.addrefs == 1 && fence.refs.load() == 2);
+        SX_CHECK(VCall<uint32_t>(static_cast<void*>(&fence), kRelease) == 1);
+        SX_CHECK(fence.refs.load() == 1);
         SX_CHECK(fence.signals == 0);
         SX_CHECK(out[0] == 0);
         VCall<void>(mem_queue, kSubmit);
         SX_CHECK(WaitComplete(status, 2));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 2u) == 0);
         SX_CHECK(fence.signals == 1 && fence.value == 500ull);
+        SX_CHECK(fence.addrefs == 1 && fence.releases == 2 && fence.refs.load() == 0);
         SX_CHECK(std::memcmp(out.data(), src.data(), 1024) == 0);
     }
 
@@ -1366,6 +1571,48 @@ int main() {
         }
         SX_CHECK(VCall<uint32_t>(low_queue, kRelease) == 0);
         SX_CHECK(VCall<uint32_t>(rt_queue, kRelease) == 0);
+    }
+
+    // IDStorageFactoryX::OpenFile resolves a virtual drive path through the
+    // runner's HLE path translation before calling the host.
+    {
+        const std::wstring virt_dir =
+            std::wstring(dir) + L"bw-dstorage-virt-" + std::to_wstring(GetCurrentProcessId());
+        SX_CHECK(CreateDirectoryW(virt_dir.c_str(), nullptr) != 0 ||
+                 GetLastError() == ERROR_ALREADY_EXISTS);
+        const std::wstring virt_path = virt_dir + L"\\asset.bin";
+        std::vector<uint8_t> virt_bytes(4096);
+        for (size_t i = 0; i < virt_bytes.size(); ++i) virt_bytes[i] = Pattern(i + 21);
+        SX_CHECK(WriteWhole(virt_path, virt_bytes));
+        blackwall::hle::MountDriveAt('Q', virt_dir);
+
+        void* virt_file = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kOpenFile, L"Q:\\asset.bin", &kAnyIid, &virt_file) == 0 &&
+                 virt_file != nullptr);
+        const HANDLE host_handle = VCall<HANDLE>(virt_file, kFileGetHandle);
+        SX_CHECK(host_handle != nullptr && host_handle != INVALID_HANDLE_VALUE);
+        LARGE_INTEGER size{};
+        SX_CHECK(GetFileSizeEx(host_handle, &size) && size.QuadPart == static_cast<LONGLONG>(virt_bytes.size()));
+        SX_CHECK(CloseHandle(host_handle));
+
+        QueueDesc virt_desc = desc;
+        virt_desc.name = "virtual drive queue";
+        void* virt_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &virt_desc, &kAnyIid, &virt_queue) == 0 &&
+                 virt_queue != nullptr);
+        std::vector<uint8_t> virt_out(virt_bytes.size(), 0);
+        Request rv = FileRead(virt_file, 0, virt_out.data(), static_cast<uint32_t>(virt_out.size()));
+        VCall<void>(virt_queue, kEnqueueRequest, &rv);
+        VCall<void>(virt_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(virt_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        SX_CHECK(virt_out == virt_bytes);
+        SX_CHECK(VCall<uint32_t>(virt_queue, kRelease) == 0);
+        SX_CHECK(VCall<uint32_t>(virt_file, kRelease) == 0);
+        blackwall::hle::UnmountAll();
+        SX_CHECK(DeleteFileW(virt_path.c_str()));
+        SX_CHECK(RemoveDirectoryW(virt_dir.c_str()));
     }
 
     // A request still queued keeps its file alive; a closed file fails its reads.

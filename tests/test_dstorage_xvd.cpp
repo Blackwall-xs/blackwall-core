@@ -329,29 +329,24 @@ int main() {
 
     // Real GDeflate (0x04 0xFB TileStream) decompression via DStorageDecompressBuffer & queue.
     {
-        std::vector<uint8_t> gdef(12 + 34 * 4, 0);
+        // One stored GDeflate tile for "GDEFL8": BFINAL=1, BTYPE=0, the 16-bit LEN
+        // at lane 0 (no NLEN and no byte alignment), and one byte per lane in
+        // round order. The 38 packets include the one reserved packet per lane
+        // the format permits to remain unread.
+        uint8_t tile[38 * 4] = {
+            0x31, 0x00, 0x38, 0x02, 0x44, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00,
+            0x46, 0x00, 0x00, 0x00, 0x4C, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        };
+        const uint32_t tile_bytes = static_cast<uint32_t>(sizeof(tile));
+        std::vector<uint8_t> gdef(12 + tile_bytes, 0);
         gdef[0] = 0x04;
         gdef[1] = 0xFB;
         gdef[2] = 0x01;
         gdef[3] = 0x00;
         gdef[4] = 24;  // last_tile_size = 6 << 2
-        const uint32_t tile_bytes = 34 * 4;
         gdef[8] = static_cast<uint8_t>(tile_bytes & 0xFF);
         gdef[9] = static_cast<uint8_t>((tile_bytes >> 8) & 0xFF);
-        // Lane 0 word 0: BFINAL=1, BTYPE=0 (0x01), LEN=6 (0x06,0x00), NLEN low=0xF9
-        gdef[12 + 0] = 0x01;
-        gdef[12 + 1] = 0x06;
-        gdef[12 + 2] = 0x00;
-        gdef[12 + 3] = 0xF9;
-        // Lane 0 refill word 32: NLEN high=0xFF, "GDE"
-        gdef[12 + 32 * 4 + 0] = 0xFF;
-        gdef[12 + 32 * 4 + 1] = 'G';
-        gdef[12 + 32 * 4 + 2] = 'D';
-        gdef[12 + 32 * 4 + 3] = 'E';
-        // Lane 0 refill word 33: "FL8"
-        gdef[12 + 33 * 4 + 0] = 'F';
-        gdef[12 + 33 * 4 + 1] = 'L';
-        gdef[12 + 33 * 4 + 2] = '8';
+        std::memcpy(gdef.data() + 12, tile, sizeof(tile));
 
         uint32_t out_sz = 0;
         uint8_t tiny[2]{};
