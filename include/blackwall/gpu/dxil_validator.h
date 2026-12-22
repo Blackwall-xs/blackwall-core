@@ -34,8 +34,17 @@ struct DxilValidationResult {
 /// Validates a full DXBC container (must contain a DXIL part) using the
 /// system dxil.dll (IDxcValidator). The container is copied internally so
 /// the caller's data is not modified. Returns a result indicating whether
-/// the DLL was available and whether validation passed.
+/// the DLL was available and whether validation passed. Issue #1016: the loaded
+/// dxil.dll module and its IDxcValidator are cached across calls, so the Kits
+/// scan and the load happen once per process instead of once per shader, and
+/// concurrent calls are serialised on the one cached validator.
 DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container);
+
+/// Issue #1016: releases the cached dxil.dll module and its validator, and
+/// forgets the resolved path so the next validation resolves and loads again.
+/// Validator interfaces are released before the module they came from is
+/// unloaded. A no-op on platforms without the Windows validator.
+void UnloadDxilValidator() noexcept;
 
 /// Resolves the dxil.dll path that ValidateDxbcContainer would use:
 /// env BLACKWALL_DXIL if set, else the newest Windows Kits

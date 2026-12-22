@@ -219,36 +219,137 @@ void ACompileMayCreateAnotherState() {
 
 // i378: the disabled path - a wait of zero - never holds the caller for the
 // pool: the wait answers at once and the compile is the caller's own, which is
-// what the shim's unarmed path does. Whether the worker also finished its own
-// copy of the compile by the end is a race this test does not pin: the caller
-// may reach its own compile first and the worker's job is then already
-// recorded, so only the caller's compile and the absence of any wait are
-// asserted.
+// what the shim's unarmed path does. Issue #1016: the job is queued behind a
+// busy worker so the claim is deterministic - the caller's compile claims the
+// queued job, clears its compile, and the worker that pops it later runs
+// nothing, so the state is built exactly once.
 void TheDisabledWaitLeavesTheCallerItsOwnCompile() {
-    PipelineWorkerPool pool(2, 0);
+    PipelineWorkerPool pool(1, 0);
+    const uint64_t blocker = 0xc2ull;
     const uint64_t key = 0xc3ull;
-    std::atomic<bool> on_caller{false};
-    SX_REQUIRE(pool.Submit(key, []() {
-        SleepMicros(20000);
+    std::atomic<bool> block{true};
+    std::atomic<bool> entered{false};
+    SX_REQUIRE(pool.Submit(blocker, [&block, &entered]() {
+        entered.store(true);
+        while (block.load()) SleepMicros(200);
+        return Status::Ok();
+    }));
+    while (!entered.load()) SleepMicros(200);
+    std::atomic<int> calls{0};
+    SX_REQUIRE(pool.Submit(key, [&calls]() {
+        calls.fetch_add(1);
         return Status::Ok();
     }));
     const Clock::time_point start = Clock::now();
     const PipelineAwaitResult waited = pool.Await(key);
     SX_REQUIRE(waited.outcome == PipelineWait::kTimedOut);
     SX_REQUIRE(waited.waited_us < 2000u);
-    // The caller builds the state itself rather than waiting again.
-    const Status built = pool.CompileNow(key, [&on_caller]() {
+    // The caller builds the queued state itself rather than waiting again.
+    std::atomic<bool> on_caller{false};
+    const Status built = pool.CompileNow(key, [&on_caller, &calls]() {
         on_caller.store(true);
+        calls.fetch_add(1);
         return Status::Ok();
     });
     SX_REQUIRE(built.ok());
     SX_REQUIRE(on_caller.load());
+    SX_REQUIRE(calls.load() == 1);
+    block.store(false);
     SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kReady);
+    pool.Drain();
+    // The submitted compile was never run by the worker behind the caller's.
+    SX_REQUIRE(calls.load() == 1);
     SX_REQUIRE(pool.Stats().timeouts == 1u);
-    SX_REQUIRE(pool.Stats().compiled >= 1u);
     const uint64_t elapsed_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
     SX_REQUIRE(elapsed_us < 2000000u);  // no five-second wait anywhere
+}
+
+// Issue #1016: a `CompileNow` that arrives while a worker is compiling the same
+// key does not compile it a second time and does not record the result twice.
+// The one worker compile runs, the caller waits for its recorded answer, and the
+// pool counts one compiled state.
+void CompileNowDoesNotCompileWhileAWorkerRuns() {
+    PipelineWorkerPool pool(1, 0);
+    const uint64_t key = 0xc1016ull;
+    std::atomic<int> worker_calls{0};
+    std::atomic<int> caller_calls{0};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    SX_REQUIRE(pool.Submit(key, [&worker_calls, &entered, &release]() {
+        worker_calls.fetch_add(1);
+        entered.store(true);
+        while (!release.load()) SleepMicros(200);
+        return Status::Ok();
+    }));
+    while (!entered.load()) SleepMicros(200);
+    std::atomic<bool> now_ok{false};
+    std::thread now_thread([&pool, key, &caller_calls, &now_ok]() {
+        now_ok.store(pool.CompileNow(key, [&caller_calls]() {
+            caller_calls.fetch_add(1);
+            return Status::Ok();
+        }).ok());
+    });
+    // Give the caller's call time to observe the running job and park on it,
+    // then let the worker finish and publish the result.
+    SleepMicros(20000);
+    SX_REQUIRE(caller_calls.load() == 0);
+    release.store(true);
+    now_thread.join();
+    SX_REQUIRE(now_ok.load());
+    SX_REQUIRE(worker_calls.load() == 1);
+    SX_REQUIRE(caller_calls.load() == 0);
+    const PipelinePoolStats stats = pool.Stats();
+    SX_REQUIRE(stats.compiled == 1u);
+    SX_REQUIRE(stats.failed == 0u);
+    SX_REQUIRE(stats.bad_marks == 0u);
+    SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kReady);
+    // The state is already built: a later CompileNow answers its recorded
+    // status and compiles nothing.
+    const Status again = pool.CompileNow(key, [&caller_calls]() {
+        caller_calls.fetch_add(1);
+        return Status::Ok();
+    });
+    SX_REQUIRE(again.ok());
+    SX_REQUIRE(caller_calls.load() == 0);
+    SX_REQUIRE(pool.Stats().compiled == 1u);
+    pool.Drain();
+}
+
+// Issue #1016: two `CompileNow` calls racing for one fresh key compile it once.
+// The first claims the job and the second waits for the one recorded result
+// instead of running a second compile over the first.
+void CompileNowRacingItselfCompilesOnce() {
+    PipelineWorkerPool pool(1, 100);
+    const uint64_t key = 0xc1017ull;
+    std::atomic<int> calls{0};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    const PipelineWorkerPool::Compile compile = [&calls, &entered, &release]() {
+        calls.fetch_add(1);
+        entered.store(true);
+        while (!release.load()) SleepMicros(200);
+        return Status::Ok();
+    };
+    std::atomic<bool> first_ok{false};
+    std::atomic<bool> second_ok{false};
+    std::thread first([&pool, key, &compile, &first_ok]() {
+        first_ok.store(pool.CompileNow(key, compile).ok());
+    });
+    while (!entered.load()) SleepMicros(200);
+    std::thread second([&pool, key, &compile, &second_ok]() {
+        second_ok.store(pool.CompileNow(key, compile).ok());
+    });
+    SleepMicros(20000);
+    SX_REQUIRE(calls.load() == 1);
+    release.store(true);
+    first.join();
+    second.join();
+    SX_REQUIRE(first_ok.load());
+    SX_REQUIRE(second_ok.load());
+    SX_REQUIRE(calls.load() == 1);
+    SX_REQUIRE(pool.Stats().compiled == 1u);
+    SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kReady);
     pool.Drain();
 }
 
@@ -1721,6 +1822,8 @@ int main() {
     TwoCompilesRunInParallel();
     ACompileMayCreateAnotherState();
     TheDisabledWaitLeavesTheCallerItsOwnCompile();
+    CompileNowDoesNotCompileWhileAWorkerRuns();
+    CompileNowRacingItselfCompilesOnce();
     ABadStateIsSkipped();
     DeviceLostFailuresAreNotPipelineFaults();
     DeviceRemovalWakesWaitersBeforeTheTimeout();
