@@ -70,7 +70,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -714,18 +716,21 @@ public:
     // the whole set rather than leaking the last reference of each resource.
     std::vector<uint64_t> TakeAllResourceTokens();
 
-    // F56: the fence that names every host slot currently resident. The shim
-    // calls this before it submits the lists that name the heap, with a
-    // monotonically increasing submission value, so a slot is not recycled while
-    // a list that names it is still in flight.
-    void MarkAllInFlight(uint64_t fence_value);
-    void MarkSlotInFlight(uint32_t console_slot, uint64_t fence_value);
+    // F56 / Issue #1017: the fence that names every host slot currently
+    // resident. The shim calls this before it submits the lists that name the
+    // heap. `queue_id` names the reporting queue and defaults to 0 for a single
+    // queue caller; each queue's fence values are tracked independently so one
+    // queue's completion value cannot retire another queue's in-flight slots.
+    void MarkAllInFlight(uint64_t fence_value, uint64_t queue_id = 0);
+    void MarkSlotInFlight(uint32_t console_slot, uint64_t fence_value,
+                          uint64_t queue_id = 0);
 
-    // F56: the device's completion point. Every slot whose in-flight value is at
-    // or below `completed_value` becomes recyclable again. A value behind the
-    // last one is ignored, so two queues that report out of order cannot move the
-    // mirror backwards.
-    void AdvanceFence(uint64_t completed_value);
+    // F56 / Issue #1017: the reporting queue's completion point. Every pending
+    // fence of `queue_id` at or below `completed_value` completes; a slot is
+    // recyclable once every pending fence up to the token that named it has
+    // completed. A value behind the last one for that queue is ignored, so two
+    // queues that report out of order cannot move the mirror backwards.
+    void AdvanceFence(uint64_t completed_value, uint64_t queue_id = 0);
     uint64_t completed_fence() const noexcept {
         return completed_fence_.load(std::memory_order_acquire);
     }
@@ -759,10 +764,15 @@ private:
 
     bool IsUsed(const Shard& shard, uint32_t index) const noexcept;
     void SetUsed(Shard& shard, uint32_t index, bool used) noexcept;
+    // The shard that owns `host_slot`, or null when the slot is outside the
+    // pool. A stray host slot is released through the shard that owns it, not
+    // the shard its console slot hashes to.
+    Shard* ShardForHostSlot(uint32_t host_slot) noexcept;
 
     // Takes a host slot in `shard` for `console_slot`, evicting an unpinned slot
-    // when the shard is full. The shard's mutex must be held.
-    uint32_t AllocateLocked(Shard& shard, uint32_t console_slot);
+    // when the shard is full. The shard's mutex must be held. `evicted` is set
+    // true only when an existing slot was recycled to answer this allocation.
+    uint32_t AllocateLocked(Shard& shard, uint32_t console_slot, bool* evicted = nullptr);
 
     // Gives `host_slot` back to its shard, unpublishing it from the console slot
     // that held it. The shard's mutex must be held. `clear` says the slot must
@@ -837,7 +847,20 @@ private:
     std::vector<DescriptorSlotClear> clears_;
 
     mutable std::mutex released_mutex_;
-    std::vector<uint64_t> released_resources_;
+    std::deque<uint64_t> released_resources_;
+
+    // Issue #1017: pending per-queue fences are held in a table keyed by a
+    // monotonic token. Each slot stores the latest token that named it; a slot
+    // is recyclable when no pending token at or below its token remains, so a
+    // lower fence value from another queue cannot retire it early.
+    struct PendingFence {
+        uint64_t queue_id = 0;
+        uint64_t fence_value = 0;
+    };
+    mutable std::mutex fence_mutex_;
+    std::map<uint64_t, PendingFence> pending_fences_;
+    std::map<uint64_t, uint64_t> queue_completed_;
+    uint64_t next_fence_token_ = 0;
 
     std::atomic<uint64_t> completed_fence_{0};
     std::atomic<uint64_t> resources_retained_{0};

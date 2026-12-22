@@ -1339,6 +1339,17 @@ struct D3D12XsDeviceState {
     ID3D12Resource* spill_arena = nullptr;
     uint64_t spill_arena_bytes = 0;
 
+    // Issue #1017: one reusable present-sync fence and event per presenting
+    // queue, so PresentX does not create and destroy a fence and event per frame.
+    struct PresentQueueSync {
+        ID3D12Fence* fence = nullptr;
+        HANDLE event = nullptr;
+        uint64_t value = 0;
+        std::mutex mutex;
+    };
+    std::mutex present_sync_mutex;
+    std::unordered_map<ID3D12CommandQueue*, std::unique_ptr<PresentQueueSync>> present_sync;
+
     // The arena, made if it is not there yet.  Called with the device lock held.
     bool EnsureSpillArena(ID3D12Device* native_dev) {
         if (spill_arena) return true;
@@ -4290,6 +4301,56 @@ void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_
     }
 }
 
+// Issue #1017: the heap registry is snapshotted with a temporary reference on
+// every proxy, so work that must not hold g_heap_proxies_mutex (descriptor
+// copies, queue signals, mirror fence updates) still cannot outlive a heap
+// whose last reference is dropped concurrently.
+intptr_t ReleaseHeapProxyReference(XboxD3D12DescriptorHeapProxy* obj) {
+    if (!obj) return 0;
+    const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (rem == 0) {
+        // Both registries drop the heap before its mirror and host heap go, so
+        // no descriptor write can reach a heap that is about to stop existing.
+        UnregisterTitleMemoryHeap(obj);
+        UnregisterHeapProxy(obj);
+        // i443: the handles in its range stop naming a view, so the state
+        // shadow's view registry forgets them with the heap.
+        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            if (GuestDescriptorRange(*obj, begin, end)) ForgetViewResourceRange(begin, end);
+        }
+        if (obj->pc_heap) obj->pc_heap->Release();
+        delete obj;
+    }
+    return static_cast<intptr_t>(rem);
+}
+
+std::vector<XboxD3D12DescriptorHeapProxy*> SnapshotHeapProxies() {
+    std::vector<XboxD3D12DescriptorHeapProxy*> snapshot;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    snapshot.reserve(g_heap_proxies.size());
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (!heap) continue;
+        uint32_t count = heap->ref_count.load(std::memory_order_acquire);
+        while (count != 0) {
+            if (heap->ref_count.compare_exchange_weak(count, count + 1u,
+                                                      std::memory_order_acq_rel)) {
+                snapshot.push_back(heap);
+                break;
+            }
+        }
+    }
+    return snapshot;
+}
+
+void ReleaseHeapProxySnapshot(std::vector<XboxD3D12DescriptorHeapProxy*>& snapshot) {
+    for (XboxD3D12DescriptorHeapProxy* heap : snapshot) {
+        if (heap) ReleaseHeapProxyReference(heap);
+    }
+    snapshot.clear();
+}
+
 // Issue #647: a resource was released, so every mirrored slot that still named
 // it is marked stale and the next execute-time sync copies it again. Only a
 // twinned mirror has a read view to refresh, so a run with no twinned mirror
@@ -4297,12 +4358,13 @@ void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_
 void MarkMirroredResourceStale(uint64_t resource_token) {
     if (resource_token == blackwall::gpu::kNoKeptDescriptorResource) return;
     if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
-    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
-    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+    std::vector<XboxD3D12DescriptorHeapProxy*> heaps = SnapshotHeapProxies();
+    for (XboxD3D12DescriptorHeapProxy* heap : heaps) {
         if (HeapProxyMirrorIsTwinned(heap)) {
             heap->mirror->MarkResourceStale(resource_token);
         }
     }
+    ReleaseHeapProxySnapshot(heaps);
 }
 
 // Issue #647: the one copy of a sync pass runs for one entry, with the entry's
@@ -4336,8 +4398,8 @@ void CopySyncedMirrorDescriptor(void* context, const blackwall::gpu::DescriptorM
 // the next sync rather than copying into another owner's slot.
 void SyncMirroredHeapsBeforeExecute() {
     if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
-    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
-    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+    std::vector<XboxD3D12DescriptorHeapProxy*> heaps = SnapshotHeapProxies();
+    for (XboxD3D12DescriptorHeapProxy* heap : heaps) {
         if (!HeapProxyMirrorIsTwinned(heap)) continue;
         // Issue #938: the COM mirror execute path drains the heap's released
         // resource tokens in one bounded batch per submission, oldest first.
@@ -4360,6 +4422,7 @@ void SyncMirroredHeapsBeforeExecute() {
             heap->mirror->CopySyncedSlot(entry, &CopySyncedMirrorDescriptor, &copy);
         }
     }
+    ReleaseHeapProxySnapshot(heaps);
 }
 #endif  // _WIN32
 
@@ -4379,25 +4442,13 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyAddRef(void* self, uintptr_t, uintp
 
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
-    const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (rem == 0) {
 #if defined(_WIN32)
-        // Both registries drop the heap before its mirror and host heap go, so
-        // no descriptor write can reach a heap that is about to stop existing.
-        UnregisterTitleMemoryHeap(obj);
-        UnregisterHeapProxy(obj);
-        // i443: the handles in its range stop naming a view, so the state
-        // shadow's view registry forgets them with the heap.
-        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
-            uint64_t begin = 0;
-            uint64_t end = 0;
-            if (GuestDescriptorRange(*obj, begin, end)) ForgetViewResourceRange(begin, end);
-        }
-        if (obj->pc_heap) obj->pc_heap->Release();
-#endif
-        delete obj;
-    }
+    return ReleaseHeapProxyReference(obj);
+#else
+    const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (rem == 0) delete obj;
     return static_cast<intptr_t>(rem);
+#endif
 }
 
 // F27: `ID3D12DeviceChild::GetDevice`, which the console heap proxy did not
@@ -5119,6 +5170,15 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
     if (spill_arena) {
         spill_arena->Release();
         spill_arena = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(present_sync_mutex);
+        for (auto& kv : present_sync) {
+            if (!kv.second) continue;
+            if (kv.second->event) CloseHandle(kv.second->event);
+            if (kv.second->fence) kv.second->fence->Release();
+        }
+        present_sync.clear();
     }
     for (auto& kv : pso_cache) {
         if (kv.second) kv.second->Release();
@@ -16844,6 +16904,9 @@ struct XboxD3D12CommandQueueProxy {
     // increments this and calls MarkAllInFlight on all mirrored heaps. The
     // device's completion point is advanced via AdvanceFence.
     uint64_t submission_fence_value = 0;
+    // Issue #1017: stable id for this queue's fence stream, so the descriptor
+    // mirror tracks each queue's fence values independently.
+    uint64_t mirror_queue_id = 0;
     ID3D12Fence* fence = nullptr;
     HANDLE fence_event = nullptr;
     // The allocator, list and fence the buffer-shadow copies are recorded into,
@@ -16868,6 +16931,8 @@ struct XboxD3D12CommandQueueProxy {
     D3D12_CPU_DESCRIPTOR_HANDLE present_rtv_handle = {};
 #endif
 };
+std::atomic<uint64_t> g_next_mirror_queue_id{1};
+
 void* PrivateDataHost(XboxD3D12CommandQueueProxy* proxy) {
 #if defined(_WIN32)
     return proxy ? proxy->pc_queue : nullptr;
@@ -17521,33 +17586,41 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     if (!split_active && ExtendedSlotsEnabled() && !bottom_writes.empty()) {
         ApplyBottomOfPipeWrites(obj, bottom_writes);
     }
-    // F56: mark all mirrored heaps as in-flight with this submission's fence value,
-    // so slots are not recycled until the GPU completes this submission.
+    // F56: mark all mirrored heaps as in-flight with this submission's fence
+    // value, so slots are not recycled until the GPU completes this submission.
+    // Issue #1017: heap pointers are snapshotted so the signal and mirror
+    // updates run outside g_heap_proxies_mutex, and each queue passes its own
+    // queue id so one queue's completion cannot retire another queue's slots.
     if (obj->fence) {
         obj->submission_fence_value += 1;
-        std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
-        for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        const uint64_t fence_value = obj->submission_fence_value;
+        if (obj->mirror_queue_id == 0) {
+            obj->mirror_queue_id =
+                g_next_mirror_queue_id.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t queue_id = obj->mirror_queue_id;
+        std::vector<XboxD3D12DescriptorHeapProxy*> heaps = SnapshotHeapProxies();
+        for (XboxD3D12DescriptorHeapProxy* heap : heaps) {
             if (heap && heap->mirror) {
-                heap->mirror->MarkAllInFlight(obj->submission_fence_value);
+                heap->mirror->MarkAllInFlight(fence_value, queue_id);
             }
         }
-        obj->pc_queue->Signal(obj->fence, obj->submission_fence_value);
-    }
-    // Issue #581: this submission joins the process-wide deferred release
-    // sequence, so a resource retired from here on is held until the fence has
-    // run past this submission, the flights in flight and the fixed margin.
-    if (obj->fence && blackwall::gpu::DeferredReleaseQueueEnabled()) {
-        RecordDeferredSubmission(obj->fence, obj->submission_fence_value);
-    }
-    // Advance the device's completion point for delayed slot recycling.
-    if (obj->fence) {
+        obj->pc_queue->Signal(obj->fence, fence_value);
+        // Issue #581: this submission joins the process-wide deferred release
+        // sequence, so a resource retired from here on is held until the fence
+        // has run past this submission, the flights in flight and the fixed
+        // margin.
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            RecordDeferredSubmission(obj->fence, fence_value);
+        }
+        // Advance this queue's completion point for delayed slot recycling.
         const uint64_t completed = obj->fence->GetCompletedValue();
-        std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
-        for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        for (XboxD3D12DescriptorHeapProxy* heap : heaps) {
             if (heap && heap->mirror) {
-                heap->mirror->AdvanceFence(completed);
+                heap->mirror->AdvanceFence(completed, queue_id);
             }
         }
+        ReleaseHeapProxySnapshot(heaps);
     }
     if (pix3_timing && !pix3_intervals.empty()) {
         // The resolve list executes after the submitted commands on the same
@@ -20695,6 +20768,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pD
     q_proxy->pc_queue = pc_q;
     q_proxy->pc_device = obj->pc_device;
     q_proxy->owner_tdr = &obj->tdr;
+    q_proxy->mirror_queue_id =
+        g_next_mirror_queue_id.fetch_add(1, std::memory_order_relaxed);
     if (q_proxy->pc_device) q_proxy->pc_device->AddRef();
     // F56: create a fence for delayed slot recycling and GPU synchronization.
     if (SUCCEEDED(obj->pc_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&q_proxy->fence)))) {
@@ -29073,7 +29148,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         PresentPacingEndFrame(false);
         return -2;
     }
-    auto& dev = *it->second;
+    std::shared_ptr<D3D12XsDeviceState> dev_ref = it->second;
+    auto& dev = *dev_ref;
     if (dev.suspended) {
         PresentPacingEndFrame(false);
         return -4;
@@ -29099,28 +29175,53 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     if (params->CommandQueue) {
         auto* queue = static_cast<ID3D12CommandQueue*>(params->CommandQueue);
         // A device the Vulkan backend answers has no host D3D12 device behind it, so
-    // the D3D12 objects below cannot be made: the call says which case it is
-    // instead of reaching through a null backend.
-    if (!dev.backend) return -3;
-    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // the D3D12 objects below cannot be made: the call says which case it is
+        // instead of reaching through a null backend.
+        if (!dev.backend) {
+            PresentPacingEndFrame(false);
+            return -3;
+        }
+        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (native_dev) {
-            ID3D12Fence* fence = nullptr;
-            if (SUCCEEDED(native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
-                                                  reinterpret_cast<void**>(&fence))) && fence) {
-                HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (ev) {
-                    if (SUCCEEDED(queue->Signal(fence, 1))) {
-                        if (fence->GetCompletedValue() < 1) {
-                            fence->SetEventOnCompletion(1, ev);
-                            if (WaitForSingleObject(ev, 5000) == WAIT_TIMEOUT) {
+            // Issue #1017: release the device table's lock before waiting on the
+            // queue fence, and reuse one fence and event per presenting queue.
+            queue->AddRef();
+            lock.unlock();
+            D3D12XsDeviceState::PresentQueueSync* sync = nullptr;
+            {
+                std::lock_guard<std::mutex> cache_lock(dev.present_sync_mutex);
+                auto& entry = dev.present_sync[queue];
+                if (!entry) entry = std::make_unique<D3D12XsDeviceState::PresentQueueSync>();
+                sync = entry.get();
+            }
+            {
+                std::lock_guard<std::mutex> sync_lock(sync->mutex);
+                if (sync->fence == nullptr) {
+                    ID3D12Fence* created = nullptr;
+                    if (SUCCEEDED(native_dev->CreateFence(
+                            0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                            reinterpret_cast<void**>(&created))) &&
+                        created != nullptr) {
+                        sync->fence = created;
+                    }
+                }
+                if (sync->fence != nullptr && sync->event == nullptr) {
+                    sync->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                }
+                if (sync->fence != nullptr && sync->event != nullptr) {
+                    const uint64_t value = ++sync->value;
+                    if (SUCCEEDED(queue->Signal(sync->fence, value))) {
+                        if (sync->fence->GetCompletedValue() < value) {
+                            sync->fence->SetEventOnCompletion(value, sync->event);
+                            if (WaitForSingleObject(sync->event, 5000) == WAIT_TIMEOUT) {
                                 pacing_timed_out = true;
                             }
                         }
                     }
-                    CloseHandle(ev);
                 }
-                fence->Release();
             }
+            queue->Release();
+            lock.lock();
         }
     }
 #endif
@@ -29142,6 +29243,11 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // Issue #834: the Nth presented frame requests the clean wind-down after
     // the device lock and the pacing lock are both released.
     const FrameCapStop cap_stop = FrameCapNotePresented();
+    // Issue #1017: drop the wait reference before the clean wind-down walks
+    // the device table. D3D12XboxDestroyDevice has to own the last reference
+    // there so the device state tears down on the same path it always did,
+    // and an SEH unwind through FrameCapApplyStop never runs a destructor.
+    dev_ref.reset();
     lock.unlock();
     FrameCapApplyStop(cap_stop);
     return 0;

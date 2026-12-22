@@ -739,7 +739,11 @@ int main() {
         I531_CHECK(arc.mirrored);
         I531_CHECK(arc.adapter_ceiling);
         I531_CHECK(!arc.limit_ceiling);
-        I531_CHECK(arc.host_descriptors == default_limit);
+        // Issue #1017: the host heap is clamped to the adapter ceiling too.
+        I531_CHECK(arc.host_descriptors == 262144u);
+        I531_CHECK(arc.null_slot == 262143u);
+        I531_CHECK(arc.null_first_slot == 262144u - kDescriptorNullBankSlots);
+        I531_CHECK(arc.pool_slots == 262144u - kDescriptorNullBankSlots);
 
         // The effective limit floors at the pool floor inside the plan too.
         const ConsoleDescriptorHeapPlan floored =

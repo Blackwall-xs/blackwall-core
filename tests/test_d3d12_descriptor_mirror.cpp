@@ -1286,6 +1286,189 @@ void ComMirrorExecuteDrainsReleasedTokensInBoundedBatches() {
     SX_REQUIRE(mirror.Stats().released_drained == kTokens);
 }
 
+// Issue #1017: the adapter ceiling shown in the heap plan also bounds the
+// host heap size, its null slot and the mirror pool.
+void PlanConsoleDescriptorHeapClampsToAdapterCeiling() {
+    const ConsoleDescriptorHeapPlan clamped =
+        PlanConsoleDescriptorHeap(500000u, true, true, false, 1000000u, 262144u);
+    SX_REQUIRE(clamped.mirrored);
+    SX_REQUIRE(clamped.adapter_ceiling);
+    SX_REQUIRE(!clamped.limit_ceiling);
+    SX_REQUIRE(clamped.host_descriptors == 262144u);
+    SX_REQUIRE(clamped.null_slot == 262143u);
+    SX_REQUIRE(clamped.null_first_slot == 262144u - kDescriptorNullBankSlots);
+    SX_REQUIRE(clamped.pool_slots == 262144u - kDescriptorNullBankSlots);
+
+    // The limit still wins when it is the lower of the two ceilings.
+    const ConsoleDescriptorHeapPlan limited =
+        PlanConsoleDescriptorHeap(2000000u, true, true, false, 4096u, 900000u);
+    SX_REQUIRE(limited.mirrored);
+    SX_REQUIRE(limited.limit_ceiling);
+    SX_REQUIRE(limited.adapter_ceiling);
+    SX_REQUIRE(limited.host_descriptors == 4096u);
+    SX_REQUIRE(limited.null_slot == 4095u);
+}
+
+// Issue #1017: fewer host pairs than shards clamps the shard count to the pair
+// count, so console slots distribute over the pairs that exist; a pool with no
+// pairs still answers every operation safely.
+void SmallPoolShardCountIsClampedAndEmptyPoolIsSafe() {
+    DescriptorMirror twinned(64u, 4u, 64u, true);  // 2 pairs, 64 requested shards
+    SX_REQUIRE(twinned.twin_slots());
+    SX_REQUIRE(twinned.shard_count() == 2u);
+    bool seen_read_zero = false;
+    bool seen_read_one = false;
+    for (uint32_t slot = 0u; slot < 32u; ++slot) {
+        const DescriptorMirror::WriteTarget target = twinned.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        SX_REQUIRE(target.read_slot < 2u);
+        if (target.read_slot == 0u) seen_read_zero = true;
+        if (target.read_slot == 1u) seen_read_one = true;
+        twinned.CommitWrite(slot);
+    }
+    SX_REQUIRE(seen_read_zero);
+    SX_REQUIRE(seen_read_one);
+
+    DescriptorMirror plain(64u, 3u, 64u);  // 3 shards of one slot
+    SX_REQUIRE(plain.shard_count() == 3u);
+    bool seen_host[3] = {false, false, false};
+    for (uint32_t slot = 0u; slot < 32u; ++slot) {
+        const DescriptorMirror::WriteTarget target = plain.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot < 3u);
+        seen_host[target.host_slot] = true;
+        plain.CommitWrite(slot);
+    }
+    SX_REQUIRE(seen_host[0] && seen_host[1] && seen_host[2]);
+
+    DescriptorMirror empty(16u, 0u, 64u);
+    SX_REQUIRE(empty.host_slots() == 0u);
+    const DescriptorMirror::WriteTarget none = empty.BeginWrite(0u);
+    SX_REQUIRE(none.host_slot == kInvalidDescriptorSlot);
+    uint32_t host_base = 0u;
+    SX_REQUIRE(!empty.EnsureWindow(0u, 1u, host_base));
+    SX_REQUIRE(host_base == kInvalidDescriptorSlot);
+    empty.MarkAllInFlight(5u);
+    empty.AdvanceFence(5u);
+    SX_REQUIRE(empty.pending_retirements() == 0u);
+}
+
+// Issue #1017: queue B's slots waiting on its fence 2 are not unlocked by
+// queue A reporting fence 100, in either submission order.
+void MultiQueueFencesDoNotRetireAnotherQueuesSlots() {
+    DescriptorMirror mirror(16u, 2u, 1u);
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        SX_REQUIRE(mirror.BeginWrite(slot).host_slot != kInvalidDescriptorSlot);
+        mirror.CommitWrite(slot);
+    }
+    const uint64_t kQueueA = 1u;
+    const uint64_t kQueueB = 2u;
+    mirror.MarkAllInFlight(2u, kQueueB);
+    mirror.MarkAllInFlight(100u, kQueueA);
+    mirror.AdvanceFence(100u, kQueueA);
+    SX_REQUIRE(mirror.pending_retirements() == 2u);
+    const DescriptorMirror::WriteTarget blocked = mirror.BeginWrite(4u);
+    SX_REQUIRE(blocked.host_slot == kInvalidDescriptorSlot);
+
+    // Queue B's own completion releases the slots.
+    mirror.AdvanceFence(2u, kQueueB);
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+    const DescriptorMirror::WriteTarget allowed = mirror.BeginWrite(4u);
+    SX_REQUIRE(allowed.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(allowed.recycled);
+
+    // The reverse submission order behaves the same way.
+    DescriptorMirror reverse(16u, 2u, 1u);
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        SX_REQUIRE(reverse.BeginWrite(slot).host_slot != kInvalidDescriptorSlot);
+        reverse.CommitWrite(slot);
+    }
+    reverse.MarkAllInFlight(100u, kQueueA);
+    reverse.MarkAllInFlight(2u, kQueueB);
+    reverse.AdvanceFence(100u, kQueueA);
+    SX_REQUIRE(reverse.pending_retirements() == 2u);
+    SX_REQUIRE(reverse.BeginWrite(4u).host_slot == kInvalidDescriptorSlot);
+    reverse.AdvanceFence(1u, kQueueB);
+    SX_REQUIRE(reverse.pending_retirements() == 2u);
+    reverse.AdvanceFence(2u, kQueueB);
+    SX_REQUIRE(reverse.pending_retirements() == 0u);
+}
+
+// Issue #1017: EnsureWindow does not evict an unpinned slot while its fence is
+// still in flight, and places the window once the fence has passed.
+void EnsureWindowDoesNotEvictInFlightSlots() {
+    DescriptorMirror mirror(32u, 4u, 1u);
+    uint32_t hosts[4] = {};
+    for (uint32_t slot = 0u; slot < 4u; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        hosts[slot] = target.host_slot;
+        mirror.CommitWrite(slot);
+    }
+    mirror.MarkAllInFlight(5u);
+    uint32_t host_base = 123u;
+    SX_REQUIRE(!mirror.EnsureWindow(10u, 2u, host_base));
+    SX_REQUIRE(host_base == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.Stats().windows_refused == 1u);
+    for (uint32_t slot = 0u; slot < 4u; ++slot) {
+        SX_REQUIRE(mirror.HostSlot(slot) == hosts[slot]);
+    }
+    SX_REQUIRE(mirror.pending_retirements() == 4u);
+
+    mirror.AdvanceFence(5u);
+    SX_REQUIRE(mirror.EnsureWindow(10u, 2u, host_base));
+    SX_REQUIRE(host_base != kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(10u) == host_base);
+    SX_REQUIRE(mirror.HostSlot(11u) == host_base + 1u);
+    mirror.ReleaseWindow(10u, 2u);
+}
+
+// Issue #1017: recycled reports only the eviction this allocation performed,
+// not a clear an earlier eviction left pending in the clear list.
+void BeginWriteRecycledTracksItsOwnEviction() {
+    auto shard_of = [](uint32_t console_slot, uint32_t shards) {
+        uint32_t h = console_slot * 2654435761u;
+        h ^= h >> 16;
+        return h % shards;
+    };
+    DescriptorMirror mirror(128u, 4u, 4u);  // four shards, one host slot each
+    SX_REQUIRE(mirror.shard_count() == 4u);
+    uint32_t first = kInvalidDescriptorSlot;
+    uint32_t second = kInvalidDescriptorSlot;
+    uint32_t other = kInvalidDescriptorSlot;
+    for (uint32_t slot = 0u; slot < mirror.console_slots(); ++slot) {
+        const uint32_t shard = shard_of(slot, 4u);
+        if (first == kInvalidDescriptorSlot) {
+            first = slot;
+            const uint32_t first_shard = shard;
+            for (uint32_t candidate = slot + 1u; candidate < mirror.console_slots(); ++candidate) {
+                const uint32_t candidate_shard = shard_of(candidate, 4u);
+                if (candidate_shard == first_shard && second == kInvalidDescriptorSlot) {
+                    second = candidate;
+                } else if (candidate_shard != first_shard && other == kInvalidDescriptorSlot) {
+                    other = candidate;
+                }
+                if (second != kInvalidDescriptorSlot && other != kInvalidDescriptorSlot) break;
+            }
+            break;
+        }
+    }
+    SX_REQUIRE(second != kInvalidDescriptorSlot);
+    SX_REQUIRE(other != kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.BeginWrite(first).host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(first);
+    const DescriptorMirror::WriteTarget evicting = mirror.BeginWrite(second);
+    SX_REQUIRE(evicting.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(evicting.recycled);
+    mirror.CommitWrite(second);
+    // The eviction above left a clear pending in the clear list, while the
+    // other shard still has its host slot free.
+    const DescriptorMirror::WriteTarget first_on_other = mirror.BeginWrite(other);
+    SX_REQUIRE(first_on_other.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(!first_on_other.recycled);  // free slot, no eviction of its own
+    mirror.CommitWrite(other);
+    SX_REQUIRE(!mirror.TakeSlotClears().empty());
+}
+
 // A copy with a null callback is refused and nothing is called.
 void CopySyncedSlotRefusesAMissingCallback() {
     DescriptorMirror mirror(64, 4, 1, true);
@@ -1369,6 +1552,11 @@ int main() {
     UpperHalfTwinHandleResolvesToReadSlotAndUntranslatableIsCounted();
     MovedWindowKeepsTwinGenerationAndSyncedMark();
     ComMirrorExecuteDrainsReleasedTokensInBoundedBatches();
+    PlanConsoleDescriptorHeapClampsToAdapterCeiling();
+    SmallPoolShardCountIsClampedAndEmptyPoolIsSafe();
+    MultiQueueFencesDoNotRetireAnotherQueuesSlots();
+    EnsureWindowDoesNotEvictInFlightSlots();
+    BeginWriteRecycledTracksItsOwnEviction();
     CopySyncedSlotRefusesAMissingCallback();
     TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";

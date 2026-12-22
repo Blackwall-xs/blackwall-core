@@ -504,6 +504,17 @@ int main(int argc, char** argv) {
     SetEnv("BLACKWALL_MAX_FRAMES", "");
     BlackwallResetFrameCapForTest();
 
+    // Issue #1017: a PresentX early exit closes the pacing frame as refused
+    // instead of leaving the frame slot open.
+    SetEnv("BLACKWALL_PRESENT_VSYNC", "0");
+    SX_REQUIRE(D3D12XboxResetPresentPacingStats() == 0);
+    D3D12XBOX_PRESENT_PARAMETERS early_params{};
+    early_params.Token = 1;
+    SX_REQUIRE(D3D12XboxPresentXParams(0xDEADBEEFull, &early_params) == -2);
+    const D3D12XBOX_PRESENT_PACING_STATS early_stats = PacingStats();
+    SX_REQUIRE(early_stats.FramesPresented == 0u);
+    SX_REQUIRE(early_stats.FramesRefused == 1u);
+
     // The queue goes away with its window and its swap chain.
     SX_REQUIRE(Call(queue, kRelease) == 0);
 
