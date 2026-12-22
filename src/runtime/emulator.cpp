@@ -3,6 +3,8 @@
 
 #include "blackwall/runtime/emulator.h"
 
+#include "blackwall/core/thread_placement.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -851,6 +853,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({blackwall::kRunEvidenceAudioEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
+            saved.push_back({blackwall::kSoftCpuSetSwitchName.data(), false, {}});
+            saved.push_back({blackwall::kTaskGraphJoinWakeSwitchName.data(), false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
                 saved.push_back({name, false, {}});
             }
@@ -1125,6 +1129,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         config_.enable_thread_placement ? std::optional<bool>(true) : std::nullopt,
         profile.thread_placement, "BLACKWALL_THREAD_PLACEMENT", false);
     set_env("BLACKWALL_THREAD_PLACEMENT", thread_placement ? "on" : "off");
+    // Issue #1001: the soft CPU-set partition and task-graph join-wake nudge
+    // are class B switches, off by default. They are published before the
+    // shims or the guest start so every module reads the same answer.
+    const bool soft_cpuset = blackwall::ResolveClassBSwitch(
+        std::nullopt, std::nullopt, blackwall::kSoftCpuSetSwitchName.data(), false);
+    set_env(blackwall::kSoftCpuSetSwitchName.data(), soft_cpuset ? "1" : "0");
+    const bool join_wake = blackwall::ResolveClassBSwitch(
+        std::nullopt, std::nullopt, blackwall::kTaskGraphJoinWakeSwitchName.data(), false);
+    set_env(blackwall::kTaskGraphJoinWakeSwitchName.data(), join_wake ? "1" : "0");
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
     }
@@ -1607,6 +1620,36 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // prints the shim-result ring here, with the value the fault was
         // chasing in it. The wrapper never handles the exception, so a fault
         // does not come back and the path after it runs only for a clean call.
+        // Issue #1001: with the soft CPU-set switch armed, the in-process guest
+        // entry thread (the title's main/render thread) takes the frame CPU-set
+        // group through SetThreadSelectedCpuSets and restores its prior explicit
+        // selection when the guest returns. With the switch off this is inert.
+        blackwall::SoftCpuSetState guest_cpu_set_state;
+        bool guest_cpu_set_applied = false;
+        if (blackwall::SoftCpuSetPartitionEnabledFromEnvironment()) {
+            const blackwall::SoftCpuSetPartition partition =
+                blackwall::PlanSoftCpuSetPartition(blackwall::QueryHostTopology());
+            if (partition.complete()) {
+                const blackwall::SoftCpuSetApplyResult cpu_set_result =
+                    blackwall::ApplyHostSoftCpuSetPartition(
+                        partition, blackwall::SoftCpuSetGroup::Frame, nullptr,
+                        &guest_cpu_set_state);
+                if (cpu_set_result.applied) {
+                    guest_cpu_set_applied = true;
+                    std::cout << "[Blackwall][cpuset] " << cpu_set_result.note << std::endl;
+                }
+            }
+        }
+        struct GuestCpuSetRestoreGuard {
+            blackwall::SoftCpuSetState* state = nullptr;
+            bool* applied = nullptr;
+            ~GuestCpuSetRestoreGuard() {
+                if (state != nullptr && applied != nullptr && *applied) {
+                    (void)blackwall::RestoreHostSoftCpuSetSelection(state);
+                }
+            }
+        } guest_cpu_set_restore_guard{&guest_cpu_set_state, &guest_cpu_set_applied};
+        (void)guest_cpu_set_restore_guard;
         const uint32_t guest_call_wait_slot = runtime::FrameStallWaitEnter(
             runtime::StallWaitKind::GuestCall, 0,
             call_export ? "guest export entry" : "guest native entry");

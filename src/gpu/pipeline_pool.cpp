@@ -1133,15 +1133,39 @@ struct PipelineWorkerPool::Impl {
                 // Issue #616: the marker a bounded compile reads to name its
                 // submitter as a pool worker.
                 t_pipeline_worker = true;
-                // A null handle places the calling thread, which is this worker
-                // for its whole life.
-                ApplyThreadPlacement(placement);
+                // Issue #1001: with soft CPU-set partitioning armed, a shader
+                // compile worker takes the background set through
+                // SetThreadSelectedCpuSets and never a hard affinity mask. With
+                // the switch off the existing placement path is unchanged.
+                blackwall::SoftCpuSetState cpu_set_state;
+                const bool soft_cpuset =
+                    blackwall::SoftCpuSetPartitionEnabledFromEnvironment();
+                bool soft_cpuset_applied = false;
+                if (soft_cpuset) {
+                    const blackwall::CpuTopology topology =
+                        blackwall::ThreadPlacementService::Instance().Topology();
+                    const blackwall::SoftCpuSetPartition partition =
+                        blackwall::PlanSoftCpuSetPartition(topology);
+                    if (partition.complete()) {
+                        soft_cpuset_applied = blackwall::ApplyHostSoftCpuSetPartition(
+                            partition, blackwall::SoftCpuSetGroup::Background, nullptr,
+                            &cpu_set_state).applied;
+                    }
+                }
+                if (!soft_cpuset_applied) {
+                    // A null handle places the calling thread, which is this
+                    // worker for its whole life.
+                    ApplyThreadPlacement(placement);
+                }
                 if (demand == PriorityMode::Demand) {
                     // Demand mode demotes the worker below the render thread so a
                     // CPU-bound rig never runs a pipeline compile ahead of it.
                     ApplyThreadPriority(PriorityMode::Demand, ThreadRole::JobWorker);
                 }
                 WorkerLoop();
+                if (soft_cpuset_applied) {
+                    (void)blackwall::RestoreHostSoftCpuSetSelection(&cpu_set_state);
+                }
             });
         }
     }

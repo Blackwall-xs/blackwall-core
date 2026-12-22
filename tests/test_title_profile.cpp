@@ -119,8 +119,10 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_SHADER_MODE_TRAPS", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", "memory allocation policy, armed through its environment switch"},
     {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", "memory allocation policy, armed through its environment switch"},
+    {"BLACKWALL_SOFT_CPUSET", "thread scheduling policy, armed through its environment switch"},
     {"BLACKWALL_SYNC_TRACE", "diagnostic trace, not a title behaviour"},
     {"BLACKWALL_TABLE_INDIRECTION_METADATA", "translation option, armed through its environment switch"},
+    {"BLACKWALL_TASK_GRAPH_JOIN_WAKE", "thread scheduling policy, armed through its environment switch"},
     {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "texture streaming policy, armed through its environment switch"},
     {"BLACKWALL_TRIM_DRIVER_CACHE", "host driver shader cache worker, not a title behaviour"},
 };

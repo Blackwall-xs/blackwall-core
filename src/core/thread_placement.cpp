@@ -4,9 +4,14 @@
 #include "blackwall/core/thread_placement.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <thread>
@@ -554,6 +559,277 @@ CpuTopology ApplyCoreSelection(const CpuTopology& topology, const CoreSelection&
         }
     }
     return CpuTopology::FromProcessors(std::move(chosen));
+}
+
+bool ParseEnabledSwitchWord(std::string_view spec) {
+    const std::string text = TrimLower(spec);
+    return text == "1" || text == "on" || text == "true";
+}
+
+bool SoftCpuSetPartitionEnabledFromEnvironment() {
+    const char* value = std::getenv(kSoftCpuSetSwitchName.data());
+    return value != nullptr && ParseEnabledSwitchWord(value);
+}
+
+bool TaskGraphJoinWakeEnabledFromEnvironment() {
+    const char* value = std::getenv(kTaskGraphJoinWakeSwitchName.data());
+    return value != nullptr && ParseEnabledSwitchWord(value);
+}
+
+const char* SoftCpuSetGroupName(SoftCpuSetGroup group) {
+    switch (group) {
+        case SoftCpuSetGroup::Frame: return "frame";
+        case SoftCpuSetGroup::Background: return "background";
+        case SoftCpuSetGroup::Count: break;
+    }
+    return "unknown";
+}
+
+SoftCpuSetGroup SoftCpuSetGroupForRole(ThreadRole role) {
+    switch (role) {
+        case ThreadRole::Render:
+        case ThreadRole::Rhi:
+            return SoftCpuSetGroup::Frame;
+        case ThreadRole::JobWorker:
+        case ThreadRole::AsyncIo:
+        case ThreadRole::Audio:
+        case ThreadRole::Background:
+        case ThreadRole::Count:
+        default:
+            return SoftCpuSetGroup::Background;
+    }
+}
+
+std::string SoftCpuSetPartition::Summary() const {
+    return Format(
+        "soft cpuset partition: %zu frame, %zu background, %u excluded, %u CCD(s) in frame",
+        frame_processors.size(), background_processors.size(), excluded_processors, ccds_used);
+}
+
+SoftCpuSetPartition PlanSoftCpuSetPartition(
+    const CpuTopology& topology,
+    const PlacementPolicy& policy) {
+    SoftCpuSetPartition partition;
+    if (topology.empty()) {
+        partition.note = "soft cpuset partition: the topology is empty";
+        return partition;
+    }
+
+    struct PartitionCore {
+        uint32_t group = 0;
+        uint32_t core_id = 0;
+        uint32_t ccd = 0;
+        CoreClass core_class = CoreClass::Unknown;
+        LogicalProcessor primary;
+        std::vector<LogicalProcessor> processors;
+        bool has_primary = false;
+    };
+    std::vector<PartitionCore> cores;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        PartitionCore* found = nullptr;
+        for (PartitionCore& core : cores) {
+            if (core.group == processor.group && core.core_id == processor.core_id) {
+                found = &core;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            PartitionCore core;
+            core.group = processor.group;
+            core.core_id = processor.core_id;
+            core.ccd = processor.ccd;
+            core.core_class = processor.core_class;
+            cores.push_back(core);
+            found = &cores.back();
+        }
+        found->processors.push_back(processor);
+        if (!found->has_primary || processor.smt_index < found->primary.smt_index) {
+            found->primary = processor;
+            found->has_primary = true;
+        }
+    }
+    const uint32_t home_ccd = BestHomeCcd(topology);
+    const bool heterogeneous = topology.heterogeneous() && policy.prefer_performance_cores;
+    std::stable_sort(cores.begin(), cores.end(), [&](const PartitionCore& a, const PartitionCore& b) {
+        if (heterogeneous) {
+            const int rank_a = ClassRank(a.core_class);
+            const int rank_b = ClassRank(b.core_class);
+            if (rank_a != rank_b) return rank_a < rank_b;
+        }
+        const bool home_a = a.ccd == home_ccd;
+        const bool home_b = b.ccd == home_ccd;
+        if (home_a != home_b) return home_a;
+        if (a.ccd != b.ccd) return a.ccd < b.ccd;
+        if (a.primary.index != b.primary.index) return a.primary.index < b.primary.index;
+        return a.core_id < b.core_id;
+    });
+    for (PartitionCore& core : cores) {
+        std::stable_sort(core.processors.begin(), core.processors.end(),
+                         [](const LogicalProcessor& a, const LogicalProcessor& b) {
+                             if (a.smt_index != b.smt_index) return a.smt_index < b.smt_index;
+                             return a.index < b.index;
+                         });
+    }
+
+    const auto in_frame_core_set = [&](const PartitionCore& core) {
+        if (heterogeneous) return core.core_class == CoreClass::Performance;
+        return core.ccd == home_ccd;
+    };
+
+    std::vector<PartitionCore*> frame_cores;
+    for (PartitionCore& core : cores) {
+        if (in_frame_core_set(core)) frame_cores.push_back(&core);
+    }
+    if (frame_cores.empty()) {
+        for (PartitionCore& core : cores) frame_cores.push_back(&core);
+    }
+
+    std::set<std::pair<uint32_t, uint32_t>> frame_core_keys;
+    for (const PartitionCore* core : frame_cores) {
+        frame_core_keys.insert({core->group, core->core_id});
+    }
+    std::set<uint32_t> frame_ccds;
+    for (const PartitionCore* core : frame_cores) {
+        if (!core->has_primary) continue;
+        partition.frame_processors.push_back(core->primary);
+        frame_ccds.insert(core->primary.ccd);
+    }
+    for (const PartitionCore& core : cores) {
+        if (frame_core_keys.count({core.group, core.core_id}) != 0) continue;
+        for (const LogicalProcessor& processor : core.processors) {
+            partition.background_processors.push_back(processor);
+        }
+    }
+    if (partition.background_processors.empty()) {
+        for (const PartitionCore* core : frame_cores) {
+            for (const LogicalProcessor& processor : core->processors) {
+                if (processor.smt_index == 0) continue;
+                partition.background_processors.push_back(processor);
+            }
+        }
+    }
+    bool split_primaries = false;
+    if (partition.background_processors.empty() && partition.frame_processors.size() >= 2) {
+        const size_t frame_take = (partition.frame_processors.size() + 1u) / 2u;
+        partition.background_processors.assign(
+            partition.frame_processors.begin() + static_cast<std::ptrdiff_t>(frame_take),
+            partition.frame_processors.end());
+        partition.frame_processors.resize(frame_take);
+        split_primaries = true;
+    }
+    const size_t assigned =
+        partition.frame_processors.size() + partition.background_processors.size();
+    partition.excluded_processors =
+        assigned < topology.processors().size()
+            ? static_cast<uint32_t>(topology.processors().size() - assigned)
+            : 0u;
+    partition.ccds_used = static_cast<uint32_t>(frame_ccds.size());
+
+    std::string note = partition.Summary();
+    if (split_primaries) {
+        note += "; single-thread cores were split in half";
+    } else if (partition.excluded_processors > 0) {
+        note += "; frame-core SMT siblings stay out of the background set";
+    }
+    if (!partition.complete()) {
+        note += "; no disjoint background set exists on this topology";
+    }
+    partition.note = std::move(note);
+    return partition;
+}
+
+SoftCpuSetApplyResult ApplySoftCpuSetPartition(
+    const SoftCpuSetPartition& partition,
+    SoftCpuSetGroup group,
+    void* thread_handle,
+    SoftCpuSetState* state,
+    const SoftCpuSetOps& ops) {
+    SoftCpuSetApplyResult result;
+    if (state == nullptr) {
+        result.note = "soft cpuset: no thread state supplied";
+        return result;
+    }
+    if (ops.query_thread_cpu_sets == nullptr || ops.select_thread_cpu_sets == nullptr ||
+        ops.resolve_processor_cpu_set == nullptr) {
+        result.note = "soft cpuset: the CPU-set API is unavailable";
+        return result;
+    }
+    if (group != SoftCpuSetGroup::Frame && group != SoftCpuSetGroup::Background) {
+        result.note = "soft cpuset: unknown group";
+        return result;
+    }
+    const std::vector<LogicalProcessor>& processors =
+        group == SoftCpuSetGroup::Frame ? partition.frame_processors
+                                        : partition.background_processors;
+    if (processors.empty()) {
+        result.note = Format("soft cpuset: the %s set is empty", SoftCpuSetGroupName(group));
+        return result;
+    }
+
+    if (!state->applied) {
+        std::vector<uint32_t> prior;
+        if (!ops.query_thread_cpu_sets(ops.context, thread_handle, &prior)) {
+            result.note = "soft cpuset: the prior thread selection could not be read";
+            return result;
+        }
+        state->prior_cpu_sets = std::move(prior);
+        state->had_prior_explicit_selection = !state->prior_cpu_sets.empty();
+        state->saved = true;
+        state->restored = false;
+    }
+    result.had_prior_explicit_selection = state->had_prior_explicit_selection;
+    result.prior_count = static_cast<uint32_t>(state->prior_cpu_sets.size());
+
+    std::vector<uint32_t> selected;
+    selected.reserve(processors.size());
+    for (const LogicalProcessor& processor : processors) {
+        uint32_t cpu_set_id = 0;
+        if (!ops.resolve_processor_cpu_set(ops.context, processor, &cpu_set_id)) {
+            result.note = Format(
+                "soft cpuset: no CPU set id for logical processor %u (group %u bit %u)",
+                processor.index, processor.group,
+                static_cast<unsigned>(processor.bit));
+            return result;
+        }
+        if (std::find(selected.begin(), selected.end(), cpu_set_id) == selected.end()) {
+            selected.push_back(cpu_set_id);
+        }
+    }
+    if (selected.empty()) {
+        result.note = Format("soft cpuset: the %s set resolved no CPU set id",
+                             SoftCpuSetGroupName(group));
+        return result;
+    }
+    if (!ops.select_thread_cpu_sets(ops.context, thread_handle, selected)) {
+        result.note = Format("soft cpuset: selecting %zu CPU set(s) failed",
+                             selected.size());
+        return result;
+    }
+    state->applied = true;
+    state->restored = false;
+    result.applied = true;
+    result.selected_count = static_cast<uint32_t>(selected.size());
+    result.note = Format(
+        "soft cpuset: group=%s cpu_sets=%u prior_explicit=%s prior=%u",
+        SoftCpuSetGroupName(group), result.selected_count,
+        state->had_prior_explicit_selection ? "yes" : "no", result.prior_count);
+    return result;
+}
+
+bool RestoreSoftCpuSetSelection(
+    void* thread_handle,
+    SoftCpuSetState* state,
+    const SoftCpuSetOps& ops) {
+    if (state == nullptr) return false;
+    if (state->restored) return true;
+    if (!state->saved || ops.select_thread_cpu_sets == nullptr) return false;
+    if (!ops.select_thread_cpu_sets(ops.context, thread_handle, state->prior_cpu_sets)) {
+        return false;
+    }
+    state->applied = false;
+    state->saved = false;
+    state->restored = true;
+    return true;
 }
 
 CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
@@ -1240,6 +1516,140 @@ bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle)
         placement.group, 1ull << (placement.logical_processor & 63u), thread_handle);
 }
 
+namespace {
+
+using GetThreadSelectedCpuSetsFn = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+using SetThreadSelectedCpuSetsFn = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+
+HMODULE Kernel32Module() { return GetModuleHandleW(L"kernel32.dll"); }
+
+HANDLE CpuSetThreadHandle(void* thread_handle) {
+    HANDLE handle = thread_handle != nullptr ? static_cast<HANDLE>(thread_handle)
+                                             : GetCurrentThread();
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return nullptr;
+    return handle;
+}
+
+bool HostQueryThreadCpuSets(void* /*context*/, void* thread_handle,
+                            std::vector<uint32_t>* out_sets) {
+    if (out_sets == nullptr) return false;
+    out_sets->clear();
+    const HMODULE kernel32 = Kernel32Module();
+    if (kernel32 == nullptr) return false;
+    const auto get = reinterpret_cast<GetThreadSelectedCpuSetsFn>(
+        GetProcAddress(kernel32, "GetThreadSelectedCpuSets"));
+    if (get == nullptr) return false;
+    const HANDLE handle = CpuSetThreadHandle(thread_handle);
+    if (handle == nullptr) return false;
+
+    ULONG required = 0;
+    BOOL ok = get(handle, nullptr, 0, &required);
+    if (!ok && GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+    if (required == 0) return true;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::vector<ULONG> buffer(required);
+        ULONG written = 0;
+        ok = get(handle, buffer.data(), static_cast<ULONG>(buffer.size()), &written);
+        if (ok) {
+            if (written > buffer.size()) return false;
+            out_sets->reserve(written);
+            for (ULONG i = 0; i < written; ++i) {
+                out_sets->push_back(static_cast<uint32_t>(buffer[i]));
+            }
+            return true;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+        const ULONG next = written > required ? written : required * 2u;
+        if (next <= required) return false;
+        required = next;
+    }
+    return false;
+}
+
+bool HostSelectThreadCpuSets(void* /*context*/, void* thread_handle,
+                             const std::vector<uint32_t>& cpu_sets) {
+    const HMODULE kernel32 = Kernel32Module();
+    if (kernel32 == nullptr) return false;
+    const auto set = reinterpret_cast<SetThreadSelectedCpuSetsFn>(
+        GetProcAddress(kernel32, "SetThreadSelectedCpuSets"));
+    if (set == nullptr) return false;
+    const HANDLE handle = CpuSetThreadHandle(thread_handle);
+    if (handle == nullptr) return false;
+    std::vector<ULONG> ids;
+    ids.reserve(cpu_sets.size());
+    for (uint32_t id : cpu_sets) ids.push_back(static_cast<ULONG>(id));
+    return set(handle, ids.empty() ? nullptr : ids.data(),
+               static_cast<ULONG>(ids.size())) != FALSE;
+}
+
+struct HostCpuSetIdEntry {
+    uint32_t group = 0;
+    uint8_t bit = 0;
+    uint32_t id = 0;
+};
+
+std::vector<HostCpuSetIdEntry> QueryCpuSetIdEntries() {
+    const HMODULE kernel32 = Kernel32Module();
+    if (kernel32 == nullptr) return {};
+    const auto query = reinterpret_cast<GetSystemCpuSetInformationFn>(
+        GetProcAddress(kernel32, "GetSystemCpuSetInformation"));
+    if (query == nullptr) return {};
+    ULONG length = 0;
+    query(nullptr, 0, &length, nullptr, 0);
+    if (length == 0) return {};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::vector<uint8_t> buffer(static_cast<size_t>(length) + sizeof(HostCpuSetRecord));
+        ULONG written = 0;
+        if (query(buffer.data(), static_cast<ULONG>(buffer.size()), &written, nullptr, 0)) {
+            std::vector<HostCpuSetIdEntry> entries;
+            ULONG offset = 0;
+            while (offset + sizeof(HostCpuSetRecord) <= written &&
+                   offset + sizeof(HostCpuSetRecord) <= buffer.size()) {
+                const auto* record =
+                    reinterpret_cast<const HostCpuSetRecord*>(buffer.data() + offset);
+                if (record->size < sizeof(HostCpuSetRecord) || offset + record->size > written) {
+                    break;
+                }
+                if (record->type == 0 && record->logical_processor_index < 64) {
+                    entries.push_back(HostCpuSetIdEntry{
+                        record->group, record->logical_processor_index, record->id});
+                }
+                offset += record->size;
+            }
+            return entries;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+        length = written > length ? written : length * 2u;
+    }
+    return {};
+}
+
+bool HostResolveProcessorCpuSet(void* /*context*/, const LogicalProcessor& processor,
+                                uint32_t* out_cpu_set) {
+    if (out_cpu_set == nullptr) return false;
+    static std::once_flag once;
+    static std::vector<HostCpuSetIdEntry> entries;
+    std::call_once(once, [] { entries = QueryCpuSetIdEntries(); });
+    for (const HostCpuSetIdEntry& entry : entries) {
+        if (entry.group == processor.group && entry.bit == processor.bit) {
+            *out_cpu_set = entry.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+SoftCpuSetOps HostSoftCpuSetOps() {
+    SoftCpuSetOps ops;
+    ops.context = nullptr;
+    ops.query_thread_cpu_sets = &HostQueryThreadCpuSets;
+    ops.select_thread_cpu_sets = &HostSelectThreadCpuSets;
+    ops.resolve_processor_cpu_set = &HostResolveProcessorCpuSet;
+    return ops;
+}
+
 #else
 
 CpuTopology QueryHostTopology() {
@@ -1270,7 +1680,32 @@ bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle)
     return false;
 }
 
+SoftCpuSetOps HostSoftCpuSetOps() {
+    return SoftCpuSetOps{};
+}
+
 #endif
+
+SoftCpuSetApplyResult ApplyHostSoftCpuSetPartition(
+    const SoftCpuSetPartition& partition,
+    SoftCpuSetGroup group,
+    void* thread_handle,
+    SoftCpuSetState* state) {
+    return ApplySoftCpuSetPartition(partition, group, thread_handle, state,
+                                    HostSoftCpuSetOps());
+}
+
+bool RestoreHostSoftCpuSetSelection(SoftCpuSetState* state, void* thread_handle) {
+    return RestoreSoftCpuSetSelection(thread_handle, state, HostSoftCpuSetOps());
+}
+
+bool ApplySoftCpuSetRoleForCurrentThread(ThreadRole role, const CpuTopology& topology) {
+    const SoftCpuSetPartition partition = PlanSoftCpuSetPartition(topology);
+    if (!partition.complete()) return false;
+    SoftCpuSetState state;
+    return ApplyHostSoftCpuSetPartition(partition, SoftCpuSetGroupForRole(role), nullptr, &state)
+        .applied;
+}
 
 // The process-wide state. Everything below only reads the pieces above, so the
 // HLE affinity path and the runner's own thread placement share one answer.
@@ -1528,6 +1963,205 @@ void ThreadPlacementService::SetTopologyForTest(CpuTopology topology) const {
     shared_state_synced_ = true;
     UnlockSharedPlacement(block);
 #endif
+}
+
+size_t TaskGraphJoinWake::FindIndexLocked(uint64_t token) const {
+    for (size_t i = 0; i < waiters_.size(); ++i) {
+        if (waiters_[i].token == token) return i;
+    }
+    return static_cast<size_t>(-1);
+}
+
+TaskGraphJoinWake::~TaskGraphJoinWake() { Shutdown(); }
+
+uint64_t TaskGraphJoinWake::RegisterWorker() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Waiter waiter;
+    waiter.token = next_token_++;
+    waiter.active = true;
+    waiters_.push_back(waiter);
+    return waiter.token;
+}
+
+void TaskGraphJoinWake::UnregisterWorker(uint64_t token) {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t index = FindIndexLocked(token);
+        if (index == static_cast<size_t>(-1)) return;
+        Waiter& waiter = waiters_[index];
+        if (waiter.sleeping) {
+            waiter.sleeping = false;
+            if (sleeping_ > 0) --sleeping_;
+            notify = true;
+        }
+        waiter.active = false;
+        ++waiter.wake_seq;
+        waiter.wake_by_nudge = false;
+    }
+    if (notify) cv_.notify_all();
+}
+
+bool TaskGraphJoinWake::WaitForWork(uint64_t token, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const size_t index = FindIndexLocked(token);
+    if (index == static_cast<size_t>(-1)) return false;
+    if (!waiters_[index].active || stopping_) return false;
+    ++worker_waits_;
+    if (work_credit_ > 0) {
+        --work_credit_;
+        return true;
+    }
+    waiters_[index].sleeping = true;
+    ++sleeping_;
+    const uint64_t seq = waiters_[index].wake_seq;
+    const bool woke = cv_.wait_for(lock, timeout, [&]() {
+        const size_t current = FindIndexLocked(token);
+        if (current == static_cast<size_t>(-1)) return true;
+        const Waiter& waiter = waiters_[current];
+        return !waiter.active || waiter.wake_seq != seq || stopping_;
+    });
+    const size_t current = FindIndexLocked(token);
+    if (current == static_cast<size_t>(-1)) {
+        if (sleeping_ > 0) --sleeping_;
+        return false;
+    }
+    Waiter& waiter = waiters_[current];
+    if (waiter.sleeping) {
+        waiter.sleeping = false;
+        if (sleeping_ > 0) --sleeping_;
+    }
+    if (!waiter.active || stopping_) return false;
+    if (woke && waiter.wake_seq != seq) {
+        const bool by_nudge = waiter.wake_by_nudge;
+        waiter.wake_by_nudge = false;
+        if (by_nudge) {
+            ++workers_woken_;
+            return true;
+        }
+        if (work_credit_ > 0) --work_credit_;
+        return true;
+    }
+    ++timeouts_;
+    return false;
+}
+
+void TaskGraphJoinWake::SignalWork(uint32_t count) {
+    if (count == 0) return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++work_signals_;
+        work_credit_ += count;
+        uint32_t woken = 0;
+        for (Waiter& waiter : waiters_) {
+            if (woken >= count) break;
+            if (!waiter.active || !waiter.sleeping) continue;
+            ++waiter.wake_seq;
+            waiter.wake_by_nudge = false;
+            ++woken;
+            notify = true;
+        }
+    }
+    if (notify) cv_.notify_all();
+}
+
+bool TaskGraphJoinWake::NoteJoinWaitLocked(uint32_t unfinished_tasks) {
+    if (unfinished_tasks == 0) return false;
+    ++join_waits_;
+    uint32_t woken = 0;
+    for (Waiter& waiter : waiters_) {
+        if (!waiter.active || !waiter.sleeping) continue;
+        ++waiter.wake_seq;
+        waiter.wake_by_nudge = true;
+        ++woken;
+    }
+    if (woken == 0) return false;
+    ++nudges_;
+    return true;
+}
+
+bool TaskGraphJoinWake::NoteJoinWait(uint32_t unfinished_tasks) {
+    bool notify = false;
+    bool nudged = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nudged = NoteJoinWaitLocked(unfinished_tasks);
+        notify = nudged;
+    }
+    if (notify) cv_.notify_all();
+    return nudged;
+}
+
+bool TaskGraphJoinWake::NoteJoinWait() {
+    return NoteJoinWait(unfinished_.load(std::memory_order_acquire));
+}
+
+void TaskGraphJoinWake::SetUnfinishedTasks(uint32_t count) noexcept {
+    unfinished_.store(count, std::memory_order_release);
+}
+
+void TaskGraphJoinWake::AddUnfinishedTasks(uint32_t count) noexcept {
+    unfinished_.fetch_add(count, std::memory_order_acq_rel);
+}
+
+void TaskGraphJoinWake::CompleteTask() noexcept {
+    uint32_t current = unfinished_.load(std::memory_order_acquire);
+    while (current != 0 &&
+           !unfinished_.compare_exchange_weak(current, current - 1,
+                                              std::memory_order_acq_rel)) {
+    }
+}
+
+uint32_t TaskGraphJoinWake::unfinished_tasks() const noexcept {
+    return unfinished_.load(std::memory_order_acquire);
+}
+
+uint32_t TaskGraphJoinWake::sleeping_workers() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sleeping_;
+}
+
+TaskGraphJoinWakeStats TaskGraphJoinWake::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    TaskGraphJoinWakeStats stats;
+    stats.join_waits = join_waits_;
+    stats.nudges = nudges_;
+    stats.workers_woken = workers_woken_;
+    stats.work_signals = work_signals_;
+    stats.worker_waits = worker_waits_;
+    stats.timeouts = timeouts_;
+    stats.sleeping_workers = sleeping_;
+    stats.unfinished_tasks = unfinished_.load(std::memory_order_acquire);
+    return stats;
+}
+
+std::string TaskGraphJoinWake::Summary() const {
+    const TaskGraphJoinWakeStats stats = Stats();
+    return Format(
+        "task-graph join-wake: waits=%llu nudges=%llu woken=%llu signals=%llu sleeping=%u unfinished=%u",
+        static_cast<unsigned long long>(stats.join_waits),
+        static_cast<unsigned long long>(stats.nudges),
+        static_cast<unsigned long long>(stats.workers_woken),
+        static_cast<unsigned long long>(stats.work_signals), stats.sleeping_workers,
+        stats.unfinished_tasks);
+}
+
+void TaskGraphJoinWake::Shutdown() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+        for (Waiter& waiter : waiters_) {
+            if (!waiter.sleeping) continue;
+            waiter.sleeping = false;
+            ++waiter.wake_seq;
+            waiter.wake_by_nudge = false;
+            notify = true;
+        }
+        sleeping_ = 0;
+    }
+    if (notify) cv_.notify_all();
 }
 
 bool ReadThreadPlacementSharedViewForTest(ThreadPlacementSharedView* out) {

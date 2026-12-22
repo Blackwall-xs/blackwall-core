@@ -21,6 +21,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -337,6 +340,193 @@ AffinityRemap RemapConsoleAffinity(
 // thread). False when the mask is empty, the handle is bad, or the platform has
 // no affinity control.
 bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle = nullptr);
+
+// Issue #1001: soft CPU-set partitioning and task-graph join-wake nudge.
+//
+// The soft partition uses SetThreadSelectedCpuSets only and never a hard
+// affinity mask. The frame set keeps the primary threads of the best cores
+// (performance cores on a hybrid host, the home cache complex on a multi-CCD
+// host, which is the X3D cache die when the firmware exposes it) for the serial
+// render and RHI threads. The background set gets the other cores (efficiency
+// cores or the other cache complexes) so shader-compile, audio and worker
+// threads do not share a physical core or cache die with the frame threads.
+// SMT siblings of the frame cores are left out of both sets unless no other
+// core exists; a single-thread host splits the primary cores in half. Each
+// thread's prior explicit CPU-set selection is saved before the first apply and
+// restored on release.
+inline constexpr std::string_view kSoftCpuSetSwitchName = "BLACKWALL_SOFT_CPUSET";
+inline constexpr std::string_view kTaskGraphJoinWakeSwitchName =
+    "BLACKWALL_TASK_GRAPH_JOIN_WAKE";
+
+// True only for 1, on or true (case-insensitive); unset, empty or any other
+// value leaves the class B mechanism off.
+bool SoftCpuSetPartitionEnabledFromEnvironment();
+bool TaskGraphJoinWakeEnabledFromEnvironment();
+
+enum class SoftCpuSetGroup : uint8_t {
+    Frame = 0,
+    Background = 1,
+    Count = 2,
+};
+
+const char* SoftCpuSetGroupName(SoftCpuSetGroup group);
+SoftCpuSetGroup SoftCpuSetGroupForRole(ThreadRole role);
+
+struct SoftCpuSetPartition {
+    std::vector<LogicalProcessor> frame_processors;
+    std::vector<LogicalProcessor> background_processors;
+    uint32_t excluded_processors = 0;
+    uint32_t ccds_used = 0;
+    std::string note;
+
+    bool complete() const noexcept {
+        return !frame_processors.empty() && !background_processors.empty();
+    }
+    std::string Summary() const;
+};
+
+// Pure planner over a topology. Returns the canonical disjoint frame and
+// background processor sets and the excluded count.
+SoftCpuSetPartition PlanSoftCpuSetPartition(
+    const CpuTopology& topology,
+    const PlacementPolicy& policy = PlacementPolicy{});
+
+// The CPU-set calls the soft partitioner makes. The host implementation maps
+// to GetThreadSelectedCpuSets and SetThreadSelectedCpuSets through kernel32
+// and never calls an affinity mask API; a test supplies its own callbacks.
+struct SoftCpuSetOps {
+    void* context = nullptr;
+    bool (*query_thread_cpu_sets)(
+        void* context, void* thread_handle, std::vector<uint32_t>* out_sets) = nullptr;
+    bool (*select_thread_cpu_sets)(
+        void* context, void* thread_handle, const std::vector<uint32_t>& cpu_sets) = nullptr;
+    bool (*resolve_processor_cpu_set)(
+        void* context, const LogicalProcessor& processor, uint32_t* out_cpu_set) = nullptr;
+};
+
+// The running host's CPU-set callbacks, or null callbacks when the platform has
+// no soft CPU-set API.
+SoftCpuSetOps HostSoftCpuSetOps();
+
+struct SoftCpuSetState {
+    std::vector<uint32_t> prior_cpu_sets;
+    bool had_prior_explicit_selection = false;
+    bool saved = false;
+    bool applied = false;
+    bool restored = false;
+};
+
+struct SoftCpuSetApplyResult {
+    bool applied = false;
+    uint32_t selected_count = 0;
+    uint32_t prior_count = 0;
+    bool had_prior_explicit_selection = false;
+    std::string note;
+};
+
+// Saves the thread's explicit CPU sets once, then selects the requested group's
+// CPU sets. A failure leaves the prior selection recorded and the selection
+// unchanged.
+SoftCpuSetApplyResult ApplySoftCpuSetPartition(
+    const SoftCpuSetPartition& partition,
+    SoftCpuSetGroup group,
+    void* thread_handle,
+    SoftCpuSetState* state,
+    const SoftCpuSetOps& ops);
+
+// Restores the saved explicit selection (or clears the explicit selection when
+// there was none). Idempotent after a successful restore.
+bool RestoreSoftCpuSetSelection(
+    void* thread_handle,
+    SoftCpuSetState* state,
+    const SoftCpuSetOps& ops);
+
+SoftCpuSetApplyResult ApplyHostSoftCpuSetPartition(
+    const SoftCpuSetPartition& partition,
+    SoftCpuSetGroup group,
+    void* thread_handle = nullptr,
+    SoftCpuSetState* state = nullptr);
+
+bool RestoreHostSoftCpuSetSelection(
+    SoftCpuSetState* state, void* thread_handle = nullptr);
+
+// Convenience for a long-lived worker thread: plans against topology and
+// applies the group its role belongs to on the calling thread.
+bool ApplySoftCpuSetRoleForCurrentThread(ThreadRole role, const CpuTopology& topology);
+
+// Issue #1001: task-graph join-wake nudge. A task graph registers its worker
+// threads once; WaitForWork parks a worker until work is signalled or a nudge
+// arrives. When the main/render thread is about to sleep on an unfinished join
+// it calls NoteJoinWait(unfinished_tasks); that detects the sleeping join and
+// wakes every parked worker so a late phase is picked up without waiting for
+// the OS scheduler's own wakeup.
+struct TaskGraphJoinWakeStats {
+    uint64_t join_waits = 0;
+    uint64_t nudges = 0;
+    uint64_t workers_woken = 0;
+    uint64_t work_signals = 0;
+    uint64_t worker_waits = 0;
+    uint64_t timeouts = 0;
+    uint32_t sleeping_workers = 0;
+    uint32_t unfinished_tasks = 0;
+};
+
+class TaskGraphJoinWake {
+public:
+    TaskGraphJoinWake() = default;
+    ~TaskGraphJoinWake();
+    TaskGraphJoinWake(const TaskGraphJoinWake&) = delete;
+    TaskGraphJoinWake& operator=(const TaskGraphJoinWake&) = delete;
+
+    uint64_t RegisterWorker();
+    void UnregisterWorker(uint64_t token);
+    // Parks the worker until work is available or a nudge wakes it. Returns
+    // true when woken by work or a nudge, false on timeout, shutdown or an
+    // unknown/unregistered token.
+    bool WaitForWork(uint64_t token, std::chrono::milliseconds timeout);
+    // Wakes waiting workers for queued work (no nudge counter).
+    void SignalWork(uint32_t count = 1);
+    // Called by the main/render thread before sleeping on a join. When
+    // unfinished_tasks is non-zero and workers are sleeping, nudges every
+    // sleeping worker and returns true; otherwise returns false.
+    bool NoteJoinWait(uint32_t unfinished_tasks);
+    bool NoteJoinWait();
+
+    void SetUnfinishedTasks(uint32_t count) noexcept;
+    void AddUnfinishedTasks(uint32_t count) noexcept;
+    void CompleteTask() noexcept;
+    uint32_t unfinished_tasks() const noexcept;
+    uint32_t sleeping_workers() const;
+    TaskGraphJoinWakeStats Stats() const;
+    std::string Summary() const;
+    void Shutdown();
+
+private:
+    struct Waiter {
+        uint64_t token = 0;
+        bool active = false;
+        bool sleeping = false;
+        bool wake_by_nudge = false;
+        uint64_t wake_seq = 0;
+    };
+    size_t FindIndexLocked(uint64_t token) const;
+    bool NoteJoinWaitLocked(uint32_t unfinished_tasks);
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Waiter> waiters_;
+    std::atomic<uint32_t> unfinished_{0};
+    uint64_t next_token_ = 1;
+    uint64_t join_waits_ = 0;
+    uint64_t nudges_ = 0;
+    uint64_t workers_woken_ = 0;
+    uint64_t work_signals_ = 0;
+    uint64_t worker_waits_ = 0;
+    uint64_t timeouts_ = 0;
+    uint32_t sleeping_ = 0;
+    uint32_t work_credit_ = 0;
+    bool stopping_ = false;
+};
 
 // The process-wide placement state: the switch, the parsed BLACKWALL_CORES
 // selection, the host topology (queried once) and the counters a log reads. The
