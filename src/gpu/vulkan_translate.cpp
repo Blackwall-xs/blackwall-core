@@ -105,8 +105,11 @@ uint32_t TranslateImageLayout(ResourceState state, bool is_depth) {
             return kImageLayoutPresentSrcKHR;
         case ResourceState::kCommon:
         default:
-            return is_depth ? kImageLayoutDepthStencilAttachmentOptimal
-                             : kImageLayoutColorAttachmentOptimal;
+            // D3D12 COMMON is the general-purpose layout, not an attachment
+            // layout: a resource in COMMON may be used by any stage without
+            // assuming how it will be bound next.
+            (void)is_depth;
+            return kImageLayoutGeneral;
     }
 }
 
@@ -250,45 +253,45 @@ uint32_t TranslateVertexFormat(VertexFormat format) {
         case VertexFormat::kR32G32B32A32Float:
             return kFormatR32G32B32A32Float;
         case VertexFormat::kR32G32B32A32UInt:
-            return kFormatR32Uint;
+            return kFormatR32G32B32A32Uint;
         case VertexFormat::kR32G32B32A32Sint:
-            return kFormatR32Sfloat;
+            return kFormatR32G32B32A32Sint;
         case VertexFormat::kR32G32B32Float:
-            return kFormatR32G32B32A32Float;
+            return kFormatR32G32B32Sfloat;
         case VertexFormat::kR16G16B16A16Float:
             return kFormatR16G16B16A16Float;
         case VertexFormat::kR16G16B16A16UInt:
-            return kFormatR16Uint;
+            return kFormatR16G16B16A16Uint;
         case VertexFormat::kR16G16B16A16Sint:
-            return kFormatR16Sfloat;
+            return kFormatR16G16B16A16Sint;
         case VertexFormat::kR16G16B16Float:
-            return kFormatR16G16B16A16Float;
+            return kFormatR16G16B16Sfloat;
         case VertexFormat::kR10G10B10A2Unorm:
-            return kFormatUndefined;
+            return kFormatR10G10B10A2Unorm;
         case VertexFormat::kR11G11B10Float:
-            return kFormatUndefined;
+            return kFormatR11G11B10Float;
         case VertexFormat::kR8G8B8A8Unorm:
             return kFormatR8G8B8A8Unorm;
         case VertexFormat::kR8G8B8A8UInt:
-            return kFormatR8G8B8A8Unorm;
+            return kFormatR8G8B8A8Uint;
         case VertexFormat::kR8G8B8A8Snorm:
-            return kFormatR8G8B8A8Unorm;
+            return kFormatR8G8B8A8Snorm;
         case VertexFormat::kR16G16Float:
-            return kFormatR16G16B16A16Float;
+            return kFormatR16G16Sfloat;
         case VertexFormat::kR16G16Unorm:
-            return kFormatR16G16B16A16Float;
+            return kFormatR16G16Unorm;
         case VertexFormat::kR16G16Snorm:
-            return kFormatR16G16B16A16Float;
+            return kFormatR16G16Snorm;
         case VertexFormat::kR16G16UInt:
-            return kFormatR16G16B16A16Float;
+            return kFormatR16G16Uint;
         case VertexFormat::kR16Unorm:
-            return kFormatR16Uint;
+            return kFormatR16Unorm;
         case VertexFormat::kR16Uint:
             return kFormatR16Uint;
         case VertexFormat::kR16Sfloat:
             return kFormatR16Sfloat;
         case VertexFormat::kR8Unorm:
-            return kFormatR8Uint;
+            return kFormatR8Unorm;
         case VertexFormat::kUndefined:
         default:
             return kFormatUndefined;
@@ -345,15 +348,16 @@ uint32_t TranslateVertexFormatComponents(VertexFormat format) {
         case VertexFormat::kR8G8B8A8UInt:
         case VertexFormat::kR8G8B8A8Snorm:
         case VertexFormat::kR10G10B10A2Unorm:
-        case VertexFormat::kR11G11B10Float:
             return 4;
         case VertexFormat::kR32G32B32Float:
         case VertexFormat::kR16G16B16Float:
+        case VertexFormat::kR11G11B10Float:
+            return 3;
         case VertexFormat::kR16G16Float:
         case VertexFormat::kR16G16Unorm:
         case VertexFormat::kR16G16Snorm:
         case VertexFormat::kR16G16UInt:
-            return 3;
+            return 2;
         case VertexFormat::kR16Unorm:
         case VertexFormat::kR16Uint:
         case VertexFormat::kR16Sfloat:
@@ -369,13 +373,13 @@ uint32_t TranslateVertexFormatComponents(VertexFormat format) {
 uint32_t TranslateResourceFormat(uint32_t d3d12_format, bool is_depth) {
     if (is_depth) {
         switch (d3d12_format) {
-            case 24:  // DXGI_FORMAT_D16_UNORM
+            case 55:  // DXGI_FORMAT_D16_UNORM
                 return kFormatD16Unorm;
-            case 28:  // DXGI_FORMAT_D32_FLOAT
+            case 40:  // DXGI_FORMAT_D32_FLOAT
                 return kFormatD32Float;
             case 45:  // DXGI_FORMAT_D24_UNORM_S8_UINT
                 return kFormatD24UnormS8Uint;
-            case 46:  // DXGI_FORMAT_D32_FLOAT_S8_UINT
+            case 20:  // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
                 return kFormatD32S8Float;
             default:
                 return kFormatUndefined;
@@ -392,8 +396,8 @@ uint32_t TranslateResourceFormat(uint32_t d3d12_format, bool is_depth) {
             return kFormatR8G8B8A8Srgb;
         case 87:  // DXGI_FORMAT_B8G8R8A8_UNORM
             return kFormatB8G8R8A8Unorm;
-        case 91:  // DXGI_FORMAT_R16G16B16A16_UNORM
-            return kFormatR16G16B16A16Float;
+        case 91:  // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            return kFormatB8G8R8A8Srgb;
         default:
             return kFormatUndefined;
     }

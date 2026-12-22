@@ -349,7 +349,7 @@ void RunGraphicsStage(blackwall::VulkanBackend& vk) {
     rendering.height = kHeight;
     rendering.color_count = 1;
     rendering.colors[0].view = target.NativeView();
-    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutGeneral;
     rendering.colors[0].clear = true;
     rendering.colors[0].clear_color[0] = 0.0f;
     rendering.colors[0].clear_color[1] = 0.0f;
@@ -507,7 +507,7 @@ void RunSwapchainStage(blackwall::VulkanBackend& vk) {
         rendering.height = chain.Height();
         rendering.color_count = 1;
         rendering.colors[0].view = chain.ImageView(image_index);
-        rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutColorAttachmentOptimal;
+        rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutGeneral;
         rendering.colors[0].clear = true;
         rendering.colors[0].clear_color[0] = 0.25f;
         rendering.colors[0].clear_color[1] = 0.5f;
@@ -837,7 +837,7 @@ void RunPipelineLibraryStage(blackwall::VulkanBackend& vk) {
     rendering.height = kHeight;
     rendering.color_count = 1;
     rendering.colors[0].view = target.NativeView();
-    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutGeneral;
     rendering.colors[0].clear = true;
     rendering.colors[0].clear_color[0] = 0.0f;
     rendering.colors[0].clear_color[1] = 0.0f;

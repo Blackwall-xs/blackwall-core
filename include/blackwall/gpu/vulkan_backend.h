@@ -402,7 +402,7 @@ public:
     void CmdBindPipeline(CommandList& list, const Pipeline& pipeline);
     void CmdBindDescriptorSets(CommandList& list, const Pipeline& pipeline,
                                const DescriptorSetLayout& layout, const DescriptorSet& set,
-                               uint32_t first_binding);
+                               uint32_t first_set);
     void CmdSetViewport(CommandList& list, float x, float y, float width, float height,
                         float min_depth, float max_depth);
     void CmdSetScissor(CommandList& list, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
@@ -594,6 +594,11 @@ public:
     struct FrameObjects {
         std::vector<std::pair<uint32_t, const Pipeline*>> pipelines;
         std::vector<std::pair<uint32_t, const Buffer*>> buffers;
+        // The textures an image barrier names, by the resource id the capture
+        // carries. `images` is the canonical list; `textures` is accepted as
+        // the same map for callers that name the console resources that way.
+        std::vector<std::pair<uint32_t, const Image*>> images;
+        std::vector<std::pair<uint32_t, const Image*>> textures;
         // The console's set-0 table and the layout it was allocated from.
         const DescriptorSet* set = nullptr;
         const DescriptorSetLayout* layout = nullptr;
@@ -619,6 +624,12 @@ public:
     // resource state the plain transition above is built from).
     void CmdBarrierBuffer(CommandList& list, const Buffer& buffer, uint32_t src_stage,
                           uint32_t src_access, uint32_t dst_stage, uint32_t dst_access);
+
+    // An image barrier with the exact stage, access and layout transition a
+    // D3D12.X enhanced barrier translated to.
+    void CmdBarrierImage(CommandList& list, const Image& image, uint32_t src_stage,
+                         uint32_t src_access, uint32_t dst_stage, uint32_t dst_access,
+                         uint32_t old_layout, uint32_t new_layout);
 
     // --- The live present path ------------------------------------------------
     //

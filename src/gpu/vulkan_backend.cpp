@@ -454,6 +454,19 @@ constexpr uint32_t VK_QUEUE_FAMILY_IGNORED = 0xFFFFFFFFu;
 constexpr uint32_t VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001u;
 constexpr uint64_t VK_WHOLE_SIZE = 0xFFFFFFFFFFFFFFFFull;
 
+// Whether a VkFormat is one of the depth-stencil formats the console uses.
+constexpr bool IsDepthFormat(uint32_t format) {
+    switch (format) {
+        case gpu::vk::kFormatD16Unorm:
+        case gpu::vk::kFormatD32Float:
+        case gpu::vk::kFormatD24UnormS8Uint:
+        case gpu::vk::kFormatD32S8Float:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // The image aspect mask of a texture, from its format. A depth format without
 // a stencil component (D16_UNORM, D32_SFLOAT) must only be given the depth
 // aspect: naming a stencil aspect the format does not have makes the view and
@@ -3516,6 +3529,35 @@ void VulkanBackend::CmdBarrierBuffer(CommandList& list, const Buffer& buffer, ui
                               0u, nullptr, 1u, &memory_barrier, 0u, nullptr);
 }
 
+void VulkanBackend::CmdBarrierImage(CommandList& list, const Image& image, uint32_t src_stage,
+                                    uint32_t src_access, uint32_t dst_stage, uint32_t dst_access,
+                                    uint32_t old_layout, uint32_t new_layout) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_pipeline_barrier || !list.handle_ || !image.NativeHandle()) {
+        return;
+    }
+    const bool depth_stencil =
+        IsDepthFormat(image.Format()) ||
+        old_layout == gpu::vk::kImageLayoutDepthStencilAttachmentOptimal ||
+        new_layout == gpu::vk::kImageLayoutDepthStencilAttachmentOptimal;
+    VkImageMemoryBarrier memory_barrier{};
+    memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    memory_barrier.srcAccessMask = src_access;
+    memory_barrier.dstAccessMask = dst_access;
+    memory_barrier.oldLayout = old_layout;
+    memory_barrier.newLayout = new_layout;
+    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.image = static_cast<VkImage>(image.NativeHandle());
+    memory_barrier.subresourceRange.aspectMask = AspectMaskForFormat(image.Format(), depth_stencil);
+    memory_barrier.subresourceRange.baseMipLevel = 0;
+    memory_barrier.subresourceRange.levelCount = 1;
+    memory_barrier.subresourceRange.baseArrayLayer = 0;
+    memory_barrier.subresourceRange.layerCount = 1;
+    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), src_stage, dst_stage, 0u,
+                              0u, nullptr, 0u, nullptr, 1u, &memory_barrier);
+}
+
 Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                                             const gpu::bridge::Translation& translation,
                                             const FrameObjects& objects) {
@@ -3545,6 +3587,15 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
         }
         return nullptr;
     };
+    const auto find_image = [&objects](uint32_t id) -> const Image* {
+        for (const auto& entry : objects.images) {
+            if (entry.first == id) return entry.second;
+        }
+        for (const auto& entry : objects.textures) {
+            if (entry.first == id) return entry.second;
+        }
+        return nullptr;
+    };
 
     const Pipeline* bound = nullptr;
     bool index_bound = objects.index_buffer == nullptr;
@@ -3565,7 +3616,7 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                                          "the frame binds a table with no set or layout");
                 }
                 CmdBindDescriptorSets(list, *bound, *objects.layout, *objects.set,
-                                      command.first_binding);
+                                      command.set);
                 break;
             }
             case gpu::bridge::Op::kPushConstants: {
@@ -3580,9 +3631,28 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
             }
             case gpu::bridge::Op::kPipelineBarrier: {
                 if (command.image) {
-                    return Status::Error(
-                        StatusCode::InvalidArgument,
-                        "an image barrier needs a texture the frame objects do not carry");
+                    const Image* image = find_image(command.resource);
+                    if (image != nullptr) {
+                        CmdBarrierImage(list, *image, command.src_stage, command.src_access,
+                                        command.dst_stage, command.dst_access,
+                                        command.old_layout, command.new_layout);
+                        break;
+                    }
+                    // The frame did not hand over the texture object. Order the
+                    // two sides of the barrier with a global memory barrier
+                    // rather than refusing the whole frame; a caller that
+                    // carries the texture gets the image barrier above.
+                    Impl& impl = *impl_;
+                    if (impl.cmd_pipeline_barrier && list.handle_) {
+                        VkMemoryBarrier memory_barrier{};
+                        memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                        memory_barrier.srcAccessMask = command.src_access;
+                        memory_barrier.dstAccessMask = command.dst_access;
+                        impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_),
+                                                  command.src_stage, command.dst_stage, 0u, 1u,
+                                                  &memory_barrier, 0u, nullptr, 0u, nullptr);
+                    }
+                    break;
                 }
                 const Buffer* buffer = find_buffer(command.resource);
                 if (buffer == nullptr) {
@@ -3681,11 +3751,18 @@ void RefineColorAttachmentBarrier(uint32_t old_layout, uint32_t new_layout,
                                   gpu::vk::Barrier& barrier) {
     constexpr uint32_t kColorAttachmentWrite = 0x00000100u;
     constexpr uint32_t kColorAttachmentRead = 0x00000080u;
-    if (new_layout == gpu::vk::kImageLayoutColorAttachmentOptimal) {
+    // A console resource in COMMON is carried as the general layout, which can
+    // hold a render target's writes too; order those against the attachment
+    // output stage just as the dedicated colour attachment layout is.
+    const bool new_color = new_layout == gpu::vk::kImageLayoutColorAttachmentOptimal ||
+                           new_layout == gpu::vk::kImageLayoutGeneral;
+    const bool old_color = old_layout == gpu::vk::kImageLayoutColorAttachmentOptimal ||
+                           old_layout == gpu::vk::kImageLayoutGeneral;
+    if (new_color) {
         barrier.dst_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         barrier.dst_access |= kColorAttachmentWrite;
     }
-    if (old_layout == gpu::vk::kImageLayoutColorAttachmentOptimal) {
+    if (old_color) {
         barrier.src_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         barrier.src_access |= kColorAttachmentWrite | kColorAttachmentRead;
     }
@@ -3838,7 +3915,7 @@ void VulkanBackend::CmdBindPipeline(CommandList& list, const Pipeline& pipeline)
 
 void VulkanBackend::CmdBindDescriptorSets(CommandList& list, const Pipeline& pipeline,
                                           const DescriptorSetLayout& layout,
-                                          const DescriptorSet& set, uint32_t first_binding) {
+                                          const DescriptorSet& set, uint32_t first_set) {
     Impl& impl = *impl_;
     if (!impl.cmd_bind_descriptor_sets || !list.handle_ || !pipeline.NativeLayout() ||
         !set.NativeHandle()) {
@@ -3849,7 +3926,7 @@ void VulkanBackend::CmdBindDescriptorSets(CommandList& list, const Pipeline& pip
     const VkDescriptorSet sets[1] = {static_cast<VkDescriptorSet>(set.NativeHandle())};
     impl.cmd_bind_descriptor_sets(static_cast<VkCommandBuffer>(list.handle_), bind_point,
                                   static_cast<VkPipelineLayout>(pipeline.NativeLayout()),
-                                  first_binding, 1u, sets, 0u, nullptr);
+                                  first_set, 1u, sets, 0u, nullptr);
 }
 
 void VulkanBackend::CmdSetViewport(CommandList& list, float x, float y, float width, float height,
@@ -4605,7 +4682,7 @@ Status VulkanBackend::PresentTranslatedFrame(const gpu::bridge::Translation& tra
     rendering.height = chain.Height();
     rendering.color_count = 1;
     rendering.colors[0].view = chain.ImageView(image_index);
-    rendering.colors[0].layout = gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].layout = gpu::vk::kImageLayoutGeneral;
     rendering.colors[0].clear = desc.clear;
     for (uint32_t component = 0; component < 4; ++component) {
         rendering.colors[0].clear_color[component] = desc.clear_color[component];
