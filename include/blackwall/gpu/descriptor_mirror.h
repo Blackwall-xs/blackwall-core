@@ -53,6 +53,13 @@
 // as a re-eviction; a pinned slot is skipped before its mark is read, so a
 // pinned window behaves as before.
 //
+// Issue #938: a title GPU handle computed over a twinned pool's upper half
+// names a write twin, so `TranslateGpuHandleSlot` maps it to the pair's read
+// slot or reports it untranslatable and counts it; a window ensured or moved
+// on a twinned mirror carries the pair's write generation and synced mark with
+// it; and `DrainReleasedResources` drains the released-resource list in
+// bounded batches for the COM mirror execute path, counting what it drained.
+//
 // Nothing in this file reads a title, and no value here comes from one. The
 // switch is off until a run asks for it: `kDescriptorMirrorEnabledByDefault` is
 // the single place the default is written down, and with it off no heap is
@@ -449,6 +456,32 @@ struct DescriptorMirrorStats {
     uint64_t synced_slots = 0;
     uint64_t refused_double_sync = 0;
     uint64_t stale_marks = 0;
+    // Issue #938: upper-half GPU handle slots `TranslateGpuHandleSlot` mapped
+    // to their read slot, and upper-half handles it could not map (reported
+    // untranslatable), plus the released resource tokens the COM mirror
+    // execute path has drained from the released list in bounded batches.
+    uint64_t gpu_handles_translated = 0;
+    uint64_t gpu_handles_untranslated = 0;
+    uint64_t released_drained = 0;
+};
+
+// Issue #938: the bounded drain the COM mirror execute path runs per
+// submission. A batch bound keeps the execute path O(1) in the number of
+// released tokens; the rest wait for the next execute call.
+inline constexpr uint32_t kComMirrorReleasedDrainBudget = 64u;
+
+// Issue #938: what a title GPU descriptor handle's host slot resolved to.
+// `host_slot` is the slot a submitted list should name: the pair's read slot
+// for an upper-half write twin, the slot itself otherwise. `translated` is true
+// when an upper-half handle was mapped down to its read slot; `untranslatable`
+// is true when an upper-half handle named a slot with no resident read pair (or
+// past the pool), was left as it came and was counted in
+// `gpu_handles_untranslated`. An untwinned mirror answers every handle
+// unchanged with both flags false, exactly as it did before.
+struct DescriptorGpuHandleTranslation {
+    uint32_t host_slot = kInvalidDescriptorSlot;
+    bool translated = false;
+    bool untranslatable = false;
 };
 
 // Issue #647: one slot an execute-time sync copies from its write twin into its
@@ -545,6 +578,15 @@ public:
     // The write twin of a host slot: the slot itself when twins are off, and
     // the slot itself again when it is already a twin.
     uint32_t TwinOfHostSlot(uint32_t host_slot) const noexcept;
+    // Issue #938: translates a GPU descriptor handle's slot as a console title
+    // computed it over the heap's host GPU start. With twins off the slot is
+    // answered unchanged and no counter moves. With twins on, a slot in the
+    // lower (read) half is answered unchanged, an upper-half slot whose read
+    // pair is resident is mapped to that read slot and counted in
+    // `gpu_handles_translated`, and any other upper-half slot (no resident
+    // pair, or past the pool) is reported untranslatable, left unchanged and
+    // counted in `gpu_handles_untranslated`.
+    DescriptorGpuHandleTranslation TranslateGpuHandleSlot(uint32_t slot) const noexcept;
     // The write twin the console slot's writes land in, or
     // `kInvalidDescriptorSlot` when the console slot has no pair.
     uint32_t TwinSlot(uint32_t console_slot) const noexcept;
@@ -599,6 +641,9 @@ public:
     // cannot be made resident - the pool has no free run in the window's shard,
     // or a slot of it is pinned by another window - is refused: a pinned run is
     // never moved, and a binding that wants to name it again releases it first.
+    // Issue #938: on a twinned mirror the pair's write generation and synced
+    // mark travel with a slot when the window is ensured or moved, so a moved
+    // pair is not mistaken for an unsynced one.
     bool EnsureWindow(uint32_t base, uint32_t count, uint32_t& host_base);
 
     // Releases a window claimed by EnsureWindow. The slots stay resident; they
@@ -658,6 +703,12 @@ public:
     // slots naming them have been overwritten or retired. Each token is reported
     // once; the caller still holds the reference until it sees the token here.
     std::vector<uint64_t> TakeReleasedResources();
+
+    // Issue #938: drains at most `budget` tokens from the released-resource
+    // list, oldest first, for the COM mirror execute path. A budget of zero
+    // drains nothing. Each drained token leaves the list and is counted in
+    // `released_drained`; tokens past the budget wait for the next call.
+    std::vector<uint64_t> DrainReleasedResources(uint32_t budget);
 
     // Every token still kept. A heap dropping its mirror uses this to release
     // the whole set rather than leaking the last reference of each resource.
@@ -805,6 +856,13 @@ private:
     std::atomic<uint64_t> stale_marks_{0};
     std::atomic<uint32_t> token_slots_{0};
     std::function<void(uint32_t)> sync_hook_;
+
+    // Issue #938: the GPU handle translation counters and the bounded released
+    // resource drain counter. The translation counters are mutable because a
+    // translation is a read of the pool that records what it answered.
+    mutable std::atomic<uint64_t> gpu_handles_translated_{0};
+    mutable std::atomic<uint64_t> gpu_handles_untranslated_{0};
+    std::atomic<uint64_t> released_drained_{0};
 
     std::atomic<uint64_t> writes_{0};
     std::atomic<uint64_t> marks_{0};

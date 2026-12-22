@@ -617,10 +617,23 @@ numbers are compared with.
 | `peak_commit_bytes` | `bytes` | at most | `memory.peak_commit_bytes` |
 | `ladder_rungs` | `count` | at least | the rungs the ladder ran |
 | `ladder_scaled_rungs` | `count` | at least | the rungs whose internal resolution is not the output resolution |
+| `gpu_time_mean_ms` | `ms` | at most | `gpu_time.mean_ms`: the mean per-frame GPU execution time |
+| `gpu_time_p95_ms` | `ms` | at most | `gpu_time.p95_ms`: the nearest-rank p95 per-frame GPU execution time |
 
 A rate is a floor and a cost is a ceiling. The direction is part of the metric
 rather than of the profile, because a threshold read backwards is a gate that
 passes when the run got worse.
+
+Issue #952 adds the two GPU time rows. They are filled from a run's
+`Stage4GpuTime` reading: `Stage4ReportFromFrameLog` fills it from the frame
+log's `gpu_us` records (schema v3, [FRAME_LOG.md](FRAME_LOG.md)) and the
+synthetic workload fills it from each recorded frame's observed GPU interval.
+A frame log without `gpu_us` (v1, v2 or a v3 log written with
+`BLACKWALL_FRAME_LOG_GPU_US` off) leaves both rows unmeasured with a note naming
+the missing `gpu_us` records, and a workload frame that never retired on its
+fence leaves them unmeasured naming the missing per-frame GPU reading; the
+measured-per-title gate fails on an unmeasured row as it does for any other
+missing reading. The reading never changes the frame period.
 
 ### 6.2 The two gates
 
@@ -680,6 +693,8 @@ One profile is built in:
 | `peak_commit_bytes` | 1024 MiB |
 | `ladder_rungs` | 3 |
 | `ladder_scaled_rungs` | 2 |
+| `gpu_time_mean_ms` | 16.667 |
+| `gpu_time_p95_ms` | 25 |
 
 The numbers are the M2 recorded ladder with headroom, not the recorded peaks:
 the slowest recorded rung is 107.6 rendered fps and 9.292 ms mean / 11.233 ms
@@ -712,6 +727,8 @@ message and exits `1`.
 | `frame_time_mean_ms` | `ms` | at most | 33.333 | 16.667 | the frame budget, `1000 / tier fps` |
 | `frame_time_p95_ms` | `ms` | at most | 50.000 | 25.000 | 1.5x the frame budget |
 | `frame_time_p99_ms` | `ms` | at most | 66.667 | 33.333 | 2x the frame budget |
+| `gpu_time_mean_ms` | `ms` | at most | 33.333 | 16.667 | the frame budget, so GPU work alone fits one frame |
+| `gpu_time_p95_ms` | `ms` | at most | 50.000 | 25.000 | 1.5x the frame budget |
 | `rendered_fps` | `fps` | at least | 30 | 60 | the tier fps |
 | `presented_fps` | `fps` | at least | 30 | 60 | the tier fps |
 | `ladder_rungs` | `count` | at least | 1 | 1 | at least one rung ran |
@@ -720,7 +737,9 @@ message and exits `1`.
 The thresholds are `Stage4TierBudgetFor(tier)` in `targets.h`, and they reach
 the report in the same `metrics[]` rows as the synthetic profile: `target` in
 the metric's own unit, `at_least` for the direction and `target_met` for the
-comparison. The 60fps tier shares its frame-time and rate ceilings with the
+comparison. Issue #952 adds `Stage4TierBudget::gpu_time_mean_ms` and
+`gpu_time_p95_ms`, the profile fields the two GPU time rows are thresholded
+from. The 60fps tier shares its frame-time, GPU-time and rate ceilings with the
 synthetic profile's 60 fps floor; it differs in the ladder (one rung, no scaled
 rung required) and in the three memory and copy rows
 (`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`), which carry
@@ -780,7 +799,7 @@ a host that publishes no VRAM gets when no `--memory-band` is given.
 VRAM keeps its own band, and an adapter that publishes none is judged at the
 selected band (or at the lowest band when no band was selected, as before).
 When the overall band status is `fail` the targets gate cannot be met:
-`targets_met` is false even if all ten metric rows are inside their ceilings,
+`targets_met` is false even if all twelve metric rows are inside their ceilings,
 which is how a tracked GPU allocation over the band ceiling fails a run that
 its memory rows do not catch. The summary and the failure text name the band
 and the failing readings (`memory band 6to10gib status is fail (gpu)`).
@@ -866,7 +885,7 @@ baseline's 75% floor: 3 of 4 drawn states covered), and uploads the document as
 the `stage4-warm-cache-coverage` artifact. The 30 fps run
 selects the tier with `--budget-tier 30fps`; its thresholds are reported and not
 enforced on the shared runner, matching the split described below, and the gate
-asserts only that the verdict names the tier and reports all ten Stage 4
+asserts only that the verdict names the tier and reports all twelve Stage 4
 metrics. Passing `--require-targets` on that run stays a quiet-host exercise.
 
 Issue #887 wraps each of the three bench runs and its gate in
@@ -879,6 +898,19 @@ the same report file, so the uploaded artifact is the accepted attempt or the
 last attempt when all fail, and every attempt's report path, verdict and
 failing gate lines are in the job log.
 
+**Frame-log Stage 4 gate (issue #951).** After the frame-log comparison gate,
+the same job judges the probe log through the Stage 4 bridge:
+`./build/blackwall_bench.exe --from-frame-log frame-log-probe.log --budget-tier
+60fps --json stage4-frame-log.json`. A frame-log report leaves the five rows it
+cannot measure unmeasured (section 6.8), so `blackwall_bench` exits `2` on its
+measured-per-title gate while still writing the report; the step accepts exit
+`0` or `2` and stops on any other status. It then runs `python
+tools/stage4_perf_gate.py --report stage4-frame-log.json --baseline
+tools/stage4_baseline.json --expect-budget-tier 60fps` and uploads
+`stage4-frame-log.json` beside the probe log as the `stage4-frame-log-report`
+artifact even when the gate fails. The frame-log comparison gate above is
+unchanged beside this step.
+
 The job gates the measured-per-title gate and reports the thresholds without
 enforcing them, which is the division section 6.2 describes, and then runs the
 runner-class regression gate (`tools/stage4_perf_gate.py` against
@@ -889,7 +921,7 @@ run reports more hits than misses and the warm hits floor, a cold run reports at
 least the cold misses floor) and, for the 30 fps report, asserts that the
 verdict names the tier and reports every metric. The first run of the job is
 the case that split exists for: on a two-vCPU `windows-latest` runner with the
-Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
+Microsoft Basic Render Driver and 8 GiB of RAM, all twelve metrics had a reading
 and the thresholds did not - 28.2 rendered fps against the 60 fps floor, 35.4 ms
 mean and 68.8 ms p99 frame time. The gate the job enforces passed, because the
 runner measured what Stage 4 asks for; the gate it reports did not, because a
@@ -986,10 +1018,45 @@ hits 59, misses 1, entries 1, and that spread is recorded in the baseline
 report with zero cache hits and a cold report with no translation without
 pinning the recorded frame count.
 
+**Frame-log reports (issue #951).** The gate recognises a report built from a
+run frame log by two markers: every `adapters[]` row carries `source =
+frame_log`, and the report carries a report-level source marker (`arms` names
+`frame-log`, or a top-level `source` field carries `frame_log`). A harness
+report carries `source = workload` and no such marker, so it never takes this
+path. A frame-log adapter row carries an empty `cache_mode` and a zero `cache`
+block because no translation cache was exercised; the gate accepts the empty
+`cache_mode` as undeclared, skips the cache counts for a frame-log row as not
+applicable, and still refuses an empty `cache_mode` on a harness row. A
+frame-log report is judged by the baseline's `frame_log` profile instead
+of by adapter pattern host-class selection, because its one adapter row is
+described as `frame log` and names no host adapter. The shipped profile carries
+the two frame-time rows with the same ceilings and tolerances as the runner
+class row (`frame_time_mean_ms` target `27.0` ms at `50%`, `frame_time_p99_ms`
+target `45.0` ms at `75%`) and both rate rows as floors (`rendered_fps` and
+`presented_fps` target `60.0` fps at `50%`, a 30 fps floor). A cost regresses
+above `target * (1 + tolerance / 100)` and a rate regresses below `target * (1
+- tolerance / 100)`, the mirror rule of section 6.1; the gate prints both
+frame-time rows and both rate rows with the same value, target, tolerance,
+status and delta form it prints for a harness row.
+
+A frame log carries no copy traffic, no process memory and no resolution ladder,
+so the five rows `bytes_copied_per_frame`, `peak_rss_bytes`,
+`peak_commit_bytes`, `ladder_rungs` and `ladder_scaled_rungs` are reported
+unmeasured in the report. In the tier assertion the gate treats those five rows
+as not applicable to a frame-log report and prints one line naming them with
+the reason `the frame log carries no copy traffic, no process memory and no
+resolution ladder`; it also accepts a `measured_per_title` of false with the
+same printed reason, because those five unmeasured rows are what fail that
+gate. Every other row (the two frame-time rows, both rate rows and the two GPU
+time rows when the report carries them) must still be measured and carry a
+value, and a missing metric row still fails. A harness report keeps its full
+strictness: an unmeasured row fails the tier assertion with the `unmeasured
+metrics:` line and `measured_per_title` must be true.
+
 **Budget tier assertion.** With `--expect-budget-tier 30fps` the gate also
 reads the report's `stage4` verdict and asserts that `budget_tier` names the
-tier, that `measured_per_title` is true and that every Stage 4 metric (the ten
-names in section 6.1) has a `measured` reading with a value. It does not turn
+tier, that `measured_per_title` is true and that every Stage 4 metric (the
+twelve names in section 6.1) has a `measured` reading with a value. It does not turn
 the tier thresholds into a gate; that stays `--require-targets` on a quiet
 host. The 30 fps CI invocation runs the gate with this assertion.
 
@@ -1090,7 +1157,10 @@ and the `blackwall.playability.evidence/1` record it reads are documented in
 carry the generic VRAM-band budget fields of section 1.5, the current and peak
 RSS, commit and tracked GPU bytes, and the long-run growth object; the
 `memory_headroom` criterion keeps reading `peak_commit_bytes` against the run's
-explicit `budget_bytes`.
+explicit `budget_bytes`. The optional `pacing` object may also carry
+`gpu_p95_us`: when present, `frame_pacing` compares it against the selected
+tier's `gpu_time_p95_ms` ceiling in microseconds, and a record without it keeps
+its earlier verdict.
 
 ### 6.8 Judging a run frame log
 
@@ -1115,9 +1185,19 @@ enforce_targets)` in `targets.h` is the programmatic entry point:
   so `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`,
   `ladder_rungs` and `ladder_scaled_rungs` are reported unmeasured with a
   reason naming the frame log, and the measured-per-title gate fails on them.
+- Issue #952: when the log's records carry `gpu_us`, `gpu_time_mean_ms` and
+  `gpu_time_p95_ms` are filled from those records (the same mean and p95 the
+  `gpu_time` field carries); a log without `gpu_us` leaves both rows unmeasured
+  with a reason naming the missing `gpu_us` records.
 - The adapter row is marked `source = frame_log` (JSON, beside `cache_mode`)
   and a harness run is marked `workload`, so a stored report says where its
-  numbers came from. A frame log opens no adapter and stages nothing, so the
+  numbers came from. That adapter `source` beside the report-level source
+  marker (`arms` names `frame-log`, or a top-level `source` field) is what
+  `tools/stage4_perf_gate.py` recognises as a frame-log report (issue #951,
+  section 6.6): the gate then judges the frame-time rows and both rate rows
+  against the baseline's `frame_log` profile and treats the five rows the log
+  cannot measure as not applicable with a printed reason instead of a failure.
+  A frame log opens no adapter and stages nothing, so the
   adapter row's transport fields stay at their zero values and are not
   measurements: the `output_resolution` pair, `rendered_coalesced_presents`,
   `rendered_paced_presents`, `presented_coalesced_presents`,

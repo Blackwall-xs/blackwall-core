@@ -1748,6 +1748,38 @@ class TestFrameLogCiBaseline(unittest.TestCase):
         self.assertIn("BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
                       block[probe_step:gate_step])
 
+    def test_workflow_gates_the_stage4_frame_log_report_after_the_comparison_gate(self):
+        """Issue #951: the frame-log bridge report is gated and uploaded."""
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "blackwall_bench.exe",
+            "--from-frame-log frame-log-probe.log",
+            "--budget-tier 60fps",
+            "--json stage4-frame-log.json",
+            "python tools/stage4_perf_gate.py",
+            "--report stage4-frame-log.json",
+            "--baseline tools/stage4_baseline.json",
+            "--expect-budget-tier 60fps",
+            "upload-artifact",
+            "name: stage4-frame-log-report",
+            "stage4-frame-log.json",
+        ):
+            self.assertIn(needle, block)
+        compare_at = block.index("Gate the frame log against the baseline")
+        bridge_at = block.index("Gate the Stage 4 report built from the frame log")
+        upload_at = block.index("Keep the frame-log Stage 4 report")
+        self.assertLess(compare_at, bridge_at)
+        self.assertLess(bridge_at, upload_at)
+        bridge_step = block[bridge_at:upload_at]
+        self.assertIn("|| status=$?", bridge_step)
+        self.assertIn('if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]', bridge_step)
+        upload_step = block[upload_at:block.index("Triage RDNA2 GPU conformance")]
+        self.assertIn("if: always()", upload_step)
+        self.assertIn("stage4-frame-log.json", upload_step.split("if-no-files-found")[0])
+        self.assertIn("--expect-budget-tier 60fps", bridge_step)
+        # The existing frame-log comparison gate stays unchanged beside the new step.
+        self.assertIn("--max-gpu-p95-delta-us 20000", block[compare_at:bridge_at])
+
 
 class TestSanitizerCiLane(unittest.TestCase):
     """Issue #775: the optional ASan and UBSan lane for the portable Linux host targets."""

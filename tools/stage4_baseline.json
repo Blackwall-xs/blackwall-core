@@ -62,6 +62,35 @@
       }
     }
   ],
+  "frame_log": {
+    "source": "frame-log report profile (issue #951): the frame-time ceilings and tolerances match the runner host class row (27.0 ms / 45.0 ms, 50% / 75%), the two rate rows are floors at the 60 fps tier floor (60 fps with 50% tolerance, a 30 fps floor), and the gate judges a frame-log report by its adapters[].source = frame_log marker instead of matching an adapter description pattern",
+    "metrics": {
+      "frame_time_mean_ms": {
+        "target": 27.0,
+        "unit": "ms",
+        "direction": "at_most",
+        "tolerance_pct": 50.0
+      },
+      "frame_time_p99_ms": {
+        "target": 45.0,
+        "unit": "ms",
+        "direction": "at_most",
+        "tolerance_pct": 75.0
+      },
+      "rendered_fps": {
+        "target": 60.0,
+        "unit": "fps",
+        "direction": "at_least",
+        "tolerance_pct": 50.0
+      },
+      "presented_fps": {
+        "target": 60.0,
+        "unit": "fps",
+        "direction": "at_least",
+        "tolerance_pct": 50.0
+      }
+    }
+  },
   "warm_cache": {
     "hotset_floor_pct": 75.0
   }

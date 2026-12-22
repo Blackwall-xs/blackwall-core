@@ -303,6 +303,9 @@ struct RunResult {
     ProcessMemoryReport memory;
     GpuWorkloadReport gpu;
     CacheStats cache;
+    // Issue #952: the per-frame GPU execution time over the recorded frames
+    // that retired on their fence, fed into the two GPU time Stage 4 rows.
+    Stage4GpuTime gpu_time;
     uint64_t draw_count = 0;
     double duration_seconds = 0.0;
 };
@@ -427,6 +430,7 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
 
     std::vector<double> rendered_ms;
     std::vector<double> present_ms;
+    std::vector<double> gpu_ms;
     uint64_t presents = 0;
     uint64_t dropped = 0;
     uint64_t coalesced = 0;
@@ -457,6 +461,9 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
         const uint64_t frame_end_ns = NowNs();
         runtime.Metrics().EndFrame();
         detail::AccumulateGpuFrame(gpu_report, gpu_frame);
+        if (gpu_frame.executed && gpu_frame.gpu_ms > 0.0) {
+            gpu_ms.push_back(gpu_frame.gpu_ms);
+        }
         snapshot = runtime.Metrics().Snapshot(runtime.Allocator().MappedPageCount(),
                                              runtime.Store().UsedPageCount());
         if (!status.ok()) {
@@ -514,6 +521,16 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     out.draw_count = recorded_frames;
     out.duration_seconds = static_cast<double>(NowNs() - loop_start_ns) / 1'000'000'000.0;
     out.frame_time = ComputeFrameTimeReport(rendered_ms);
+    // Issue #952: the GPU time reading uses the same frame-time statistics the
+    // frame-time rows use, so its mean and nearest-rank p95 follow one rule.
+    if (!gpu_ms.empty()) {
+        const FrameTimeReport gpu_stats = ComputeFrameTimeReport(gpu_ms);
+        out.gpu_time.measured = gpu_stats.frames > 0;
+        out.gpu_time.frames = static_cast<size_t>(gpu_stats.frames);
+        out.gpu_time.mean_ms = gpu_stats.mean_ms;
+        out.gpu_time.p95_ms = gpu_stats.p95_ms;
+        out.gpu_time.max_ms = gpu_stats.max_ms;
+    }
     out.rendered = ComputeFramerateReport(rendered_ms);
     out.rendered.dropped_presents = dropped;
     out.rendered.coalesced_presents = coalesced;
@@ -695,6 +712,7 @@ Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
     out.frame_time = result.frame_time;
     out.page_ops = result.page_ops;
     out.copies = result.copies;
+    out.gpu_time = result.gpu_time;
 
     ResolutionRungMeasurement rung{};
     FillLadderRung(result, options.output_resolution, options.output_resolution,
@@ -772,6 +790,7 @@ Status RunResolutionLadder(XMemRuntime& runtime, const BenchOptions& options,
     out.frame_time = primary.frame_time;
     out.page_ops = primary.page_ops;
     out.copies = primary.copies;
+    out.gpu_time = primary.gpu_time;
     return Status::Ok();
 }
 

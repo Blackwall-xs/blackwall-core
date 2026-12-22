@@ -2426,6 +2426,30 @@ bool D3D12XFormatParityEnabled() {
     return enabled;
 }
 
+// Issue #944: the copy shape compatibility plan in front of the two copy entry
+// points. Class B and on by default: an exact 0 restores the unchecked
+// forwarding the two calls had, and any other value or unset keeps the check on.
+// Read once per process.
+bool CopyShapeCheckEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_COPY_COMPAT");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// Issue #928: the resolve validation plan in front of the two resolve entry
+// points. Class B and on by default: an exact 0 restores the unchecked
+// forwarding the two calls had, and any other value or unset keeps the check on.
+// Read once per process.
+bool ResolveValidationEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_RESOLVE_VALIDATION");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 // N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
 // B change, so it is off unless the run asks for it. The runner publishes the
 // switch in the process environment (`--shader-heap-ceiling`), because this DLL
@@ -4185,6 +4209,41 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
     return true;
 }
 
+// Issue #938: translates a title GPU descriptor handle computed over a mirrored
+// heap's host GPU start. With twins armed the host pool's upper half is the
+// write-twin half, so a handle there names a write twin while a submitted root
+// table must read the pair's read slot. The mirror maps a resident upper-half
+// twin to its read slot; an upper-half handle whose pair is not resident is
+// reported untranslatable and counted by the mirror, and the handle is left as
+// it came. A handle outside the pool (including the reserved null bank), an
+// unaligned handle, and every handle of an untwinned mirror are unchanged.
+uint64_t TranslateMirroredGpuDescriptorHandle(uint64_t gpu_handle) {
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return gpu_handle;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr || heap->mirror == nullptr || !heap->mirror->twin_slots() ||
+            heap->increment == 0 || heap->pc_heap == nullptr) {
+            continue;
+        }
+        const uint64_t gpu_start = heap->pc_heap->GetGPUDescriptorHandleForHeapStart().ptr;
+        const uint64_t pool_bytes =
+            static_cast<uint64_t>(heap->mirror->host_slots()) * heap->increment;
+        if (gpu_handle < gpu_start || gpu_handle >= gpu_start + pool_bytes) continue;
+        const uint64_t offset = gpu_handle - gpu_start;
+        if (offset % heap->increment != 0) continue;
+        const uint32_t slot = static_cast<uint32_t>(offset / heap->increment);
+        const blackwall::gpu::DescriptorGpuHandleTranslation translation =
+            heap->mirror->TranslateGpuHandleSlot(slot);
+        if (!translation.translated ||
+            translation.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+            return gpu_handle;
+        }
+        return gpu_start +
+               static_cast<uint64_t>(translation.host_slot) * heap->increment;
+    }
+    return gpu_handle;
+}
+
 // Issue #583: records a completed descriptor write into a mirrored heap: the
 // dirty mark and the slot's kind in the mirror's side table. Issue #647: a view
 // that names a resource also records its opaque token, so the resource's
@@ -4259,8 +4318,15 @@ void SyncMirroredHeapsBeforeExecute() {
     if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
-        if (!HeapProxyMirrorIsTwinned(heap) || heap->native_device == nullptr ||
-            heap->increment == 0) {
+        if (!HeapProxyMirrorIsTwinned(heap)) continue;
+        // Issue #938: the COM mirror execute path drains the heap's released
+        // resource tokens in one bounded batch per submission, oldest first.
+        // A token the title overwrote or a recycle retired is acknowledged
+        // here, and the count is reported as `released_drained`.
+        const std::vector<uint64_t> released = heap->mirror->DrainReleasedResources(
+            blackwall::gpu::kComMirrorReleasedDrainBudget);
+        (void)released;
+        if (heap->native_device == nullptr || heap->increment == 0) {
             continue;
         }
         const blackwall::gpu::DescriptorMirrorSyncPass pass = heap->mirror->SyncBeforeExecute();
@@ -13374,6 +13440,178 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     return 0;
 }
 std::atomic<uint64_t> g_copy_texture_count{0};
+// Issue #944: the copy shape compatibility outcomes. Accepted counts copies the
+// plan let through (Clipped is the region copies it narrowed), Refused counts
+// copies that never reached the host call, and LastRefusalReason is the named
+// reason of the latest refusal.
+std::atomic<uint64_t> g_copy_compat_accepted{0};
+std::atomic<uint64_t> g_copy_compat_refused{0};
+std::atomic<uint64_t> g_copy_compat_clipped{0};
+std::atomic<uint32_t> g_copy_compat_last_reason{0};
+std::atomic<uint64_t> g_copy_refusal_log_mask{0};
+// Issue #928: the resolve validation outcomes. Refused counts resolves the
+// plan stopped before the host call; Region counts the unlike pairs the plan
+// recorded as a region bounded by both selected mips.
+std::atomic<uint64_t> g_resolve_refused{0};
+std::atomic<uint64_t> g_resolve_region{0};
+std::atomic<uint64_t> g_resolve_refusal_log_mask{0};
+
+#if defined(_WIN32)
+d3d12x::CopyShape CopyShapeFromResource(ID3D12Resource* resource, uint32_t subresource) {
+    d3d12x::CopyShape shape;
+    if (!resource) return shape;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    shape.dimension = static_cast<uint32_t>(desc.Dimension);
+    shape.format = static_cast<uint32_t>(desc.Format);
+    shape.width = static_cast<uint32_t>(desc.Width);
+    shape.height = desc.Height;
+    shape.depth_or_array_size = desc.DepthOrArraySize;
+    shape.mip_levels = desc.MipLevels;
+    shape.sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+    shape.subresource = subresource;
+    return shape;
+}
+
+// A placed footprint is a buffer's bytes described as texture data: its
+// Footprint carries the format and extents, and the plan gives it the other
+// side's dimension.
+d3d12x::CopyShape CopyShapeFromLocation(const D3D12_TEXTURE_COPY_LOCATION& location) {
+    if (location.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        const D3D12_SUBRESOURCE_FOOTPRINT& fp = location.PlacedFootprint.Footprint;
+        d3d12x::CopyShape shape;
+        shape.footprint = true;
+        shape.dimension = static_cast<uint32_t>(fp.Depth > 1 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                                             : D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        shape.format = static_cast<uint32_t>(fp.Format);
+        shape.width = fp.Width;
+        shape.height = fp.Height;
+        shape.depth_or_array_size = fp.Depth > 0 ? fp.Depth : 1u;
+        shape.mip_levels = 1;
+        shape.sample_count = 1;
+        shape.subresource = 0;
+        return shape;
+    }
+    return CopyShapeFromResource(location.pResource, location.SubresourceIndex);
+}
+
+d3d12x::CopyBox CopyBoxFromD3d12(const D3D12_BOX& box) {
+    d3d12x::CopyBox out;
+    out.left = box.left;
+    out.top = box.top;
+    out.front = box.front;
+    out.right = box.right;
+    out.bottom = box.bottom;
+    out.back = box.back;
+    return out;
+}
+
+D3D12_BOX D3d12BoxFromCopyBox(const d3d12x::CopyBox& box) {
+    D3D12_BOX out{};
+    out.left = box.left;
+    out.top = box.top;
+    out.front = box.front;
+    out.right = box.right;
+    out.bottom = box.bottom;
+    out.back = box.back;
+    return out;
+}
+#endif
+
+// A refused copy is counted and named once: the first refusal of each reason
+// prints one capped diagnostic line, and later refusals of the same reason move
+// the counter without repeating the line. It never reaches the host call.
+void NoteCopyRefusal(const d3d12x::CopyCompatibilityPlan& plan, const char* entry) {
+    g_copy_compat_refused.fetch_add(1, std::memory_order_relaxed);
+    g_copy_compat_last_reason.store(static_cast<uint32_t>(plan.reason), std::memory_order_relaxed);
+    const uint32_t code = static_cast<uint32_t>(plan.reason);
+    if (code > 0 && code <= 63) {
+        const uint64_t bit = 1ull << (code - 1);
+        if ((g_copy_refusal_log_mask.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) return;
+    }
+    const std::string_view name = d3d12x::CopyRefusalReasonName(plan.reason);
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] copy refused: entry=%s reason=%.*s\n", entry,
+                 static_cast<int>(name.size()), name.data());
+    std::fflush(stderr);
+}
+
+void NoteCopyAccepted(const d3d12x::CopyCompatibilityPlan& plan) {
+    g_copy_compat_accepted.fetch_add(1, std::memory_order_relaxed);
+    if (plan.clipped) g_copy_compat_clipped.fetch_add(1, std::memory_order_relaxed);
+}
+
+// A refused resolve is counted and named once per reason: the first refusal of
+// each reason prints one diagnostic line, and later refusals of the same reason
+// move the counter without repeating the line. It never reaches the host call.
+void NoteResolveRefusal(const d3d12x::ResolveValidationPlan& plan, const char* entry) {
+    g_resolve_refused.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t code = static_cast<uint32_t>(plan.reason);
+    if (code > 0 && code <= 63) {
+        const uint64_t bit = 1ull << (code - 1);
+        if ((g_resolve_refusal_log_mask.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) return;
+    }
+    const std::string_view name = d3d12x::ResolveRefusalReasonName(plan.reason);
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] resolve refused: entry=%s reason=%.*s\n", entry,
+                 static_cast<int>(name.size()), name.data());
+    std::fflush(stderr);
+}
+
+void NoteResolvePlan(const d3d12x::ResolveValidationPlan& plan) {
+    if (plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+        g_resolve_region.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Runs the plan over one whole-resource copy. False means the copy is refused
+// and must not reach the host call.
+bool CheckCopyResourceShape(ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!CopyShapeCheckEnabled()) return true;
+    d3d12x::CopyCompatibilityRequest request;
+    request.region = false;
+    request.dst = CopyShapeFromResource(dst, 0);
+    request.src = CopyShapeFromResource(src, 0);
+    const d3d12x::CopyCompatibilityPlan plan = d3d12x::PlanCopyCompatibility(request);
+    if (plan.kind == d3d12x::CopyPlanKind::Refuse) {
+        NoteCopyRefusal(plan, "CopyResource");
+        return false;
+    }
+    NoteCopyAccepted(plan);
+    return true;
+}
+
+// Runs the plan over one texture-region copy. False means the copy is refused
+// and must not reach the host call; otherwise a clipped copy replaces the
+// destination origin and source box with the intersection the plan chose.
+bool CheckCopyRegionShape(const D3D12_TEXTURE_COPY_LOCATION& dst,
+                          const D3D12_TEXTURE_COPY_LOCATION& src, uintptr_t dstX, uintptr_t dstY,
+                          uintptr_t dstZ, const D3D12_BOX* pSrcBox, UINT* copy_x, UINT* copy_y,
+                          UINT* copy_z, D3D12_BOX* clipped_box, const D3D12_BOX** copy_box) {
+    if (!CopyShapeCheckEnabled()) return true;
+    d3d12x::CopyCompatibilityRequest request;
+    request.region = true;
+    request.dst = CopyShapeFromLocation(dst);
+    request.src = CopyShapeFromLocation(src);
+    if (pSrcBox) {
+        request.has_source_box = true;
+        request.source_box = CopyBoxFromD3d12(*pSrcBox);
+    }
+    request.dst_x = static_cast<uint32_t>(dstX);
+    request.dst_y = static_cast<uint32_t>(dstY);
+    request.dst_z = static_cast<uint32_t>(dstZ);
+    const d3d12x::CopyCompatibilityPlan plan = d3d12x::PlanCopyCompatibility(request);
+    if (plan.kind == d3d12x::CopyPlanKind::Refuse) {
+        NoteCopyRefusal(plan, "CopyTextureRegion");
+        return false;
+    }
+    NoteCopyAccepted(plan);
+    if (plan.clipped) {
+        *copy_x = plan.dst_x;
+        *copy_y = plan.dst_y;
+        *copy_z = plan.dst_z;
+        *clipped_box = D3d12BoxFromCopyBox(plan.source_box);
+        *copy_box = clipped_box;
+    }
+    return true;
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     void* self, uintptr_t pDst, uintptr_t dstX, uintptr_t dstY, uintptr_t dstZ, uintptr_t pSrc, uintptr_t pSrcBox) {
@@ -13403,6 +13641,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     if (dst.pResource) dst.pResource = reinterpret_cast<XboxD3D12ResourceProxy*>(dst.pResource)->pc_res;
     if (src.pResource) src.pResource = reinterpret_cast<XboxD3D12ResourceProxy*>(src.pResource)->pc_res;
     if (dst.pResource && src.pResource) {
+        UINT copy_x = static_cast<UINT>(dstX);
+        UINT copy_y = static_cast<UINT>(dstY);
+        UINT copy_z = static_cast<UINT>(dstZ);
+        const D3D12_BOX* copy_box = reinterpret_cast<const D3D12_BOX*>(pSrcBox);
+        D3D12_BOX clipped_box{};
+        if (!CheckCopyRegionShape(dst, src, dstX, dstY, dstZ, copy_box, &copy_x, &copy_y,
+                                  &copy_z, &clipped_box, &copy_box)) {
+            return 0;
+        }
         if (src.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
             (src.PlacedFootprint.Offset & 511ULL) != 0 && obj->pc_device) {
             const auto& fp = src.PlacedFootprint;
@@ -13450,17 +13697,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
                 aligned_src.pResource = obj->scratch_buf;
                 aligned_src.PlacedFootprint.Offset = 0;
                 obj->pc_list->CopyTextureRegion(
-                    &dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), static_cast<UINT>(dstZ),
-                    &aligned_src, reinterpret_cast<const D3D12_BOX*>(pSrcBox));
+                    &dst, copy_x, copy_y, copy_z, &aligned_src, copy_box);
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                 b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
                 obj->pc_list->ResourceBarrier(1, &b);
                 return 0;
             }
         }
-        obj->pc_list->CopyTextureRegion(
-            &dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), static_cast<UINT>(dstZ),
-            &src, reinterpret_cast<const D3D12_BOX*>(pSrcBox));
+        obj->pc_list->CopyTextureRegion(&dst, copy_x, copy_y, copy_z, &src, copy_box);
     }
 #endif
     return 0;
@@ -13729,6 +13973,15 @@ void MaybePrintStats(uint64_t frame) {
             command_allocator_fields, sizeof(command_allocator_fields),
             g_command_allocator_null_device.load(std::memory_order_relaxed),
             g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #928: the resolve validation outcomes, always present so a stats
+        // run states both the refused resolves and the region fallbacks.
+        char resolve_plan_fields[96] = {};
+        std::snprintf(resolve_plan_fields, sizeof(resolve_plan_fields),
+                      "resolve_refused=%llu resolve_region=%llu ",
+                      static_cast<unsigned long long>(
+                          g_resolve_refused.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(
+                          g_resolve_region.load(std::memory_order_relaxed)));
         // Issue #922: the live GPU timestamp tick source outcomes, always on the
         // line so a stats run states whether the source answered or refused;
         // both stay zero with the switch off, when no pair is ever made.
@@ -13802,7 +14055,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -13820,8 +14073,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     frame_gpu_fields, command_allocator_fields, host_exception_fields,
-                     guest_call_site_fields, stall_fields,
+                     frame_gpu_fields, command_allocator_fields, resolve_plan_fields,
+                     host_exception_fields, guest_call_site_fields, stall_fields,
                      frame_gate_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
@@ -14250,6 +14503,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, 
         auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDst);
         auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
         if (dst->pc_res && src->pc_res) {
+            if (!CheckCopyResourceShape(dst->pc_res, src->pc_res)) return 0;
             obj->pc_list->CopyResource(dst->pc_res, src->pc_res);
             // The copy is recorded after the command, so a write that comes
             // later cannot be mistaken for one the copy already saw.
@@ -14561,7 +14815,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     // Issue #763: the waiting draw and dispatch calls reach the host list first.
     DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
-        D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        // Issue #938: an upper-half twin handle names the pair's read slot.
+        const uint64_t translated = static_cast<uint64_t>(
+            TranslateMirroredGpuDescriptorHandle(static_cast<uint64_t>(baseDesc)));
+        D3D12_GPU_DESCRIPTOR_HANDLE h{translated};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
         // F10: a table names the resources a shader writes only inside a heap the
         // runner mirrors, so a run that binds one is not one the writeback elision
@@ -14590,7 +14847,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
                   << ", param=" << rootParamIdx << ", gpu=0x" << std::hex << baseDesc << std::dec << ")\n";
     }
     if (obj->pc_list) {
-        D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        // Issue #938: an upper-half twin handle names the pair's read slot.
+        const uint64_t translated = static_cast<uint64_t>(
+            TranslateMirroredGpuDescriptorHandle(static_cast<uint64_t>(baseDesc)));
+        D3D12_GPU_DESCRIPTOR_HANDLE h{translated};
         if (auto& capture = livecap::LiveFrameCapture::Process(); capture.Wants()) {
             capture.SetGraphicsRootDescriptorTable(static_cast<std::uint32_t>(rootParamIdx),
                                                    static_cast<std::uint32_t>(baseDesc), 0,
@@ -15364,6 +15624,49 @@ uint32_t TrackedStateOfHandle(uintptr_t handle) {
     if (proxy->lpVtbl != kXboxResourceProxyVtbl.data()) return 0;
     return proxy->tracked_state.load(std::memory_order_relaxed);
 }
+
+// Issue #928: one side of a resolve as the plain values the device-free plan
+// reads, from the host resource and the selected subresource.
+d3d12x::ResolveShape ResolveShapeFromResource(ID3D12Resource* resource, uint32_t subresource) {
+    d3d12x::ResolveShape shape;
+    if (!resource) return shape;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    shape.dimension = static_cast<uint32_t>(desc.Dimension);
+    shape.width = static_cast<uint32_t>(desc.Width);
+    shape.height = desc.Height;
+    shape.depth_or_array_size = desc.DepthOrArraySize;
+    shape.mip_levels = desc.MipLevels;
+    shape.sample_count = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+    shape.subresource = subresource;
+    return shape;
+}
+
+// Runs the resolve plan over one pair. False means the resolve is refused and
+// must not reach the host call; otherwise the plan carries the rectangle the
+// shim records (whole for a matching pair, bounded by both selected mips for an
+// unlike pair).
+bool CheckResolveShape(ID3D12Resource* dst, uint32_t dst_subresource, ID3D12Resource* src,
+                       uint32_t src_subresource, bool has_rect, const D3D12_RECT* rect,
+                       d3d12x::ResolveValidationPlan* out_plan, const char* entry) {
+    d3d12x::ResolveValidationRequest request;
+    request.dst = ResolveShapeFromResource(dst, dst_subresource);
+    request.src = ResolveShapeFromResource(src, src_subresource);
+    if (has_rect && rect != nullptr) {
+        request.has_source_rect = true;
+        request.source_rect.left = static_cast<uint32_t>(rect->left);
+        request.source_rect.top = static_cast<uint32_t>(rect->top);
+        request.source_rect.right = static_cast<uint32_t>(rect->right);
+        request.source_rect.bottom = static_cast<uint32_t>(rect->bottom);
+    }
+    const d3d12x::ResolveValidationPlan plan = d3d12x::PlanResolveValidation(request);
+    *out_plan = plan;
+    if (plan.kind == d3d12x::ResolvePlanKind::Refuse) {
+        NoteResolveRefusal(plan, entry);
+        return false;
+    }
+    NoteResolvePlan(plan);
+    return true;
+}
 #endif
 
 // ID3D12GraphicsCommandList::ResolveSubresource.
@@ -15377,9 +15680,35 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
     if (!obj || !obj->pc_list || !dst || !src) return static_cast<intptr_t>(E_INVALIDARG);
-    obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
-                                    static_cast<UINT>(srcSubresource),
-                                    static_cast<DXGI_FORMAT>(format));
+    d3d12x::ResolveValidationPlan resolve_plan;
+    if (ResolveValidationEnabled() &&
+        !CheckResolveShape(dst, static_cast<uint32_t>(dstSubresource), src,
+                           static_cast<uint32_t>(srcSubresource), false, nullptr, &resolve_plan,
+                           "ResolveSubresource")) {
+        return 0;
+    }
+    if (ResolveValidationEnabled() &&
+        resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+        // Unlike base extents, array size or mip selection records the region
+        // bounded by both selected mips through the region resolve call.
+        auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj->pc_list);
+        if (list) {
+            D3D12_RECT rect{};
+            rect.left = static_cast<LONG>(resolve_plan.rect.left);
+            rect.top = static_cast<LONG>(resolve_plan.rect.top);
+            rect.right = static_cast<LONG>(resolve_plan.rect.right);
+            rect.bottom = static_cast<LONG>(resolve_plan.rect.bottom);
+            list->ResolveSubresourceRegion(
+                dst, static_cast<UINT>(dstSubresource), 0, 0, src,
+                static_cast<UINT>(srcSubresource), &rect, static_cast<DXGI_FORMAT>(format),
+                D3D12_RESOLVE_MODE_AVERAGE);
+            list->Release();
+        }
+    } else {
+        obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
+                                        static_cast<UINT>(srcSubresource),
+                                        static_cast<DXGI_FORMAT>(format));
+    }
     // The copy is recorded after the command, as `CmdListCopyResource` records
     // its own: a write that comes later cannot be mistaken for one the copy
     // already saw.
@@ -15625,6 +15954,28 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // Issue #928: both resolve entry points consult the device-free plan before
+    // the host call. A matching pair keeps the rectangle it named, an unlike
+    // pair records the region bounded by both selected mips, and a refusal
+    // returns before the host resolve and the shadow bookkeeping.
+    D3D12_RECT* host_rect = reinterpret_cast<D3D12_RECT*>(pSrcRect);
+    D3D12_RECT clipped_rect{};
+    if (ResolveValidationEnabled()) {
+        d3d12x::ResolveValidationPlan resolve_plan;
+        if (!CheckResolveShape(dst, static_cast<uint32_t>(dstSub), src,
+                               static_cast<uint32_t>(srcSub), host_rect != nullptr, host_rect,
+                               &resolve_plan, "ResolveSubresourceRegion")) {
+            list->Release();
+            return 0;
+        }
+        if (resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
+            clipped_rect.left = static_cast<LONG>(resolve_plan.rect.left);
+            clipped_rect.top = static_cast<LONG>(resolve_plan.rect.top);
+            clipped_rect.right = static_cast<LONG>(resolve_plan.rect.right);
+            clipped_rect.bottom = static_cast<LONG>(resolve_plan.rect.bottom);
+            host_rect = &clipped_rect;
+        }
+    }
     // i443: a decompress resolve reads the source surface through the copy
     // engine, so the fast-clear/compression table decides whether the host
     // resolve is still needed. A second decompress of a surface the first read
@@ -15652,8 +16003,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     }
     list->ResolveSubresourceRegion(dst, static_cast<UINT>(dstSub), static_cast<UINT>(dstX),
                                   static_cast<UINT>(dstY), src, static_cast<UINT>(srcSub),
-                                  reinterpret_cast<D3D12_RECT*>(pSrcRect),
-                                  static_cast<DXGI_FORMAT>(format),
+                                  host_rect, static_cast<DXGI_FORMAT>(format),
                                   static_cast<D3D12_RESOLVE_MODE>(mode));
     // The destination holds whatever the resolve wrote, not the metadata the
     // table may have held for it, so the write ends it.
@@ -31340,6 +31690,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     out_stats->SyncedSlots = counters.synced_slots;
     out_stats->RefusedDoubleSync = counters.refused_double_sync;
     out_stats->StaleMarks = counters.stale_marks;
+    out_stats->GpuHandlesTranslated = counters.gpu_handles_translated;
+    out_stats->GpuHandlesUntranslated = counters.gpu_handles_untranslated;
+    out_stats->ReleasedDrained = counters.released_drained;
     return 0;
 #else
     return -3;
@@ -34256,6 +34609,29 @@ int32_t D3D12XboxResetCommandAllocatorStats(void) {
     g_command_allocator_null_device.store(0, std::memory_order_relaxed);
     g_command_allocator_host_refused.store(0, std::memory_order_relaxed);
     g_command_allocator_last_refusal.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #944: the copy shape compatibility outcomes the two copy entry points
+// count, so a run can tell a copy the plan let through from one it refused.
+// The once-per-reason log mask is not cleared by the reset: a reason already
+// named keeps its one line for the life of the process.
+int32_t D3D12XboxGetCopyCompatStats(D3D12XBOX_COPY_COMPAT_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_COPY_COMPAT_STATS{};
+    out_stats->Accepted = g_copy_compat_accepted.load(std::memory_order_relaxed);
+    out_stats->Clipped = g_copy_compat_clipped.load(std::memory_order_relaxed);
+    out_stats->Refused = g_copy_compat_refused.load(std::memory_order_relaxed);
+    out_stats->LastRefusalReason =
+        g_copy_compat_last_reason.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetCopyCompatStats(void) {
+    g_copy_compat_accepted.store(0, std::memory_order_relaxed);
+    g_copy_compat_clipped.store(0, std::memory_order_relaxed);
+    g_copy_compat_refused.store(0, std::memory_order_relaxed);
+    g_copy_compat_last_reason.store(0, std::memory_order_relaxed);
     return 0;
 }
 

@@ -446,11 +446,15 @@ against the selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings
 from the same Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section
 6.3.1, converted to microseconds. The hitch budget is this bar's own rule: at
 most 1 percent of the sampled frames, rounded down (`pacing.frames / 100`), so
-a 3600-frame sample allows 36 hitches. A record without `pacing` still parses
-and fails `frame_pacing`, naming `pacing.p95_us`, `pacing.p99_us`,
-`pacing.hitches`, `pacing.frames` and `pacing.seconds` as missing; a pacing
-field of the wrong type or an invalid value (zero frames, non-positive
-seconds, fractional counts, hitches over frames) fails the same way.
+a 3600-frame sample allows 36 hitches. Issue #952 adds the optional
+`pacing.gpu_p95_us` member (a non-negative whole number of microseconds): when
+present it must not exceed the tier's `gpu_time_p95_ms` ceiling converted to
+microseconds, and a record without it keeps the earlier verdict. A record
+without `pacing` still parses and fails `frame_pacing`, naming `pacing.p95_us`,
+`pacing.p99_us`, `pacing.hitches`, `pacing.frames` and `pacing.seconds` as
+missing; a pacing field of the wrong type or an invalid value (zero frames,
+non-positive seconds, fractional counts, hitches over frames) fails the same
+way.
 
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of
@@ -521,7 +525,7 @@ One JSON object per title run, on one host:
 | `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
-| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
+| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window), and the optional `gpu_p95_us` (nearest-rank p95 per-frame GPU execution time in microseconds, compared against the tier's `gpu_time_p95_ms` ceiling when present). Older records without it still parse and fail `frame_pacing` with the missing fields named, and a record without `gpu_p95_us` keeps its earlier verdict |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above. When it also carries the AV-sync quality members (`within_budget`, `failure_count`, `underrun_events`, `overrun_events` and optionally `worst_drift_samples`), `audio_present` requires `within_budget` true and `failure_count` zero and names the worst drift and the starvation counts in its detail; a legacy record with only `present` passes on presence and names the absent quality fields in the detail |
 | `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |
@@ -611,6 +615,10 @@ from the adapter query, refined by the shim at device creation), samples
 memory on a 100 ms timer along the frame path, and writes the record and logs
 one `[Blackwall][run-evidence] wrote record` summary line when it finishes.
 With the switch unset no session exists and the run is unchanged (PR class B).
+Issue #924 arms the run's own evidence producers beside the record when the
+caller named none: for a record at `dir/name.json` the sibling artifacts are
+`dir/name.av-sync.json` (the AV-sync producer and the audio fold),
+`dir/name.input.json` and `dir/name.save.json`.
 
 **The exit class.** The record's `boot_report.exit_class` is the class the
 runner states for the run, from the vocabulary in
@@ -726,7 +734,41 @@ and its `present` member must be a boolean; a valid document sets the matching
 after re-serialization, so the record never carries malformed JSON. A missing,
 unreadable, malformed, wrong-schema or present-less document leaves the member
 at its default (`present: false`) and logs one `[Blackwall][run-evidence]` line
-naming the switch; the record is still written. The device-lost trap callback
+naming the switch; the record is still written.
+
+**Folding the run's own sibling artifacts (issue #924).** `blackwall boot
+--evidence-out PATH` is one command: when the caller named no audio, input or
+save evidence document, the boot publishes the derived sibling paths beside the
+record (`PATH` with its extension replaced, so `dir/name.json` gives
+`dir/name.av-sync.json`, `dir/name.input.json` and `dir/name.save.json`) to the
+AV-sync producer switch (`BLACKWALL_AV_SYNC_EVIDENCE`), the audio fold switch
+(`BLACKWALL_AUDIO_EVIDENCE`), `BLACKWALL_INPUT_EVIDENCE` and
+`BLACKWALL_SAVE_EVIDENCE_OUT` before the guest and the shim modules start. The
+publication runs inside the boot-mode environment guard, which snapshots those
+switches first and restores them when the boot returns, so a second boot in the
+same process never inherits the derived paths. An explicit caller value wins:
+a named document path is kept and written, nothing appears under the derived
+sibling name, and when the caller names only one of the AV-sync producer and
+the audio fold path, the other follows that explicit path. At `Finish` the live
+session folds the document named by the explicit switch, or the sibling
+artifact beside the record when the switch is unset or already restored, parses
+it under the same schema and `present` check as issue #744, and passes it whole
+into the `input` or `audio` member. A derived document that is absent (no audio
+pass and no presented frame, or no input event) logs one
+`[Blackwall][run-evidence] <switch> not folded: document is missing or
+unreadable` line, leaves its member at `present: false`, and the record is
+still written; the verifier then fails `audio_present` or `input_present`
+naming the absence. Verified in `test_run_evidence` (sibling path derivation,
+the arming helper with unset, explicit and empty paths, and the live session
+folding derived siblings, explicit paths winning and absent siblings leaving
+the record written) and `test_boot_report` (an in-process synthetic probe boot
+with only --evidence-out, a gamepad reading and audio passes folding both
+documents present true, explicit caller document paths kept with no derived
+siblings written, a boot with no audio pass and no input event writing the
+record and failing both criteria naming the absence, and the derived switches
+restored between in-process boots for an unset caller and a caller sentinel).
+
+The device-lost trap callback
 and the present path's device-removal HRESULT check record a process-wide flag
 and the first fault line in one page every module of the process maps (keyed by
 the process id), and `RunEvidenceSession::Finish` folds them into
@@ -834,9 +876,12 @@ comes from the runner as above, so a non-zero guest exit is recorded
 #569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
 so the live record's band stays `under-4gib`. A live record states device loss
 and a fault line only when the device-lost trap, the present path, the removal
-latch or the runner observed them, and folds input or audio evidence only when its switch names a
-document; a run with those switches unset still states `input.present: false`
-and `audio.present: false` and fails those criteria rather than inventing them.
+latch or the runner observed them, and folds input or audio evidence from the
+explicit switch or, when it is unset, from the sibling artifact beside the
+`--evidence-out` record (issue #924). A run with `--evidence-out` and no
+explicit document switch whose derived document is absent still states
+`input.present: false` and `audio.present: false` and fails those criteria
+rather than inventing them.
 The audio document is written by the live AV-sync producer, armed from
 `--run-dir` or an explicit caller path, and is fed by the present pacer, the
 null XAudio2 output and the guest XAudio2 output path (issue #933): a guest

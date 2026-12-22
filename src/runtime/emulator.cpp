@@ -789,7 +789,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
             // Issue #923: the run directory arms the live AV-sync producer
             // into av-sync.json for one boot and restores the caller's value.
+            // Issue #924: the audio evidence fold switch is armed beside it
+            // for a live --evidence-out record and restored here too.
             saved.push_back({blackwall::audio::kAvSyncEvidenceSwitchName, false, {}});
+            saved.push_back({blackwall::kRunEvidenceAudioEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
@@ -840,6 +843,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #923: arm the live AV-sync producer into the directory unless
         // the caller named its own path, which wins and is left untouched.
         (void)blackwall::PublishRunEvidenceAvSyncPath(config_.run_dir);
+    }
+
+    // Issue #924: a live evidence record armed by --evidence-out derives the
+    // sibling artifact paths beside the record (name.av-sync.json,
+    // name.input.json, name.save.json) when the caller named none, and arms the
+    // AV-sync producer, audio fold, input and save evidence switches to them
+    // for this boot. The boot-mode guard above snapshotted those switches
+    // before this point and restores them when the boot returns, so a second
+    // boot in the same process never inherits the derived paths. An explicit
+    // caller value wins and is written instead of the derived sibling.
+    if (!config_.evidence_out_path.empty()) {
+        (void)blackwall::PublishRunEvidenceSiblingPaths(config_.evidence_out_path);
     }
 
     // Issue #759: arm the one-time safe-mode retry before the safe-mode state

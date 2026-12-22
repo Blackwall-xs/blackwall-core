@@ -390,11 +390,14 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
 
     // frame_pacing: the pacing sample's p95 and p99 frame periods stayed inside
     // the selected tier's ceilings and its hitch count stayed inside the hitch
-    // budget. The ceilings come from Stage4TierBudgetFor (issue #567,
-    // docs/BENCHMARKS.md section 6.3.1); the hitch budget is at most 1 percent
-    // of the sampled frames, rounded down. A record without the optional
-    // `pacing` member still parses and fails this criterion naming every field
-    // it needed.
+    // budget. Issue #952 adds an optional `pacing.gpu_p95_us` member: when it
+    // is present it must stay inside the tier's GPU p95 ceiling
+    // (`gpu_time_p95_ms` converted to microseconds), and a record without it
+    // keeps the earlier verdict unchanged. The ceilings come from
+    // Stage4TierBudgetFor (issue #567, docs/BENCHMARKS.md section 6.3.1); the
+    // hitch budget is at most 1 percent of the sampled frames, rounded down. A
+    // record without the optional `pacing` member still parses and fails this
+    // criterion naming every field it needed.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::FramePacing);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
@@ -408,6 +411,12 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         bool has_hitches = sink.Count(pacing, "hitches", "pacing.hitches", &hitches);
         bool has_frames = sink.Count(pacing, "frames", "pacing.frames", &frames);
         bool has_seconds = sink.Number(pacing, "seconds", "pacing.seconds", &seconds);
+        const bool gpu_p95_present = Member(pacing, "gpu_p95_us") != nullptr;
+        double gpu_p95_us = 0.0;
+        bool has_gpu_p95 = false;
+        if (gpu_p95_present) {
+            has_gpu_p95 = sink.Count(pacing, "gpu_p95_us", "pacing.gpu_p95_us", &gpu_p95_us);
+        }
         if (has_frames && frames < 1.0) {
             sink.Add("pacing.frames");
             has_frames = false;
@@ -420,7 +429,8 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
             sink.Add("pacing.hitches");
             has_hitches = false;
         }
-        if (!has_p95 || !has_p99 || !has_hitches || !has_frames || !has_seconds) {
+        if (!has_p95 || !has_p99 || !has_hitches || !has_frames || !has_seconds ||
+            (gpu_p95_present && !has_gpu_p95)) {
             row.detail = "the frame-pacing statistics are missing or invalid";
         } else {
             const Stage4BudgetTier budget_tier =
@@ -429,6 +439,7 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
             const Stage4TierBudget budget = Stage4TierBudgetFor(budget_tier);
             const double p95_ceiling_us = budget.frame_time_p95_ms * 1000.0;
             const double p99_ceiling_us = budget.frame_time_p99_ms * 1000.0;
+            const double gpu_p95_ceiling_us = budget.gpu_time_p95_ms * 1000.0;
             const uint64_t frame_count = static_cast<uint64_t>(frames);
             const uint64_t hitch_budget =
                 frame_count / kPlayabilityHitchBudgetDenominator;
@@ -455,17 +466,34 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
                        " over " + std::to_string(frame_count) +
                        " frames (at most 1 percent)";
             }
+            if (has_gpu_p95 && gpu_p95_us > gpu_p95_ceiling_us) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "pacing.gpu_p95_us " + FormatBytes(gpu_p95_us) +
+                       " us exceeds the " + verdict.tier +
+                       " tier GPU p95 ceiling of " +
+                       FormatNumber(gpu_p95_ceiling_us) + " us";
+            }
             row.passed = why.empty();
-            row.detail =
-                row.passed
-                    ? "p95 " + FormatBytes(p95_us) + " us and p99 " +
-                          FormatBytes(p99_us) + " us within the " + verdict.tier +
-                          " tier ceilings (p95 " + FormatNumber(p95_ceiling_us) +
-                          " us, p99 " + FormatNumber(p99_ceiling_us) + " us), hitches " +
-                          FormatBytes(hitches) + " within budget " +
-                          std::to_string(hitch_budget) + " over " + std::to_string(frame_count) +
-                          " frames (" + FormatNumber(seconds) + " s)"
-                    : why;
+            if (row.passed) {
+                row.detail = "p95 " + FormatBytes(p95_us) + " us and p99 " +
+                             FormatBytes(p99_us) + " us within the " + verdict.tier +
+                             " tier ceilings (p95 " + FormatNumber(p95_ceiling_us) +
+                             " us, p99 " + FormatNumber(p99_ceiling_us) + " us), hitches " +
+                             FormatBytes(hitches) + " within budget " +
+                             std::to_string(hitch_budget) + " over " +
+                             std::to_string(frame_count) + " frames (" +
+                             FormatNumber(seconds) + " s)";
+                if (has_gpu_p95) {
+                    row.detail += "; gpu p95 " + FormatBytes(gpu_p95_us) +
+                                  " us within the " + verdict.tier +
+                                  " tier GPU p95 ceiling of " +
+                                  FormatNumber(gpu_p95_ceiling_us) + " us";
+                }
+            } else {
+                row.detail = why;
+            }
         }
         verdict.criteria.push_back(std::move(row));
     }

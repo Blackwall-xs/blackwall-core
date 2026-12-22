@@ -573,8 +573,15 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12_DEBUG", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #944: the copy shape compatibility plan changes which copies
+        // reach the host at run time; it changes no cached bytes and no cache
+        // identity.
+        {"BLACKWALL_D3D12X_COPY_COMPAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #928: the resolve validation plan changes which resolves reach
+        // the host at run time; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_D3D12X_RESOLVE_VALIDATION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_TRANSLATE", WarmEnvCacheClass::kCacheAffecting},
         // Issue #763: the shim recording path reads this once per process; the
         // recording is runtime only, so it invalidates no cached translation.

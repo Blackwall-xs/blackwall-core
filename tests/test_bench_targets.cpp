@@ -99,6 +99,13 @@ AdapterMeasurement CompleteAdapter(const std::string& description, double fps) {
     adapter.memory.commit_bytes = 56ull * 1024ull * 1024ull;
     adapter.memory.peak_rss_bytes = 64ull * 1024ull * 1024ull;
     adapter.memory.peak_commit_bytes = 80ull * 1024ull * 1024ull;
+    // Issue #952: a measured per-frame GPU execution time inside the synthetic
+    // profile's and both tiers' GPU time ceilings.
+    adapter.gpu_time.measured = true;
+    adapter.gpu_time.frames = 100;
+    adapter.gpu_time.mean_ms = 4.0;
+    adapter.gpu_time.p95_ms = 6.0;
+    adapter.gpu_time.max_ms = 8.0;
     AddRung(adapter, 1280, 720, adapter.output_resolution);
     AddRung(adapter, 1920, 1080, adapter.output_resolution);
     AddRung(adapter, 2560, 1440, adapter.output_resolution);
@@ -152,8 +159,11 @@ void TestSyntheticProfileSetsEveryMetric() {
     SX_REQUIRE(targets.title_id == "blackwall-synthetic");
     SX_REQUIRE(!targets.source.empty());
     // One threshold per Stage 4 metric: a profile that misses one leaves the
-    // report silent about it rather than failing it.
-    SX_REQUIRE(targets.targets.size() == 10);
+    // report silent about it rather than failing it. Issue #952 adds the two
+    // GPU time rows, so the profile now sets twelve thresholds.
+    SX_REQUIRE(targets.targets.size() == 12);
+    SX_REQUIRE(FindTarget(targets, Stage4Metric::GpuTimeMeanMs) != nullptr);
+    SX_REQUIRE(FindTarget(targets, Stage4Metric::GpuTimeP95Ms) != nullptr);
 }
 
 void TestGenericProfileSetsNoThreshold() {
@@ -168,7 +178,13 @@ void TestMetricNamesUnitsAndDirections() {
     SX_REQUIRE(std::string(Stage4MetricName(Stage4Metric::PeakCommitBytes)) == "peak_commit_bytes");
     SX_REQUIRE(std::string(Stage4MetricName(Stage4Metric::LadderScaledRungs)) ==
                "ladder_scaled_rungs");
+    SX_REQUIRE(std::string(Stage4MetricName(Stage4Metric::GpuTimeMeanMs)) ==
+               "gpu_time_mean_ms");
+    SX_REQUIRE(std::string(Stage4MetricName(Stage4Metric::GpuTimeP95Ms)) ==
+               "gpu_time_p95_ms");
     SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::FrameTimeP99Ms)) == "ms");
+    SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::GpuTimeMeanMs)) == "ms");
+    SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::GpuTimeP95Ms)) == "ms");
     SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::PresentedFps)) == "fps");
     SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::BytesCopiedPerFrame)) == "bytes");
     SX_REQUIRE(std::string(Stage4MetricUnit(Stage4Metric::LadderRungs)) == "count");
@@ -180,6 +196,8 @@ void TestMetricNamesUnitsAndDirections() {
     SX_REQUIRE(!Stage4MetricAtLeast(Stage4Metric::FrameTimeMeanMs));
     SX_REQUIRE(!Stage4MetricAtLeast(Stage4Metric::BytesCopiedPerFrame));
     SX_REQUIRE(!Stage4MetricAtLeast(Stage4Metric::PeakRssBytes));
+    SX_REQUIRE(!Stage4MetricAtLeast(Stage4Metric::GpuTimeMeanMs));
+    SX_REQUIRE(!Stage4MetricAtLeast(Stage4Metric::GpuTimeP95Ms));
 }
 
 void TestCompleteMeasurementPassesBothGates() {
@@ -189,7 +207,13 @@ void TestCompleteMeasurementPassesBothGates() {
     SX_REQUIRE(verdict.measured_per_title);
     SX_REQUIRE(verdict.targets_met);
     SX_REQUIRE(Stage4Passed(verdict));
-    SX_REQUIRE(verdict.metrics.size() == 10);
+    SX_REQUIRE(verdict.metrics.size() == 12);
+    const Stage4MetricResult* gpu_mean = FindMetric(verdict, Stage4Metric::GpuTimeMeanMs);
+    const Stage4MetricResult* gpu_p95 = FindMetric(verdict, Stage4Metric::GpuTimeP95Ms);
+    SX_REQUIRE(gpu_mean != nullptr && gpu_mean->measured && gpu_mean->value == 4.0);
+    SX_REQUIRE(gpu_p95 != nullptr && gpu_p95->measured && gpu_p95->value == 6.0);
+    SX_REQUIRE(gpu_mean->has_target && gpu_mean->target_met);
+    SX_REQUIRE(gpu_p95->has_target && gpu_p95->target_met);
     // The worst adapter's ladder is three rungs with two of them at an internal
     // resolution other than the output, which is the floor the profile states.
     const Stage4MetricResult* rungs = FindMetric(verdict, Stage4Metric::LadderRungs);
@@ -375,6 +399,12 @@ void TestBudgetTiersExposeThresholds() {
     SX_REQUIRE(Near(sixty.frame_time_mean_ms, 1000.0 / 60.0));
     SX_REQUIRE(Near(sixty.frame_time_p95_ms, 25.0));
     SX_REQUIRE(Near(sixty.frame_time_p99_ms, 2.0 * 1000.0 / 60.0));
+    // Issue #952: both tiers set GPU time ceilings at the frame budget for the
+    // mean and 1.5x the budget for the p95.
+    SX_REQUIRE(Near(thirty.gpu_time_mean_ms, 1000.0 / 30.0));
+    SX_REQUIRE(Near(thirty.gpu_time_p95_ms, 1.5 * 1000.0 / 30.0));
+    SX_REQUIRE(Near(sixty.gpu_time_mean_ms, 1000.0 / 60.0));
+    SX_REQUIRE(Near(sixty.gpu_time_p95_ms, 25.0));
     // A generic tier needs one ladder rung and no scaled rung: the synthetic
     // three-rung ladder is not part of the tier.
     SX_REQUIRE(thirty.ladder_rungs == 1.0 && thirty.ladder_scaled_rungs == 0.0);
@@ -387,9 +417,10 @@ void TestBudgetTiersExposeThresholds() {
         SX_REQUIRE(targets.title_id == "any-package");
         SX_REQUIRE(targets.budget_tier == budget.id);
         SX_REQUIRE(Contains(targets.source, budget.id));
-        // Frame-time, percentile and rung rows all carry a threshold; the
-        // memory and copy rows belong to the harness, not to a tier.
-        SX_REQUIRE(targets.targets.size() == 7);
+        // Frame-time, GPU-time, percentile and rung rows all carry a
+        // threshold; the memory and copy rows belong to the harness, not to a
+        // tier. Issue #952 adds the two GPU time rows to both tiers.
+        SX_REQUIRE(targets.targets.size() == 9);
         const Stage4Target* mean = FindTarget(targets, Stage4Metric::FrameTimeMeanMs);
         const Stage4Target* p95 = FindTarget(targets, Stage4Metric::FrameTimeP95Ms);
         const Stage4Target* p99 = FindTarget(targets, Stage4Metric::FrameTimeP99Ms);
@@ -397,6 +428,8 @@ void TestBudgetTiersExposeThresholds() {
         const Stage4Target* presented = FindTarget(targets, Stage4Metric::PresentedFps);
         const Stage4Target* rungs = FindTarget(targets, Stage4Metric::LadderRungs);
         const Stage4Target* scaled = FindTarget(targets, Stage4Metric::LadderScaledRungs);
+        const Stage4Target* gpu_mean = FindTarget(targets, Stage4Metric::GpuTimeMeanMs);
+        const Stage4Target* gpu_p95 = FindTarget(targets, Stage4Metric::GpuTimeP95Ms);
         SX_REQUIRE(mean != nullptr && Near(mean->value, budget.frame_time_mean_ms));
         SX_REQUIRE(p95 != nullptr && Near(p95->value, budget.frame_time_p95_ms));
         SX_REQUIRE(p99 != nullptr && Near(p99->value, budget.frame_time_p99_ms));
@@ -404,6 +437,8 @@ void TestBudgetTiersExposeThresholds() {
         SX_REQUIRE(presented != nullptr && Near(presented->value, budget.target_fps));
         SX_REQUIRE(rungs != nullptr && rungs->value == budget.ladder_rungs);
         SX_REQUIRE(scaled != nullptr && scaled->value == budget.ladder_scaled_rungs);
+        SX_REQUIRE(gpu_mean != nullptr && Near(gpu_mean->value, budget.gpu_time_mean_ms));
+        SX_REQUIRE(gpu_p95 != nullptr && Near(gpu_p95->value, budget.gpu_time_p95_ms));
         SX_REQUIRE(FindTarget(targets, Stage4Metric::BytesCopiedPerFrame) == nullptr);
         SX_REQUIRE(FindTarget(targets, Stage4Metric::PeakRssBytes) == nullptr);
         SX_REQUIRE(FindTarget(targets, Stage4Metric::PeakCommitBytes) == nullptr);
@@ -594,7 +629,7 @@ void TestMemoryBandCeilingsComeFromTheBandPolicy() {
         Stage4BudgetTierTargets("any-package", Stage4BudgetTier::Fps60, band);
     SX_REQUIRE(targets.has_memory_band);
     SX_REQUIRE(targets.memory_band == band.band);
-    SX_REQUIRE(targets.targets.size() == 10);
+    SX_REQUIRE(targets.targets.size() == 12);
     SX_REQUIRE(Contains(targets.source, "16gib-plus"));
     const Stage4Target* copies = FindTarget(targets, Stage4Metric::BytesCopiedPerFrame);
     const Stage4Target* rss = FindTarget(targets, Stage4Metric::PeakRssBytes);
@@ -623,7 +658,7 @@ void TestTierWithoutBandMeasuresTheThreeRows() {
     // ceiling for them.
     const Stage4Targets targets = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps30);
     SX_REQUIRE(!targets.has_memory_band);
-    SX_REQUIRE(targets.targets.size() == 7);
+    SX_REQUIRE(targets.targets.size() == 9);
     const Stage4TierBudget budget = Stage4TierBudgetFor(Stage4BudgetTier::Fps30);
     SX_REQUIRE(!budget.has_memory_band);
     SX_REQUIRE(budget.bytes_copied_per_frame == 0.0 && budget.peak_rss_bytes == 0.0 &&
@@ -771,6 +806,62 @@ void TestBandOptionGovernsUnpublishedVram() {
     SX_REQUIRE(Contains(at_low.summary, "memory band under-4gib status is fail (rss)"));
 }
 
+void TestGpuTimeRowsUseTierCeilingsAndNamedReasons() {
+    // Issue #952: both tiers threshold the two GPU time rows at most, and a
+    // reading above a ceiling misses that row while the others stay met.
+    const Stage4Targets thirty = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps30);
+    const Stage4Targets sixty = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps60);
+    TitleMeasurement run = MeasurementAt(16.0, 24.0, 32.0);
+    run.adapters[0].gpu_time.mean_ms = 15.0;
+    run.adapters[0].gpu_time.p95_ms = 24.0;
+
+    const Stage4Verdict pass = EvaluateStage4(run, thirty, true);
+    SX_REQUIRE(pass.measured_per_title);
+    SX_REQUIRE(pass.targets_met);
+    SX_REQUIRE(FindMetric(pass, Stage4Metric::GpuTimeMeanMs)->at_least == false);
+    SX_REQUIRE(FindMetric(pass, Stage4Metric::GpuTimeP95Ms)->at_least == false);
+    SX_REQUIRE(Contains(pass.summary, "targets: PASS"));
+
+    run.adapters[0].gpu_time.p95_ms = 26000.0 / 1000.0;
+    const Stage4Verdict p95_miss = EvaluateStage4(run, sixty, true);
+    SX_REQUIRE(p95_miss.measured_per_title);
+    SX_REQUIRE(!p95_miss.targets_met);
+    const Stage4MetricResult* gpu_p95 = FindMetric(p95_miss, Stage4Metric::GpuTimeP95Ms);
+    const Stage4MetricResult* gpu_mean = FindMetric(p95_miss, Stage4Metric::GpuTimeMeanMs);
+    SX_REQUIRE(gpu_p95 != nullptr && gpu_p95->has_target && !gpu_p95->target_met);
+    SX_REQUIRE(gpu_mean != nullptr && gpu_mean->has_target && gpu_mean->target_met);
+    SX_REQUIRE(!Stage4Passed(p95_miss));
+
+    // A missed GPU mean ceiling misses too, and the 30fps tier accepts both
+    // GPU time values that the 60fps tier refuses.
+    run.adapters[0].gpu_time.mean_ms = 30.0;
+    run.adapters[0].gpu_time.p95_ms = 40.0;
+    const Stage4Verdict at_30_gpu = EvaluateStage4(run, thirty, true);
+    SX_REQUIRE(FindMetric(at_30_gpu, Stage4Metric::GpuTimeMeanMs)->target_met);
+    SX_REQUIRE(FindMetric(at_30_gpu, Stage4Metric::GpuTimeP95Ms)->target_met);
+    const Stage4Verdict at_60_gpu = EvaluateStage4(run, sixty, true);
+    SX_REQUIRE(!FindMetric(at_60_gpu, Stage4Metric::GpuTimeMeanMs)->target_met);
+    SX_REQUIRE(!FindMetric(at_60_gpu, Stage4Metric::GpuTimeP95Ms)->target_met);
+    run.adapters[0].gpu_time.mean_ms = 40.0;
+    run.adapters[0].gpu_time.p95_ms = 40.0;
+    SX_REQUIRE(!FindMetric(EvaluateStage4(run, thirty, true), Stage4Metric::GpuTimeMeanMs)->target_met);
+    SX_REQUIRE(FindMetric(EvaluateStage4(run, thirty, true), Stage4Metric::GpuTimeP95Ms)->target_met);
+
+    // A row with no GPU time reading is unmeasured with a reason naming the
+    // missing reading instead of a value of zero.
+    TitleMeasurement no_gpu = CompleteMeasurement("some-title");
+    no_gpu.adapters[0].gpu_time = blackwall::bench::Stage4GpuTime{};
+    const Stage4Verdict missing = EvaluateStage4(no_gpu, sixty, false);
+    SX_REQUIRE(!missing.measured_per_title);
+    for (const Stage4Metric metric :
+         {Stage4Metric::GpuTimeMeanMs, Stage4Metric::GpuTimeP95Ms}) {
+        const Stage4MetricResult* row = FindMetric(missing, metric);
+        SX_REQUIRE(row != nullptr && !row->measured);
+        SX_REQUIRE(Contains(row->note, "GPU execution time"));
+        SX_REQUIRE(Contains(row->note, "test adapter"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -798,6 +889,7 @@ int main() {
     TestParseMemoryBand();
     TestMemoryBandFailFlipsTargetsMet();
     TestBandOptionGovernsUnpublishedVram();
+    TestGpuTimeRowsUseTierCeilingsAndNamedReasons();
     std::printf("test_bench_targets: all checks passed\n");
     return 0;
 }

@@ -121,6 +121,8 @@ struct Evidence {
     double pacing_hitches = 0.0;
     double pacing_frames = 3600.0;
     double pacing_seconds = kPlayabilitySustainedWindowSeconds;
+    bool include_pacing_gpu_p95 = false;
+    double pacing_gpu_p95_us = 20000.0;
     bool include_input = true;
     bool input_present = true;
     bool include_input_latency = true;
@@ -184,7 +186,11 @@ struct Evidence {
                     ",\"p99_us\":" + Number(pacing_p99_us) +
                     ",\"hitches\":" + Number(pacing_hitches) +
                     ",\"frames\":" + Number(pacing_frames) +
-                    ",\"seconds\":" + Number(pacing_seconds) + "}";
+                    ",\"seconds\":" + Number(pacing_seconds);
+            if (include_pacing_gpu_p95) {
+                json += ",\"gpu_p95_us\":" + Number(pacing_gpu_p95_us);
+            }
+            json += "}";
         }
         if (include_input) {
             json += std::string(",\"input\":{\"present\":") +
@@ -1289,6 +1295,70 @@ void TestFramePacingCriterion() {
         VerifyPlayabilityEvidence(hitches_over_frames.Build());
     SX_REQUIRE(!RowPassed(over_frames_verdict, PlayabilityCriterion::FramePacing));
     SX_REQUIRE(HasMissing(over_frames_verdict, "pacing.hitches"));
+
+    // Issue #952: the optional pacing.gpu_p95_us member. A record without it
+    // keeps the exact earlier verdict and detail; a record carrying it inside
+    // the tier's GPU p95 ceiling passes and names the GPU reading, and one
+    // above the ceiling fails frame_pacing naming the member and the ceiling
+    // while evidence_completeness still passes.
+    const PlayabilityVerdict legacy = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(legacy.passed());
+    SX_REQUIRE(Row(legacy, PlayabilityCriterion::FramePacing).detail ==
+               Row(passing, PlayabilityCriterion::FramePacing).detail);
+    SX_REQUIRE(!HasMissing(legacy, "pacing.gpu_p95_us"));
+
+    Evidence gpu_ok;
+    gpu_ok.include_pacing_gpu_p95 = true;
+    gpu_ok.pacing_gpu_p95_us = 25000.0;
+    const PlayabilityVerdict gpu_ok_verdict = VerifyPlayabilityEvidence(gpu_ok.Build());
+    SX_REQUIRE(gpu_ok_verdict.passed());
+    SX_REQUIRE(RowPassed(gpu_ok_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(gpu_ok_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "gpu p95"));
+    SX_REQUIRE(!HasMissing(gpu_ok_verdict, "pacing.gpu_p95_us"));
+
+    Evidence gpu_breach;
+    gpu_breach.include_pacing_gpu_p95 = true;
+    gpu_breach.pacing_gpu_p95_us = 25001.0;
+    const PlayabilityVerdict gpu_breach_verdict =
+        VerifyPlayabilityEvidence(gpu_breach.Build());
+    SX_REQUIRE(gpu_breach_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(gpu_breach_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(gpu_breach_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.gpu_p95_us"));
+    SX_REQUIRE(Contains(Row(gpu_breach_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "GPU p95 ceiling of 25000.000 us"));
+    SX_REQUIRE(RowPassed(gpu_breach_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(gpu_breach_verdict.summary, "frame_pacing"));
+
+    // The tier selects the GPU p95 ceiling: 40000 us passes at 30fps and fails
+    // at 60fps.
+    Evidence gpu_30;
+    gpu_30.tier = "30fps";
+    gpu_30.presented_fps = 30.2;
+    gpu_30.pacing_p95_us = 40000.0;
+    gpu_30.pacing_p99_us = 60000.0;
+    gpu_30.include_pacing_gpu_p95 = true;
+    gpu_30.pacing_gpu_p95_us = 40000.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(gpu_30.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence gpu_60 = gpu_30;
+    gpu_60.tier = "60fps";
+    gpu_60.presented_fps = 60.2;
+    const PlayabilityVerdict gpu_60_verdict = VerifyPlayabilityEvidence(gpu_60.Build());
+    SX_REQUIRE(!RowPassed(gpu_60_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(gpu_60_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.gpu_p95_us"));
+
+    // An invalid optional value is named as an invalid field and fails the
+    // criterion instead of being ignored or refused.
+    Evidence gpu_fractional;
+    gpu_fractional.include_pacing_gpu_p95 = true;
+    gpu_fractional.pacing_gpu_p95_us = 20000.5;
+    const PlayabilityVerdict gpu_fractional_verdict =
+        VerifyPlayabilityEvidence(gpu_fractional.Build());
+    SX_REQUIRE(!RowPassed(gpu_fractional_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(gpu_fractional_verdict, "pacing.gpu_p95_us"));
 }
 
 void TestMalformedAndRefusals() {

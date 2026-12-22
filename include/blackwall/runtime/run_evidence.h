@@ -122,6 +122,32 @@ std::string RunEvidenceDirectoryPath(const std::string& directory, const char* f
 // leaves the switch untouched and answers empty. The boot-mode environment
 // guard snapshots the switch before this runs and restores it on return.
 std::string PublishRunEvidenceAvSyncPath(const std::string& directory);
+// Issue #924: the sibling artifact path beside one live evidence record. For a
+// record at `dir/name.json` and artifact `av-sync.json`, answers
+// `dir/name.av-sync.json`; a path with no extension answers the same shape from
+// its file name. Empty record path or artifact answers empty.
+std::string RunEvidenceSiblingPath(const std::string& record_path, const char* artifact);
+// Issue #924: the audio, AV-sync, input and save artifact paths beside one live
+// evidence record.
+struct RunEvidenceSiblingPaths {
+    std::string av_sync_path;
+    std::string audio_path;
+    std::string input_path;
+    std::string save_path;
+};
+// Issue #924: derives the sibling artifact paths beside `record_path`.
+RunEvidenceSiblingPaths DeriveRunEvidenceSiblingPaths(const std::string& record_path);
+// Issue #924: arms the AV-sync producer, the audio fold, the input evidence and
+// the save evidence switches to the sibling artifact paths beside `record_path`
+// when the caller named no path for them (both the Win32 environment block and
+// the C runtime copy), so one --evidence-out flag lets the live record fold the
+// documents the same run produces. An explicit caller value wins and is left
+// untouched; when the caller named only one of the AV-sync producer path and
+// the audio fold path, the other follows it instead of deriving a sibling. An
+// empty record path leaves every switch untouched and answers empty paths. The
+// boot-mode environment guard snapshots these switches before this runs and
+// restores them when the boot returns. Answers the paths now in effect.
+RunEvidenceSiblingPaths PublishRunEvidenceSiblingPaths(const std::string& record_path);
 // The run manifest (`run.json`) carrying only the schema and the title id.
 // Refuses an empty or path-like title id: the document carries no path and no
 // title name beyond the title id contract. Empty on refusal, error set.
@@ -306,6 +332,11 @@ struct RunEvidenceRecord {
     uint64_t pacing_hitches = 0;
     uint64_t pacing_frames = 0;
     double pacing_seconds = 0.0;
+    // Issue #952: the optional GPU p95 member of the pacing object. Written
+    // only when the frames carried gpu_us, so a record without GPU time keeps
+    // its earlier pacing shape.
+    bool has_pacing_gpu_p95 = false;
+    uint64_t pacing_gpu_p95_us = 0;
 
     bool input_present = false;
     std::string input_json;
