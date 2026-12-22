@@ -48,6 +48,7 @@
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/dstorage_scheduler.h"
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/hle_api.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -460,9 +461,26 @@ struct Entry {
     bool cancelled = false;
 };
 
+uint32_t FenceAddRef(void* fence) {
+    if (!fence) return 0;
+    void* const* vtable = *static_cast<void* const* const*>(fence);
+    if (!vtable || !vtable[1]) return 0;
+    using AddRefFn = uint32_t(WINAPI*)(void*);
+    return reinterpret_cast<AddRefFn>(vtable[1])(fence);
+}
+
+void FenceRelease(void* fence) {
+    if (!fence) return;
+    void* const* vtable = *static_cast<void* const* const*>(fence);
+    if (!vtable || !vtable[2]) return;
+    using ReleaseFn = uint32_t(WINAPI*)(void*);
+    reinterpret_cast<ReleaseFn>(vtable[2])(fence);
+}
+
 void ReleaseEntry(const Entry& entry) {
     if (entry.file) ObjectRelease(entry.file);
     if (entry.status) ObjectRelease(entry.status);
+    if (entry.fence) FenceRelease(entry.fence);
     // The duplicate an EnqueueSetEvent entry holds is released here, whether
     // the entry has run or the queue is destroyed with it still waiting.
     if (entry.event) CloseHandle(entry.event);
@@ -573,19 +591,29 @@ void ArbiterNoteWork(int slot) {
     arbiter.cv.notify_all();
 }
 
-// Blocks until this queue holds the turn, answering false when the queue is being
-// destroyed instead. Exactly one grant is made per turn, so the weights are spent
-// on requests that actually run.
+// Reserves and consumes one scheduler turn for this queue, answering false when
+// the queue is being destroyed instead. The turn is consumed before the entry
+// runs, so blocking disk I/O and CPU decode in one queue do not hold the global
+// Arbiter while other queues' entries can run. The next wheel slot is reserved
+// while its queue is still work-ready, which keeps the weighted turn counts in
+// priority order even when entries overlap.
 bool ArbiterWaitTurn(Queue* queue) {
     Arbiter& arbiter = TheArbiter();
     const int slot = queue->schedule_slot;
     if (slot < 0) return true;
     std::unique_lock<std::mutex> lock(arbiter.mu);
+    if (static_cast<size_t>(slot) >= arbiter.ready.size()) return true;
     arbiter.ready[static_cast<size_t>(slot)] = 1;
     for (;;) {
-        if (queue->stopping.load()) return false;
+        if (queue->stopping.load()) {
+            if (arbiter.holder == slot) arbiter.holder = -1;
+            arbiter.cv.notify_all();
+            return false;
+        }
         if (arbiter.holder == slot) {
+            arbiter.holder = -1;
             ++queue->turns;
+            arbiter.cv.notify_all();
             return true;
         }
         if (arbiter.holder == -1) {
@@ -593,25 +621,25 @@ bool ArbiterWaitTurn(Queue* queue) {
             if (pick >= 0) {
                 arbiter.holder = pick;
                 arbiter.cv.notify_all();
-                if (pick == slot) {
-                    ++queue->turns;
-                    return true;
-                }
+                continue;
             }
         }
         arbiter.cv.wait(lock);
     }
 }
 
+// Records whether this queue still has submitted entries after the entry that
+// just consumed its turn was popped. The turn itself was already consumed by
+// ArbiterWaitTurn, so independent queues can now overlap their blocking work.
 void ArbiterDropTurn(Queue* queue, bool more_waiting) {
     Arbiter& arbiter = TheArbiter();
     const int slot = queue->schedule_slot;
     if (slot < 0) return;
     std::lock_guard<std::mutex> lock(arbiter.mu);
-    arbiter.holder = -1;
-    if (!more_waiting && static_cast<size_t>(slot) < arbiter.ready.size()) {
-        arbiter.ready[static_cast<size_t>(slot)] = 0;
+    if (static_cast<size_t>(slot) < arbiter.ready.size()) {
+        arbiter.ready[static_cast<size_t>(slot)] = more_waiting ? 1 : 0;
     }
+    if (arbiter.holder == slot) arbiter.holder = -1;
     arbiter.cv.notify_all();
 }
 
@@ -647,15 +675,25 @@ int32_t PlaceSwizzled(
     uint32_t bc_format,
     uint32_t box,
     const std::vector<uint8_t>& decoded) {
-    const uint32_t width = box & 0xFFFFu;
-    const uint32_t height = box >> 16;
-    if (width == 0 || height == 0) return kInvalidArg;
-
     uint32_t block_bytes = 0;
     uint32_t dxgi_format = 0;
     if (!bwio::DsBcPackBlockBytes(static_cast<uint8_t>(bc_format), &block_bytes) ||
         !bwio::DsBcPackDxgiFormat(static_cast<uint8_t>(bc_format), &dxgi_format)) {
         DS_TRACE(4, "swizzled destination names no BC format (%u)", bc_format);
+        return kInvalidArg;
+    }
+    uint32_t width = box & 0xFFFFu;
+    uint32_t height = box >> 16;
+    if (box == 0) {
+        // No explicit box: place the decoded blocks as one linear row of
+        // blocks in the standard default swizzle placement.
+        if (decoded.empty()) return kOk;
+        if (decoded.size() % block_bytes != 0) return kInvalidArg;
+        const uint64_t blocks = decoded.size() / block_bytes;
+        if (blocks > 0xFFFFull) return kInvalidArg;
+        width = static_cast<uint32_t>(blocks);
+        height = 1;
+    } else if (width == 0 || height == 0) {
         return kInvalidArg;
     }
     if (decoded.size() != static_cast<size_t>(width) * height * block_bytes) {
@@ -700,6 +738,32 @@ int32_t PlaceSwizzled(
     return kOk;
 }
 
+// Reads at an explicit offset on a handle opened FILE_FLAG_OVERLAPPED, waiting
+// for an asynchronous completion when the host returns ERROR_IO_PENDING. A
+// synchronous handle takes the same path and completes inline.
+bool ReadFileAt(HANDLE handle, void* destination, uint32_t size, uint64_t offset,
+                uint32_t* out_read) {
+    OVERLAPPED at{};
+    at.Offset = static_cast<DWORD>(offset);
+    at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    DWORD read = 0;
+    BOOL ok = ReadFile(handle, destination, size, &read, &at);
+    if (!ok) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_IO_PENDING) {
+            SetLastError(error);
+            return false;
+        }
+        if (!GetOverlappedResult(handle, &at, &read, TRUE)) {
+            return false;
+        }
+        ok = TRUE;
+    }
+    if (!ok) return false;
+    *out_read = read;
+    return true;
+}
+
 int32_t RunRequest(const Queue* queue, const Entry& entry) {
     const Request& r = entry.request;
     const bool source_memory = (r.options & kOptSourceMemory) != 0;
@@ -737,11 +801,8 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
         }
         std::lock_guard<std::mutex> lock(entry.file->mu);
         if (entry.file->handle == INVALID_HANDLE_VALUE) return HresultFromWin32(ERROR_INVALID_HANDLE);
-        OVERLAPPED at{};
-        at.Offset = static_cast<DWORD>(r.file_offset);
-        at.OffsetHigh = static_cast<DWORD>(r.file_offset >> 32);
-        DWORD read = 0;
-        if (!ReadFile(entry.file->handle, destination, r.source_size, &read, &at)) {
+        uint32_t read = 0;
+        if (!ReadFileAt(entry.file->handle, destination, r.source_size, r.file_offset, &read)) {
             return HresultFromWin32(GetLastError());
         }
         return read == r.source_size ? kOk : HresultFromWin32(ERROR_HANDLE_EOF);
@@ -753,11 +814,9 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
     } else {
         std::lock_guard<std::mutex> lock(entry.file->mu);
         if (entry.file->handle == INVALID_HANDLE_VALUE) return HresultFromWin32(ERROR_INVALID_HANDLE);
-        OVERLAPPED at{};
-        at.Offset = static_cast<DWORD>(r.file_offset);
-        at.OffsetHigh = static_cast<DWORD>(r.file_offset >> 32);
-        DWORD read = 0;
-        if (!ReadFile(entry.file->handle, source_bytes.data(), r.source_size, &read, &at)) {
+        uint32_t read = 0;
+        if (!ReadFileAt(entry.file->handle, source_bytes.data(), r.source_size, r.file_offset,
+                        &read)) {
             return HresultFromWin32(GetLastError());
         }
         if (read != r.source_size) return HresultFromWin32(ERROR_HANDLE_EOF);
@@ -905,8 +964,16 @@ void QueueRun(Queue* queue) {
             if (holds_turn) ArbiterDropTurn(queue, false);
             return;
         }
-        RunEntry(queue, entry);
+        {
+            std::lock_guard<std::mutex> lock(queue->mu);
+            more_waiting = !queue->submitted.empty();
+        }
+        // The scheduler turn is consumed before the entry runs, so this queue's
+        // blocking I/O and decode overlap other queues' entries. One worker per
+        // queue still retires entries strictly in order, keeping status, signal
+        // and event entries behind every request enqueued before them.
         ArbiterDropTurn(queue, more_waiting);
+        RunEntry(queue, entry);
         {
             std::lock_guard<std::mutex> lock(queue->mu);
             queue->running = false;
@@ -1017,6 +1084,7 @@ void WINAPI QueueEnqueueSignal(Object* self, void* fence, uint64_t value) {
     Entry entry;
     entry.kind = EntryKind::kSignal;
     entry.fence = fence;
+    FenceAddRef(fence);
     entry.fence_value = value;
     queue->signals_enqueued.fetch_add(1, std::memory_order_relaxed);
     EnqueueLocked(queue, entry);
@@ -1404,8 +1472,11 @@ int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void
     if (!out) return kPointer;
     *out = nullptr;
     if (!path) return kInvalidArg;
-    const HANDLE handle =
-        CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::wstring translated = blackwall::hle::TranslatePath(path);
+    const wchar_t* open_path = translated.empty() ? path : translated.c_str();
+    const HANDLE handle = CreateFileW(open_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                                      nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const int32_t hr = HresultFromWin32(GetLastError());
         // The guest's own OpenFile reaches the host's CreateFileW directly, so

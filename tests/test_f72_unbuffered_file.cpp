@@ -29,6 +29,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "blackwall/runtime/hle_api.h"
@@ -306,6 +307,51 @@ int main() {
             }
             CHECK(RegisteredHandleCount() == before2);
         }
+    }
+
+    // CreateFileA through a translated virtual drive records the unbuffered
+    // handle too, so an unaligned read falls back to the buffered reopen.
+    {
+        const std::wstring full(path);
+        const size_t slash = full.find_last_of(L"\\/");
+        CHECK(slash != std::wstring::npos);
+        const std::wstring dir = full.substr(0, slash);
+        const std::wstring name = full.substr(slash + 1);
+        char narrow_name[512] = {};
+        const int narrow_len = WideCharToMultiByte(CP_ACP, 0, name.c_str(), -1, narrow_name,
+                                                   static_cast<int>(sizeof(narrow_name)), nullptr,
+                                                   nullptr);
+        CHECK(narrow_len > 0);
+        blackwall::hle::MountDriveAt('Q', dir);
+        const std::string virtual_path = std::string("Q:\\") + narrow_name;
+
+        using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD,
+                                              DWORD, HANDLE);
+        auto create_a = reinterpret_cast<CreateFileAFn>(
+            OverrideFn("kernel32.dll", "CreateFileA"));
+        CHECK(create_a != nullptr);
+        if (create_a != nullptr) {
+            const size_t before_a = RegisteredHandleCount();
+            HANDLE opened_a = create_a(virtual_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+            CHECK(opened_a != INVALID_HANDLE_VALUE);
+            if (opened_a != INVALID_HANDLE_VALUE) {
+                CHECK(RegisteredHandleCount() == before_a + 1);
+                uint8_t small[100] = {};
+                DWORD got = 0;
+                CHECK(read_fn(opened_a, small, sizeof(small), &got, nullptr));
+                CHECK(got == sizeof(small));
+                for (size_t i = 0; i < sizeof(small); ++i) {
+                    if (small[i] != content[i]) {
+                        FAIL("CreateFileA translated unbuffered read wrong bytes");
+                        break;
+                    }
+                }
+                CHECK(close_fn(opened_a));
+            }
+            CHECK(RegisteredHandleCount() == before_a);
+        }
+        blackwall::hle::UnmountAll();
     }
 
     // A buffered reopen outlives nothing: an entry whose original handle the

@@ -98,7 +98,14 @@ public:
     Status Read(const PageReader& reader, uint64_t offset, uint64_t size,
                 std::vector<uint8_t>* out_bytes, std::vector<StreamingPageRange>* out_faults);
 
-    // The resident page that holds `offset`, or null.
+    // Copies the resident page that holds `offset` under the tracker lock.
+    // Answers false when the page is not resident; `out` may be null to test
+    // residency only.
+    bool ReadResidentPage(uint64_t offset, std::vector<uint8_t>* out) const;
+
+    // The resident page that holds `offset`, or null. The returned view is a
+    // per-thread copy taken under the lock, so eviction cannot invalidate it
+    // until the next call on the same thread.
     const std::vector<uint8_t>* ResidentPage(uint64_t offset) const;
 
     StreamingPageFaultStats Stats() const;

@@ -202,6 +202,34 @@ int main() {
         SX_CHECK(page != nullptr);
         SX_CHECK(std::memcmp(page->data(), data.data() + kPage, kPage) == 0);
 
+        // A resident-page view survives eviction and Reset because it is a copy
+        // taken under the tracker lock; the locked read answers the same bytes
+        // and refuses a page that was evicted.
+        {
+            std::vector<uint8_t> copied;
+            SX_CHECK(tracker.ReadResidentPage(0, &copied));
+            SX_CHECK(copied.size() == kPage);
+            SX_CHECK(std::memcmp(copied.data(), data.data(), kPage) == 0);
+            const uint8_t first_byte = page->at(0);
+            SX_CHECK(tracker.Read(reader.Reader(), 6 * kPage, 4 * kPage, nullptr, nullptr).ok());
+            SX_CHECK(tracker.ReadResidentPage(0, nullptr) == false);
+            SX_CHECK(page != nullptr && page->size() == kPage && page->at(0) == first_byte);
+            SX_CHECK(!tracker.ReadResidentPage(kPage, nullptr));
+            std::vector<uint8_t> resident;
+            SX_CHECK(tracker.ReadResidentPage(6 * kPage, &resident));
+            SX_CHECK(std::memcmp(resident.data(), data.data() + 6 * kPage, kPage) == 0);
+            tracker.Reset();
+            SX_CHECK(page != nullptr && page->size() == kPage && page->at(0) == first_byte);
+        }
+        // Restore the resident set the following checks rely on.
+        tracker.Reset();
+        SX_CHECK(tracker.Read(reader.Reader(), 0, 2 * kPage, nullptr, nullptr).ok());
+        stats = tracker.Stats();
+        SX_CHECK_EQ(stats.page_faults, 2u);
+        SX_CHECK_EQ(stats.resident_hits, 0u);
+        page = tracker.ResidentPage(kPage + 3);
+        SX_CHECK(page != nullptr);
+
         // Six byte reads would evict down to the four-page budget.
         faults.clear();
         SX_CHECK(tracker.Read(reader.Reader(), 10 * kPage, kPage, nullptr, &faults).ok());
@@ -235,6 +263,12 @@ int main() {
         // A read past the end of the stream is the reader's own error.
         faults.clear();
         SX_CHECK(!tracker.Read(reader.Reader(), data.size(), 1, nullptr, &faults).ok());
+
+        // A range whose offset + size wraps uint64_t is refused rather than
+        // turning into a small range at the start of the stream.
+        faults.clear();
+        SX_CHECK(!tracker.Read(reader.Reader(), 0xFFFFFFFFFFFFFFF0ull, 32, nullptr, &faults).ok());
+        SX_CHECK(!tracker.Read(reader.Reader(), 0xFFFFFFFFFFFFFFFFull, 2, nullptr, &faults).ok());
 
         // An empty range is a request with no pages.
         tracker.Reset();
