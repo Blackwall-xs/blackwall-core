@@ -663,11 +663,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
     if (config_.enable_xmem_mapping) {
-        xmem_ = std::make_unique<XMemRuntime>();
+        // Issue #1014: point at the process-wide runtime the shims use, so the
+        // runner does not build a second, isolated mapping engine beside them.
+        xmem_ = &SharedXMemRuntime();
         const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
         const Status xmem_status = xmem_->Initialize(adapter_info);
         if (!xmem_status.ok()) {
-            xmem_.reset();
+            xmem_ = nullptr;
             return xmem_status;
         }
         std::cout << "[Blackwall][xmem] mode=" << XMemVirtualAllocator::MappingModeName()

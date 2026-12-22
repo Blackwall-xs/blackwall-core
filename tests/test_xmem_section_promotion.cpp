@@ -182,6 +182,8 @@ void TestPromoteAndReadBack() {
     SX_REQUIRE(st.ok());
     SX_REQUIRE(section != nullptr);
     SX_REQUIRE(promoter.IsPromoted(reinterpret_cast<uint64_t>(span.base)));
+    SX_REQUIRE(ReadXMemSectionPromoterIsPromotedFromFreshViewForTest(
+        reinterpret_cast<uint64_t>(span.base)));
 
     // The bytes are the same through the identity addresses: the swap changed
     // the backing, never the meaning of the address.
@@ -210,6 +212,8 @@ void TestPromoteAndReadBack() {
 
     SX_REQUIRE(promoter.Release(reinterpret_cast<uint64_t>(span.base)).ok());
     SX_REQUIRE(!promoter.IsPromoted(reinterpret_cast<uint64_t>(span.base)));
+    SX_REQUIRE(!ReadXMemSectionPromoterIsPromotedFromFreshViewForTest(
+        reinterpret_cast<uint64_t>(span.base)));
     // Closing the section leaves the views alive: the identity addresses keep
     // reading the promoted bytes until the allocator tears the range down.
     SX_REQUIRE(bytes[5] == 0x7E);
@@ -342,6 +346,20 @@ void TestFailedPromotionRollsBack() {
     SX_REQUIRE(bytes[9] == 0x44);
 }
 
+void TestI1014SharedPromoterStatsFreshView() {
+    XMemSectionPromoter& promoter = XMemSectionPromoter::Instance();
+    const XMemPromotionStats before = promoter.Stats();
+    XMemPromotionRequest empty;
+    void* section = nullptr;
+    SX_REQUIRE(!promoter.Promote(empty, XMemPromotionHost{}, &section).ok());
+    const XMemPromotionStats after = promoter.Stats();
+    SX_REQUIRE(after.promotion_failures == before.promotion_failures + 1);
+    const XMemPromotionStats fresh = ReadXMemSectionPromoterStatsFromFreshViewForTest();
+    SX_REQUIRE(fresh.promotion_failures == after.promotion_failures);
+    SX_REQUIRE(fresh.promotions == after.promotions);
+    SX_REQUIRE(fresh.releases == after.releases);
+}
+
 void TestPromotedSectionOpensAsHeap() {
     D3D12Backend backend;
     Status st = backend.Initialize(true, false);
@@ -403,6 +421,7 @@ int main() {
     TestConcurrentWriterNeverTorn();
     TestAliasPromotedWithPrimary();
     TestFailedPromotionRollsBack();
+    TestI1014SharedPromoterStatsFreshView();
     TestPromotedSectionOpensAsHeap();
 #endif
     std::printf("[test_xmem_section_promotion] ok\n");

@@ -2848,6 +2848,61 @@ void TestRuntimeSelfTest() {
     SX_REQUIRE(runtime.Allocator().MappedPageCount() == 0);
 }
 
+#if defined(_WIN32)
+void TestI1014SharedRegistryAndWatchFreshView() {
+    // Issue #1014: a second client of the registry sees the ranges the first
+    // client registered, and a fresh attachment to the PID mapping sees both
+    // the registry entry and the watch registration and counters.
+    XMemPageRegistry& registry = SharedXMemPageRegistry();
+    const size_t count_before = registry.Count();
+    const uint64_t base = 0x0000010140000000ull;
+    const uint64_t size = 2 * kXMemPageBytes;
+    SX_REQUIRE(registry
+                   .Register(base, size, kXMemPageRegistryKindHostPages, true)
+                   .ok());
+    SX_REQUIRE(registry.Count() == count_before + 1);
+
+    XMemPageRegistry second_client;
+    SX_REQUIRE(second_client.Count() == count_before + 1);
+    SX_REQUIRE(SharedXMemPageRegistryHasRangeFromFreshViewForTest(base, size));
+    SX_REQUIRE(registry.Unregister(base).ok());
+    SX_REQUIRE(second_client.Count() == count_before);
+
+    const uint64_t pages_base = 0x0000010141000000ull;
+    const std::vector<XMemPfn> frames{11, 22, 33};
+    SX_REQUIRE(second_client
+                   .RegisterPages(pages_base, 3 * kXMemPageBytes, frames, kXMemPageBytes,
+                                  kXMemPageRegistryKindHostPages, true)
+                   .ok());
+    SX_REQUIRE(registry.PageFrame(pages_base + kXMemPageBytes) == 22);
+    SX_REQUIRE(second_client.PageFrame(pages_base + 2 * kXMemPageBytes) == 33);
+    SX_REQUIRE(registry.Unregister(pages_base).ok());
+
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t watch_base = 0x0000010142000000ull;
+    const uint64_t watch_size = 2 * kXMemPageBytes;
+    const size_t registered_before = watch.RegisteredRangeCount();
+    SX_REQUIRE(watch.RegisterRange(watch_base, watch_size).ok());
+    XMemDirtyWatchSharedView view = ReadXMemDirtyWatchSharedViewForTest();
+    SX_REQUIRE(view.registered_ranges == registered_before + 1);
+
+    void* block = VirtualAlloc(nullptr, kXMemPageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(block != nullptr);
+    const uint64_t protected_before = watch.ProtectedRangeCount();
+    const uint64_t bytes_before = watch.WatchedByteCount();
+    const uint64_t token = 0x0000010140000001ull;
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, token, 5).ok());
+    view = ReadXMemDirtyWatchSharedViewForTest();
+    SX_REQUIRE(view.protected_ranges == protected_before + 1);
+    SX_REQUIRE(view.watched_bytes == bytes_before + kXMemPageBytes);
+    SX_REQUIRE(view.watched_pages >= 1);
+    watch.Unwatch(block, kXMemPageBytes);
+    VirtualFree(block, 0, MEM_RELEASE);
+    watch.UnregisterRange(watch_base, watch_size);
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
+}
+#endif
+
 void TestRuntimeIsOptIn() {
     // Class B switch: off by default on every host, so a normal boot never
     // builds the engine.
@@ -3035,6 +3090,9 @@ int main(int argc, char** argv) {
         {"guest-route-protection-counters", TestGuestRouteProtectionCounters},
         {"dirty-watch-protection-counters", TestDirtyWatchProtectionCounters},
         {"runtime-selftest", TestRuntimeSelfTest},
+#if defined(_WIN32)
+        {"i1014-shared-registry-and-watch", TestI1014SharedRegistryAndWatchFreshView},
+#endif
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)
         {"d3d12-heap-plan-on-adapter", TestD3D12HeapPlanOnAdapter},

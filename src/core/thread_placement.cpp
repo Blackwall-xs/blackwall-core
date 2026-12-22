@@ -104,6 +104,137 @@ uint32_t BestHomeCcd(const CpuTopology& topology) {
     return home;
 }
 
+#if defined(_WIN32)
+
+// Issue #1014: the placement service is linked into every module of the
+// process, so its configuration, topology override and counters live in one
+// named process-scoped mapping keyed by the process id. The spin lock in the
+// page is the only lock across modules.
+constexpr uint32_t kSharedPlacementMaxProcessors = 512;
+
+struct SharedPlacementProcessor {
+    uint32_t index = 0;
+    uint32_t group = 0;
+    uint32_t core_id = 0;
+    uint32_t smt_index = 0;
+    uint32_t ccd = 0;
+    uint8_t bit = 0;
+    uint8_t core_class = 0;
+    uint16_t reserved = 0;
+};
+
+struct SharedPlacementBlock {
+    volatile LONG lock;
+    uint32_t initialized;
+    uint32_t enabled;
+    uint32_t selection_mode;
+    uint32_t selection_count;
+    uint32_t selection_valid;
+    uint32_t selection_processor_count;
+    uint32_t selection_processors[kSharedPlacementMaxProcessors];
+    uint32_t reserved_cores;
+    uint32_t reserved_valid;
+    uint32_t remaps;
+    uint32_t remap_failures;
+    uint32_t config_generation;
+    uint32_t topology_generation;
+    uint32_t topology_explicit;
+    uint32_t topology_count;
+    SharedPlacementProcessor topology[kSharedPlacementMaxProcessors];
+};
+
+SharedPlacementBlock* SharedPlacementBlockForProcess() {
+    static SharedPlacementBlock* block = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallThreadPlacement-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedPlacementBlock), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedPlacementBlock));
+            if (view != nullptr) {
+                block = static_cast<SharedPlacementBlock*>(view);
+            }
+        }
+    });
+    static SharedPlacementBlock local{};
+    return block != nullptr ? block : &local;
+}
+
+void LockSharedPlacement(SharedPlacementBlock& block) {
+    while (InterlockedCompareExchange(&block.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockSharedPlacement(SharedPlacementBlock& block) { InterlockedExchange(&block.lock, 0); }
+
+void EnsureSharedPlacementInitializedLocked(SharedPlacementBlock& block) {
+    if (block.initialized != 0) {
+        return;
+    }
+    block.enabled = 0;
+    block.selection_mode = static_cast<uint32_t>(CoreSelectionMode::Automatic);
+    block.selection_count = 0;
+    block.selection_valid = 1;
+    block.selection_processor_count = 0;
+    block.reserved_cores = 0;
+    block.reserved_valid = 1;
+    block.remaps = 0;
+    block.remap_failures = 0;
+    block.config_generation = 1;
+    block.topology_generation = 1;
+    block.topology_explicit = 0;
+    block.topology_count = 0;
+    block.initialized = 1;
+}
+
+void StoreSharedProcessor(SharedPlacementProcessor& out, const LogicalProcessor& processor) {
+    out.index = processor.index;
+    out.group = processor.group;
+    out.core_id = processor.core_id;
+    out.smt_index = processor.smt_index;
+    out.ccd = processor.ccd;
+    out.bit = processor.bit;
+    out.core_class = static_cast<uint8_t>(processor.core_class);
+    out.reserved = 0;
+}
+
+LogicalProcessor LoadSharedProcessor(const SharedPlacementProcessor& processor) {
+    LogicalProcessor out;
+    out.index = processor.index;
+    out.group = processor.group;
+    out.core_id = processor.core_id;
+    out.smt_index = processor.smt_index;
+    out.ccd = processor.ccd;
+    out.bit = processor.bit;
+    out.core_class = static_cast<CoreClass>(processor.core_class);
+    return out;
+}
+
+bool SharedPlacementCopyExplicitTopology(std::vector<LogicalProcessor>* out) {
+    SharedPlacementBlock& block = *SharedPlacementBlockForProcess();
+    LockSharedPlacement(block);
+    EnsureSharedPlacementInitializedLocked(block);
+    bool explicit_topology = block.topology_explicit != 0;
+    const uint32_t count = block.topology_count < kSharedPlacementMaxProcessors
+                               ? block.topology_count
+                               : kSharedPlacementMaxProcessors;
+    if (explicit_topology && out != nullptr) {
+        out->clear();
+        out->reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            out->push_back(LoadSharedProcessor(block.topology[i]));
+        }
+    }
+    UnlockSharedPlacement(block);
+    return explicit_topology;
+}
+
+#endif
+
 }  // namespace
 
 const char* CoreClassName(CoreClass core_class) {
@@ -767,23 +898,40 @@ AffinityRemap RemapConsoleAffinity(
         return remap;
     }
 
-    // Every remapped console thread is planned as a render thread: that is the
-    // policy that keeps a mask's threads off SMT siblings while primary
-    // performance-core threads are free, which is the whole point of the remap.
+    // Issue #1014: preserve the guest core identity instead of collapsing the
+    // mask to its popcount. Plan one render slot per guest bit up to the highest
+    // set bit, then map each set guest bit onto the slot at that same index. A
+    // single-bit mask 1<<n therefore lands on host slot n, so distinct guest
+    // cores (1<<0, 1<<1, 1<<2) land on distinct host cores instead of all on the
+    // first performance core. The plan still keeps render slots on primary
+    // performance-core threads while they are free.
+    uint32_t highest_bit = 0;
+    {
+        uint64_t scan = console_mask;
+        while ((scan >>= 1) != 0) {
+            ++highest_bit;
+        }
+    }
+    const uint32_t slots = highest_bit + 1u;
     const PlacementPlan plan = PlanThreadPlacement(
-        topology, {{ThreadRole::Render, remap.requested}}, policy);
+        topology, {{ThreadRole::Render, slots}}, policy);
 
     long first_group = -1;
     std::set<uint32_t> ccds;
-    for (const ThreadPlacement& placement : plan.placements) {
+    for (uint32_t bit = 0; bit < slots; ++bit) {
+        if (((console_mask >> bit) & 1ull) == 0) continue;
+        if (bit >= plan.placements.size()) continue;
+        const ThreadPlacement& placement = plan.placements[bit];
         if (!placement.placed) continue;
         // A SetThreadAffinityMask mask lives in one processor group. Threads the
         // plan put in another group cannot be named by it; a host with more than
         // 64 processors is rare and its mask is applied per group anyway.
         if (first_group < 0) first_group = static_cast<long>(placement.group);
         if (static_cast<uint32_t>(first_group) != placement.group) continue;
+        const uint64_t bit_mask = 1ull << (placement.logical_processor & 63u);
+        if ((remap.mask & bit_mask) != 0) continue;
         remap.placements.push_back(placement);
-        remap.mask |= 1ull << (placement.logical_processor & 63u);
+        remap.mask |= bit_mask;
         ++remap.remapped;
         if (placement.smt_sibling) {
             ++remap.smt_siblings;
@@ -1131,6 +1279,42 @@ ThreadPlacementService& ThreadPlacementService::Instance() {
     return service;
 }
 
+void ThreadPlacementService::SyncSharedStateLocked() const {
+#if defined(_WIN32)
+    SharedPlacementBlock& block = *SharedPlacementBlockForProcess();
+    LockSharedPlacement(block);
+    EnsureSharedPlacementInitializedLocked(block);
+    const uint32_t config_generation = block.config_generation;
+    const uint32_t topology_generation = block.topology_generation;
+    const bool config_changed =
+        !shared_state_synced_ || config_generation != synced_config_generation_;
+    const bool topology_changed =
+        !shared_state_synced_ || topology_generation != synced_topology_generation_;
+    if (config_changed) {
+        enabled_ = block.enabled != 0;
+        selection_.mode = static_cast<CoreSelectionMode>(block.selection_mode);
+        selection_.count = block.selection_count;
+        selection_.valid = block.selection_valid != 0;
+        const uint32_t count = std::min(block.selection_processor_count,
+                                        kSharedPlacementMaxProcessors);
+        selection_.processors.assign(block.selection_processors,
+                                     block.selection_processors + count);
+        reserved_cores_ = block.reserved_cores;
+        reserved_valid_ = block.reserved_valid != 0;
+        synced_config_generation_ = config_generation;
+        topology_loaded_ = false;
+    }
+    remaps_ = block.remaps;
+    remap_failures_ = block.remap_failures;
+    if (topology_changed) {
+        synced_topology_generation_ = topology_generation;
+        topology_loaded_ = false;
+    }
+    shared_state_synced_ = true;
+    UnlockSharedPlacement(block);
+#endif
+}
+
 void ThreadPlacementService::Configure(bool enabled, std::string_view core_selection,
                                        std::string_view reserved_cores) {
     const CoreSelection selection = ParseCoreSelection(core_selection);
@@ -1144,6 +1328,31 @@ void ThreadPlacementService::Configure(bool enabled, std::string_view core_selec
     // to keep the host's own scheduling. An unreadable setting leaves the switch
     // as the caller asked and the selection at Automatic.
     enabled_ = enabled && selection.mode != CoreSelectionMode::None;
+#if defined(_WIN32)
+    SharedPlacementBlock& block = *SharedPlacementBlockForProcess();
+    LockSharedPlacement(block);
+    EnsureSharedPlacementInitializedLocked(block);
+    block.enabled = enabled_ ? 1u : 0u;
+    block.selection_mode = static_cast<uint32_t>(selection_.mode);
+    block.selection_count = selection_.count;
+    block.selection_valid = selection_.valid ? 1u : 0u;
+    const uint32_t processor_count = static_cast<uint32_t>(
+        std::min<size_t>(selection_.processors.size(), kSharedPlacementMaxProcessors));
+    block.selection_processor_count = processor_count;
+    for (uint32_t i = 0; i < processor_count; ++i) {
+        block.selection_processors[i] = selection_.processors[i];
+    }
+    block.reserved_cores = reserved_cores_;
+    block.reserved_valid = reserved_valid_ ? 1u : 0u;
+    ++block.config_generation;
+    if (block.config_generation == 0) {
+        block.config_generation = 1;
+    }
+    synced_config_generation_ = block.config_generation;
+    synced_topology_generation_ = block.topology_generation;
+    shared_state_synced_ = true;
+    UnlockSharedPlacement(block);
+#endif
     // The restriction changes with the selection, so the cached topology is
     // stale even though the host's cores have not changed.
     topology_loaded_ = false;
@@ -1151,11 +1360,13 @@ void ThreadPlacementService::Configure(bool enabled, std::string_view core_selec
 
 bool ThreadPlacementService::enabled() const {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     return enabled_;
 }
 
 CoreSelection ThreadPlacementService::selection() const {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     return selection_;
 }
 
@@ -1167,8 +1378,19 @@ void ThreadPlacementService::RefreshSplitLocked() const {
 }
 
 CpuTopology ThreadPlacementService::LoadTopologyLocked() const {
+    SyncSharedStateLocked();
     if (!topology_loaded_) {
+#if defined(_WIN32)
+        std::vector<LogicalProcessor> explicit_processors;
+        const bool explicit_topology = SharedPlacementCopyExplicitTopology(&explicit_processors);
+        if (explicit_topology) {
+            topology_ = CpuTopology::FromProcessors(std::move(explicit_processors));
+        } else {
+            topology_ = ApplyCoreSelection(QueryHostTopology(), selection_);
+        }
+#else
         topology_ = ApplyCoreSelection(QueryHostTopology(), selection_);
+#endif
         RefreshSplitLocked();
     }
     return topology_;
@@ -1187,6 +1409,7 @@ CpuTopology ThreadPlacementService::GuestTopology() const {
 
 PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& requests) const {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     if (!enabled_) {
         PlacementPlan plan;
         for (const ThreadRequest& request : requests) {
@@ -1212,6 +1435,7 @@ PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& req
 
 AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     if (!enabled_) {
         AffinityRemap remap;
         remap.note = "thread placement: off; the console affinity mask passes through";
@@ -1225,25 +1449,43 @@ AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
 
 void ThreadPlacementService::RecordRemap(bool applied) const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
+#if defined(_WIN32)
+    SharedPlacementBlock& block = *SharedPlacementBlockForProcess();
+    LockSharedPlacement(block);
+    EnsureSharedPlacementInitializedLocked(block);
+    if (applied) {
+        ++block.remaps;
+    } else {
+        ++block.remap_failures;
+    }
+    remaps_ = block.remaps;
+    remap_failures_ = block.remap_failures;
+    UnlockSharedPlacement(block);
+#else
     if (applied) {
         ++remaps_;
     } else {
         ++remap_failures_;
     }
+#endif
 }
 
 uint32_t ThreadPlacementService::remaps() const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     return remaps_;
 }
 
 uint32_t ThreadPlacementService::remap_failures() const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     return remap_failures_;
 }
 
 std::string ThreadPlacementService::Summary() const {
     std::lock_guard<std::mutex> lock(mu_);
+    SyncSharedStateLocked();
     if (!enabled_) {
         return Format("thread placement: off (%s)", selection_.Describe().c_str());
     }
@@ -1266,6 +1508,62 @@ void ThreadPlacementService::SetTopologyForTest(CpuTopology topology) const {
     std::lock_guard<std::mutex> lock(mu_);
     topology_ = std::move(topology);
     RefreshSplitLocked();
+#if defined(_WIN32)
+    SharedPlacementBlock& block = *SharedPlacementBlockForProcess();
+    LockSharedPlacement(block);
+    EnsureSharedPlacementInitializedLocked(block);
+    block.topology_explicit = 1;
+    const uint32_t count = static_cast<uint32_t>(
+        std::min<size_t>(topology_.processors().size(), kSharedPlacementMaxProcessors));
+    block.topology_count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        StoreSharedProcessor(block.topology[i], topology_.processors()[i]);
+    }
+    ++block.topology_generation;
+    if (block.topology_generation == 0) {
+        block.topology_generation = 1;
+    }
+    synced_config_generation_ = block.config_generation;
+    synced_topology_generation_ = block.topology_generation;
+    shared_state_synced_ = true;
+    UnlockSharedPlacement(block);
+#endif
+}
+
+bool ReadThreadPlacementSharedViewForTest(ThreadPlacementSharedView* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = ThreadPlacementSharedView{};
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallThreadPlacement-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedPlacementBlock), name.c_str());
+    if (mapping == nullptr) {
+        return false;
+    }
+    void* viewed = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedPlacementBlock));
+    if (viewed == nullptr) {
+        CloseHandle(mapping);
+        return false;
+    }
+    SharedPlacementBlock& block = *static_cast<SharedPlacementBlock*>(viewed);
+    LockSharedPlacement(block);
+    out->initialized = block.initialized != 0;
+    out->enabled = block.enabled != 0;
+    out->selection_mode = block.selection_mode;
+    out->selection_count = block.selection_count;
+    out->reserved_cores = block.reserved_cores;
+    out->remaps = block.remaps;
+    out->remap_failures = block.remap_failures;
+    UnlockSharedPlacement(block);
+    UnmapViewOfFile(viewed);
+    CloseHandle(mapping);
+    return out->initialized;
+#else
+    return false;
+#endif
 }
 
 }  // namespace blackwall

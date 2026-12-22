@@ -146,4 +146,9 @@ private:
 //                                  store.
 bool XMemSectionPromotionEnabled();
 
+// Issue #1014: stats and promoted-span state as a fresh view of the
+// process-scoped promoter mapping reads them. Test seam only.
+XMemPromotionStats ReadXMemSectionPromoterStatsFromFreshViewForTest();
+bool ReadXMemSectionPromoterIsPromotedFromFreshViewForTest(uint64_t span_base);
+
 }  // namespace blackwall

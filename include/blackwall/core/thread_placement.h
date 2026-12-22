@@ -308,10 +308,11 @@ bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle 
 // eight cores, or sixteen hardware threads on a Series X. Contiguous host
 // processors are the wrong answer on a mixed or multi-CCD host: bit 1 and bit 2
 // can be the two threads of one core, or two cores on different CCDs, depending
-// on what the firmware chose to number first. The remap counts the console
-// threads in the mask and asks the planner for that many render-class threads,
-// so they land on primary performance-core threads in one CCD while primaries
-// are free and only then on siblings.
+// on what the firmware chose to number first. Each set guest core bit maps
+// deterministically onto its own slot in a render-class plan over the
+// guest-visible topology, so distinct single-core masks stay distinct host
+// cores while the planner still prefers primary performance-core threads in one
+// CCD while primaries are free and only then uses siblings.
 struct AffinityRemap {
     uint32_t requested = 0;        // console threads the mask asked for
     uint32_t remapped = 0;         // host threads the plan could give
@@ -386,18 +387,38 @@ private:
     // caller holds `mu_`.
     CpuTopology LoadTopologyLocked() const;
     void RefreshSplitLocked() const;
+    // Issue #1014: mirrors the process-shared control block into the local
+    // cache. The caller holds `mu_`.
+    void SyncSharedStateLocked() const;
 
     mutable std::mutex mu_;
-    bool enabled_ = false;
-    CoreSelection selection_{};
-    uint32_t reserved_cores_ = 0;
-    bool reserved_valid_ = true;
+    mutable bool enabled_ = false;
+    mutable CoreSelection selection_{};
+    mutable uint32_t reserved_cores_ = 0;
+    mutable bool reserved_valid_ = true;
     mutable CpuTopology topology_{};
     mutable CpuTopology guest_topology_{};
     mutable CpuTopology reserved_topology_{};
     mutable bool topology_loaded_ = false;
     mutable uint32_t remaps_ = 0;
     mutable uint32_t remap_failures_ = 0;
+    mutable bool shared_state_synced_ = false;
+    mutable uint32_t synced_config_generation_ = 0;
+    mutable uint32_t synced_topology_generation_ = 0;
 };
+
+// Issue #1014: the process-shared placement control block, as a fresh view of
+// the process-scoped mapping reads it. Test seam only.
+struct ThreadPlacementSharedView {
+    bool initialized = false;
+    bool enabled = false;
+    uint32_t selection_mode = 0;
+    uint32_t selection_count = 0;
+    uint32_t reserved_cores = 0;
+    uint32_t remaps = 0;
+    uint32_t remap_failures = 0;
+};
+
+bool ReadThreadPlacementSharedViewForTest(ThreadPlacementSharedView* out);
 
 }  // namespace blackwall

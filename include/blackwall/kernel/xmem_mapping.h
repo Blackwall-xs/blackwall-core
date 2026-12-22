@@ -1251,6 +1251,11 @@ Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
 // The registry the two shims and the runner share. One instance per process.
 XMemPageRegistry& SharedXMemPageRegistry();
 
+// Issue #1014: attaches a fresh view of the process-scoped registry control
+// block, the way a second module of the same process does, and reports whether
+// the range is visible there. Test seam only.
+bool SharedXMemPageRegistryHasRangeFromFreshViewForTest(uint64_t base, uint64_t size);
+
 // ---------------------------------------------------------------------------
 // The 40-bit GPU virtual address to copy page directory (stage F38)
 // ---------------------------------------------------------------------------

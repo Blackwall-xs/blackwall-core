@@ -102,4 +102,16 @@ private:
     XMemDirtyPageWatch() = default;
 };
 
+// Issue #1014: the process-shared control and telemetry fields of the watch,
+// as a fresh view of the process-scoped mapping reads them. Test seam only.
+struct XMemDirtyWatchSharedView {
+    size_t registered_ranges = 0;
+    size_t watched_pages = 0;
+    uint64_t protected_ranges = 0;
+    uint64_t watched_bytes = 0;
+    uint64_t handled_faults = 0;
+};
+
+XMemDirtyWatchSharedView ReadXMemDirtyWatchSharedViewForTest();
+
 }  // namespace blackwall
