@@ -155,6 +155,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_wave.cpp
     src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
+    src/gpu/rdna2_dxil_opt.cpp
     src/gpu/dxbc_linkage.cpp
     src/gpu/dxil_metadata.cpp
     src/gpu/rdna2_lifter.cpp
@@ -1448,6 +1449,7 @@ if(NOT WIN32)
         src/gpu/rdna2_lifter.cpp
         src/gpu/lift_cache.cpp
         src/gpu/dxil_bitcode.cpp
+        src/gpu/rdna2_dxil_opt.cpp
         src/gpu/dxil_validator.cpp
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp

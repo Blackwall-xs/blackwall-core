@@ -12,6 +12,8 @@
 
 namespace blackwall::dxil {
 
+class DxilRegPressureOptimizer;
+
 struct Ty {
     uint32_t id = 0;
     bool operator==(const Ty& o) const { return id == o.id; }
@@ -129,6 +131,8 @@ struct Term {
 };
 
 class BitcodeModule {
+    friend class DxilRegPressureOptimizer;
+
 public:
     Ty Void();
     Ty Int(uint32_t bits);

@@ -96,6 +96,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", "driver fault containment, armed through its environment switch"},
     {"BLACKWALL_CONSOLE_RESERVATION", "resolved at process entry, not from the boot profile, and in the safe-mode set"},
     {"BLACKWALL_CONSOLE_SAMPLER_DECODE", "translation option, armed through its environment switch"},
+    {"BLACKWALL_DXIL_REG_PRESSURE", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_FRAME_LOG", "diagnostic frame log; its companion frame_log_gpu_us key is bound"},
     {"BLACKWALL_GPU_BARRIER_SCOPE", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_GPU_BCPACK", "codec path, armed through its environment switch"},

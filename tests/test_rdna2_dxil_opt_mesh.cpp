@@ -25,11 +25,13 @@
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_dxil_opt.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 #include <cstring>
 #include <iostream>
@@ -256,6 +258,106 @@ blackwall::rdna2::NativeProgram MeshProgram(uint32_t max_vertices,
     PushCode(prog.code, (0x3Eu << 26) | (48u << 4) | 0x1u | (1u << 11));
     PushCode(prog.code, 0x100u);
     // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+void PushMov(std::vector<uint8_t>& code, uint8_t vdst, uint32_t src) {
+    PushCode(code, (0x3Fu << 25) | (static_cast<uint32_t>(vdst) << 17) | (1u << 9) |
+                       (src & 0x1FFu));
+}
+
+void PushExport(std::vector<uint8_t>& code, uint32_t target, uint32_t en, uint8_t src0,
+                uint8_t src1, uint8_t src2, uint8_t src3, bool vm, bool done) {
+    PushCode(code, (0x3Eu << 26) | (target << 4) | (vm ? (1u << 12) : 0u) |
+                       (done ? (1u << 11) : 0u) | (en & 0xFu));
+    PushCode(code, static_cast<uint32_t>(src0) | (static_cast<uint32_t>(src1) << 8) |
+                       (static_cast<uint32_t>(src2) << 16) |
+                       (static_cast<uint32_t>(src3) << 24));
+}
+
+void PushSmemX4(std::vector<uint8_t>& code, uint8_t sdata, uint8_t sbase, uint32_t offset) {
+    PushCode(code, (0x3Du << 26) | (0x002u << 18) | (static_cast<uint32_t>(sdata) << 6) |
+                       (static_cast<uint32_t>(sbase >> 1) & 0x3Fu));
+    PushCode(code, (offset & 0x1FFFFFu) | (0x7Fu << 25));
+}
+
+void PushSop2AddU32(std::vector<uint8_t>& code, uint8_t sdst, uint8_t ssrc0, uint8_t ssrc1) {
+    PushCode(code, 0x80000000u | (static_cast<uint32_t>(sdst) << 16) |
+                       (static_cast<uint32_t>(ssrc1) << 8) |
+                       static_cast<uint32_t>(ssrc0));
+}
+
+void SetSwitch(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+// A pixel program whose stage-input read happens before an unrelated output
+// and is only consumed by the program's last output.
+blackwall::rdna2::NativeProgram StageInputPixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    // v_interp_p1_f32 v0, v2, attr 0
+    PushCode(prog.code, (0x32u << 26) | (0u << 18) | (0u << 16) | 2u);
+    // v_mov_b32 v1, 1.0f
+    PushMov(prog.code, 1u, 242u);
+    // exp mrt1, v1, off, off, off done
+    PushExport(prog.code, 1u, 0x1u, 1u, 0u, 0u, 0u, true, true);
+    // exp mrt0, v0, off, off, off done
+    PushExport(prog.code, 0u, 0x1u, 0u, 0u, 0u, 0u, true, true);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// A pixel program that reads one constant-buffer row through s_load_dwordx4,
+// which lowers to one cbufferLoadLegacy call per dword of the row.
+blackwall::rdna2::NativeProgram CbvRowsPixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 16;
+    // s_load_dwordx4 s[0:3], s[4:5], 0
+    PushSmemX4(prog.code, 0u, 4u, 0u);
+    for (uint8_t i = 0; i < 4u; ++i) PushMov(prog.code, i, i);
+    PushExport(prog.code, 0u, 0xFu, 0u, 1u, 2u, 3u, true, true);
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// A pixel program whose cheap integer add lives across several other outputs,
+// with its source value still read by the final output.
+blackwall::rdna2::NativeProgram CbvRematPixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 12;
+    prog.sgprs = 16;
+    // s_load_dwordx4 s[0:3], s[4:5], 0
+    PushSmemX4(prog.code, 0u, 4u, 0u);
+    // s_add_u32 s5, s0, 7
+    PushSop2AddU32(prog.code, 5u, 0u, 135u);
+    for (uint8_t i = 1u; i <= 7u; ++i) {
+        // v_mov_b32 v<i>, 1.0f and exp mrt<i>, v<i>
+        PushMov(prog.code, i, 242u);
+        PushExport(prog.code, i, 0x1u, i, 0u, 0u, 0u, true, true);
+    }
+    // v_mov_b32 v0, s5; v_mov_b32 v1, s0
+    PushMov(prog.code, 0u, 5u);
+    PushMov(prog.code, 1u, 0u);
+    PushExport(prog.code, 0u, 0x3u, 0u, 1u, 0u, 0u, true, true);
     PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
     return prog;
 }
@@ -744,7 +846,231 @@ int main() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 4. Issue #993: register-pressure relief and wave-uniform promotion.
+    // ------------------------------------------------------------------
+    SetSwitch(blackwall::dxil::kDxilRegPressureEnvVar, nullptr);
+    {
+        using namespace blackwall::dxil;
+        // Stage-input sinking: a loadInput defined early and used late in the
+        // same block moves immediately before the first use, and a second pass
+        // has nothing left to move.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i8_t = mod.Int(8);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V load_input = mod.Function(
+            "dx.op.loadInput.f32", mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t}),
+            Attr::ReadOnly, false);
+        const V arena = mod.Global("arena", i32_t, 1);
+        const size_t entry = mod.NewBlock();
+        const V input = mod.EmitCall(entry, load_input,
+                                     {mod.I32(4), mod.I32(0), mod.I32(0), mod.I8(0),
+                                      mod.Undef(i32_t)});
+        for (int i = 0; i < 10; ++i) mod.EmitStore(entry, arena, mod.I32(static_cast<uint32_t>(i)));
+        const V bits = mod.EmitCast(entry, Cast::Bitcast, input, i32_t);
+        mod.EmitStore(entry, arena, bits);
+        mod.Terminate(entry, Term::Ret());
+        const size_t before_inst = mod.InstructionCount();
+        const std::vector<uint8_t> before = mod.Write();
+        DxilRegPressureOptimizer opt(mod);
+        SX_CHECK(opt.SinkStageInputs() == 1u);
+        SX_CHECK(opt.report().stage_inputs_sunk == 1u);
+        SX_CHECK(mod.InstructionCount() == before_inst);
+        SX_CHECK(mod.Write() != before);
+        SX_CHECK(opt.SinkStageInputs() == 0u);
+    }
+    {
+        using namespace blackwall::dxil;
+        // CBV row-load fusion: three identical row-0 loads (two in the entry
+        // block and one in a dominated block) become one call, while the row-1
+        // load is left alone.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i8_t = mod.Int(8);
+        const Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
+        const Ty cbuf_ret = mod.NamedStruct("dx.types.CBufRet.i32",
+                                            {i32_t, i32_t, i32_t, i32_t});
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V cbv_load = mod.Function(
+            "dx.op.cbufferLoadLegacy.i32", mod.FuncTy(cbuf_ret, {i32_t, handle_ty, i32_t}),
+            Attr::ReadOnly, false);
+        const V arena = mod.Global("arena", i32_t, 1);
+        const V handle = mod.Undef(handle_ty);
+        const size_t entry = mod.NewBlock();
+        const size_t tail = mod.NewBlock();
+        const V r0 = mod.EmitCall(entry, cbv_load, {mod.I32(59), handle, mod.I32(0)});
+        const V r1 = mod.EmitCall(entry, cbv_load, {mod.I32(59), handle, mod.I32(0)});
+        const V r2 = mod.EmitCall(entry, cbv_load, {mod.I32(59), handle, mod.I32(1)});
+        mod.EmitStore(entry, arena, mod.EmitExtract(entry, r0, 0));
+        mod.EmitStore(entry, arena, mod.EmitExtract(entry, r1, 2));
+        mod.EmitStore(entry, arena, mod.EmitExtract(entry, r2, 1));
+        mod.Terminate(entry, Term::Br(tail));
+        const V r3 = mod.EmitCall(tail, cbv_load, {mod.I32(59), handle, mod.I32(0)});
+        mod.EmitStore(tail, arena, mod.EmitExtract(tail, r3, 3));
+        mod.Terminate(tail, Term::Ret());
+        const size_t before_inst = mod.InstructionCount();
+        const std::vector<uint8_t> before = mod.Write();
+        DxilRegPressureOptimizer opt(mod);
+        SX_CHECK(opt.FuseCbvRowLoads() == 2u);
+        SX_CHECK(opt.report().cbv_rows_fused == 2u);
+        SX_CHECK(mod.InstructionCount() + 2u == before_inst);
+        SX_CHECK(mod.Write() != before);
+        SX_CHECK(opt.FuseCbvRowLoads() == 0u);
+    }
+    {
+        using namespace blackwall::dxil;
+        // Integer rematerialization: the cheap add lives across the padding
+        // stores and is cloned before the final use, while its source value
+        // stays live because the same use reads it.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V arena = mod.Global("arena", i32_t, 1);
+        const size_t entry = mod.NewBlock();
+        const V b = mod.EmitLoad(entry, arena);
+        const V a = mod.EmitBin(entry, Bin::Add, b, mod.I32(7));
+        for (int i = 0; i < 12; ++i) mod.EmitStore(entry, arena, mod.I32(static_cast<uint32_t>(i)));
+        const V joined = mod.EmitBin(entry, Bin::Add, a, b);
+        mod.EmitStore(entry, arena, joined);
+        mod.Terminate(entry, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilRegPressureOptimizer opt(mod);
+        SX_CHECK(opt.RematerializeIntegerArithmetic() == 1u);
+        SX_CHECK(opt.report().integers_rematerialized == 1u);
+        SX_CHECK(mod.Write() != before);
+        SX_CHECK(opt.RematerializeIntegerArithmetic() == 0u);
+    }
+    {
+        using namespace blackwall::dxil;
+        // Wave-uniform promotion: the constant-buffer load's extracted dword and
+        // the integer add over it are proven uniform and promoted through
+        // waveReadLaneFirst; the stage input and its cast are left alone.
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i8_t = mod.Int(8);
+        const Ty f32_t = mod.Float();
+        const Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
+        const Ty cbuf_ret = mod.NamedStruct("dx.types.CBufRet.i32",
+                                            {i32_t, i32_t, i32_t, i32_t});
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V cbv_load = mod.Function(
+            "dx.op.cbufferLoadLegacy.i32", mod.FuncTy(cbuf_ret, {i32_t, handle_ty, i32_t}),
+            Attr::ReadOnly, false);
+        const V load_input = mod.Function(
+            "dx.op.loadInput.f32", mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t}),
+            Attr::ReadOnly, false);
+        const V arena = mod.Global("arena", i32_t, 1);
+        const size_t entry = mod.NewBlock();
+        const V handle = mod.Undef(handle_ty);
+        const V row = mod.EmitCall(entry, cbv_load, {mod.I32(59), handle, mod.I32(0)});
+        const V uniform_dword = mod.EmitExtract(entry, row, 0);
+        const V uniform_sum = mod.EmitBin(entry, Bin::Add, uniform_dword, mod.I32(3));
+        mod.EmitStore(entry, arena, uniform_dword);
+        mod.EmitStore(entry, arena, uniform_sum);
+        const V input = mod.EmitCall(entry, load_input,
+                                     {mod.I32(4), mod.I32(0), mod.I32(0), mod.I8(0),
+                                      mod.Undef(i32_t)});
+        const V per_lane = mod.EmitCast(entry, Cast::Bitcast, input, i32_t);
+        mod.EmitStore(entry, arena, per_lane);
+        mod.Terminate(entry, Term::Ret());
+        const size_t before_inst = mod.InstructionCount();
+        const std::vector<uint8_t> before = mod.Write();
+        DxilRegPressureOptimizer opt(mod);
+        const size_t promoted = opt.PromoteWaveUniformValues();
+        SX_CHECK(promoted == 2u);
+        SX_CHECK(opt.report().wave_uniform_promoted == 2u);
+        SX_CHECK(mod.InstructionCount() == before_inst + 2u);
+        SX_CHECK(mod.HasFunctionDeclaration("dx.op.waveReadLaneFirst.i32"));
+        SX_CHECK(mod.Write() != before);
+        SX_CHECK(opt.PromoteWaveUniformValues() == 0u);
+    }
+
+    // The class B switch: off leaves the lifted container byte-identical, on
+    // runs every pass and every lifted container still validates with dxil.dll.
+    {
+        const auto lift_with = [](const blackwall::rdna2::NativeProgram& prog,
+                                  blackwall::rdna2::LiftReport* out_report) {
+            LiftResult result{};
+            blackwall::rdna2::LiftOptions options{};
+            options.optimize = true;
+            result.ok = blackwall::rdna2::LiftRdna2ToDxil(prog, result.dxbc, options, out_report)
+                            .ok();
+            return result;
+        };
+        const blackwall::rdna2::NativeProgram cbv_prog = CbvRowsPixelProgram();
+        SetSwitch(blackwall::dxil::kDxilRegPressureEnvVar, nullptr);
+        const LiftResult off_first = lift_with(cbv_prog, nullptr);
+        const LiftResult off_second = lift_with(cbv_prog, nullptr);
+        SX_CHECK(off_first.ok && off_second.ok);
+        SX_CHECK(off_first.dxbc == off_second.dxbc);
+
+        SetSwitch(blackwall::dxil::kDxilRegPressureEnvVar, "1");
+        blackwall::rdna2::LiftReport cbv_report{};
+        const LiftResult cbv_on = lift_with(cbv_prog, &cbv_report);
+        SX_CHECK(cbv_on.ok);
+        SX_CHECK(cbv_on.dxbc != off_first.dxbc);
+        SX_CHECK(cbv_report.dxil_cbv_rows_fused >= 1u);
+        SX_CHECK(cbv_report.dxil_wave_uniform_promoted >= 1u);
+        const blackwall::dxil::DxilValidationResult cbv_vr =
+            blackwall::dxil::ValidateDxbcContainer(cbv_on.dxbc);
+        if (cbv_vr.available) {
+            if (!cbv_vr.passed) {
+                std::cerr << "[FAIL] switch-on CBV pixel DXIL validation: " << cbv_vr.error
+                          << "\n";
+            }
+            SX_CHECK(cbv_vr.passed);
+        }
+
+        blackwall::rdna2::LiftReport input_report{};
+        const LiftResult input_on = lift_with(StageInputPixelProgram(), &input_report);
+        SX_CHECK(input_on.ok);
+        SX_CHECK(input_report.dxil_stage_inputs_sunk >= 1u);
+        const blackwall::dxil::DxilValidationResult input_vr =
+            blackwall::dxil::ValidateDxbcContainer(input_on.dxbc);
+        if (input_vr.available) {
+            if (!input_vr.passed) {
+                std::cerr << "[FAIL] switch-on stage-input pixel DXIL validation: "
+                          << input_vr.error << "\n";
+            }
+            SX_CHECK(input_vr.passed);
+        }
+
+        blackwall::rdna2::LiftReport remat_report{};
+        const LiftResult remat_on = lift_with(CbvRematPixelProgram(), &remat_report);
+        SX_CHECK(remat_on.ok);
+        SX_CHECK(remat_report.dxil_cbv_rows_fused >= 1u);
+        SX_CHECK(remat_report.dxil_integers_rematerialized >= 1u);
+        const blackwall::dxil::DxilValidationResult remat_vr =
+            blackwall::dxil::ValidateDxbcContainer(remat_on.dxbc);
+        if (remat_vr.available) {
+            if (!remat_vr.passed) {
+                std::cerr << "[FAIL] switch-on remat pixel DXIL validation: " << remat_vr.error
+                          << "\n";
+            }
+            SX_CHECK(remat_vr.passed);
+        }
+
+        SetSwitch(blackwall::dxil::kDxilRegPressureEnvVar, nullptr);
+        const LiftResult off_again = lift_with(cbv_prog, nullptr);
+        SX_CHECK(off_again.ok);
+        SX_CHECK(off_again.dxbc == off_first.dxbc);
+    }
+
     std::cout << "[PASS] test_rdna2_dxil_opt_mesh (optimizer passes, optimized shaders, mesh "
-                 "PSV0 parity)\n";
+                 "PSV0 parity, register-pressure passes)\n";
     return 0;
 }

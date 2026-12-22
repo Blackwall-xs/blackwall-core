@@ -53,6 +53,7 @@ Title profiles are versioned (issue #588). The optional `version` key accepts `1
 | `BLACKWALL_DXIL` | empty (newest Windows Kits `dxil.dll`) | Path to the `dxil.dll` the validator loads. | `src/gpu/dxil_validator.cpp` |
 | `BLACKWALL_DXIL_DUMP_DIR` | unset (off) | Directory where lifted DXIL containers, refused modules, refused cache records and root signatures are dumped. | `src/gpu/dxil_lifted_dump.cpp`, `src/shims/d3d12_xs_shim.cpp`, published by `src/runtime/bounded_boot.cpp` |
 | `BLACKWALL_DXIL_PASSTHROUGH` | `auto` | `auto` passes through on an AMD adapter and refuses elsewhere; `on` passes through on any vendor; `off` refuses on any vendor. Unset, empty or unparseable behaves as `auto`; the words are case-insensitive. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/dxil_validator.h`) |
+| `BLACKWALL_DXIL_REG_PRESSURE` | off | Exact `1` arms the issue #993 DXIL register-pressure relief and wave-uniform promotion passes after the optimizer: stage-input sinking (a `dx.op.loadInput` read moved closer to its first use), CBV row-load fusion (duplicate `dx.op.cbufferLoadLegacy` calls naming the same handle and row coalesced into one), liveness-guided rematerialization of cheap integer arithmetic, and promotion of proven wave-uniform i32 and f32 values through `dx.op.waveReadLaneFirst`. `LiftReport::dxil_stage_inputs_sunk`, `dxil_cbv_rows_fused`, `dxil_integers_rematerialized` and `dxil_wave_uniform_promoted` report what each pass did. Any other value or unset leaves the passes off and the emitted container byte for byte unchanged. Read fresh on each lift and folded into the lift key. | `src/gpu/rdna2_dxil_opt.cpp`, `src/gpu/rdna2_lifter.cpp` (name in `include/blackwall/gpu/rdna2_dxil_opt.h`) |
 | `BLACKWALL_DXIL_VALIDATE` | off | `on`, `1`, `true` or `yes` puts the in-process validator verdict back on the runtime path for one boot; `off`, `0`, `false`, `no`, unset or unparseable leaves it off. | `src/gpu/dxil_validator.cpp` (name in `include/blackwall/gpu/dxil_validator.h`) |
 | `BLACKWALL_EMULATE_MESH_SHADERS` | auto | `0`, `off` or `false` forces mesh-shader emulation off; any other value forces it on; unset or empty follows the host probe (on only when the host was probed and reported mesh tier 0). | `src/gpu/d3d12_core_probe.cpp` |
 | `BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES` | unset (unknown, lowest band) | Dedicated VRAM in bytes of the adapter the run's device was created on, used to classify the generic VRAM-band memory budget of the live playability run evidence record. Published by the runner and refined by the `d3d12_xs` shim before the first present when `--evidence-out` is given; an absent, empty or non-decimal value leaves the device unknown and the record on the lowest `under-4gib` band. | `src/runtime/run_evidence.cpp`, published by `src/runtime/emulator.cpp` and `src/shims/d3d12_xs_shim.cpp` |
@@ -261,6 +262,7 @@ Cache-affecting runner switches:
 - `BLACKWALL_D3D12X_TRANSLATE`
 - `BLACKWALL_DESCRIPTOR_HOST_LIMIT`
 - `BLACKWALL_DXIL_PASSTHROUGH`
+- `BLACKWALL_DXIL_REG_PRESSURE`
 - `BLACKWALL_EMULATE_MESH_SHADERS`
 - `BLACKWALL_GPU_BACKEND`
 - `BLACKWALL_HOST_WAVE`

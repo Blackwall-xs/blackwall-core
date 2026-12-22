@@ -295,6 +295,13 @@ struct LiftReport {
     // switch off and for a build that stayed inside its caps.
     uint32_t mask_bdd_nodes = 0;
     uint32_t mask_bdd_fallbacks = 0;
+    // Issue #993: what the opt-in DXIL register-pressure relief and wave-uniform
+    // promotion passes did to this module, behind the class B switch
+    // `BLACKWALL_DXIL_REG_PRESSURE`. All four are zero with the switch off.
+    uint32_t dxil_stage_inputs_sunk = 0;
+    uint32_t dxil_cbv_rows_fused = 0;
+    uint32_t dxil_integers_rematerialized = 0;
+    uint32_t dxil_wave_uniform_promoted = 0;
     // How many `s_barrier` instructions sat in a loop whose lanes are independent
     // of each other and were therefore not emitted: a wave64 program emulated as
     // two 32-lane host waves orders nothing with them, and a loop that touches

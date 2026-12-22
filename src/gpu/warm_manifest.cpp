@@ -601,6 +601,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DXIL", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DXIL_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #993: the register-pressure and wave-uniform passes change the
+        // translated module bytes and are folded into the lift key.
+        {"BLACKWALL_DXIL_REG_PRESSURE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", WarmEnvCacheClass::kRuntimeOnly},

@@ -31,6 +31,7 @@
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
+#include "blackwall/gpu/rdna2_dxil_opt.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_bdd.h"
 #include "blackwall/gpu/rdna2_cfg.h"
@@ -1964,6 +1965,8 @@ Status LiftRdna2ToDxil(
     uint32_t pixel_discard_exits = 0;
     uint32_t count_test_edges_folded = 0;
     uint32_t wave_lane_reads_masked = 0;
+    // Issue #993: the opt-in DXIL register-pressure and wave-uniform pass counters.
+    dxil::RegisterPressureReport reg_pressure{};
 
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
@@ -12906,6 +12909,14 @@ Status LiftRdna2ToDxil(
         count_test_edges_folded = static_cast<uint32_t>(mod.FoldRepeatedCountTest());
     }
     if (options.optimize) (void)mod.Optimize();
+    // Issue #993: the opt-in DXIL register-pressure relief and wave-uniform
+    // promotion passes, behind the class B switch. With the switch off no pass
+    // runs and the module is byte for byte the one the lift produced before.
+    if (dxil::DxilRegPressureEnabled()) {
+        dxil::DxilRegPressureOptimizer reg_optimizer(mod);
+        (void)reg_optimizer.Run();
+        reg_pressure = reg_optimizer.report();
+    }
     const bool module_int64 = use_int64 && mod.UsesInt64();
     const bool module_doubles = use_doubles && mod.UsesDouble();
     // The 11.1 double extensions are a narrower flag than the doubles one: the
@@ -13503,6 +13514,11 @@ Status LiftRdna2ToDxil(
         report->pixel_discard_exits = pixel_discard_exits;
         report->count_test_edges_folded = count_test_edges_folded;
         report->wave_lane_reads_masked = wave_lane_reads_masked;
+        // Issue #993: what the DXIL register-pressure and wave-uniform passes did.
+        report->dxil_stage_inputs_sunk = reg_pressure.stage_inputs_sunk;
+        report->dxil_cbv_rows_fused = reg_pressure.cbv_rows_fused;
+        report->dxil_integers_rematerialized = reg_pressure.integers_rematerialized;
+        report->dxil_wave_uniform_promoted = reg_pressure.wave_uniform_promoted;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -13711,6 +13727,9 @@ uint64_t LiftOptionsDigest(
     // Issue #945: the bounded newest-at-root mask walk changes what the lift
     // runs and reports, so a run with the switch flipped is its own entry.
     h = Fold(h, MaskBddNewestAtRootEnabled() ? 1u : 0u);
+    // Issue #993: the opt-in DXIL register-pressure and wave-uniform passes
+    // change the emitted module, so a run with the switch flipped is its own entry.
+    h = Fold(h, dxil::DxilRegPressureEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.

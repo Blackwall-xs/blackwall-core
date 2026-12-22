@@ -345,6 +345,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_DXIL", "path"},
     {"BLACKWALL_DXIL_DUMP_DIR", "path"},
     {"BLACKWALL_DXIL_PASSTHROUGH", "enum"},
+    {"BLACKWALL_DXIL_REG_PRESSURE", "bool"},
     {"BLACKWALL_DXIL_VALIDATE", "bool"},
     {"BLACKWALL_EMULATE_MESH_SHADERS", "enum"},
     {"BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", "bytes"},
