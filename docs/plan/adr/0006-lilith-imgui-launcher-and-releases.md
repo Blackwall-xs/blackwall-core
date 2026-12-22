@@ -5,7 +5,7 @@ Status: proposed
 
 ## Context
 
-ADR 0003 establishes that Blackwall is a native x64 title runner (not an emulator) and forbids published builds, releases, or installers for the runner until a title runs end to end and a new ADR defines distribution scope. Meanwhile, `Blackwall-xs/Blackwall-xs.github.io` defines the Blackwall Design System v1.3.0 (tokens, surfaces, typography, corner brackets, and brand icon assets) for official project surfaces and launchers, and [`docs/LAUNCHER_REQUIREMENTS.md`](../../LAUNCHER_REQUIREMENTS.md) defines the runner-published contracts and launcher obligations (`LC-*`, `ENV-*`, `FAC-*`, `STG-*`, `SAFE-*`, `LOG-*`, `PKG-*`).
+ADR 0003 establishes that Blackwall is a native x64 title runner and forbids published builds, releases, or installers for the runner until a title runs end to end and a new ADR defines distribution scope. Meanwhile, `Blackwall-xs/Blackwall-xs.github.io` defines the Blackwall Design System v1.3.0 (tokens, surfaces, typography, corner brackets, and brand icon assets) for official project surfaces and launchers, and [`docs/LAUNCHER_REQUIREMENTS.md`](../../LAUNCHER_REQUIREMENTS.md) defines the runner-published contracts and launcher obligations (`LC-*`, `ENV-*`, `FAC-*`, `STG-*`, `SAFE-*`, `LOG-*`, `PKG-*`).
 
 ## Decision
 

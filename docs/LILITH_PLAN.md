@@ -2,7 +2,7 @@
 
 Status: proposed (Class A planning specification, Refs #1045, ADR 0006).
 
-Lilith is the planned cross-platform (Windows x64 and Linux x86_64) Dear ImGui desktop launcher for **Blackwall**, a native x64 title runner (not an emulator). It provides a minimal, single-screen user experience backed by the runner-published contracts in [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) and styled with the Blackwall Design System v1.3.0 from `Blackwall-xs/Blackwall-xs.github.io`.
+Lilith is the planned cross-platform (Windows x64 and Linux x86_64) Dear ImGui desktop launcher for **Blackwall**, a native x64 title runner. It provides a minimal, single-screen user experience backed by the runner-published contracts in [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) and styled with the Blackwall Design System v1.3.0 from `Blackwall-xs/Blackwall-xs.github.io`.
 
 ---
 
