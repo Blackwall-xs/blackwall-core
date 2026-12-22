@@ -276,9 +276,30 @@ void RunAndClearGuestAtExitInRange(const uint8_t* base, size_t size) {
     }
 }
 
-std::string& GuestShimDirectory() {
-    static std::string dir;
-    return dir;
+// The directory the HLE shims are loaded from. The mapper records it on every
+// MapFile and the LoadLibrary hooks read it on whichever thread a title calls
+// from, so both sides share one copy under a lock instead of racing on a plain
+// static string.
+struct GuestShimDirectoryState {
+    std::mutex mutex;
+    std::string directory;
+};
+
+GuestShimDirectoryState& GuestShimState() {
+    static GuestShimDirectoryState state;
+    return state;
+}
+
+std::string GuestShimDirectory() {
+    GuestShimDirectoryState& state = GuestShimState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.directory;
+}
+
+void SetGuestShimDirectory(const std::string& directory) {
+    GuestShimDirectoryState& state = GuestShimState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.directory = directory;
 }
 
 bool IsHleShimFilename(const std::string& lower_name) {
@@ -316,7 +337,7 @@ std::string ExtractBasenameLower(const std::string& path_str) {
 
 HMODULE TryLoadGuestShimA(const char* name) {
     if (!name || !*name) return nullptr;
-    const std::string& shim_dir = GuestShimDirectory();
+    const std::string shim_dir = GuestShimDirectory();
     if (shim_dir.empty()) return nullptr;
     const std::string base = ExtractBasenameLower(name);
     if (!IsHleShimFilename(base)) return nullptr;
@@ -552,9 +573,11 @@ void MappedPeImage::Unmap() {
     }
     loaded_modules_.clear();
     // A package DLL this image mapped imports the host and the HLE shims, not
-    // this image, so it is released before the image it was loaded for.
-    title_images_.clear();
-    title_image_cache_.clear();
+    // this image, so it is released before the image it was loaded for. The
+    // graph owns every package DLL of the load, so releasing the owner releases
+    // them all; a nested image only drops its borrowed view of the graph.
+    title_graph_owner_.reset();
+    title_graph_ = nullptr;
     title_modules_mapped_ = 0;
     tls_slot0_sites_ = 0;
     load_config_applied_ = false;
@@ -605,6 +628,14 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                               const DllRedirectionTable& redirects,
                               const HleSymbolRegistry& hle_registry,
                               const PeMapOptions& options) {
+    return MapFileInternal(pe_path, redirects, hle_registry, options, nullptr);
+}
+
+Status MappedPeImage::MapFileInternal(const std::string& pe_path,
+                                      const DllRedirectionTable& redirects,
+                                      const HleSymbolRegistry& hle_registry,
+                                      const PeMapOptions& options,
+                                      TitleModuleGraph* inherited_graph) {
     Unmap();
 #if !defined(_WIN32)
     (void)pe_path;
@@ -614,6 +645,12 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     return Status::Error(StatusCode::NotImplemented,
                          "In-process PE64 mapping currently requires Windows x64");
 #else
+    // A package DLL mapped by another image of the load joins that image's
+    // graph, so its own package dependencies land in the same cache and a DLL
+    // reachable by two paths is still mapped once.
+    if (inherited_graph != nullptr) {
+        title_graph_ = inherited_graph;
+    }
     std::ifstream ifs(pe_path, std::ios::binary);
     if (!ifs) {
         return Status::Error(StatusCode::NotFound, "Cannot open PE64 file: " + pe_path);
@@ -788,7 +825,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     //    routing table decides the bucket of every import first; with the switch
     //    off the resolution order above is unchanged and no table is built.
     if (!options.shim_directory.empty()) {
-        GuestShimDirectory() = options.shim_directory;
+        SetGuestShimDirectory(options.shim_directory);
     }
     stubs_.SetVerboseLogging(options.verbose_stub_logging);
     std::unordered_map<std::string, HMODULE> module_cache;
@@ -828,16 +865,21 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         if (options.title_module_directory.empty()) {
             return nullptr;
         }
+        if (title_graph_ == nullptr) {
+            title_graph_owner_ = std::make_shared<TitleModuleGraph>();
+            title_graph_ = title_graph_owner_.get();
+        }
+        TitleModuleGraph& graph = *title_graph_;
         const std::string key = ToLowerAscii(target_dll);
-        auto cached = title_image_cache_.find(key);
-        if (cached != title_image_cache_.end()) {
+        auto cached = graph.cache.find(key);
+        if (cached != graph.cache.end()) {
             return cached->second;
         }
         std::error_code ec;
         const auto candidate = std::filesystem::absolute(
             std::filesystem::path(options.title_module_directory) / key, ec);
         if (ec || !std::filesystem::exists(candidate, ec) || ec) {
-            title_image_cache_[key] = nullptr;
+            graph.cache[key] = nullptr;
             return nullptr;
         }
         const std::string path = candidate.string();
@@ -847,7 +889,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             // A package DLL that imports itself, or a chain longer than the cap,
             // is not mapped again: the import falls through to a stub instead of
             // recursing without end.
-            title_image_cache_[key] = nullptr;
+            graph.cache[key] = nullptr;
             return nullptr;
         }
         PeMapOptions nested = options;
@@ -857,17 +899,18 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         nested.title_module_directory = candidate.parent_path().string();
         auto image = std::make_unique<MappedPeImage>();
         stack.push_back(path);
-        const Status mapped_st = image->MapFile(path, redirects, hle_registry, nested);
+        const Status mapped_st =
+            image->MapFileInternal(path, redirects, hle_registry, nested, title_graph_);
         stack.pop_back();
         if (!mapped_st.ok()) {
             std::fprintf(stderr, "[Blackwall][loader] package module '%s' not mapped: %s\n",
                          path.c_str(), mapped_st.message.c_str());
-            title_image_cache_[key] = nullptr;
+            graph.cache[key] = nullptr;
             return nullptr;
         }
         MappedPeImage* raw = image.get();
-        title_images_.push_back(std::move(image));
-        title_image_cache_[key] = raw;
+        graph.images.push_back(std::move(image));
+        graph.cache[key] = raw;
         ++title_modules_mapped_;
         return raw;
     };
@@ -1397,15 +1440,37 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
 
     // 5. Apply per-section memory protections and flush instruction cache.
     DWORD old_prot = 0;
-    VirtualProtect(mapped_base_, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY, &old_prot);
+    if (!VirtualProtect(mapped_base_, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY, &old_prot)) {
+        const DWORD error = GetLastError();
+        Unmap();
+        return Status::Error(StatusCode::DeviceError,
+                             "Cannot protect mapped PE headers (error " +
+                                 std::to_string(error) + ")");
+    }
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto& sec = sections[i];
-        const size_t prot_size = std::max<size_t>(sec.Misc.VirtualSize, sec.SizeOfRawData);
+        if (sec.VirtualAddress >= size_of_image_) {
+            Unmap();
+            return Status::Error(StatusCode::ParseError,
+                                 "Section protection exceeds PE image size");
+        }
+        // A last section's raw size is padded to the file alignment and can
+        // reach past the image: the protection run is clamped to the image so
+        // VirtualProtect never names a page the allocation does not cover.
+        const size_t prot_size =
+            std::min<size_t>(std::max<size_t>(sec.Misc.VirtualSize, sec.SizeOfRawData),
+                             size_of_image_ - sec.VirtualAddress);
         if (prot_size == 0) {
             continue;
         }
         const DWORD prot = SectionCharsToPageProtect(sec.Characteristics);
-        VirtualProtect(mapped_base_ + sec.VirtualAddress, prot_size, prot, &old_prot);
+        if (!VirtualProtect(mapped_base_ + sec.VirtualAddress, prot_size, prot, &old_prot)) {
+            const DWORD error = GetLastError();
+            Unmap();
+            return Status::Error(StatusCode::DeviceError,
+                                 "Cannot protect mapped PE section (error " +
+                                     std::to_string(error) + ")");
+        }
     }
     FlushInstructionCache(GetCurrentProcess(), mapped_base_, size_of_image_);
 
@@ -1503,7 +1568,15 @@ void* MappedPeImage::GetExportAddress(const std::string& export_name) const {
             const uint16_t ord_idx = ordinals[i];
             if (ord_idx < exp->NumberOfFunctions) {
                 const uint32_t func_rva = funcs[ord_idx];
-                if (!PeRangeInImage(func_rva, 1, size_of_image_)) {
+                if (func_rva == 0 || !PeRangeInImage(func_rva, 1, size_of_image_)) {
+                    return nullptr;
+                }
+                // A forwarder's "address" is the RVA of a string inside the
+                // export directory. Following it would mean resolving another
+                // module for the caller; GuestGetProcAddress refuses the same
+                // shape (guest_modules.cpp), so this lookup refuses it too.
+                if (func_rva >= export_dir_rva_ &&
+                    func_rva - export_dir_rva_ < export_dir_size_) {
                     return nullptr;
                 }
                 return mapped_base_ + func_rva;
@@ -1535,7 +1608,12 @@ void* MappedPeImage::GetExportAddress(uint16_t ordinal) const {
     }
     const auto* funcs = reinterpret_cast<const uint32_t*>(mapped_base_ + exp->AddressOfFunctions);
     const uint32_t func_rva = funcs[idx];
-    if (!PeRangeInImage(func_rva, 1, size_of_image_)) {
+    if (func_rva == 0 || !PeRangeInImage(func_rva, 1, size_of_image_)) {
+        return nullptr;
+    }
+    // Forwarded exports are refused for the ordinal lookup as well, matching
+    // the named lookup above and GuestGetProcAddress.
+    if (func_rva >= export_dir_rva_ && func_rva - export_dir_rva_ < export_dir_size_) {
         return nullptr;
     }
     return mapped_base_ + func_rva;

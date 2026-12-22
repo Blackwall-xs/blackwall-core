@@ -4,6 +4,7 @@
 #include "blackwall/loader/load_config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -69,6 +70,7 @@ Status MakeGuardDispatchThunk(void** out_thunk) {
                              "Cannot allocate the CFG dispatch thunk page");
     }
     std::memcpy(page, kGuardDispatchThunk, sizeof(kGuardDispatchThunk));
+    FlushInstructionCache(GetCurrentProcess(), page, sizeof(kGuardDispatchThunk));
     DWORD old_protect = 0;
     if (!VirtualProtect(page, sizeof(kGuardDispatchThunk), PAGE_EXECUTE_READ, &old_protect)) {
         const DWORD error = GetLastError();
@@ -84,9 +86,11 @@ Status MakeGuardDispatchThunk(void** out_thunk) {
 // A per-image cookie value. It only has to be a value the image can read back
 // unchanged; the console run makes no claim about host-side mitigation.
 uint64_t MakeCookie(uint64_t image_base) {
-    static uint64_t counter = 0;
-    ++counter;
-    return 0x5AFE000000000000ull ^ (image_base << 16) ^ (GetTickCount64() << 20) ^ (counter * 0x9E3779B97F4A7C15ull);
+    // Images can be mapped from more than one thread, so the counter is atomic:
+    // two images must never be handed the same cookie value.
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t count = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    return 0x5AFE000000000000ull ^ (image_base << 16) ^ (GetTickCount64() << 20) ^ (count * 0x9E3779B97F4A7C15ull);
 }
 
 #endif
@@ -160,58 +164,66 @@ Status PrepareLoadConfig(uint8_t* image_base, uint32_t image_size, const void* d
 
     // 2. The Control Flow Guard check and dispatch function pointers. Both
     //    directory fields name a variable that holds the function address; the
-    //    variable has to be inside the image for the rewrite to be safe.
-    const auto replace_guard = [&](size_t field_offset, uint64_t* slot, uint64_t* original,
-                                   uint64_t replacement) -> const char* {
+    //    variable has to be inside the image for the rewrite to be safe. Each
+    //    field is inspected before anything is allocated for it, so a pointer
+    //    that names memory outside the image is refused without leaving a
+    //    runner page behind to clean up.
+    struct GuardVariable {
+        uint8_t* variable = nullptr;
+        uint64_t current = 0;
+        bool present = false;
+    };
+    const auto inspect_guard = [&](size_t field_offset, const char** why) -> GuardVariable {
+        GuardVariable found;
         if (sizeof(uint64_t) + field_offset > available) {
-            return nullptr;
+            return found;
         }
-        std::memcpy(original, config_writable + field_offset, sizeof(uint64_t));
-        if (*original == 0) {
-            return nullptr;
+        uint64_t original = 0;
+        std::memcpy(&original, config_writable + field_offset, sizeof(uint64_t));
+        if (original == 0) {
+            return found;
         }
-        if (!RangeInImage(*original, sizeof(uint64_t), image_base_va, image_size)) {
-            return "LOAD_CONFIG guard pointer exceeds PE image size";
+        if (!RangeInImage(original, sizeof(uint64_t), image_base_va, image_size)) {
+            *why = "LOAD_CONFIG guard pointer exceeds PE image size";
+            return found;
         }
-        auto* variable = AddressInImage(image_base, image_base_va, *original);
-        uint64_t current = ReadPointer(variable);
-        if (current == 0) {
-            return nullptr;
-        }
-        WritePointer(variable, replacement);
-        *slot = reinterpret_cast<uint64_t>(variable);
-        std::memcpy(original, &current, sizeof(uint64_t));
-        return nullptr;
+        found.variable = AddressInImage(image_base, image_base_va, original);
+        found.current = ReadPointer(found.variable);
+        found.present = found.current != 0;
+        return found;
     };
 
-    uint64_t check_original = 0;
-    uint64_t dispatch_original = 0;
-    if (const char* why = replace_guard(
-            offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFCheckFunctionPointer),
-            &out->guard_check_slot, &check_original,
-            reinterpret_cast<uint64_t>(&GuestGuardCheck))) {
+    const char* guard_why = nullptr;
+    const GuardVariable check = inspect_guard(
+        offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFCheckFunctionPointer), &guard_why);
+    if (guard_why != nullptr) {
         RestoreLoadConfig(out);
-        return Status::Error(StatusCode::ParseError, why);
+        return Status::Error(StatusCode::ParseError, guard_why);
     }
-    if (out->guard_check_slot != 0) {
-        out->guard_check_original = check_original;
+    if (check.present) {
+        WritePointer(check.variable, reinterpret_cast<uint64_t>(&GuestGuardCheck));
+        out->guard_check_slot = reinterpret_cast<uint64_t>(check.variable);
+        out->guard_check_original = check.current;
         out->guard_replaced = true;
     }
-    void* dispatch_thunk = nullptr;
-    if (const Status thunk_st = MakeGuardDispatchThunk(&dispatch_thunk); !thunk_st.ok()) {
+    guard_why = nullptr;
+    const GuardVariable dispatch = inspect_guard(
+        offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer), &guard_why);
+    if (guard_why != nullptr) {
         RestoreLoadConfig(out);
-        return thunk_st;
+        return Status::Error(StatusCode::ParseError, guard_why);
     }
-    out->guard_dispatch_thunk = dispatch_thunk;
-    if (const char* why = replace_guard(
-            offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer),
-            &out->guard_dispatch_slot, &dispatch_original,
-            reinterpret_cast<uint64_t>(dispatch_thunk))) {
-        RestoreLoadConfig(out);
-        return Status::Error(StatusCode::ParseError, why);
-    }
-    if (out->guard_dispatch_slot != 0) {
-        out->guard_dispatch_original = dispatch_original;
+    if (dispatch.present) {
+        void* dispatch_thunk = nullptr;
+        const Status thunk_st = MakeGuardDispatchThunk(&dispatch_thunk);
+        if (!thunk_st.ok()) {
+            RestoreLoadConfig(out);
+            return thunk_st;
+        }
+        out->guard_dispatch_thunk = dispatch_thunk;
+        WritePointer(dispatch.variable, reinterpret_cast<uint64_t>(dispatch_thunk));
+        out->guard_dispatch_slot = reinterpret_cast<uint64_t>(dispatch.variable);
+        out->guard_dispatch_original = dispatch.current;
         out->guard_replaced = true;
     }
 
