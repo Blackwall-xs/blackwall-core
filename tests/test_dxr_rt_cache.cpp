@@ -33,6 +33,7 @@
 
 #include "sx_check.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +45,10 @@
 #include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_dxil_opt.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
@@ -584,6 +589,94 @@ void RunTraversalSiteChecks() {
                 "structure read refused\n");
 }
 
+// Issue #1008: the software-lowered RayNodes fallback selects when the host
+// RayQuery is unavailable or the class B switch disables it, sanitizes a null
+// TLAS to an empty miss, and lowers a lifted inline BVH traversal to raw buffer
+// box/triangle node reads accepted by dxil.dll with no ray query intrinsic.
+void RunRayNodesChecks() {
+    using namespace blackwall::gpu;
+    SX_REQUIRE(!BvhSoftwareRayNodesEnabled(nullptr));
+    SX_REQUIRE(!BvhSoftwareRayNodesEnabled(""));
+    SX_REQUIRE(!BvhSoftwareRayNodesEnabled("0"));
+    SX_REQUIRE(!BvhSoftwareRayNodesEnabled("true"));
+    SX_REQUIRE(BvhSoftwareRayNodesEnabled("1"));
+    SX_REQUIRE(RayNodes::Resolve(true, false) == RayNodes::Mode::kHardwareRayQuery);
+    SX_REQUIRE(RayNodes::Resolve(false, false) == RayNodes::Lowered);
+    SX_REQUIRE(RayNodes::Resolve(true, true) == RayNodes::Lowered);
+    SX_REQUIRE(RayNodes::UsesSoftwareLowering(false, false));
+    SX_REQUIRE(!RayNodes::UsesSoftwareLowering(true, false));
+    SX_REQUIRE(std::string(RayNodes::ModeName(RayNodes::Lowered)) == "lowered");
+    SX_REQUIRE(RayNodes::SanitizeNodeCount(0u, 8u) == 0u);
+    SX_REQUIRE(RayNodes::SanitizeNodeCount(0x1000u, 0u) == 0u);
+    SX_REQUIRE(RayNodes::SanitizeNodeCount(0x1000u, RayNodes::kMaxNodes + 1u) == 0u);
+    SX_REQUIRE(RayNodes::SanitizeNodeCount(0x1000u, 8u) == 8u);
+
+    std::vector<uint8_t> code;
+    auto push = [&](uint32_t w) {
+        for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
+    };
+    auto smem = [&](uint32_t op, uint32_t sdata, uint32_t sbase, uint32_t offset) {
+        push((0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+        push(offset | (0x7Fu << 25));
+    };
+    push((0x17Du << 23) | (0u << 16) | (0x003u << 8) | 128u);  // s_mov_b32 s0, 0
+    smem(0x003u, 16u, 6u, 0u);                                 // s_load_dwordx8 s[16:23]
+    push((0x3Fu << 25) | (8u << 17) | (0x001u << 9) | 128u);    // v_mov_b32 v8, 0
+    push((0x3Fu << 25) | (16u << 17) | (0x001u << 9) | 193u);   // v_mov_b32 v16, -1
+    const size_t header_word = code.size() / 4u;
+    push((0x2u << 30) | (0x002u << 23) | (0u << 16) | (128u << 8) | 0u);  // s_add_i32
+    push((0x17Eu << 23) | (0x00Au << 16) | (128u << 8) | 0u);            // s_cmp_lt_u32
+    const size_t leave_word = code.size() / 4u;
+    push(0u);  // s_cbranch_scc0 exit
+    push((0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);  // image_bvh_intersect_ray
+    push((4u << 16) | (4u << 8) | 8u);
+    const size_t repeat_word = code.size() / 4u;
+    push(0u);  // s_branch header
+    const size_t exit_word = code.size() / 4u;
+    push((0x3Fu << 25) | (0u << 17) | (0x001u << 9) | 129u);  // v_mov_b32 v0, 1
+    push((0x17Fu << 23) | (1u << 16));                        // s_endpgm
+    auto bind = [&](size_t at, size_t target, uint32_t op) {
+        const int64_t delta = static_cast<int64_t>(target) -
+                              static_cast<int64_t>(at) - 1;
+        const uint32_t w = (0x17Fu << 23) | (op << 16) |
+                           (static_cast<uint32_t>(delta) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) code[at * 4u + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((w >> (8 * i)) & 0xFFu);
+    };
+    bind(leave_word, exit_word, 0x004u);
+    bind(repeat_word, header_word, 0x002u);
+
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Cs;
+    program.threads = {32u, 1u, 1u};
+    program.wave64 = false;
+    program.vgprs = 32;
+    program.sgprs = 32;
+    program.code = code;
+
+    blackwall::rdna2::LiftOptions options{};
+    options.optimize = false;
+    options.host_ray_query_available = false;
+    std::vector<uint8_t> dxbc;
+    blackwall::rdna2::LiftReport report{};
+    const blackwall::Status st =
+        blackwall::rdna2::LiftRdna2ToDxil(program, dxbc, options, &report);
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(report.ray_nodes_lowered == 1u);
+    SX_REQUIRE(report.ray_query_traversals == 0u);
+    const blackwall::dxil::DxilValidationResult vr =
+        blackwall::dxil::ValidateDxbcContainer(dxbc);
+    if (vr.available) {
+        if (!vr.passed) {
+            std::printf("[test_dxr_rt_cache] software RayNodes rejected: %s\n",
+                        vr.error.c_str());
+        }
+        SX_REQUIRE(vr.passed);
+    }
+    std::printf("[test_dxr_rt_cache] RayNodes: software-lowered BVH traversal uses raw "
+                "buffer node reads and sanitizes a null TLAS\n");
+}
+
 }  // namespace
 
 #if defined(_WIN32)
@@ -980,6 +1073,7 @@ int main() {
     RunGenerationChecks();
     RunBarrierPlanChecks();
     RunTraversalSiteChecks();
+    RunRayNodesChecks();
 
 #if defined(_WIN32)
     char warp_flag[8] = {};

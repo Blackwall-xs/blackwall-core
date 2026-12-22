@@ -549,6 +549,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #945: the switch changes the mask walk term order and caps and is
         // folded into the lift key, so it can change the translated module bytes.
         {"BLACKWALL_BDD_NEWEST_AT_ROOT", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #1008: the software RayNodes fallback changes the lifted module
+        // bytes and is folded into the lift key.
+        {"BLACKWALL_BVH_SOFTWARE_RAYNODES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #628: the live frame capture observes the boundary calls only;
@@ -565,6 +568,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compute state is answered at run time; it changes no cached bytes and
         // no cache identity.
         {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1008: the compute wave-plan uniform split changes the lifted
+        // module bytes and is folded into the lift key.
+        {"BLACKWALL_COMPUTE_WAVE_PLAN_SPLIT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #833: the console sampler description is decoded into a host
         // sampler at a device call and changes no cached shader bytes and no

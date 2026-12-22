@@ -2205,3 +2205,141 @@ size_t RunDxilBarrierLdsPasses(Mod& mod, DxilBarrierLdsReport* report) {
 }
 
 }  // namespace blackwall::gpu
+
+// ---------------------------------------------------------------------------
+// Issue #1008: compute wave-plan uniform split and software RayNodes fallback
+// ---------------------------------------------------------------------------
+
+namespace blackwall::gpu {
+
+namespace {
+
+bool ExactOneValue(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool StartsWithText(const char* text, const char* prefix) noexcept {
+    if (text == nullptr || prefix == nullptr) return false;
+    while (*prefix != '\0') {
+        if (*text != *prefix) return false;
+        ++text;
+        ++prefix;
+    }
+    return true;
+}
+
+bool IsCrossHalfOpcode(const char* name, bool has_dpp) noexcept {
+    if (name == nullptr) return false;
+    if (has_dpp) return true;
+    static constexpr const char* kCrossHalfPrefixes[] = {
+        "v_readlane_",   "v_readfirstlane_", "v_writelane_",
+        "v_mbcnt_",      "v_permlane",       "v_perm_",
+        "ds_bpermute_",  "ds_swizzle_",      "ds_permute_",
+        "image_bvh_",    "image_bvh64_",
+    };
+    for (const char* prefix : kCrossHalfPrefixes) {
+        if (StartsWithText(name, prefix)) return true;
+    }
+    // A compare that writes the execution mask spans the whole wave on the
+    // console; the split mapping cannot carry one 64-lane mask across two
+    // independent host waves.
+    return StartsWithText(name, "v_cmpx_");
+}
+
+}  // namespace
+
+bool ComputeWavePlanSplitEnabled(const char* env_value) noexcept {
+    return ExactOneValue(env_value);
+}
+
+bool ComputeWavePlanSplitEnabled() noexcept {
+    return ComputeWavePlanSplitEnabled(std::getenv(kComputeWavePlanSplitEnv));
+}
+
+ComputeWavePlan AnalyzeComputeWavePlan(const rdna2::IrProgram& ir,
+                                       bool is_compute_wave64) noexcept {
+    ComputeWavePlan plan{};
+    plan.decode_ok = true;
+    plan.eligible = is_compute_wave64 && ir.wave64;
+    for (const rdna2::IrBlock& block : ir.blocks) {
+        for (const rdna2::IrInst& inst : block.insts) {
+            const char* name =
+                rdna2::LookupOpcodeName(inst.machine.encoding, inst.machine.opcode);
+            bool has_dpp = false;
+            if (const auto* valu = std::get_if<rdna2::ValuFields>(&inst.fields);
+                valu != nullptr && valu->dpp.has_value()) {
+                has_dpp = true;
+            }
+            if (IsCrossHalfOpcode(name, has_dpp)) {
+                ++plan.cross_half_ops;
+            }
+            if (inst.machine.encoding == rdna2::Encoding::Ds) {
+                ++plan.lds_ops;
+            }
+            for (const auto& write : inst.writes) {
+                if (write.first.kind == rdna2::Reg::Kind::S ||
+                    write.first.kind == rdna2::Reg::Kind::Scc) {
+                    ++plan.scalar_writes;
+                }
+            }
+        }
+    }
+    plan.choice = (plan.eligible && plan.cross_half_ops == 0 && plan.lds_ops == 0 &&
+                   plan.scalar_writes == 0)
+                      ? ComputeWavePlan::Choice::kUniformSplit
+                      : ComputeWavePlan::Choice::kKeepPaired;
+    return plan;
+}
+
+ComputeWavePlan AnalyzeComputeWavePlan(const rdna2::NativeProgram& program) {
+    const bool is_compute_wave64 =
+        program.stage == rdna2::HwStage::Cs && program.wave64;
+    rdna2::IrProgram ir;
+    const Status st = rdna2::BuildSsaIr(program.code.data(), program.code.size(),
+                                        program.wave64, program.vgprs, ir,
+                                        program.sgprs);
+    if (!st.ok()) {
+        ComputeWavePlan plan{};
+        plan.decode_ok = false;
+        plan.eligible = false;
+        plan.choice = ComputeWavePlan::Choice::kKeepPaired;
+        return plan;
+    }
+    return AnalyzeComputeWavePlan(ir, is_compute_wave64);
+}
+
+bool BvhSoftwareRayNodesEnabled(const char* env_value) noexcept {
+    return ExactOneValue(env_value);
+}
+
+bool BvhSoftwareRayNodesEnabled() noexcept {
+    return BvhSoftwareRayNodesEnabled(std::getenv(kBvhSoftwareRayNodesEnv));
+}
+
+RayNodes::Mode RayNodes::Resolve(bool host_ray_query_available,
+                                 bool disabled_by_switch) noexcept {
+    return (!host_ray_query_available || disabled_by_switch) ? Mode::kLowered
+                                                             : Mode::kHardwareRayQuery;
+}
+
+RayNodes::Mode RayNodes::ResolveForHost(bool host_ray_query_available) noexcept {
+    return Resolve(host_ray_query_available, BvhSoftwareRayNodesEnabled());
+}
+
+bool RayNodes::UsesSoftwareLowering(bool host_ray_query_available,
+                                    bool disabled_by_switch) noexcept {
+    return Resolve(host_ray_query_available, disabled_by_switch) == Mode::kLowered;
+}
+
+const char* RayNodes::ModeName(Mode mode) noexcept {
+    return mode == Mode::kLowered ? "lowered" : "rayquery";
+}
+
+uint32_t RayNodes::SanitizeNodeCount(uint64_t tlas_address,
+                                     uint32_t declared_nodes) noexcept {
+    if (tlas_address == 0) return 0;
+    if (declared_nodes == 0 || declared_nodes > kMaxNodes) return 0;
+    return declared_nodes;
+}
+
+}  // namespace blackwall::gpu
