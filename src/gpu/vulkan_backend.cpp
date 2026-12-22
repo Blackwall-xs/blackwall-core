@@ -48,12 +48,31 @@ using VkFlags = uint32_t;
 using VkBool32 = uint32_t;
 
 constexpr VkResult VK_SUCCESS = 0;
+constexpr VkResult VK_TIMEOUT = 1;
 constexpr uint32_t VK_STRUCTURE_TYPE_APPLICATION_INFO = 0;
 constexpr uint32_t VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1;
 constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2;
 constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3;
 constexpr uint32_t VK_STRUCTURE_TYPE_SUBMIT_INFO = 4;
 constexpr uint32_t VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
+constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO = 1000207002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO = 1000207005u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO = 1000207006u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES =
+    1000207000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 = 1000314000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 = 1000314001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 = 1000314002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_DEPENDENCY_INFO = 1000314003u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SUBMIT_INFO_2 = 1000314004u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO = 1000314005u;
+constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO = 1000314006u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES =
+    1000314007u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000u;
+constexpr uint32_t VK_SEMAPHORE_TYPE_BINARY = 0;
+constexpr uint32_t VK_SEMAPHORE_TYPE_TIMELINE = 1;
+[[maybe_unused]] constexpr uint32_t VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 0x00010000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
 constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
@@ -165,6 +184,30 @@ struct VkPhysicalDeviceDynamicRenderingFeatures {
     uint32_t sType;
     void* pNext;
     VkBool32 dynamicRendering;
+};
+
+// Issue #1003: the feature structs of synchronization2 and timeline
+// semaphores, chained into vkGetPhysicalDeviceFeatures2 and vkCreateDevice.
+struct VkPhysicalDeviceFeatures {
+    VkBool32 features[55];
+};
+
+struct VkPhysicalDeviceFeatures2 {
+    uint32_t sType;
+    void* pNext;
+    VkPhysicalDeviceFeatures features;
+};
+
+struct VkPhysicalDeviceSynchronization2Features {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 synchronization2;
+};
+
+struct VkPhysicalDeviceTimelineSemaphoreFeatures {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 timelineSemaphore;
 };
 
 // Stage F60: the feature structs of the modern paths, chained at device
@@ -910,6 +953,107 @@ struct VkSemaphoreCreateInfo {
     VkFlags flags = 0;
 };
 
+struct VkSemaphoreTypeCreateInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint32_t semaphoreType = 0;
+    uint64_t initialValue = 0;
+};
+
+struct VkSemaphoreSignalInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkSemaphore semaphore = nullptr;
+    uint64_t value = 0;
+};
+
+struct VkSemaphoreWaitInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags flags = 0;
+    uint32_t semaphoreCount = 0;
+    const VkSemaphore* pSemaphores = nullptr;
+    const uint64_t* pValues = nullptr;
+};
+
+struct VkMemoryBarrier2 {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint64_t srcStageMask = 0;
+    uint64_t srcAccessMask = 0;
+    uint64_t dstStageMask = 0;
+    uint64_t dstAccessMask = 0;
+};
+
+struct VkBufferMemoryBarrier2 {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint64_t srcStageMask = 0;
+    uint64_t srcAccessMask = 0;
+    uint64_t dstStageMask = 0;
+    uint64_t dstAccessMask = 0;
+    uint32_t srcQueueFamilyIndex = 0;
+    uint32_t dstQueueFamilyIndex = 0;
+    VkBuffer buffer = nullptr;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+};
+
+struct VkImageMemoryBarrier2 {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint64_t srcStageMask = 0;
+    uint64_t srcAccessMask = 0;
+    uint64_t dstStageMask = 0;
+    uint64_t dstAccessMask = 0;
+    uint32_t oldLayout = 0;
+    uint32_t newLayout = 0;
+    uint32_t srcQueueFamilyIndex = 0;
+    uint32_t dstQueueFamilyIndex = 0;
+    VkImage image = nullptr;
+    VkImageSubresourceRange subresourceRange{};
+};
+
+struct VkDependencyInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags dependencyFlags = 0;
+    uint32_t memoryBarrierCount = 0;
+    const VkMemoryBarrier2* pMemoryBarriers = nullptr;
+    uint32_t bufferMemoryBarrierCount = 0;
+    const VkBufferMemoryBarrier2* pBufferMemoryBarriers = nullptr;
+    uint32_t imageMemoryBarrierCount = 0;
+    const VkImageMemoryBarrier2* pImageMemoryBarriers = nullptr;
+};
+
+struct VkSemaphoreSubmitInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkSemaphore semaphore = nullptr;
+    uint64_t value = 0;
+    uint64_t stageMask = 0;
+    uint32_t deviceIndex = 0;
+};
+
+struct VkCommandBufferSubmitInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkCommandBuffer commandBuffer = nullptr;
+    uint32_t deviceMask = 0;
+};
+
+struct VkSubmitInfo2 {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags flags = 0;
+    uint32_t waitSemaphoreInfoCount = 0;
+    const VkSemaphoreSubmitInfo* pWaitSemaphoreInfos = nullptr;
+    uint32_t commandBufferInfoCount = 0;
+    const VkCommandBufferSubmitInfo* pCommandBufferInfos = nullptr;
+    uint32_t signalSemaphoreInfoCount = 0;
+    const VkSemaphoreSubmitInfo* pSignalSemaphoreInfos = nullptr;
+};
+
 struct VkSurfaceKHRCreateInfo {
     uint32_t sType = 0;
     const void* pNext = nullptr;
@@ -1128,6 +1272,20 @@ static_assert(sizeof(VkWriteDescriptorSet) == 64, "ABI: write descriptor set");
 static_assert(sizeof(VkBufferCreateInfo) == 56, "ABI: VkBufferCreateInfo");
 static_assert(sizeof(VkMemoryBarrier) == 24, "ABI: VkMemoryBarrier");
 static_assert(sizeof(VkImageMemoryBarrier) == 72, "ABI: VkImageMemoryBarrier");
+static_assert(sizeof(VkMemoryBarrier2) == 48, "ABI: VkMemoryBarrier2");
+static_assert(sizeof(VkBufferMemoryBarrier2) == 80, "ABI: VkBufferMemoryBarrier2");
+static_assert(sizeof(VkImageMemoryBarrier2) == 96, "ABI: VkImageMemoryBarrier2");
+static_assert(sizeof(VkDependencyInfo) == 64, "ABI: VkDependencyInfo");
+static_assert(sizeof(VkSemaphoreSubmitInfo) == 48, "ABI: VkSemaphoreSubmitInfo");
+static_assert(sizeof(VkCommandBufferSubmitInfo) == 32, "ABI: VkCommandBufferSubmitInfo");
+static_assert(sizeof(VkSubmitInfo2) == 64, "ABI: VkSubmitInfo2");
+static_assert(sizeof(VkSemaphoreTypeCreateInfo) == 32, "ABI: VkSemaphoreTypeCreateInfo");
+static_assert(sizeof(VkSemaphoreSignalInfo) == 32, "ABI: VkSemaphoreSignalInfo");
+static_assert(sizeof(VkSemaphoreWaitInfo) == 40, "ABI: VkSemaphoreWaitInfo");
+static_assert(sizeof(VkPhysicalDeviceSynchronization2Features) == 24,
+              "ABI: VkPhysicalDeviceSynchronization2Features");
+static_assert(sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures) == 24,
+              "ABI: VkPhysicalDeviceTimelineSemaphoreFeatures");
 static_assert(sizeof(VkBufferImageCopy) == 56, "ABI: VkBufferImageCopy");
 static_assert(sizeof(VkRenderingAttachmentInfo) == 72, "ABI: VkRenderingAttachmentInfo");
 static_assert(sizeof(VkRenderingInfo) == 72, "ABI: VkRenderingInfo");
@@ -1166,6 +1324,11 @@ using PFN_vkUpdateDescriptorSets = void(VKAPI_PTR*)(VkDevice, uint32_t, const Vk
 using PFN_vkCreateSemaphore = VkResult(VKAPI_PTR*)(VkDevice, const VkSemaphoreCreateInfo*, const void*, VkSemaphore*);
 using PFN_vkDestroySemaphore = void(VKAPI_PTR*)(VkDevice, VkSemaphore, const void*);
 using PFN_vkCmdPipelineBarrier = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
+using PFN_vkCmdPipelineBarrier2 = void(VKAPI_PTR*)(VkCommandBuffer, const VkDependencyInfo*);
+using PFN_vkQueueSubmit2 = VkResult(VKAPI_PTR*)(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence);
+using PFN_vkGetSemaphoreCounterValue = VkResult(VKAPI_PTR*)(VkDevice, VkSemaphore, uint64_t*);
+using PFN_vkWaitSemaphores = VkResult(VKAPI_PTR*)(VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
+using PFN_vkSignalSemaphore = VkResult(VKAPI_PTR*)(VkDevice, const VkSemaphoreSignalInfo*);
 using PFN_vkCmdBindPipeline = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, VkPipeline);
 using PFN_vkCmdBindDescriptorSets = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
 using PFN_vkCmdSetViewport = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*);
@@ -1301,6 +1464,186 @@ struct VulkanBackend::Impl {
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_surface_capabilities = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_surface_formats = nullptr;
+    // Issue #1003: synchronization2 and timeline semaphore entry points.
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
+    PFN_vkQueueSubmit2 queue_submit2 = nullptr;
+    PFN_vkGetSemaphoreCounterValue get_semaphore_counter_value = nullptr;
+    PFN_vkWaitSemaphores wait_semaphores = nullptr;
+    PFN_vkSignalSemaphore signal_semaphore = nullptr;
+    VkSemaphore queue_timeline = nullptr;
+    uint64_t queue_timeline_value = 0;
+
+    void RecordMemoryBarrier(VkCommandBuffer cmd, uint32_t src_stage, uint32_t src_access,
+                             uint32_t dst_stage, uint32_t dst_access) {
+        if (cmd_pipeline_barrier2) {
+            const gpu::vk::SyncBarrierPlan plan =
+                gpu::vk::PlanSyncBarrier(src_stage, src_access, dst_stage, dst_access);
+            VkMemoryBarrier2 barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            barrier.srcStageMask = plan.src_stage;
+            barrier.srcAccessMask = plan.src_access;
+            barrier.dstStageMask = plan.dst_stage;
+            barrier.dstAccessMask = plan.dst_access;
+            VkDependencyInfo dependency{};
+            dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dependency.memoryBarrierCount = 1;
+            dependency.pMemoryBarriers = &barrier;
+            cmd_pipeline_barrier2(cmd, &dependency);
+        } else if (cmd_pipeline_barrier) {
+            VkMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            barrier.srcAccessMask = src_access;
+            barrier.dstAccessMask = dst_access;
+            cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0u, 1u, &barrier, 0u, nullptr, 0u,
+                                 nullptr);
+        }
+    }
+
+    void RecordBufferBarrier(VkCommandBuffer cmd, VkBuffer buffer, uint32_t src_stage,
+                             uint32_t src_access, uint32_t dst_stage, uint32_t dst_access) {
+        if (cmd_pipeline_barrier2) {
+            const gpu::vk::SyncBarrierPlan plan =
+                gpu::vk::PlanSyncBarrier(src_stage, src_access, dst_stage, dst_access);
+            VkBufferMemoryBarrier2 barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            barrier.srcStageMask = plan.src_stage;
+            barrier.srcAccessMask = plan.src_access;
+            barrier.dstStageMask = plan.dst_stage;
+            barrier.dstAccessMask = plan.dst_access;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = buffer;
+            barrier.offset = 0;
+            barrier.size = VK_WHOLE_SIZE;
+            VkDependencyInfo dependency{};
+            dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dependency.bufferMemoryBarrierCount = 1;
+            dependency.pBufferMemoryBarriers = &barrier;
+            cmd_pipeline_barrier2(cmd, &dependency);
+        } else if (cmd_pipeline_barrier) {
+            VkBufferMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            barrier.srcAccessMask = src_access;
+            barrier.dstAccessMask = dst_access;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = buffer;
+            barrier.offset = 0;
+            barrier.size = VK_WHOLE_SIZE;
+            cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0u, 0u, nullptr, 1u, &barrier, 0u,
+                                 nullptr);
+        }
+    }
+
+    void RecordImageBarrier(VkCommandBuffer cmd, VkImage image, uint32_t aspect_mask,
+                            uint32_t old_layout, uint32_t new_layout, uint32_t src_stage,
+                            uint32_t src_access, uint32_t dst_stage, uint32_t dst_access) {
+        if (cmd_pipeline_barrier2) {
+            const gpu::vk::SyncBarrierPlan plan =
+                gpu::vk::PlanSyncBarrier(src_stage, src_access, dst_stage, dst_access);
+            VkImageMemoryBarrier2 barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            barrier.srcStageMask = plan.src_stage;
+            barrier.srcAccessMask = plan.src_access;
+            barrier.dstStageMask = plan.dst_stage;
+            barrier.dstAccessMask = plan.dst_access;
+            barrier.oldLayout = old_layout;
+            barrier.newLayout = new_layout;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange.aspectMask = aspect_mask;
+            barrier.subresourceRange.baseMipLevel = 0;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.baseArrayLayer = 0;
+            barrier.subresourceRange.layerCount = 1;
+            VkDependencyInfo dependency{};
+            dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dependency.imageMemoryBarrierCount = 1;
+            dependency.pImageMemoryBarriers = &barrier;
+            cmd_pipeline_barrier2(cmd, &dependency);
+        } else if (cmd_pipeline_barrier) {
+            VkImageMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            barrier.srcAccessMask = src_access;
+            barrier.dstAccessMask = dst_access;
+            barrier.oldLayout = old_layout;
+            barrier.newLayout = new_layout;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange.aspectMask = aspect_mask;
+            barrier.subresourceRange.baseMipLevel = 0;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.baseArrayLayer = 0;
+            barrier.subresourceRange.layerCount = 1;
+            cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
+                                 &barrier);
+        }
+    }
+
+    VkResult SubmitCommandBuffer(VkCommandBuffer cmd, VkFence fence) {
+        if (queue_submit2) {
+            VkCommandBufferSubmitInfo command{};
+            command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            command.commandBuffer = cmd;
+            VkSubmitInfo2 submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            submit.commandBufferInfoCount = 1;
+            submit.pCommandBufferInfos = &command;
+            return queue_submit2(queue, 1, &submit, fence);
+        }
+        if (!queue_submit) {
+            return -13;
+        }
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        return queue_submit(queue, 1, &submit, fence);
+    }
+
+    VkResult SubmitSwapchain(VkCommandBuffer cmd, VkSemaphore wait_semaphore,
+                             VkSemaphore signal_semaphore, VkFence fence) {
+        if (queue_submit2) {
+            VkSemaphoreSubmitInfo wait_info{};
+            wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            wait_info.semaphore = wait_semaphore;
+            wait_info.value = 0;
+            wait_info.stageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSemaphoreSubmitInfo signal_info{};
+            signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            signal_info.semaphore = signal_semaphore;
+            signal_info.value = 0;
+            signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            VkCommandBufferSubmitInfo command{};
+            command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            command.commandBuffer = cmd;
+            VkSubmitInfo2 submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            submit.waitSemaphoreInfoCount = 1;
+            submit.pWaitSemaphoreInfos = &wait_info;
+            submit.commandBufferInfoCount = 1;
+            submit.pCommandBufferInfos = &command;
+            submit.signalSemaphoreInfoCount = 1;
+            submit.pSignalSemaphoreInfos = &signal_info;
+            return queue_submit2(queue, 1, &submit, fence);
+        }
+        if (!queue_submit) {
+            return -13;
+        }
+        const VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &wait_semaphore;
+        submit.pWaitDstStageMask = &wait_stage;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &signal_semaphore;
+        return queue_submit(queue, 1, &submit, fence);
+    }
 };
 
 
@@ -1390,7 +1733,7 @@ Status VulkanBackend::Initialize() {
     // The newest core version the loader knows, up to 1.3: dynamic rendering
     // and the sync2 features the render passes use are core from there, and an
     // extension is only a fallback on an older loader.
-    const uint32_t kRequestedVersion =
+    uint32_t requested_version =
         loader_version >= ((1u << 22) | (3u << 12)) ? ((1u << 22) | (3u << 12)) : loader_version;
 
     VkApplicationInfo app_info{};
@@ -1399,7 +1742,7 @@ Status VulkanBackend::Initialize() {
     app_info.applicationVersion = 1;
     app_info.pEngineName = "Blackwall";
     app_info.engineVersion = 1;
-    app_info.apiVersion = kRequestedVersion;
+    app_info.apiVersion = requested_version;
 
     using PFN_vkEnumerateInstanceExtensionProperties =
         VkResult(VKAPI_PTR*)(const char*, uint32_t*, VkExtensionProperties*);
@@ -1460,7 +1803,8 @@ Status VulkanBackend::Initialize() {
     VkResult vr = create_instance(&inst_info, nullptr, &impl_->instance);
     if (vr != VK_SUCCESS || !impl_->instance) {
         // Retry with Vulkan 1.0 if loader/ICD is 1.0 only.
-        app_info.apiVersion = (1u << 22);
+        requested_version = (1u << 22);
+        app_info.apiVersion = requested_version;
         vr = create_instance(&inst_info, nullptr, &impl_->instance);
         if (vr != VK_SUCCESS || !impl_->instance) {
             Shutdown();
@@ -1474,6 +1818,14 @@ Status VulkanBackend::Initialize() {
     impl_->destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(load("vkDestroyInstance"));
     auto enum_phys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(load("vkEnumeratePhysicalDevices"));
     auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(load("vkGetPhysicalDeviceProperties"));
+    using PFN_vkGetPhysicalDeviceFeatures2 =
+        void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
+    auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        load("vkGetPhysicalDeviceFeatures2"));
+    if (!get_features2) {
+        get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            load("vkGetPhysicalDeviceFeatures2KHR"));
+    }
     auto get_qfam = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
         load("vkGetPhysicalDeviceQueueFamilyProperties"));
     auto enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -1552,6 +1904,8 @@ Status VulkanBackend::Initialize() {
     bool has_descriptor_heap_ext = false;
     bool has_extended_dynamic_state3_ext = false;
     bool has_dma_buf_ext = false;
+    bool has_sync2_ext = false;
+    bool has_timeline_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -1582,6 +1936,10 @@ Status VulkanBackend::Initialize() {
                     has_extended_dynamic_state3_ext = true;
                 } else if (std::strcmp(ext.extensionName, "VK_EXT_external_memory_dma_buf") == 0) {
                     has_dma_buf_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_synchronization2") == 0) {
+                    has_sync2_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_timeline_semaphore") == 0) {
+                    has_timeline_ext = true;
                 }
             }
         }
@@ -1609,6 +1967,42 @@ Status VulkanBackend::Initialize() {
     adapter_info_.extended_dynamic_state3_enabled =
         has_extended_dynamic_state3_ext &&
         !gpu::ExtensionBanned("VK_EXT_extended_dynamic_state3", vendor, driver);
+
+    // Issue #1003: probe synchronization2 and timeline semaphores through the
+    // physical device features query. The effective API version is the lower
+    // of the device's own version and the instance version the loader granted,
+    // so an older loader falls back to the extension paths.
+    bool sync2_feature = false;
+    bool timeline_feature = false;
+    if (get_features2) {
+        VkPhysicalDeviceSynchronization2Features sync2_query{};
+        sync2_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline_query{};
+        timeline_query.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.pNext = &sync2_query;
+        sync2_query.pNext = &timeline_query;
+        get_features2(impl_->physical_device, &features2);
+        sync2_feature = sync2_query.synchronization2 != 0;
+        timeline_feature = timeline_query.timelineSemaphore != 0;
+    }
+    const uint32_t effective_api =
+        props.apiVersion < requested_version ? props.apiVersion : requested_version;
+    gpu::vk::SyncFeatureCaps sync_caps;
+    sync_caps.api_version_major = (effective_api >> 22) & 0x7Fu;
+    sync_caps.api_version_minor = (effective_api >> 12) & 0x3FFu;
+    sync_caps.synchronization2_extension = has_sync2_ext;
+    sync_caps.timeline_semaphore_extension = has_timeline_ext;
+    sync_caps.synchronization2_feature = sync2_feature;
+    sync_caps.timeline_semaphore_feature = timeline_feature;
+    const gpu::vk::SyncFeaturePlan sync_plan = gpu::vk::PlanSyncFeatures(sync_caps);
+    adapter_info_.supports_synchronization2 = sync_plan.supports_synchronization2;
+    adapter_info_.supports_timeline_semaphore = sync_plan.supports_timeline_semaphore;
+    adapter_info_.synchronization2_enabled = sync_plan.enable_synchronization2;
+    adapter_info_.timeline_semaphore_enabled = sync_plan.enable_timeline_semaphore;
 
     // Presentation requires both instance surface extensions and device swapchain extension.
 #if defined(_WIN32)
@@ -1693,6 +2087,12 @@ Status VulkanBackend::Initialize() {
     if (adapter_info_.descriptor_heap_enabled) {
         enabled_dev_exts.push_back("VK_EXT_descriptor_heap");
     }
+    if (sync_plan.enable_synchronization2_extension) {
+        enabled_dev_exts.push_back("VK_KHR_synchronization2");
+    }
+    if (sync_plan.enable_timeline_semaphore_extension) {
+        enabled_dev_exts.push_back("VK_KHR_timeline_semaphore");
+    }
 #if !defined(_WIN32)
     // Stage F60: the dma-buf import the /dev/udmabuf guest regions feed. The
     // external-memory handle types are core in 1.1; the dma-buf one is the
@@ -1717,6 +2117,14 @@ Status VulkanBackend::Initialize() {
     VkPhysicalDeviceDescriptorHeapFeaturesEXT heap_features{};
     heap_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT;
     heap_features.descriptorHeap = 1u;
+    VkPhysicalDeviceSynchronization2Features sync2_features{};
+    sync2_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    sync2_features.synchronization2 = 1u;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features{};
+    timeline_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    timeline_features.timelineSemaphore = 1u;
 
     // VK_KHR_dynamic_rendering is an extension of Vulkan 1.1 that builds on
     // the render pass 2 and the depth stencil resolve extensions, so they are
@@ -1748,6 +2156,14 @@ Status VulkanBackend::Initialize() {
     if (adapter_info_.graphics_pipeline_library_enabled) {
         gpl_features.pNext = feature_chain;
         feature_chain = &gpl_features;
+    }
+    if (adapter_info_.timeline_semaphore_enabled) {
+        timeline_features.pNext = feature_chain;
+        feature_chain = &timeline_features;
+    }
+    if (adapter_info_.synchronization2_enabled) {
+        sync2_features.pNext = feature_chain;
+        feature_chain = &sync2_features;
     }
     if (adapter_info_.supports_dynamic_rendering) {
         dyn_rendering.pNext = feature_chain;
@@ -1781,18 +2197,28 @@ Status VulkanBackend::Initialize() {
         mesh_features.pNext = nullptr;
         gpl_features.pNext = nullptr;
         heap_features.pNext = nullptr;
+        timeline_features.pNext = nullptr;
+        sync2_features.pNext = nullptr;
         dyn_rendering.pNext = nullptr;
-        // The first retry keeps the dynamic rendering feature only when its
-        // extension was probed and stays enabled: a feature struct for an
-        // extension the request does not enable is an invalid
-        // VkDeviceCreateInfo, and the ICD would be right to reject it again.
-        // Without that support the retry is the chain-free request, and the
-        // second step below must not run after it.
-        if (adapter_info_.supports_dynamic_rendering) {
-            dci.pNext = &dyn_rendering;
-        } else {
-            dci.pNext = nullptr;
+        // The first retry keeps the dynamic rendering, synchronization2 and
+        // timeline features when their extensions were probed and stay
+        // enabled: a feature struct for an extension the request does not
+        // enable is an invalid VkDeviceCreateInfo, and the ICD would be right
+        // to reject it again.
+        void* retry_chain = nullptr;
+        if (adapter_info_.timeline_semaphore_enabled) {
+            timeline_features.pNext = retry_chain;
+            retry_chain = &timeline_features;
         }
+        if (adapter_info_.synchronization2_enabled) {
+            sync2_features.pNext = retry_chain;
+            retry_chain = &sync2_features;
+        }
+        if (adapter_info_.supports_dynamic_rendering) {
+            dyn_rendering.pNext = retry_chain;
+            retry_chain = &dyn_rendering;
+        }
+        dci.pNext = retry_chain;
         adapter_info_.mesh_shader_enabled = false;
         adapter_info_.graphics_pipeline_library_enabled = false;
         adapter_info_.descriptor_heap_enabled = false;
@@ -1802,10 +2228,37 @@ Status VulkanBackend::Initialize() {
             enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
         vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     }
+    if ((vr != VK_SUCCESS || !impl_->device) &&
+        (adapter_info_.synchronization2_enabled ||
+         adapter_info_.timeline_semaphore_enabled)) {
+        // Graded fallback, second step: synchronization2 and timeline
+        // semaphores are dropped together, keeping dynamic rendering when it
+        // is supported, so an ICD that refuses either feature still gets the
+        // present path and the legacy barrier/semaphore fallback.
+        enabled_dev_exts.erase(
+            std::remove_if(enabled_dev_exts.begin(), enabled_dev_exts.end(),
+                           [](const char* e) {
+                               return std::strcmp(e, "VK_KHR_synchronization2") == 0 ||
+                                      std::strcmp(e, "VK_KHR_timeline_semaphore") == 0;
+                           }),
+            enabled_dev_exts.end());
+        timeline_features.pNext = nullptr;
+        sync2_features.pNext = nullptr;
+        dyn_rendering.pNext = nullptr;
+        dci.pNext = adapter_info_.supports_dynamic_rendering
+                        ? static_cast<void*>(&dyn_rendering)
+                        : nullptr;
+        adapter_info_.synchronization2_enabled = false;
+        adapter_info_.timeline_semaphore_enabled = false;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
+        dci.ppEnabledExtensionNames =
+            enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
+        vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    }
     if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
-        // Graded fallback, second step: the ICD rejects even the dynamic
+        // Graded fallback, third step: the ICD rejects even the dynamic
         // rendering feature, so the device is made without the feature chain
-        // at all: no dynamic rendering and no F60 feature either, because
+        // at all: no dynamic rendering and no modern feature either, because
         // none of them was enabled by the device that was made. The present
         // path answers its own "no dynamic rendering" status through the
         // flags this clears.
@@ -1822,6 +2275,8 @@ Status VulkanBackend::Initialize() {
         adapter_info_.graphics_pipeline_library_enabled = false;
         adapter_info_.descriptor_heap_enabled = false;
         adapter_info_.extended_dynamic_state3_enabled = false;
+        adapter_info_.synchronization2_enabled = false;
+        adapter_info_.timeline_semaphore_enabled = false;
         vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     }
     if (vr != VK_SUCCESS || !impl_->device) {
@@ -1888,6 +2343,36 @@ Status VulkanBackend::Initialize() {
             reinterpret_cast<PFN_vkDestroySemaphore>(load_device("vkDestroySemaphore"));
         impl_->cmd_pipeline_barrier =
             reinterpret_cast<PFN_vkCmdPipelineBarrier>(load_device("vkCmdPipelineBarrier"));
+        auto load_device_any = [&](const char* core_name,
+                                   const char* ext_name) -> PFN_vkVoidFunction {
+            auto function = load_device(core_name);
+            if (!function && ext_name != nullptr) {
+                function = load_device(ext_name);
+            }
+            return function;
+        };
+        if (adapter_info_.synchronization2_enabled) {
+            impl_->cmd_pipeline_barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+                load_device_any("vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR"));
+            impl_->queue_submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+                load_device_any("vkQueueSubmit2", "vkQueueSubmit2KHR"));
+            if (!impl_->cmd_pipeline_barrier2 || !impl_->queue_submit2) {
+                adapter_info_.synchronization2_enabled = false;
+            }
+        }
+        if (adapter_info_.timeline_semaphore_enabled) {
+            impl_->get_semaphore_counter_value =
+                reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(load_device_any(
+                    "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR"));
+            impl_->wait_semaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
+                load_device_any("vkWaitSemaphores", "vkWaitSemaphoresKHR"));
+            impl_->signal_semaphore = reinterpret_cast<PFN_vkSignalSemaphore>(
+                load_device_any("vkSignalSemaphore", "vkSignalSemaphoreKHR"));
+            if (!impl_->get_semaphore_counter_value || !impl_->wait_semaphores ||
+                !impl_->signal_semaphore) {
+                adapter_info_.timeline_semaphore_enabled = false;
+            }
+        }
         impl_->cmd_bind_pipeline =
             reinterpret_cast<PFN_vkCmdBindPipeline>(load_device("vkCmdBindPipeline"));
         impl_->cmd_bind_descriptor_sets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
@@ -1956,6 +2441,32 @@ Status VulkanBackend::Initialize() {
                 load_device("vkGetMemoryFdPropertiesKHR"));
         }
 #endif
+    } else {
+        adapter_info_.synchronization2_enabled = false;
+        adapter_info_.timeline_semaphore_enabled = false;
+    }
+
+    // Issue #1003: one monotonic timeline semaphore per queue. It starts at 0
+    // and carries the host signal/wait and device-to-device submit ordering.
+    if (adapter_info_.timeline_semaphore_enabled && impl_->create_semaphore &&
+        impl_->destroy_semaphore) {
+        VkSemaphoreTypeCreateInfo type_info{};
+        type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        type_info.initialValue = 0;
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sci.pNext = &type_info;
+        VkSemaphore timeline = nullptr;
+        if (impl_->create_semaphore(impl_->device, &sci, nullptr, &timeline) == VK_SUCCESS &&
+            timeline) {
+            impl_->queue_timeline = timeline;
+            impl_->queue_timeline_value = 0;
+        } else {
+            adapter_info_.timeline_semaphore_enabled = false;
+        }
+    } else {
+        adapter_info_.timeline_semaphore_enabled = false;
     }
 
     return Status::Ok();
@@ -1963,11 +2474,21 @@ Status VulkanBackend::Initialize() {
 
 void VulkanBackend::Shutdown() {
     if (!impl_) return;
+    if (impl_->device && impl_->destroy_semaphore && impl_->queue_timeline) {
+        impl_->destroy_semaphore(impl_->device, impl_->queue_timeline, nullptr);
+    }
+    impl_->queue_timeline = nullptr;
+    impl_->queue_timeline_value = 0;
     if (impl_->device && impl_->destroy_device) {
         impl_->destroy_device(impl_->device, nullptr);
     }
     impl_->device = nullptr;
     impl_->queue = nullptr;
+    impl_->cmd_pipeline_barrier2 = nullptr;
+    impl_->queue_submit2 = nullptr;
+    impl_->get_semaphore_counter_value = nullptr;
+    impl_->wait_semaphores = nullptr;
+    impl_->signal_semaphore = nullptr;
     if (impl_->instance && impl_->destroy_instance) {
         impl_->destroy_instance(impl_->instance, nullptr);
     }
@@ -1998,7 +2519,8 @@ Status VulkanBackend::VerifyCommandSubmission() {
         !impl_->alloc_cmd_bufs || !impl_->free_cmd_bufs ||
         !impl_->begin_cmd_buf || !impl_->end_cmd_buf ||
         !impl_->create_fence || !impl_->destroy_fence ||
-        !impl_->wait_for_fences || !impl_->queue_submit) {
+        !impl_->wait_for_fences ||
+        (!impl_->queue_submit && !impl_->queue_submit2)) {
         return Status::Error(StatusCode::DeviceError, "Missing Vulkan command/sync functions");
     }
 
@@ -2034,11 +2556,7 @@ Status VulkanBackend::VerifyCommandSubmission() {
     if (vr == VK_SUCCESS) vr = impl_->create_fence(impl_->device, &fci, nullptr, &fence);
 
     if (vr == VK_SUCCESS && fence) {
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vr = impl_->queue_submit(impl_->queue, 1, &si, fence);
+        vr = impl_->SubmitCommandBuffer(cmd, fence);
         if (vr == VK_SUCCESS) {
             vr = impl_->wait_for_fences(impl_->device, 1, &fence, 1u, 5000000000ull);
         }
@@ -2156,11 +2674,7 @@ Status VulkanBackend::VerifyBufferRoundTrip(uint32_t byte_size) {
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vr == VK_SUCCESS) vr = impl_->create_fence(impl_->device, &fci, nullptr, &fence);
     if (vr == VK_SUCCESS && fence) {
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vr = impl_->queue_submit(impl_->queue, 1, &si, fence);
+        vr = impl_->SubmitCommandBuffer(cmd, fence);
         if (vr == VK_SUCCESS) vr = impl_->wait_for_fences(impl_->device, 1, &fence, 1u, 5000000000ull);
     }
     if (vr != VK_SUCCESS) {
@@ -3465,7 +3979,8 @@ Status VulkanBackend::EndCommandList(CommandList& list) {
 
 Status VulkanBackend::SubmitAndWait(CommandList& list) {
     Impl& impl = *impl_;
-    if (!impl.queue_submit || !impl.wait_for_fences || !impl.create_fence || !list.handle_) {
+    if ((!impl.queue_submit && !impl.queue_submit2) || !impl.wait_for_fences ||
+        !impl.create_fence || !list.handle_) {
         return Status::Error(StatusCode::DeviceError, "the command list was not recorded");
     }
     VkFenceCreateInfo fci{};
@@ -3474,12 +3989,8 @@ Status VulkanBackend::SubmitAndWait(CommandList& list) {
     if (impl.create_fence(impl.device, &fci, nullptr, &fence) != VK_SUCCESS || !fence) {
         return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
     }
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
     const VkCommandBuffer cmd = static_cast<VkCommandBuffer>(list.handle_);
-    si.pCommandBuffers = &cmd;
-    VkResult vr = impl.queue_submit(impl.queue, 1, &si, fence);
+    VkResult vr = impl.SubmitCommandBuffer(cmd, fence);
     if (vr == VK_SUCCESS) {
         vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
     }
@@ -3488,74 +3999,180 @@ Status VulkanBackend::SubmitAndWait(CommandList& list) {
                             : Status::Error(StatusCode::DeviceError, "the Vulkan submit failed");
 }
 
+Status VulkanBackend::SubmitWithTimeline(CommandList& list, uint64_t wait_value,
+                                         uint64_t signal_value) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.timeline_semaphore_enabled || !impl.queue_timeline) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no timeline semaphore to submit with");
+    }
+    if (!impl.queue_submit2 || !list.handle_) {
+        return Status::Error(StatusCode::DeviceError,
+                             "timeline submit needs synchronization2 and a recorded list");
+    }
+    if (!gpu::vk::TimelineSubmitValid(impl.queue_timeline_value, wait_value, signal_value)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the timeline submit must advance the queue timeline");
+    }
+    VkCommandBufferSubmitInfo command{};
+    command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    command.commandBuffer = static_cast<VkCommandBuffer>(list.handle_);
+    VkSemaphoreSubmitInfo wait_info{};
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait_info.semaphore = impl.queue_timeline;
+    wait_info.value = wait_value;
+    wait_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo signal_info{};
+    signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    signal_info.semaphore = impl.queue_timeline;
+    signal_info.value = signal_value;
+    signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submit.waitSemaphoreInfoCount = wait_value != 0u ? 1u : 0u;
+    submit.pWaitSemaphoreInfos = wait_value != 0u ? &wait_info : nullptr;
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos = &command;
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &signal_info;
+    const VkResult vr = impl.queue_submit2(impl.queue, 1, &submit, nullptr);
+    if (vr != VK_SUCCESS) {
+        return Status::Error(StatusCode::DeviceError, "vkQueueSubmit2 failed");
+    }
+    impl.queue_timeline_value = signal_value;
+    return Status::Ok();
+}
+
+Status VulkanBackend::SignalTimeline(uint64_t value) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.timeline_semaphore_enabled || !impl.queue_timeline ||
+        !impl.signal_semaphore) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no timeline semaphore to signal");
+    }
+    if (!gpu::vk::TimelineSignalAdvances(impl.queue_timeline_value, value)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "a timeline signal must advance the semaphore");
+    }
+    VkSemaphoreSignalInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    info.semaphore = impl.queue_timeline;
+    info.value = value;
+    const VkResult vr = impl.signal_semaphore(impl.device, &info);
+    if (vr != VK_SUCCESS) {
+        return Status::Error(StatusCode::DeviceError, "vkSignalSemaphore failed");
+    }
+    impl.queue_timeline_value = value;
+    return Status::Ok();
+}
+
+Status VulkanBackend::WaitTimeline(uint64_t value, uint64_t timeout_ns) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.timeline_semaphore_enabled || !impl.queue_timeline ||
+        !impl.wait_semaphores) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no timeline semaphore to wait on");
+    }
+    VkSemaphoreWaitInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    info.flags = 0;
+    info.semaphoreCount = 1;
+    info.pSemaphores = &impl.queue_timeline;
+    info.pValues = &value;
+    const VkResult vr = impl.wait_semaphores(impl.device, &info, timeout_ns);
+    if (vr == VK_SUCCESS) {
+        return Status::Ok();
+    }
+    if (vr == VK_TIMEOUT) {
+        return Status::Error(StatusCode::DeviceError, "vkWaitSemaphores timed out");
+    }
+    return Status::Error(StatusCode::DeviceError, "vkWaitSemaphores failed");
+}
+
+Status VulkanBackend::ReadTimeline(uint64_t* out_value) {
+    if (!out_value) {
+        return Status::Error(StatusCode::InvalidArgument, "no value to write");
+    }
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.timeline_semaphore_enabled || !impl.queue_timeline ||
+        !impl.get_semaphore_counter_value) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no timeline semaphore to read");
+    }
+    uint64_t value = 0;
+    const VkResult vr =
+        impl.get_semaphore_counter_value(impl.device, impl.queue_timeline, &value);
+    if (vr != VK_SUCCESS) {
+        return Status::Error(StatusCode::DeviceError, "vkGetSemaphoreCounterValue failed");
+    }
+    *out_value = value;
+    return Status::Ok();
+}
+
 void VulkanBackend::CmdTransitionBuffer(CommandList& list, const Buffer& buffer,
                                         gpu::vk::ResourceState before,
                                         gpu::vk::ResourceState after) {
     Impl& impl = *impl_;
-    if (!impl.cmd_pipeline_barrier || !list.handle_ || !buffer.NativeHandle()) {
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_ ||
+        !buffer.NativeHandle()) {
         return;
     }
     const gpu::vk::Barrier barrier = gpu::vk::TranslateTransition(before, after, false, false);
-    VkBufferMemoryBarrier memory_barrier{};
-    memory_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    memory_barrier.srcAccessMask = barrier.src_access;
-    memory_barrier.dstAccessMask = barrier.dst_access;
-    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.buffer = static_cast<VkBuffer>(buffer.NativeHandle());
-    memory_barrier.offset = 0;
-    memory_barrier.size = VK_WHOLE_SIZE;
-    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
-                              barrier.dst_stage, 0u, 0u, nullptr, 1u, &memory_barrier, 0u,
-                              nullptr);
+    impl.RecordBufferBarrier(static_cast<VkCommandBuffer>(list.handle_),
+                             static_cast<VkBuffer>(buffer.NativeHandle()), barrier.src_stage,
+                             barrier.src_access, barrier.dst_stage, barrier.dst_access);
 }
 
 void VulkanBackend::CmdBarrierBuffer(CommandList& list, const Buffer& buffer, uint32_t src_stage,
                                     uint32_t src_access, uint32_t dst_stage, uint32_t dst_access) {
     Impl& impl = *impl_;
-    if (!impl.cmd_pipeline_barrier || !list.handle_ || !buffer.NativeHandle()) {
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_ ||
+        !buffer.NativeHandle()) {
         return;
     }
-    VkBufferMemoryBarrier memory_barrier{};
-    memory_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    memory_barrier.srcAccessMask = src_access;
-    memory_barrier.dstAccessMask = dst_access;
-    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.buffer = static_cast<VkBuffer>(buffer.NativeHandle());
-    memory_barrier.offset = 0;
-    memory_barrier.size = VK_WHOLE_SIZE;
-    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), src_stage, dst_stage, 0u,
-                              0u, nullptr, 1u, &memory_barrier, 0u, nullptr);
+    impl.RecordBufferBarrier(static_cast<VkCommandBuffer>(list.handle_),
+                             static_cast<VkBuffer>(buffer.NativeHandle()), src_stage, src_access,
+                             dst_stage, dst_access);
 }
 
 void VulkanBackend::CmdBarrierImage(CommandList& list, const Image& image, uint32_t src_stage,
                                     uint32_t src_access, uint32_t dst_stage, uint32_t dst_access,
                                     uint32_t old_layout, uint32_t new_layout) {
     Impl& impl = *impl_;
-    if (!impl.cmd_pipeline_barrier || !list.handle_ || !image.NativeHandle()) {
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_ ||
+        !image.NativeHandle()) {
         return;
     }
     const bool depth_stencil =
         IsDepthFormat(image.Format()) ||
         old_layout == gpu::vk::kImageLayoutDepthStencilAttachmentOptimal ||
         new_layout == gpu::vk::kImageLayoutDepthStencilAttachmentOptimal;
-    VkImageMemoryBarrier memory_barrier{};
-    memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    memory_barrier.srcAccessMask = src_access;
-    memory_barrier.dstAccessMask = dst_access;
-    memory_barrier.oldLayout = old_layout;
-    memory_barrier.newLayout = new_layout;
-    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.image = static_cast<VkImage>(image.NativeHandle());
-    memory_barrier.subresourceRange.aspectMask = AspectMaskForFormat(image.Format(), depth_stencil);
-    memory_barrier.subresourceRange.baseMipLevel = 0;
-    memory_barrier.subresourceRange.levelCount = 1;
-    memory_barrier.subresourceRange.baseArrayLayer = 0;
-    memory_barrier.subresourceRange.layerCount = 1;
-    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), src_stage, dst_stage, 0u,
-                              0u, nullptr, 0u, nullptr, 1u, &memory_barrier);
+    impl.RecordImageBarrier(static_cast<VkCommandBuffer>(list.handle_),
+                            static_cast<VkImage>(image.NativeHandle()),
+                            AspectMaskForFormat(image.Format(), depth_stencil), old_layout,
+                            new_layout, src_stage, src_access, dst_stage, dst_access);
+}
+
+void VulkanBackend::CmdBarrierMemory(CommandList& list, uint32_t src_stage, uint32_t src_access,
+                                     uint32_t dst_stage, uint32_t dst_access) {
+    Impl& impl = *impl_;
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_) {
+        return;
+    }
+    impl.RecordMemoryBarrier(static_cast<VkCommandBuffer>(list.handle_), src_stage, src_access,
+                             dst_stage, dst_access);
 }
 
 Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
@@ -3642,16 +4259,8 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                     // two sides of the barrier with a global memory barrier
                     // rather than refusing the whole frame; a caller that
                     // carries the texture gets the image barrier above.
-                    Impl& impl = *impl_;
-                    if (impl.cmd_pipeline_barrier && list.handle_) {
-                        VkMemoryBarrier memory_barrier{};
-                        memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                        memory_barrier.srcAccessMask = command.src_access;
-                        memory_barrier.dstAccessMask = command.dst_access;
-                        impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_),
-                                                  command.src_stage, command.dst_stage, 0u, 1u,
-                                                  &memory_barrier, 0u, nullptr, 0u, nullptr);
-                    }
+                    CmdBarrierMemory(list, command.src_stage, command.src_access,
+                                     command.dst_stage, command.dst_access);
                     break;
                 }
                 const Buffer* buffer = find_buffer(command.resource);
@@ -3781,7 +4390,8 @@ void VulkanBackend::CmdTransitionImageLayout(CommandList& list, const Image& ima
                                              gpu::vk::ResourceState after, bool depth,
                                              bool discard_contents) {
     Impl& impl = *impl_;
-    if (!impl.cmd_pipeline_barrier || !list.handle_ || !image.NativeHandle()) {
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_ ||
+        !image.NativeHandle()) {
         return;
     }
     gpu::vk::Barrier barrier = gpu::vk::TranslateTransition(before, after, depth, true);
@@ -3791,23 +4401,11 @@ void VulkanBackend::CmdTransitionImageLayout(CommandList& list, const Image& ima
         barrier.old_layout = gpu::vk::kImageLayoutUndefined;
     }
     RefineColorAttachmentBarrier(barrier.old_layout, barrier.new_layout, barrier);
-    VkImageMemoryBarrier memory_barrier{};
-    memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    memory_barrier.srcAccessMask = barrier.src_access;
-    memory_barrier.dstAccessMask = barrier.dst_access;
-    memory_barrier.oldLayout = barrier.old_layout;
-    memory_barrier.newLayout = barrier.new_layout;
-    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.image = static_cast<VkImage>(image.NativeHandle());
-    memory_barrier.subresourceRange.aspectMask = AspectMaskForFormat(image.Format(), depth);
-    memory_barrier.subresourceRange.baseMipLevel = 0;
-    memory_barrier.subresourceRange.levelCount = 1;
-    memory_barrier.subresourceRange.baseArrayLayer = 0;
-    memory_barrier.subresourceRange.layerCount = 1;
-    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
-                              barrier.dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
-                              &memory_barrier);
+    impl.RecordImageBarrier(static_cast<VkCommandBuffer>(list.handle_),
+                            static_cast<VkImage>(image.NativeHandle()),
+                            AspectMaskForFormat(image.Format(), depth), barrier.old_layout,
+                            barrier.new_layout, barrier.src_stage, barrier.src_access,
+                            barrier.dst_stage, barrier.dst_access);
 }
 
 void VulkanBackend::CmdTransitionSwapchainImage(CommandList& list, const Swapchain& chain,
@@ -3816,7 +4414,8 @@ void VulkanBackend::CmdTransitionSwapchainImage(CommandList& list, const Swapcha
                                                 gpu::vk::ResourceState after,
                                                 bool discard_contents) {
     Impl& impl = *impl_;
-    if (!impl.cmd_pipeline_barrier || !list.handle_ || index >= chain.images_.size()) {
+    if ((!impl.cmd_pipeline_barrier && !impl.cmd_pipeline_barrier2) || !list.handle_ ||
+        index >= chain.images_.size()) {
         return;
     }
     const VkImage image = static_cast<VkImage>(chain.images_[index]);
@@ -3828,23 +4427,10 @@ void VulkanBackend::CmdTransitionSwapchainImage(CommandList& list, const Swapcha
         barrier.old_layout = gpu::vk::kImageLayoutUndefined;
     }
     RefineColorAttachmentBarrier(barrier.old_layout, barrier.new_layout, barrier);
-    VkImageMemoryBarrier memory_barrier{};
-    memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    memory_barrier.srcAccessMask = barrier.src_access;
-    memory_barrier.dstAccessMask = barrier.dst_access;
-    memory_barrier.oldLayout = barrier.old_layout;
-    memory_barrier.newLayout = barrier.new_layout;
-    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    memory_barrier.image = image;
-    memory_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    memory_barrier.subresourceRange.baseMipLevel = 0;
-    memory_barrier.subresourceRange.levelCount = 1;
-    memory_barrier.subresourceRange.baseArrayLayer = 0;
-    memory_barrier.subresourceRange.layerCount = 1;
-    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
-                              barrier.dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
-                              &memory_barrier);
+    impl.RecordImageBarrier(static_cast<VkCommandBuffer>(list.handle_), image,
+                            VK_IMAGE_ASPECT_COLOR_BIT, barrier.old_layout, barrier.new_layout,
+                            barrier.src_stage, barrier.src_access, barrier.dst_stage,
+                            barrier.dst_access);
 }
 
 void VulkanBackend::CmdCopyImageToBuffer(CommandList& list, const Image& image,
@@ -4548,7 +5134,8 @@ Status VulkanBackend::AcquireNextImage(Swapchain& chain, uint32_t* out_index) {
 
 Status VulkanBackend::SubmitAndWaitForSwapchain(CommandList& list, Swapchain& chain) {
     Impl& impl = *impl_;
-    if (!impl.queue_submit || !impl.wait_for_fences || !impl.create_fence || !list.handle_) {
+    if ((!impl.queue_submit && !impl.queue_submit2) || !impl.wait_for_fences ||
+        !impl.create_fence || !list.handle_) {
         return Status::Error(StatusCode::DeviceError, "the command list was not recorded");
     }
     if (!chain.semaphore_) {
@@ -4571,18 +5158,8 @@ Status VulkanBackend::SubmitAndWaitForSwapchain(CommandList& list, Swapchain& ch
         return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
     }
     const VkSemaphore acquired = static_cast<VkSemaphore>(chain.semaphore_);
-    const VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &acquired;
-    si.pWaitDstStageMask = &wait_stage;
-    si.commandBufferCount = 1;
     const VkCommandBuffer cmd = static_cast<VkCommandBuffer>(list.handle_);
-    si.pCommandBuffers = &cmd;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &rendered;
-    VkResult vr = impl.queue_submit(impl.queue, 1, &si, fence);
+    VkResult vr = impl.SubmitSwapchain(cmd, acquired, rendered, fence);
     if (vr == VK_SUCCESS) {
         vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
     }

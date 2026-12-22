@@ -225,8 +225,8 @@ ctest --test-dir build -L win32 --output-on-failure
 - `gpu` is every other Windows target: the complement of `cpu` by the `gpu`
   rule, which is what the `build-and-test` CI job runs after the `cpu` set.
 - `vulkan` is the Vulkan-focused Windows targets: `test_vulkan_backend`,
-  `test_vulkan_bridge`, `test_vulkan_quirks`, `test_vulkan_descriptor_heap` and
-  `test_udmabuf`.
+  `test_vulkan_bridge`, `test_vulkan_sync2`, `test_vulkan_quirks`,
+  `test_vulkan_descriptor_heap` and `test_udmabuf`.
 - `win32` is the whole Windows suite.
 
 The known host driver fault in `test_d3d12_spill_arena` is outside this
@@ -236,11 +236,11 @@ contract; the suite history for it is at the top of
 ### Linux host targets
 
 The runner and `blackwall_core` are Windows-only, so a Linux configure builds
-only the standalone host targets: the nine targets below are excluded from the
+only the standalone host targets: the ten targets below are excluded from the
 default build and built by name. (CMake still writes a CTest entry for every
 target the file registers, so select the host ones by name or with
 `-R '_host$'`.) They carry `linux-safe`; the five CPU host tests also carry
-`cpu` and the four Vulkan host tests also carry `vulkan`.
+`cpu` and the five Vulkan host tests also carry `vulkan`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
@@ -249,8 +249,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_
 cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host
 ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
 
-# The four portable Vulkan host targets
-cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
+# The five portable Vulkan host targets
+cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host
 ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 ```
 
@@ -263,8 +263,9 @@ Since issue #1023 it is registered as a CTest target with the `linux-safe;cpu`
 labels, so the `linux-safe` CTest selection (including the sanitizer lane's
 `ctest -L linux-safe -R '_host$'`) covers the libstdc++ vector
 move-assignment path as well. The quirks
-table, the descriptor-heap gate, the udmabuf plan and the bridge translation
-half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
+table, the descriptor-heap gate, the udmabuf plan, the synchronization2 and
+timeline semaphore planning helpers and the bridge translation half pass with no
+Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
 host has no loadable Vulkan device, and `--verbose` keeps that line visible on
 a passing run.
@@ -358,7 +359,7 @@ cmake -S . -B build-sanitize -G Ninja \
   -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_placed_shadow_slab_allocator_host
+cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_placed_shadow_slab_allocator_host
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 DISPLAY= WAYLAND_DISPLAY= \
   ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \

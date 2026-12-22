@@ -14,6 +14,94 @@
 
 namespace blackwall {
 
+namespace gpu {
+namespace vk {
+
+// Issue #1003: the device-free decisions behind synchronization2 and timeline
+// semaphore support. The backend feeds the host's probe into PlanSyncFeatures
+// and builds its barriers and timeline submits from PlanSyncBarrier and the
+// timeline rules below, so the portable host tests check the same decisions a
+// device run takes.
+struct SyncFeatureCaps {
+    uint32_t api_version_major = 0;
+    uint32_t api_version_minor = 0;
+    bool synchronization2_extension = false;
+    bool timeline_semaphore_extension = false;
+    bool synchronization2_feature = false;
+    bool timeline_semaphore_feature = false;
+};
+
+struct SyncFeaturePlan {
+    bool supports_synchronization2 = false;
+    bool supports_timeline_semaphore = false;
+    bool enable_synchronization2 = false;
+    bool enable_timeline_semaphore = false;
+    bool enable_synchronization2_extension = false;
+    bool enable_timeline_semaphore_extension = false;
+};
+
+inline SyncFeaturePlan PlanSyncFeatures(const SyncFeatureCaps& caps) {
+    const bool core_sync2 =
+        caps.api_version_major > 1u ||
+        (caps.api_version_major == 1u && caps.api_version_minor >= 3u);
+    const bool core_timeline =
+        caps.api_version_major > 1u ||
+        (caps.api_version_major == 1u && caps.api_version_minor >= 2u);
+    SyncFeaturePlan plan;
+    plan.supports_synchronization2 =
+        (core_sync2 || caps.synchronization2_extension) &&
+        caps.synchronization2_feature;
+    plan.supports_timeline_semaphore =
+        (core_timeline || caps.timeline_semaphore_extension) &&
+        caps.timeline_semaphore_feature;
+    plan.enable_synchronization2 = plan.supports_synchronization2;
+    plan.enable_timeline_semaphore = plan.supports_timeline_semaphore;
+    plan.enable_synchronization2_extension =
+        plan.enable_synchronization2 && !core_sync2 &&
+        caps.synchronization2_extension;
+    plan.enable_timeline_semaphore_extension =
+        plan.enable_timeline_semaphore && !core_timeline &&
+        caps.timeline_semaphore_extension;
+    return plan;
+}
+
+struct SyncBarrierPlan {
+    uint64_t src_stage = 0;
+    uint64_t src_access = 0;
+    uint64_t dst_stage = 0;
+    uint64_t dst_access = 0;
+};
+
+inline SyncBarrierPlan PlanSyncBarrier(uint32_t src_stage, uint32_t src_access,
+                                       uint32_t dst_stage, uint32_t dst_access) {
+    SyncBarrierPlan plan;
+    plan.src_stage = static_cast<uint64_t>(src_stage);
+    plan.src_access = static_cast<uint64_t>(src_access);
+    plan.dst_stage = static_cast<uint64_t>(dst_stage);
+    plan.dst_access = static_cast<uint64_t>(dst_access);
+    return plan;
+}
+
+// A timeline semaphore value only moves forward. A host or device signal has
+// to be strictly above the last value the queue assigned.
+inline bool TimelineSignalAdvances(uint64_t current, uint64_t value) {
+    return value > current;
+}
+
+// A device submit may wait on 0 (no wait), and its signal has to advance the
+// queue timeline. A wait and signal in the same submit must target a signal
+// above the wait so the submit cannot wait on itself.
+inline bool TimelineSubmitValid(uint64_t current, uint64_t wait_value,
+                                uint64_t signal_value) {
+    if (signal_value == 0u || !TimelineSignalAdvances(current, signal_value)) {
+        return false;
+    }
+    return wait_value == 0u || wait_value < signal_value;
+}
+
+}  // namespace vk
+}  // namespace gpu
+
 struct VulkanAdapterInfo {
     std::string description;
     uint32_t api_version_major = 0;
@@ -43,6 +131,12 @@ struct VulkanAdapterInfo {
     bool graphics_pipeline_library_enabled = false;
     bool descriptor_heap_enabled = false;
     bool extended_dynamic_state3_enabled = false;
+    // Issue #1003: synchronization2 and timeline semaphore support, probed
+    // through vkGetPhysicalDeviceFeatures2 and enabled on the device.
+    bool supports_synchronization2 = false;
+    bool supports_timeline_semaphore = false;
+    bool synchronization2_enabled = false;
+    bool timeline_semaphore_enabled = false;
 };
 
 // Cross-platform Vulkan GPU backend (dynamically loads vulkan-1.dll / libvulkan.so.1
@@ -631,6 +725,11 @@ public:
                          uint32_t src_access, uint32_t dst_stage, uint32_t dst_access,
                          uint32_t old_layout, uint32_t new_layout);
 
+    // A global memory barrier with the exact stage and access masks. Routed
+    // through VkDependencyInfo/VkMemoryBarrier2 when synchronization2 is on.
+    void CmdBarrierMemory(CommandList& list, uint32_t src_stage, uint32_t src_access,
+                          uint32_t dst_stage, uint32_t dst_access);
+
     // --- The live present path ------------------------------------------------
     //
     // A translated D3D12.X frame presented on the swap chain, which is the whole
@@ -665,6 +764,31 @@ public:
     // Whether the swap chain presentation is available (the surface
     // extensions of the host).
     bool SupportsPresentation() const noexcept { return presentation_supported_; }
+
+    // --- Synchronization2 and timeline semaphores (issue #1003) ---------------
+
+    // Whether the device enables VK_KHR_synchronization2 (core in 1.3).
+    bool SupportsSynchronization2() const noexcept {
+        return adapter_info_.synchronization2_enabled;
+    }
+
+    // Whether the device enables timeline semaphores (core in 1.2).
+    bool SupportsTimelineSemaphores() const noexcept {
+        return adapter_info_.timeline_semaphore_enabled;
+    }
+
+    // Submits the list through vkQueueSubmit2 on the queue's monotonic timeline
+    // semaphore: wait_value 0 submits with no wait, otherwise the submit waits
+    // until the queue timeline reaches wait_value, and it signals signal_value
+    // on the same semaphore. The caller waits on the value (WaitTimeline) before
+    // destroying the command list.
+    Status SubmitWithTimeline(CommandList& list, uint64_t wait_value, uint64_t signal_value);
+    // Host signal of the queue timeline (value must advance the semaphore) and
+    // host wait until it reaches value.
+    Status SignalTimeline(uint64_t value);
+    Status WaitTimeline(uint64_t value, uint64_t timeout_ns = 5000000000ull);
+    // Reads the queue timeline's current value through vkGetSemaphoreCounterValue.
+    Status ReadTimeline(uint64_t* out_value);
 
 private:
     struct Impl;
