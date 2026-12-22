@@ -352,7 +352,9 @@ bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Mip
                      !ml.Reserved64 && view->block_count != 0;
     view->block_w = 1u << view->pattern.x_bits;
     view->block_h = 1u << view->pattern.y_bits;
-    view->base = static_cast<uint64_t>(slice) * plane.Reserved10;
+    const uint64_t slice_stride =
+        layout.Dimension == 4 ? ml.Slice2DSizeBytes : plane.Reserved10;
+    view->base = static_cast<uint64_t>(slice) * slice_stride;
     if (ml.Reserved64) {
         const uint64_t block_mask = static_cast<uint64_t>(view->pattern.bytes) - 1;
         const uint64_t in_block = ml.OffsetBytes & block_mask;
@@ -384,6 +386,28 @@ uint64_t ElementAddress(const MipView& v, uint32_t x, uint32_t y) {
     return v.base + BlockOffset(v, xx / v.block_w, yy / v.block_h) +
            AxisOffset(v.pattern, kAxisX, xx % v.block_w) +
            AxisOffset(v.pattern, kAxisY, yy % v.block_h);
+}
+
+// Issue #1018: how many consecutive elements of a row are contiguous in memory
+// inside one block row. The fast copy paths move that many bytes with one
+// memcpy instead of a call per element; 1 means the swizzle offers no run.
+uint32_t ContiguousRowChunk(const MipView& v, uint32_t bpe) {
+    if (v.origin_x != 0) return 1;
+    const uint32_t bpe_log2 = Log2(bpe);
+    if ((1u << bpe_log2) != bpe) return 1;
+    for (uint32_t bit = 0; bit < bpe_log2; ++bit) {
+        if (v.pattern.terms[bit].axis != kAxisNone) return 1;
+    }
+    uint32_t chunk = 1;
+    while (chunk < v.block_w) {
+        const uint32_t bit = Log2(chunk);
+        const uint32_t addr_bit = bpe_log2 + bit;
+        if (addr_bit >= 16) break;
+        const Term& term = v.pattern.terms[addr_bit];
+        if (term.axis != kAxisX || term.bit != bit) break;
+        chunk <<= 1;
+    }
+    return chunk;
 }
 
 // The byte range one row of a subresource touches, in whole blocks. A row's
@@ -511,13 +535,18 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
         // test uses the top mip rounded up to a power of two.
         const uint32_t tw = std::max<uint32_t>(1, (1u << Log2(we[0])) >> m);
         const uint32_t th = std::max<uint32_t>(1, (1u << Log2(he[0])) >> m);
-        if (swizzled && mips > 1 && first_tail == mips && tw <= tail_dim_w && th <= tail_dim_h &&
-            (mips - m) <= max_mips_in_tail) {
+        // A volume tail level is only packed once its depth has reached one:
+        // a tail block holds one 2D slice, so a mip with more depth slices is
+        // laid out as a normal mip with its own depth.
+        const bool tail_depth_ok = !shape.volume || md == 1;
+        if (swizzled && mips > 1 && first_tail == mips && tail_depth_ok &&
+            tw <= tail_dim_w && th <= tail_dim_h && (mips - m) <= max_mips_in_tail) {
             first_tail = m;
         }
     }
 
     uint64_t offset = first_tail < mips ? block_bytes : 0;
+    uint64_t slice_chain_offset = offset;
     for (uint32_t i = first_tail; i-- > 0;) {
         XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[i];
         // Padding rounds the mip size up, while the reported size rounds down.
@@ -544,10 +573,14 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
         ml.PitchBytes = ml.PaddedWidthElements * bpe;
         ml.AlignmentBytes = block_bytes;
         ml.SwizzleMode = shape.swizzle_mode;
-        ml.SizeBytes = static_cast<uint64_t>(ml.PaddedWidthElements) * ml.PaddedHeightElements * bpe;
-        ml.Slice2DSizeBytes = ml.SizeBytes;
+        const uint64_t slice_bytes =
+            static_cast<uint64_t>(ml.PaddedWidthElements) * ml.PaddedHeightElements * bpe;
+        const uint32_t mip_depth = shape.volume ? std::max<uint32_t>(1, depth >> i) : 1u;
+        ml.Slice2DSizeBytes = slice_bytes;
+        ml.SizeBytes = slice_bytes * mip_depth;
         ml.OffsetBytes = offset;
         offset += ml.SizeBytes;
+        slice_chain_offset += slice_bytes;
     }
     const uint32_t tail_mips = mips - first_tail;
     for (uint32_t m = first_tail; m < mips; ++m) {
@@ -570,16 +603,19 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
         // family's first micro-tile, so the standard 256-byte pattern's name
         // would describe a pattern it is not addressed with.
         ml.SwizzleMode = thin ? shape.swizzle_mode : XG_SWIZZLE_MODE_256B_S;
-        ml.SizeBytes = region;
+        const uint32_t mip_depth = shape.volume ? std::max<uint32_t>(1, depth >> m) : 1u;
+        ml.SizeBytes = static_cast<uint64_t>(region) * mip_depth;
         ml.Slice2DSizeBytes = region;
         ml.OffsetBytes = mip_offset;
         ml.Reserved64 = 1;
     }
 
-    plane.Reserved10 = offset;  // one array slice (or one depth slice of a volume)
+    plane.Reserved10 = slice_chain_offset;  // one array slice (or one depth slice)
     plane.Reserved2C = first_tail;
     plane.Reserved30 = tail_mips;
-    plane.SizeBytes = offset * slices;
+    // A volume's mip sizes already include each mip's own depth slices; an
+    // array repeats the mip chain for each array slice.
+    plane.SizeBytes = shape.volume ? offset : offset * slices;
     out.SizeBytes = plane.SizeBytes;
 }
 
@@ -783,7 +819,9 @@ bool SubresourceRange(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t s
     const XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[mip];
     if (slice >= std::max<uint32_t>(1, ml.DepthOrArraySize)) return false;
     const uint64_t block = LayoutBlockBytes(layout);
-    const uint64_t base = static_cast<uint64_t>(slice) * plane.Reserved10;
+    const uint64_t slice_stride =
+        layout.Dimension == 4 ? ml.Slice2DSizeBytes : plane.Reserved10;
+    const uint64_t base = static_cast<uint64_t>(slice) * slice_stride;
     if (ml.Reserved64) {
         *offset = base + (ml.OffsetBytes & ~(block - 1));
         *size = block;
@@ -855,10 +893,19 @@ bool CopyRowsIntoSubresource(const XG_RESOURCE_LAYOUT& layout, void* resource_ba
     const uint32_t bpe = layout.Plane[0].BytesPerElement;
     auto* dst = static_cast<uint8_t*>(resource_base);
     const auto* src_bytes = static_cast<const uint8_t*>(src);
+    const uint32_t chunk = ContiguousRowChunk(v, bpe);
+    const uint64_t chunk_bytes = static_cast<uint64_t>(chunk) * bpe;
     for (uint32_t i = 0; i < rows; ++i) {
         const uint32_t y = first_row + i;
         const uint8_t* srow = src_bytes + static_cast<uint64_t>(y) * src_row_pitch;
-        for (uint32_t x = 0; x < w; ++x) {
+        uint32_t x = 0;
+        if (chunk > 1) {
+            for (; x + chunk <= w; x += chunk) {
+                std::memcpy(dst + ElementAddress(v, x, y),
+                            srow + static_cast<uint64_t>(x) * bpe, static_cast<size_t>(chunk_bytes));
+            }
+        }
+        for (; x < w; ++x) {
             std::memcpy(dst + ElementAddress(v, x, y), srow + static_cast<uint64_t>(x) * bpe, bpe);
         }
     }
@@ -879,11 +926,22 @@ bool CopyRowsFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resou
     const uint32_t bpe = layout.Plane[0].BytesPerElement;
     const auto* src_bytes = static_cast<const uint8_t*>(resource_base);
     auto* out = static_cast<uint8_t*>(dst);
+    const uint32_t chunk = ContiguousRowChunk(v, bpe);
+    const uint64_t chunk_bytes = static_cast<uint64_t>(chunk) * bpe;
     for (uint32_t i = 0; i < rows; ++i) {
         const uint32_t y = first_row + i;
         uint8_t* drow = out + static_cast<uint64_t>(y) * dst_row_pitch;
-        for (uint32_t x = 0; x < w; ++x) {
-            std::memcpy(drow + static_cast<uint64_t>(x) * bpe, src_bytes + ElementAddress(v, x, y), bpe);
+        uint32_t x = 0;
+        if (chunk > 1) {
+            for (; x + chunk <= w; x += chunk) {
+                std::memcpy(drow + static_cast<uint64_t>(x) * bpe,
+                            src_bytes + ElementAddress(v, x, y),
+                            static_cast<size_t>(chunk_bytes));
+            }
+        }
+        for (; x < w; ++x) {
+            std::memcpy(drow + static_cast<uint64_t>(x) * bpe,
+                        src_bytes + ElementAddress(v, x, y), bpe);
         }
     }
     return true;

@@ -122,7 +122,10 @@ Status WriteWatch::ReadRanges(bool reset, std::vector<DirtyRange>& out) {
         return Status::Error(StatusCode::NotFound, "There is no watched memory");
     }
     const size_t pages = (size_ + kPageSize - 1) / kPageSize;
-    std::vector<void*> addresses(pages, nullptr);
+    // Issue #1018: reuse the page array and the coalescing buffer across reads
+    // instead of allocating both on every take or peek.
+    std::vector<void*>& addresses = read_addresses_;
+    addresses.assign(pages, nullptr);
     ULONG_PTR count = static_cast<ULONG_PTR>(pages);
     DWORD granularity = 0;
     // With the reset the watch is rearmed by the same read, which is what
@@ -188,18 +191,19 @@ Status WriteWatch::ReadRanges(bool reset, std::vector<DirtyRange>& out) {
     }
     // F55: Final coalescing pass to merge any remaining adjacent ranges within 8 MiB.
     if (out.size() > 1) {
-        std::vector<DirtyRange> coalesced;
-        coalesced.push_back(out[0]);
+        coalesced_scratch_.clear();
+        coalesced_scratch_.reserve(out.size());
+        coalesced_scratch_.push_back(out[0]);
         for (size_t i = 1; i < out.size(); ++i) {
-            DirtyRange& last_range = coalesced.back();
+            DirtyRange& last_range = coalesced_scratch_.back();
             const DirtyRange& curr = out[i];
             if (curr.offset <= last_range.offset + last_range.size + kAskAheadGap) {
                 last_range.size = curr.offset + curr.size - last_range.offset;
             } else {
-                coalesced.push_back(curr);
+                coalesced_scratch_.push_back(curr);
             }
         }
-        out = std::move(coalesced);
+        out.assign(coalesced_scratch_.begin(), coalesced_scratch_.end());
     }
     return Status::Ok();
 #else
@@ -1133,9 +1137,8 @@ Status DecodeConsoleDescriptor(const void* data, size_t bytes, ConsoleDescriptor
             out.address = address;
             out.size = size;
         }
-        if (count > 5) {
-            out.format = out.words[5];
-        }
+        // Issue #1018: words[5] is the upper half of the 64-bit size read
+        // above, not a format word; out.format stays the decoder's default.
         if (count > 6) {
             out.flags = out.words[6];
         }
@@ -1385,21 +1388,34 @@ Status PlanConsoleBufferSrv(
     // placed at the element that starts before it, which is what the element
     // form can state; the byte-offset form keeps the descriptor's own start.
     const uint64_t aligned_offset = resource_offset - (resource_offset % element_bytes);
-    out.byte_offset = static_cast<uint64_t>(first_element) * element_bytes + aligned_offset;
+    // Issue #1018: the starting element is computed in 64 bits before it is
+    // clamped to the 32-bit field, so a range past 4 GiB cannot wrap back to a
+    // small element index and look representable.
+    const uint64_t first_element_wide =
+        static_cast<uint64_t>(first_element) + aligned_offset / element_bytes;
+    const uint64_t first_element_base = static_cast<uint64_t>(first_element) * element_bytes;
+    const bool byte_offset_overflow = aligned_offset > UINT64_MAX - first_element_base;
+    out.byte_offset = byte_offset_overflow ? std::numeric_limits<uint64_t>::max()
+                                            : first_element_base + aligned_offset;
     out.byte_size = static_cast<uint64_t>(element.num_elements) * element_bytes;
-    out.first_element = first_element + static_cast<uint32_t>(aligned_offset / element_bytes);
+    out.first_element = first_element_wide > 0xFFFFFFFFull
+                            ? 0xFFFFFFFFu
+                            : static_cast<uint32_t>(first_element_wide);
     out.num_elements = static_cast<uint32_t>(out.byte_size / element_bytes);
     // An adapter that creates byte-offset views is given the range in bytes,
     // which is exact whatever the stride is and however far into the buffer the
-    // view starts.
-    if (byte_offset_views_supported) {
+    // view starts. A start past the 64-bit address space has no form at all.
+    if (byte_offset_views_supported && !byte_offset_overflow) {
         out.byte_offset_views = true;
         return Status::Ok();
     }
     // The element form holds a 32-bit element index and, therefore, a view of at
     // most 4 GiB. A range past that has no element form: it is replaced by a
     // null SRV rather than handed to a driver that removes the device for it.
-    if (out.byte_offset + out.byte_size > kMaxElementBufferViewBytes ||
+    const bool past_end =
+        out.byte_offset > kMaxElementBufferViewBytes ||
+        out.byte_size > kMaxElementBufferViewBytes - out.byte_offset;
+    if (byte_offset_overflow || first_element_wide > 0xFFFFFFFFull || past_end ||
         out.byte_offset > static_cast<uint64_t>(0xFFFFFFFFu) * element_bytes) {
         out.sanitized = true;
         out.byte_offset = 0;
@@ -2684,6 +2700,7 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
 
     uint64_t offset = 0;
     for (Block& block : pool.blocks) {
+        if (block.bytes == 0) continue;
         if (PlaceInBlock(block, reserved, alignment, offset)) {
             Live live;
             live.id = request.id;
@@ -2712,7 +2729,16 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
         }
     }
 
-    if (config_.max_blocks_per_pool != 0 && pool.blocks.size() >= config_.max_blocks_per_pool) {
+    size_t active_blocks = 0;
+    size_t free_slot = pool.blocks.size();
+    for (size_t i = 0; i < pool.blocks.size(); ++i) {
+        if (pool.blocks[i].bytes == 0) {
+            if (free_slot == pool.blocks.size()) free_slot = i;
+        } else {
+            ++active_blocks;
+        }
+    }
+    if (config_.max_blocks_per_pool != 0 && active_blocks >= config_.max_blocks_per_pool) {
         ++stats_.refused_ceiling;
         return TexturePoolOutcome::OutOfMemory;
     }
@@ -2734,12 +2760,24 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
     whole.offset = 0;
     whole.size = block_bytes;
     fresh.free.push_back(whole);
-    pool.blocks.push_back(std::move(fresh));
+    const bool reused_slot = free_slot < pool.blocks.size();
+    uint32_t new_block_index = 0;
+    if (reused_slot) {
+        pool.blocks[free_slot] = std::move(fresh);
+        new_block_index = static_cast<uint32_t>(free_slot);
+    } else {
+        pool.blocks.push_back(std::move(fresh));
+        new_block_index = static_cast<uint32_t>(pool.blocks.size() - 1);
+    }
 
-    if (!PlaceInBlock(pool.blocks.back(), reserved, alignment, offset)) {
+    if (!PlaceInBlock(pool.blocks[new_block_index], reserved, alignment, offset)) {
         // A resource that fits an empty block always places at offset zero, so
         // reaching here is a defect in the bound above.
-        pool.blocks.pop_back();
+        if (reused_slot) {
+            pool.blocks[free_slot] = Block{};
+        } else {
+            pool.blocks.pop_back();
+        }
         ++stats_.refused_invalid;
         return TexturePoolOutcome::Invalid;
     }
@@ -2748,7 +2786,7 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
     Live live;
     live.id = request.id;
     live.pool = pool_class;
-    live.block = static_cast<uint32_t>(pool.blocks.size() - 1);
+    live.block = new_block_index;
     live.offset = offset;
     live.size = reserved;
     live_.push_back(live);
@@ -2827,37 +2865,19 @@ TexturePoolTrimStats TexturePoolAllocator::TrimLocked() {
     TexturePoolTrimStats released;
     for (size_t pool_index = 0; pool_index < static_cast<size_t>(TexturePoolClass::Count);
          ++pool_index) {
-        const TexturePoolClass pool_class = static_cast<TexturePoolClass>(pool_index);
         Pool& pool = pools_[pool_index];
-        std::vector<Block> kept;
-        kept.reserve(pool.blocks.size());
-        // The old index of each kept block, so the placements of this pool can be
-        // pointed at the block they still sit in.
-        std::vector<uint32_t> renumbered(pool.blocks.size(), 0);
-        for (size_t old_index = 0; old_index < pool.blocks.size(); ++old_index) {
-            const Block& block = pool.blocks[old_index];
-            if (block.idle()) {
-                ++released.blocks_released;
-                released.bytes_released += block.bytes;
-                ++stats_.blocks_trimmed;
-                stats_.trimmed_bytes += block.bytes;
+        // Issue #1018: a live placement's block index is part of the
+        // allocation handed to the caller, so a released block becomes an
+        // empty slot of the same index rather than shifting later blocks down.
+        for (Block& block : pool.blocks) {
+            if (block.bytes == 0 || !block.idle()) {
                 continue;
             }
-            renumbered[old_index] = static_cast<uint32_t>(kept.size());
-            kept.push_back(block);
-        }
-        if (kept.size() == pool.blocks.size()) {
-            continue;
-        }
-        pool.blocks.swap(kept);
-        for (Live& live : live_) {
-            if (live.pool != pool_class) {
-                continue;
-            }
-            if (static_cast<size_t>(live.block) >= renumbered.size()) {
-                continue;
-            }
-            live.block = renumbered[static_cast<size_t>(live.block)];
+            ++released.blocks_released;
+            released.bytes_released += block.bytes;
+            ++stats_.blocks_trimmed;
+            stats_.trimmed_bytes += block.bytes;
+            block = Block{};
         }
     }
     return released;
@@ -2894,9 +2914,11 @@ TexturePoolAllocator::PoolUsage TexturePoolAllocator::Usage(TexturePoolClass poo
     std::lock_guard<std::mutex> lock(mutex_);
     PoolUsage usage;
     const Pool& state = pools_[PoolIndex(pool)];
-    usage.blocks = static_cast<uint32_t>(state.blocks.size());
+    usage.blocks = 0;
     usage.block_bytes = 0;
     for (const Block& block : state.blocks) {
+        if (block.bytes == 0) continue;
+        ++usage.blocks;
         usage.block_bytes += block.bytes;
     }
     usage.used_bytes = state.used_bytes;
@@ -2909,7 +2931,7 @@ uint64_t TexturePoolAllocator::IdleBlockBytes(TexturePoolClass pool) const {
     std::lock_guard<std::mutex> lock(mutex_);
     uint64_t bytes = 0;
     for (const Block& block : pools_[PoolIndex(pool)].blocks) {
-        if (block.idle()) {
+        if (block.bytes != 0 && block.idle()) {
             bytes += block.bytes;
         }
     }
@@ -2921,7 +2943,7 @@ uint64_t TexturePoolAllocator::IdleBlockBytes() const {
     uint64_t bytes = 0;
     for (const Pool& pool : pools_) {
         for (const Block& block : pool.blocks) {
-            if (block.idle()) {
+            if (block.bytes != 0 && block.idle()) {
                 bytes += block.bytes;
             }
         }
@@ -3676,7 +3698,15 @@ size_t DeferredReleaseWiring::Poll(uint64_t completed_fence_value, bool under_su
 
 size_t DeferredReleaseWiring::DrainAll(bool under_submission_lock) {
     if (under_submission_lock) return 0;
-    return RunActions(queue_.Poll(std::numeric_limits<uint64_t>::max()));
+    // Issue #1018: a destroy action may retire another resource, so keep
+    // polling until no cascading action is left to run.
+    size_t total = 0;
+    for (;;) {
+        const size_t ran = RunActions(queue_.Poll(std::numeric_limits<uint64_t>::max()));
+        total += ran;
+        if (ran == 0) break;
+    }
+    return total;
 }
 
 size_t DeferredReleaseWiring::PendingCount() const {

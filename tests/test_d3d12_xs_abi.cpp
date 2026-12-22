@@ -2010,22 +2010,37 @@ int RunResolveValidationWarpProbe() {
 
     // Refusals: 3D texture, single-sample source, mismatched destination sample
     // count, out-of-range subresource and a rectangle outside the selected mip.
+    // Issue #1018: a refused resolve returns E_INVALIDARG instead of S_OK.
     ASSERT_OK((CallSlot(allocator, kResolveAllocatorReset)));
     ASSERT_OK((CallSlot(list, kResolveListReset, allocator, static_cast<void*>(nullptr))));
-    ASSERT_OK((CallSlot(list, kListResolveSubresource, tex_3d, uintptr_t{0}, src_msaa,
-                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
-    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{0}, src_1x,
-                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
-    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_msaa, uintptr_t{0}, src_msaa,
-                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
-    ASSERT_OK((CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{3}, src_msaa,
-                        uintptr_t{0}, uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM}, uintptr_t{0})));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(list, kListResolveSubresource, tex_3d, uintptr_t{0},
+                                              src_msaa, uintptr_t{0},
+                                              uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                                              uintptr_t{0})),
+                static_cast<int32_t>(E_INVALIDARG));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{0},
+                                              src_1x, uintptr_t{0},
+                                              uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                                              uintptr_t{0})),
+                static_cast<int32_t>(E_INVALIDARG));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(list, kListResolveSubresource, dst_msaa, uintptr_t{0},
+                                              src_msaa, uintptr_t{0},
+                                              uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                                              uintptr_t{0})),
+                static_cast<int32_t>(E_INVALIDARG));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(list, kListResolveSubresource, dst_64, uintptr_t{3},
+                                              src_msaa, uintptr_t{0},
+                                              uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                                              uintptr_t{0})),
+                static_cast<int32_t>(E_INVALIDARG));
     D3D12_RECT outside{0, 0, static_cast<LONG>(kF43Width * 2),
                        static_cast<LONG>(kF43Height)};
-    ASSERT_OK((CallSlot(list, kListResolveSubresourceRegion, dst_64, uintptr_t{0}, uintptr_t{0},
-                        uintptr_t{0}, src_msaa, uintptr_t{0}, &outside,
-                        uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
-                        uintptr_t{D3D12_RESOLVE_MODE_AVERAGE})));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(list, kListResolveSubresourceRegion, dst_64,
+                                              uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, src_msaa,
+                                              uintptr_t{0}, &outside,
+                                              uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                                              uintptr_t{D3D12_RESOLVE_MODE_AVERAGE})),
+                static_cast<int32_t>(E_INVALIDARG));
     // Unlike base extent records the region bounded by both selected mips.
     D3D12_RECT full{0, 0, static_cast<LONG>(kF43Width), static_cast<LONG>(kF43Height)};
     ASSERT_OK((CallSlot(list, kListResolveSubresourceRegion, dst_32, uintptr_t{0}, uintptr_t{0},
@@ -2061,6 +2076,32 @@ int RunResolveValidationWarpProbe() {
     SX_CHECK_EQ(static_cast<int32_t>(CallSlot(device, kResolveDeviceGetRemovedReason)),
                 int32_t{0});
 
+    // Issue #1018: a non-average resolve mode (decompress) is not held to the
+    // average MSAA plan, so a single-sample pair reaches the host as S_OK.
+    ASSERT_OK((CallSlot(allocator, kResolveAllocatorReset)));
+    ASSERT_OK((CallSlot(list, kResolveListReset, allocator, static_cast<void*>(nullptr))));
+    void* dec_src = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16, 16, 1, 1, 1,
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    void* dec_dst = create_texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16, 16, 1, 1, 1,
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    SX_CHECK(dec_src != nullptr && dec_dst != nullptr);
+    ASSERT_OK((transition(dec_src, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_RESOLVE_SOURCE)));
+    ASSERT_OK((transition(dec_dst, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_RESOLVE_DEST)));
+    D3D12_RECT dec_rect{0, 0, 16, 16};
+    ASSERT_OK((CallSlot(list, kListResolveSubresourceRegion, dec_dst, uintptr_t{0}, uintptr_t{0},
+                        uintptr_t{0}, dec_src, uintptr_t{0}, &dec_rect,
+                        uintptr_t{DXGI_FORMAT_R8G8B8A8_UNORM},
+                        uintptr_t{D3D12_RESOLVE_MODE_DECOMPRESS})));
+    ASSERT_OK((submit_list()));
+    ASSERT_OK((CallSlot(queue, kQueueSignal, fence, uintptr_t{4}, uintptr_t{0})));
+    ASSERT_OK((wait_for_fence(4u)));
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(device, kResolveDeviceGetRemovedReason)),
+                int32_t{0});
+
+    ReleaseGuest(dec_dst);
+    ReleaseGuest(dec_src);
     ReleaseGuest(dst_after);
     ReleaseGuest(readback_after);
     ReleaseGuest(readback);

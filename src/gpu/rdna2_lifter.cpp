@@ -13703,6 +13703,59 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, program.gs_max_vertex_count);
     h = Fold(h, program.gs_output_topology);
     h = Fold(h, program.gs_output_stream_mask);
+    h = Fold(h, program.hs_patch_constants_from_control_points ? 1u : 0u);
+    h = Fold(h, program.mesh_prim_param_base);
+    // Issue #1018: the metadata the lift declares on its own - the
+    // amplification dispatch and payload, the DXR export fields, the input
+    // signature and the FSSM root layout and used-resource tables - changes
+    // the emitted module, so it is folded here or two programs with the same
+    // code and different metadata collide.
+    for (uint32_t groups : program.as_dispatch) h = Fold(h, groups);
+    h = Fold(h, program.as_payload_bytes);
+    h = Fold(h, program.as_payload_sgpr);
+    h = Fold(h, static_cast<uint64_t>(program.dxr_export_kind));
+    h = Fold(h, program.dxr_export_name.size());
+    for (char c : program.dxr_export_name) h = Fold(h, static_cast<uint64_t>(c));
+    h = Fold(h, 0xD5A1ull);
+    h = Fold(h, program.dxr_payload_bytes);
+    h = Fold(h, program.dxr_attribute_bytes);
+    h = Fold(h, program.dxr_ray_flags);
+    h = Fold(h, program.layout_declared ? 1u : 0u);
+    h = Fold(h, program.layout.size());
+    for (const RootLayoutEntry& entry : program.layout) {
+        h = Fold(h, entry.root_type);
+        h = Fold(h, entry.table_offset);
+        h = Fold(h, entry.user_sgprs);
+        h = Fold(h, entry.base_register);
+        h = Fold(h, entry.first_user_data_dword);
+        h = Fold(h, entry.root_slot);
+        h = Fold(h, entry.register_space);
+        h = Fold(h, 0x1E7Bull);  // the root-layout row boundary
+    }
+    h = Fold(h, program.used.size());
+    for (const UsedResourceEntry& entry : program.used) {
+        h = Fold(h, entry.resource_type);
+        h = Fold(h, entry.root_type);
+        h = Fold(h, entry.table_offset);
+        h = Fold(h, entry.lower_bound);
+        h = Fold(h, entry.stride);
+        h = Fold(h, entry.descriptor_dwords);
+        h = Fold(h, entry.first_user_data_dword);
+        h = Fold(h, entry.root_slot);
+        h = Fold(h, entry.value_type);
+        h = Fold(h, entry.components);
+        h = Fold(h, entry.register_space);
+        h = Fold(h, 0x1E7C7ull);  // the used-resource row boundary
+    }
+    h = Fold(h, program.inputs.size());
+    for (const CacheInputElement& input : program.inputs) {
+        h = Fold(h, input.name.size());
+        for (char c : input.name) h = Fold(h, static_cast<uint64_t>(c));
+        h = Fold(h, input.index);
+        h = Fold(h, input.format);
+        h = Fold(h, input.offset);
+        h = Fold(h, 0x1E7C8ull);  // the input-element row boundary
+    }
     h = Fold(h, options.host_wave_size);
     h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
     h = Fold(h, options.optimize ? 1u : 0u);
@@ -13990,7 +14043,7 @@ bool LiftCache::TakeMemoryEntryLocked(uint64_t combined_key, std::vector<uint8_t
     return true;
 }
 
-void LiftCache::StoreMemoryEntryLocked(uint64_t combined_key,
+bool LiftCache::StoreMemoryEntryLocked(uint64_t combined_key,
                                        const std::vector<uint8_t>& bytes) {
     const auto existing = memory_.find(combined_key);
     if (existing != memory_.end()) {
@@ -14007,12 +14060,14 @@ void LiftCache::StoreMemoryEntryLocked(uint64_t combined_key,
         memory_.emplace(combined_key, std::move(entry));
     }
     EnforceMemoryCapLocked();
+    return memory_.find(combined_key) != memory_.end();
 }
 
 void LiftCache::ClearMemoryLocked() {
     memory_.clear();
     lru_.clear();
     memory_bytes_ = 0;
+    memory_reports_.clear();
 }
 
 bool LiftCache::MemoryEntryCanBeRereadLocked(uint64_t combined_key) const {
@@ -14245,10 +14300,15 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc,
         std::filesystem::remove(path, ec);
         return false;
     }
-    StoreMemoryEntryLocked(key.combined, payload);
-    memory_reports_[key.combined] = std::move(report);
+    const bool kept = StoreMemoryEntryLocked(key.combined, payload);
+    if (kept) {
+        memory_reports_[key.combined] = std::move(report);
+        if (out_report != nullptr) *out_report = memory_reports_[key.combined];
+    } else {
+        memory_reports_.erase(key.combined);
+        if (out_report != nullptr) *out_report = std::move(report);
+    }
     out_dxbc = std::move(payload);
-    if (out_report != nullptr) *out_report = memory_reports_[key.combined];
     ++stats_.disk_reloads;
     ++stats_.hits;
     return true;
@@ -14377,8 +14437,11 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // also wins: an entry keyed under an identity the cache no longer holds
         // would be an uncounted stale entry, so it is not stored either.
         if (!detached_ && key.translator_digest == identity_.digest) {
-            StoreMemoryEntryLocked(key.combined, lifted);
-            memory_reports_[key.combined] = *lift_report;
+            if (StoreMemoryEntryLocked(key.combined, lifted)) {
+                memory_reports_[key.combined] = *lift_report;
+            } else {
+                memory_reports_.erase(key.combined);
+            }
             stored = true;
         }
     }
@@ -14453,8 +14516,11 @@ uint32_t LiftCache::WarmUpFromDisk() {
             ++stats_.retired_disk_entries;
             continue;
         }
-        StoreMemoryEntryLocked(key.combined, payload);
-        memory_reports_[key.combined] = std::move(report);
+        if (StoreMemoryEntryLocked(key.combined, payload)) {
+            memory_reports_[key.combined] = std::move(report);
+        } else {
+            memory_reports_.erase(key.combined);
+        }
         ++loaded;
     }
     return loaded;
@@ -14483,11 +14549,14 @@ size_t LiftCache::MemoryEntries() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return memory_.size();
 }
+size_t LiftCache::MemoryReportEntries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return memory_reports_.size();
+}
 void LiftCache::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.retired_entries += memory_.size();
     ClearMemoryLocked();
-    memory_reports_.clear();
 }
 
 uint64_t LiftCache::SweepStaleDiskEntriesLocked() {

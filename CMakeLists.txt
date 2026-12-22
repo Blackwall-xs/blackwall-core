@@ -1613,6 +1613,18 @@ blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)
 blackwall_enable_warnings(test_diagnostic_hud)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
+# Issue #1018: the LiftOptionsDigest metadata fold and report cleanup, the
+# coherence descriptor/SRV/pool/drain/write-watch fixes, the rt_bvh tombstone
+# reuse and the 3D xg_layout mip sizing/slice stride. Device-free CPU targets.
+blackwall_add_test(test_lift_cache tests/test_lift_cache.cpp)
+blackwall_enable_warnings(test_lift_cache)
+set_tests_properties(test_lift_cache PROPERTIES LABELS "win32;cpu")
+blackwall_add_test(test_coherence tests/test_coherence.cpp)
+blackwall_enable_warnings(test_coherence)
+set_tests_properties(test_coherence PROPERTIES LABELS "win32;cpu")
+blackwall_add_test(test_rt_bvh tests/test_rt_bvh.cpp)
+blackwall_enable_warnings(test_rt_bvh)
+set_tests_properties(test_rt_bvh PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_bcpack_gpu tests/test_bcpack_gpu.cpp)
 target_link_libraries(test_bcpack_gpu PRIVATE blackwall_core)
 target_include_directories(test_bcpack_gpu PRIVATE

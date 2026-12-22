@@ -15850,7 +15850,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
         !CheckResolveShape(dst, static_cast<uint32_t>(dstSubresource), src,
                            static_cast<uint32_t>(srcSubresource), false, nullptr, &resolve_plan,
                            "ResolveSubresource")) {
-        return 0;
+        return static_cast<intptr_t>(E_INVALIDARG);
     }
     if (ResolveValidationEnabled() &&
         resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
@@ -16125,13 +16125,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     // returns before the host resolve and the shadow bookkeeping.
     D3D12_RECT* host_rect = reinterpret_cast<D3D12_RECT*>(pSrcRect);
     D3D12_RECT clipped_rect{};
-    if (ResolveValidationEnabled()) {
+    // Issue #1018: the plan describes an average MSAA resolve; a non-average
+    // mode (decompress, min/max or sampler feedback) has its own source shape
+    // and reaches the host as written. A refusal is an error return, not S_OK.
+    if (ResolveValidationEnabled() &&
+        static_cast<D3D12_RESOLVE_MODE>(mode) == D3D12_RESOLVE_MODE_AVERAGE) {
         d3d12x::ResolveValidationPlan resolve_plan;
         if (!CheckResolveShape(dst, static_cast<uint32_t>(dstSub), src,
                                static_cast<uint32_t>(srcSub), host_rect != nullptr, host_rect,
                                &resolve_plan, "ResolveSubresourceRegion")) {
             list->Release();
-            return 0;
+            return static_cast<intptr_t>(E_INVALIDARG);
         }
         if (resolve_plan.kind == d3d12x::ResolvePlanKind::ResolveRegion) {
             clipped_rect.left = static_cast<LONG>(resolve_plan.rect.left);

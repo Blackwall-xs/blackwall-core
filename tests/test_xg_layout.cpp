@@ -471,6 +471,123 @@ void CheckPipeRoundTrip(uint32_t mode, uint32_t format, const xg::SwizzlePipeCon
     RoundTrip(desc);
 }
 
+void TestVolumeMultiMipSizesAndSlices() {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+
+    // No tail: each mip's SizeBytes includes that mip's own depth slices, and
+    // a slice inside a mip is one Slice2DSizeBytes from the one before it.
+    XG_TEXTURE3D_DESC d3{};
+    d3.Width = 1024;
+    d3.Height = 1024;
+    d3.Depth = 8;
+    d3.MipLevels = 2;
+    d3.Format = kRgba8;
+    d3.SampleDesc.Count = 1;
+    d3.SwizzleMode = XG_SWIZZLE_MODE_64KB_S_T;
+    xg::ComputeTexture3DLayout(d3, l.get());
+    SX_REQUIRE(l->Dimension == 4 && l->MipLevels == 2);
+    {
+        const XG_PLANE_LAYOUT& p = l->Plane[0];
+        uint64_t total = 0;
+        for (uint32_t m = 0; m < l->MipLevels; ++m) {
+            const XG_MIPLEVEL_LAYOUT& ml = p.MipLayout[m];
+            const uint32_t md = std::max<uint32_t>(1, d3.Depth >> m);
+            const uint64_t slice2d = static_cast<uint64_t>(ml.PaddedWidthElements) *
+                                     ml.PaddedHeightElements * p.BytesPerElement;
+            SX_REQUIRE(ml.DepthOrArraySize == md);
+            SX_REQUIRE(ml.Slice2DSizeBytes == slice2d);
+            SX_REQUIRE(ml.SizeBytes == slice2d * md);
+            // The layout stores the levels from smallest to largest, so each
+            // mip still has its own non-overlapping range.
+            SX_REQUIRE(ml.OffsetBytes + ml.SizeBytes <= l->SizeBytes);
+            for (uint32_t slice = 0; slice < md; ++slice) {
+                const uint64_t expected = ml.OffsetBytes + slice * ml.Slice2DSizeBytes;
+                SX_REQUIRE(Offset(*l, m, slice, 0, 0) == expected);
+                SX_REQUIRE(expected < l->SizeBytes);
+            }
+            total += ml.SizeBytes;
+        }
+        SX_REQUIRE(p.SizeBytes == total);
+        SX_REQUIRE(l->SizeBytes == total);
+        uint64_t covered = 0;
+        for (uint32_t m = 0; m < l->MipLevels; ++m) {
+            covered += p.MipLayout[m].SizeBytes;
+        }
+        SX_REQUIRE(covered == total);
+        // The old whole-chain depth stride is not the mip's slice stride.
+        SX_REQUIRE(p.MipLayout[1].Slice2DSizeBytes != p.Reserved10);
+    }
+
+    // With a tail: every mip still reports its own depth, and every slice base
+    // stays inside the layout without aliasing another mip.
+    d3.Width = 256;
+    d3.Height = 256;
+    d3.Depth = 8;
+    d3.MipLevels = 4;
+    xg::ComputeTexture3DLayout(d3, l.get());
+    {
+        const XG_PLANE_LAYOUT& p = l->Plane[0];
+        for (uint32_t m = 0; m < l->MipLevels; ++m) {
+            const XG_MIPLEVEL_LAYOUT& ml = p.MipLayout[m];
+            const uint32_t md = std::max<uint32_t>(1, d3.Depth >> m);
+            SX_REQUIRE(ml.DepthOrArraySize == md);
+            SX_REQUIRE(ml.SizeBytes == ml.Slice2DSizeBytes * md);
+            for (uint32_t slice = 0; slice < md; ++slice) {
+                const uint64_t base =
+                    ml.OffsetBytes + static_cast<uint64_t>(slice) * ml.Slice2DSizeBytes;
+                SX_REQUIRE(Offset(*l, m, slice, 0, 0) == base);
+                SX_REQUIRE(base + ml.Slice2DSizeBytes <= l->SizeBytes);
+            }
+        }
+    }
+
+    // Copy a multi-mip volume in and out slice by slice: the fast row path and
+    // the 2D slice stride agree with the layout.
+    XG_TEXTURE3D_DESC copy_desc{};
+    copy_desc.Width = 128;
+    copy_desc.Height = 64;
+    copy_desc.Depth = 4;
+    copy_desc.MipLevels = 4;
+    copy_desc.Format = kRgba8;
+    copy_desc.SampleDesc.Count = 1;
+    copy_desc.SwizzleMode = XG_SWIZZLE_MODE_4KB_S;
+    xg::ComputeTexture3DLayout(copy_desc, l.get());
+    const uint32_t bpe = l->Plane[0].BytesPerElement;
+    std::vector<uint8_t> memory(static_cast<size_t>(l->SizeBytes), 0);
+    std::vector<std::vector<uint8_t>> sources;
+    std::vector<uint32_t> pitches;
+    for (uint32_t m = 0; m < l->MipLevels; ++m) {
+        const XG_MIPLEVEL_LAYOUT& ml = l->Plane[0].MipLayout[m];
+        const uint32_t pitch = ml.WidthElements * bpe + 12;
+        for (uint32_t slice = 0; slice < ml.DepthOrArraySize; ++slice) {
+            std::vector<uint8_t> src(static_cast<size_t>(pitch) * ml.HeightElements);
+            const uint8_t tag = static_cast<uint8_t>(m * 17u + slice * 53u + 1u);
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<uint8_t>(tag + (i * 7u));
+            }
+            SX_REQUIRE(xg::CopyIntoSubresource(*l, memory.data(), m, slice, src.data(), pitch));
+            sources.push_back(std::move(src));
+            pitches.push_back(pitch);
+        }
+    }
+    size_t at = 0;
+    for (uint32_t m = 0; m < l->MipLevels; ++m) {
+        const XG_MIPLEVEL_LAYOUT& ml = l->Plane[0].MipLayout[m];
+        for (uint32_t slice = 0; slice < ml.DepthOrArraySize; ++slice) {
+            const uint32_t pitch = pitches[at];
+            std::vector<uint8_t> out(static_cast<size_t>(pitch) * ml.HeightElements, 0);
+            SX_REQUIRE(xg::CopyFromSubresource(*l, memory.data(), m, slice, out.data(), pitch));
+            for (uint32_t y = 0; y < ml.HeightElements; ++y) {
+                for (uint32_t x = 0; x < ml.WidthElements * bpe; ++x) {
+                    const size_t off = static_cast<size_t>(y) * pitch + x;
+                    SX_REQUIRE(out[off] == sources[at][off]);
+                }
+            }
+            ++at;
+        }
+    }
+}
+
 void TestPipeXor() {
     using xg::SwizzlePipeConfig;
 
@@ -1116,6 +1233,7 @@ int main() {
     Test64KMipTail();
     Test64KRoundTrip();
     TestVolumes1DAndBuffers();
+    TestVolumeMultiMipSizesAndSlices();
     TestPipeXor();
     TestThin1DFamily();
     TestParallelDetile();

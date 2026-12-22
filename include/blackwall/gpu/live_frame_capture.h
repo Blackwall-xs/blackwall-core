@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -123,9 +124,11 @@ public:
     // counts the frame. A call with no recorded call open does nothing.
     void FinishFrame();
 
-    bool recording() const noexcept { return frame_open_ && !capped_; }
-    const LiveCaptureSummary& summary() const noexcept { return summary_; }
-    const Frame& frame() const noexcept { return recorder_.frame(); }
+    // Issue #1018: the shim records from several threads, so every entry
+    // point and every snapshot getter is serialized by the capture's mutex.
+    bool recording() const;
+    LiveCaptureSummary summary() const;
+    Frame frame() const;
 
 private:
     void RefreshSwitch();
@@ -133,6 +136,7 @@ private:
     bool Afford(std::size_t bytes);
     std::uint32_t PipelineId(std::uint64_t key);
 
+    mutable std::mutex mutex_;
     Config config_;
     bool follow_environment_ = true;
     Recorder recorder_;
