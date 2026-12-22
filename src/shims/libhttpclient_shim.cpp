@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,7 +82,7 @@ struct HttpMockRule {
 
 std::mutex g_mutex;
 bool g_initialized = false;
-std::unordered_map<HC_CALL*, std::unique_ptr<HC_CALL>> g_calls;
+std::unordered_map<HC_CALL*, std::shared_ptr<HC_CALL>> g_calls;
 std::vector<HttpMockRule> g_mocks;
 std::atomic<bool> g_etw_enabled{false};
 
@@ -165,22 +166,43 @@ std::string WideToUtf8(const std::wstring& w) {
     return out;
 }
 
-void PerformWinHttpRequest(HC_CALL* call) {
-    call->resp_body.clear();
-    call->resp_string.clear();
-    call->resp_headers.clear();
-    call->resp_headers_ordered.clear();
-    call->status_code = 0;
-    call->network_error = SX_S_OK;
-    call->platform_error = 0;
+struct HttpRequestData {
+    std::string method;
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<uint8_t> body;
+    uint32_t timeout_seconds = kDefaultTimeoutSeconds;
+};
 
-    if (call->cancelled.load()) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004004u);  // E_ABORT
-        call->platform_error = ERROR_CANCELLED;
+struct HttpResponseData {
+    uint32_t status_code = 0;
+    SX_HRESULT network_error = SX_S_OK;
+    uint32_t platform_error = 0;
+    std::vector<uint8_t> resp_body;
+    std::string resp_string;
+    std::unordered_map<std::string, std::string> resp_headers;
+    std::vector<std::pair<std::string, std::string>> resp_headers_ordered;
+};
+
+void PerformWinHttpRequest(
+    const HttpRequestData& req,
+    const std::atomic<bool>& cancelled,
+    HttpResponseData* out) {
+    out->resp_body.clear();
+    out->resp_string.clear();
+    out->resp_headers.clear();
+    out->resp_headers_ordered.clear();
+    out->status_code = 0;
+    out->network_error = SX_S_OK;
+    out->platform_error = 0;
+
+    if (cancelled.load()) {
+        out->network_error = static_cast<SX_HRESULT>(0x80004004u);  // E_ABORT
+        out->platform_error = ERROR_CANCELLED;
         return;
     }
 
-    const std::wstring wurl = Utf8ToWide(call->url);
+    const std::wstring wurl = Utf8ToWide(req.url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     uc.dwSchemeLength = static_cast<DWORD>(-1);
@@ -188,8 +210,8 @@ void PerformWinHttpRequest(HC_CALL* call) {
     uc.dwUrlPathLength = static_cast<DWORD>(-1);
     uc.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-        call->network_error = SX_E_INVALIDARG;
-        call->platform_error = GetLastError();
+        out->network_error = SX_E_INVALIDARG;
+        out->platform_error = GetLastError();
         return;
     }
 
@@ -209,23 +231,27 @@ void PerformWinHttpRequest(HC_CALL* call) {
         WINHTTP_NO_PROXY_BYPASS,
         0);
     if (!hSession) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004005u);  // E_FAIL
-        call->platform_error = GetLastError();
+        out->network_error = static_cast<SX_HRESULT>(0x80004005u);  // E_FAIL
+        out->platform_error = GetLastError();
         return;
     }
 
-    const int timeout_ms = static_cast<int>(call->timeout_seconds * 1000u);
+    constexpr uint32_t kMaxTimeoutSeconds =
+        static_cast<uint32_t>(std::numeric_limits<int>::max() / 1000);
+    const int timeout_ms = req.timeout_seconds > kMaxTimeoutSeconds
+        ? std::numeric_limits<int>::max()
+        : static_cast<int>(req.timeout_seconds * 1000u);
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
     if (!hConnect) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004005u);
-        call->platform_error = GetLastError();
+        out->network_error = static_cast<SX_HRESULT>(0x80004005u);
+        out->platform_error = GetLastError();
         WinHttpCloseHandle(hSession);
         return;
     }
 
-    const std::wstring wmethod = Utf8ToWide(call->method);
+    const std::wstring wmethod = Utf8ToWide(req.method);
     HINTERNET hRequest = WinHttpOpenRequest(
         hConnect,
         wmethod.c_str(),
@@ -235,24 +261,30 @@ void PerformWinHttpRequest(HC_CALL* call) {
         WINHTTP_DEFAULT_ACCEPT_TYPES,
         is_https ? WINHTTP_FLAG_SECURE : 0);
     if (!hRequest) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004005u);
-        call->platform_error = GetLastError();
+        out->network_error = static_cast<SX_HRESULT>(0x80004005u);
+        out->platform_error = GetLastError();
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return;
     }
 
-    for (const auto& kv : call->req_headers) {
+    for (const auto& kv : req.headers) {
         const std::wstring hdr = Utf8ToWide(kv.first + ": " + kv.second);
-        WinHttpAddRequestHeaders(hRequest, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        WinHttpAddRequestHeaders(
+            hRequest,
+            hdr.c_str(),
+            static_cast<DWORD>(hdr.size()),
+            WINHTTP_ADDREQ_FLAG_REPLACE | WINHTTP_ADDREQ_FLAG_ADD);
     }
 
-    const LPVOID body_ptr = call->req_body.empty() ? WINHTTP_NO_REQUEST_DATA : call->req_body.data();
-    const DWORD body_len = static_cast<DWORD>(call->req_body.size());
+    LPVOID body_ptr = req.body.empty()
+        ? WINHTTP_NO_REQUEST_DATA
+        : const_cast<uint8_t*>(req.body.data());
+    const DWORD body_len = static_cast<DWORD>(req.body.size());
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0) ||
         !WinHttpReceiveResponse(hRequest, nullptr)) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004005u);
-        call->platform_error = GetLastError();
+        out->network_error = static_cast<SX_HRESULT>(0x80004005u);
+        out->platform_error = GetLastError();
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -268,7 +300,7 @@ void PerformWinHttpRequest(HC_CALL* call) {
             &status,
             &status_sz,
             WINHTTP_NO_HEADER_INDEX)) {
-        call->status_code = status;
+        out->status_code = status;
     }
 
     DWORD raw_sz = 0;
@@ -306,32 +338,32 @@ void PerformWinHttpRequest(HC_CALL* call) {
                     std::string name = line.substr(0, colon);
                     std::string val = line.substr(colon + 1);
                     while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
-                    call->resp_headers[name] = val;
-                    call->resp_headers_ordered.emplace_back(std::move(name), std::move(val));
+                    out->resp_headers[name] = val;
+                    out->resp_headers_ordered.emplace_back(std::move(name), std::move(val));
                 }
             }
         }
     }
 
     DWORD avail = 0;
-    while (!call->cancelled.load() && WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-        const size_t old_sz = call->resp_body.size();
-        call->resp_body.resize(old_sz + avail);
+    while (!cancelled.load() && WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+        const size_t old_sz = out->resp_body.size();
+        out->resp_body.resize(old_sz + avail);
         DWORD read_bytes = 0;
-        if (!WinHttpReadData(hRequest, call->resp_body.data() + old_sz, avail, &read_bytes)) {
-            call->resp_body.resize(old_sz);
+        if (!WinHttpReadData(hRequest, out->resp_body.data() + old_sz, avail, &read_bytes)) {
+            out->resp_body.resize(old_sz);
             break;
         }
-        call->resp_body.resize(old_sz + read_bytes);
+        out->resp_body.resize(old_sz + read_bytes);
     }
 
-    if (call->cancelled.load()) {
-        call->network_error = static_cast<SX_HRESULT>(0x80004004u);
-        call->platform_error = ERROR_CANCELLED;
+    if (cancelled.load()) {
+        out->network_error = static_cast<SX_HRESULT>(0x80004004u);
+        out->platform_error = ERROR_CANCELLED;
     } else {
-        call->resp_string.assign(
-            reinterpret_cast<const char*>(call->resp_body.data()),
-            call->resp_body.size());
+        out->resp_string.assign(
+            reinterpret_cast<const char*>(out->resp_body.data()),
+            out->resp_body.size());
     }
 
     WinHttpCloseHandle(hRequest);
@@ -339,6 +371,110 @@ void PerformWinHttpRequest(HC_CALL* call) {
     WinHttpCloseHandle(hSession);
 }
 #endif
+
+void PerformCall(HC_CALL& call) {
+    bool matched = false;
+    bool host_request = false;
+#if defined(_WIN32)
+    HttpRequestData request;
+    HttpResponseData response;
+#endif
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& rule : g_mocks) {
+            const bool method_ok = rule.method.empty() || rule.method == "*" || rule.method == call.method;
+            const bool url_ok = call.url.rfind(rule.url_prefix, 0) == 0;
+            if (method_ok && url_ok) {
+                call.status_code = rule.status_code;
+                call.network_error = SX_S_OK;
+                call.platform_error = 0;
+                call.resp_body = rule.body;
+                call.resp_string.assign(
+                    reinterpret_cast<const char*>(rule.body.data()), rule.body.size());
+                call.resp_headers["Content-Type"] = rule.content_type;
+                call.resp_headers["X-Blackwall-Offline"] = "1";
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+#if defined(_WIN32)
+            if (IsHostSocketsEnabled()) {
+                host_request = true;
+                request.method = call.method;
+                request.url = call.url;
+                for (const auto& kv : call.req_headers) {
+                    request.headers.emplace_back(kv.first, kv.second);
+                }
+                request.body = call.req_body;
+                request.timeout_seconds = call.timeout_seconds;
+            } else
+#endif
+            {
+                // Deterministic offline fallback so titles probing telemetry/auth don't hang
+                const std::string fallback = "{\"status\":\"offline\",\"runner\":\"Blackwall\"}";
+                call.status_code = 503;
+                call.network_error = SX_S_OK;
+                call.platform_error = 0;
+                call.resp_string = fallback;
+                call.resp_body.assign(fallback.begin(), fallback.end());
+                call.resp_headers["Content-Type"] = "application/json";
+                call.resp_headers["X-Blackwall-Offline"] = "1";
+                call.resp_headers_ordered = {
+                    {"Content-Type", "application/json"},
+                    {"X-Blackwall-Offline", "1"},
+                };
+            }
+        }
+        if (!host_request && call.trace_call) {
+            HCTraceImplMessage(&kHttpCallTraceArea, HCTraceLevel_Information, "%s %s -> %u",
+                               call.method.c_str(), call.url.c_str(), call.status_code);
+        }
+    }
+#if defined(_WIN32)
+    if (host_request) {
+        PerformWinHttpRequest(request, call.cancelled, &response);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        call.status_code = response.status_code;
+        call.network_error = response.network_error;
+        call.platform_error = response.platform_error;
+        call.resp_body = std::move(response.resp_body);
+        call.resp_string = std::move(response.resp_string);
+        call.resp_headers = std::move(response.resp_headers);
+        call.resp_headers_ordered = std::move(response.resp_headers_ordered);
+        if (call.trace_call) {
+            HCTraceImplMessage(&kHttpCallTraceArea, HCTraceLevel_Information, "%s %s -> %u",
+                               call.method.c_str(), call.url.c_str(), call.status_code);
+        }
+    }
+#endif
+}
+
+struct PerformAsyncContext {
+    std::shared_ptr<HC_CALL> call;
+    void* original_context = nullptr;
+    XAsyncCompletionRoutine* original_callback = nullptr;
+};
+
+XGameResult BLACKWALL_GDK_CALLBACK PerformAsyncWork(XAsyncBlock* async_block) {
+    auto* ctx = static_cast<PerformAsyncContext*>(async_block->context);
+    if (!ctx || !ctx->call) return SX_E_INVALIDARG;
+    PerformCall(*ctx->call);
+    return SX_S_OK;
+}
+
+void BLACKWALL_GDK_CALLBACK PerformAsyncCompletion(XAsyncBlock* async_block) {
+    auto* ctx = static_cast<PerformAsyncContext*>(async_block->context);
+    if (!ctx) return;
+    XAsyncCompletionRoutine* callback = ctx->original_callback;
+    void* user_context = ctx->original_context;
+    async_block->callback = callback;
+    async_block->context = user_context;
+    delete ctx;
+    if (callback) {
+        callback(async_block);
+    }
+}
 
 }  // namespace
 
@@ -387,7 +523,7 @@ SX_HRESULT HCHttpCallCreate(HCCallHandle* call) {
     if (!call) return SX_E_INVALIDARG;
     *call = nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto obj = std::make_unique<HC_CALL>();
+    auto obj = std::make_shared<HC_CALL>();
     HC_CALL* raw = obj.get();
     g_calls[raw] = std::move(obj);
     *call = raw;
@@ -631,62 +767,34 @@ SX_HRESULT HCHttpCallRequestSetTimeoutWindow(
 
 SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
     if (!call) return SX_E_INVALIDARG;
+    std::shared_ptr<HC_CALL> state;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (!LookupCall(call)) return SX_E_INVALIDARG;
-
-        bool matched = false;
-        for (const auto& rule : g_mocks) {
-            const bool method_ok = rule.method.empty() || rule.method == "*" || rule.method == call->method;
-            const bool url_ok = call->url.rfind(rule.url_prefix, 0) == 0;
-            if (method_ok && url_ok) {
-                call->status_code = rule.status_code;
-                call->network_error = SX_S_OK;
-                call->platform_error = 0;
-                call->resp_body = rule.body;
-                call->resp_string.assign(
-                    reinterpret_cast<const char*>(rule.body.data()), rule.body.size());
-                call->resp_headers["Content-Type"] = rule.content_type;
-                call->resp_headers["X-Blackwall-Offline"] = "1";
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-#if defined(_WIN32)
-            if (IsHostSocketsEnabled()) {
-                PerformWinHttpRequest(call);
-            } else
-#endif
-            {
-                // Deterministic offline fallback so titles probing telemetry/auth don't hang
-                const std::string fallback = "{\"status\":\"offline\",\"runner\":\"Blackwall\"}";
-                call->status_code = 503;
-                call->network_error = SX_S_OK;
-                call->platform_error = 0;
-                call->resp_string = fallback;
-                call->resp_body.assign(fallback.begin(), fallback.end());
-                call->resp_headers["Content-Type"] = "application/json";
-                call->resp_headers["X-Blackwall-Offline"] = "1";
-                call->resp_headers_ordered = {
-                    {"Content-Type", "application/json"},
-                    {"X-Blackwall-Offline", "1"},
-                };
-            }
-        }
-
-        // HCHttpCallSetTracing asks for this call's own line in the trace log, and
-        // the level filter still decides whether it is written.
-        if (call->trace_call) {
-            HCTraceImplMessage(&kHttpCallTraceArea, HCTraceLevel_Information, "%s %s -> %u",
-                               call->method.c_str(), call->url.c_str(), call->status_code);
-        }
+        auto it = g_calls.find(call);
+        if (it == g_calls.end()) return SX_E_INVALIDARG;
+        state = it->second;
     }
 
-    if (async_block) {
-        if (async_block->callback) {
-            async_block->callback(async_block);
+    if (async_block && async_block->queue) {
+        auto* ctx = new (std::nothrow) PerformAsyncContext();
+        if (!ctx) return static_cast<SX_HRESULT>(0x8007000Eu);
+        ctx->call = std::move(state);
+        ctx->original_context = async_block->context;
+        ctx->original_callback = async_block->callback;
+        async_block->context = ctx;
+        async_block->callback = &PerformAsyncCompletion;
+        const XGameResult hr = XAsyncRun(async_block, &PerformAsyncWork);
+        if (hr < 0) {
+            async_block->context = ctx->original_context;
+            async_block->callback = ctx->original_callback;
+            delete ctx;
         }
+        return hr;
+    }
+
+    PerformCall(*state);
+    if (async_block && async_block->callback) {
+        async_block->callback(async_block);
     }
     return SX_S_OK;
 }

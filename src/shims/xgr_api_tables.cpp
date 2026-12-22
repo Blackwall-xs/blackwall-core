@@ -1870,12 +1870,63 @@ XGameResult BLACKWALL_GDK_CALLBACK StoreGetPackageId(void*, const char*, size_t 
     return XGR_S_OK;
 }
 
-std::array<Slot, 77> BuildStoreVtbl() {
-    std::array<Slot, 77> t{};
+constexpr int kStoreSlots = 77;
+const std::array<const char*, kStoreSlots> kStoreSlotNames = [] {
+    std::array<const char*, kStoreSlots> names{};
+    for (auto& name : names) name = "XStoreUnimplemented";
+    names[0] = "QueryInterface";
+    names[1] = "AddRef";
+    names[2] = "Release";
+    names[3] = "XStoreCreateContext";
+    names[4] = "XStoreCloseHandle";
+    names[5] = "XStoreQueryProductsAsync";
+    names[6] = "XStoreQueryProductsResult";
+    names[9] = "XStoreQueryProductsAsync";
+    names[10] = "XStoreQueryProductsResult";
+    names[15] = "XStoreEnumerateProducts";
+    names[16] = "XStoreHasMorePages";
+    names[17] = "XStoreCompleteEmptyAsync";
+    names[18] = "XStoreQueryProductsResult";
+    names[19] = "XStoreCloseHandle";
+    names[20] = "XStoreQueryLicensesAsync";
+    names[21] = "XStoreQueryLicensesResult";
+    names[22] = "XStoreIsLicenseValid";
+    names[23] = "XStoreCloseHandle";
+    names[28] = "XStoreQueryGameLicenseAsync";
+    names[29] = "XStoreQueryGameLicenseResult";
+    names[33] = "XStoreCompleteEmptyAsync";
+    names[34] = "XStoreQueryCountResult";
+    names[35] = "XStoreCompleteEmptyAsync";
+    names[36] = "XStoreQueryCountResult";
+    names[49] = "XStoreCompleteEmptyAsync";
+    names[50] = "XStoreQueryStatusResult";
+    names[53] = "XStoreCompleteEmptyAsync";
+    names[54] = "XStoreQueryStatusResult";
+    names[55] = "XStoreCompleteEmptyAsync";
+    names[56] = "XStoreQueryCountResult";
+    names[65] = "XStoreGetPackageId";
+    names[66] = "XStoreRegisterEvent";
+    names[67] = "XStoreUnregisterEvent";
+    names[68] = "XStoreRegisterEvent";
+    names[69] = "XStoreUnregisterEvent";
+    names[71] = "XStoreQueryLicensesAsync";
+    names[72] = "XStoreQueryLicensesResult";
+    names[75] = "XStoreCompleteEmptyAsync";
+    names[76] = "XStoreQueryStatusResult";
+    return names;
+}();
+
+template <int Index>
+XGameResult BLACKWALL_GDK_CALLBACK StoreUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    return LogUnimplemented(kStoreSlotNames[Index], "0DD112AC", Index, a1, a2, a3);
+}
+
+template <size_t... I>
+std::array<Slot, kStoreSlots> MakeStoreVtbl(std::index_sequence<I...>) {
+    std::array<Slot, kStoreSlots> t = {reinterpret_cast<Slot>(&StoreUnimplemented<static_cast<int>(I)>)...};
     t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
     t[1] = reinterpret_cast<Slot>(&TableAddRef);
     t[2] = reinterpret_cast<Slot>(&TableRelease);
-    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&StoreStatusResult);
     t[3] = reinterpret_cast<Slot>(&StoreCreateContext);
     t[4] = reinterpret_cast<Slot>(&StoreCloseHandle);
     t[5] = reinterpret_cast<Slot>(&StoreQueryProductsAsync);
@@ -1914,7 +1965,7 @@ std::array<Slot, 77> BuildStoreVtbl() {
     t[76] = reinterpret_cast<Slot>(&StoreStatusResult);
     return t;
 }
-const std::array<Slot, 77> kStoreVtbl = BuildStoreVtbl();
+const std::array<Slot, kStoreSlots> kStoreVtbl = MakeStoreVtbl(std::make_index_sequence<kStoreSlots>{});
 
 // ===========================================================================
 // XGameUI ({DFCD4649}) — offline system dialogs
@@ -1952,12 +2003,33 @@ XGameResult BLACKWALL_GDK_CALLBACK GameUiTextEntryResult(
     return hr;
 }
 
-std::array<Slot, 20> BuildGameUiVtbl() {
-    std::array<Slot, 20> t{};
+constexpr int kGameUiSlots = 20;
+const std::array<const char*, kGameUiSlots> kGameUiSlotNames = [] {
+    std::array<const char*, kGameUiSlots> names{};
+    for (auto& name : names) name = "XGameUiUnimplemented";
+    names[0] = "QueryInterface";
+    names[1] = "AddRef";
+    names[2] = "Release";
+    names[7] = "XGameUiShowProfileCardAsync";
+    names[8] = "XGameUiShowProfileCardResult";
+    names[17] = "XGameUiShowTextEntryAsync";
+    names[18] = "XGameUiShowTextEntryResultSize";
+    names[19] = "XGameUiShowTextEntryResult";
+    return names;
+}();
+
+template <int Index>
+XGameResult BLACKWALL_GDK_CALLBACK GameUiUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    return LogUnimplemented(kGameUiSlotNames[Index], "DFCD4649", Index, a1, a2, a3);
+}
+
+template <size_t... I>
+std::array<Slot, kGameUiSlots> MakeGameUiVtbl(std::index_sequence<I...>) {
+    std::array<Slot, kGameUiSlots> t = {
+        reinterpret_cast<Slot>(&GameUiUnimplemented<static_cast<int>(I)>)...};
     t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
     t[1] = reinterpret_cast<Slot>(&TableAddRef);
     t[2] = reinterpret_cast<Slot>(&TableRelease);
-    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&GameUiSimpleResult);
     t[7] = reinterpret_cast<Slot>(&GameUiProfileCardAsync);
     t[8] = reinterpret_cast<Slot>(&GameUiSimpleResult);
     t[17] = reinterpret_cast<Slot>(&GameUiTextEntryAsync);
@@ -1965,7 +2037,8 @@ std::array<Slot, 20> BuildGameUiVtbl() {
     t[19] = reinterpret_cast<Slot>(&GameUiTextEntryResult);
     return t;
 }
-const std::array<Slot, 20> kGameUiVtbl = BuildGameUiVtbl();
+const std::array<Slot, kGameUiSlots> kGameUiVtbl =
+    MakeGameUiVtbl(std::make_index_sequence<kGameUiSlots>{});
 
 // ===========================================================================
 // XPersistentLocalStorage ({F4FAF4D4}) — local persistent scratch dir
@@ -2078,7 +2151,9 @@ const Slot kStorageVtbl[8] = {
 // XDisplay (HDR {03F0FE74}, Shell {1B339674}, Capture {A4F1AEE2})
 // ===========================================================================
 int32_t BLACKWALL_GDK_CALLBACK DisplayTryEnableHdr(void*, uint32_t* out_result, void* out_meta) {
-    if (out_result) *out_result = 0u;  // SDR
+    const char* hdr10 = std::getenv("BLACKWALL_HDR10");
+    const bool hdr_enabled = hdr10 && hdr10[0] != '\0' && hdr10[0] != '0';
+    if (out_result) *out_result = hdr_enabled ? 1u : 0u;  // HDR10 or SDR
     (void)out_meta;
     return XGR_S_OK;
 }
@@ -2138,17 +2213,58 @@ XGameResult BLACKWALL_GDK_CALLBACK SpeechStreamSize(void*, void*, size_t* out_si
 }
 XGameResult BLACKWALL_GDK_CALLBACK SpeechStreamData(void*, void*, size_t buf_size, void* out_buf, size_t* out_used) {
     if (!out_buf || buf_size < 44u) return kInsufficientBuffer;
-    std::memset(out_buf, 0, 44u);
-    if (out_used) *out_used = 44u;
+    static constexpr uint8_t kRiffWavePcmHeader[44] = {
+        'R', 'I', 'F', 'F',
+        36, 0, 0, 0,              // RIFF chunk size: 36 + zero data bytes
+        'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ',
+        16, 0, 0, 0,              // fmt chunk size
+        1, 0,                     // PCM
+        1, 0,                     // mono
+        0x80, 0x3E, 0, 0,         // 16000 Hz
+        0x00, 0x7D, 0, 0,         // 32000 bytes per second
+        2, 0,                     // block align
+        16, 0,                    // bits per sample
+        'd', 'a', 't', 'a',
+        0, 0, 0, 0,               // zero data bytes
+    };
+    std::memcpy(out_buf, kRiffWavePcmHeader, sizeof(kRiffWavePcmHeader));
+    if (out_used) *out_used = sizeof(kRiffWavePcmHeader);
     return XGR_S_OK;
 }
 
-std::array<Slot, 22> BuildSpeechVtbl() {
-    std::array<Slot, 22> t{};
+constexpr int kSpeechSlots = 22;
+const std::array<const char*, kSpeechSlots> kSpeechSlotNames = [] {
+    std::array<const char*, kSpeechSlots> names{};
+    for (auto& name : names) name = "XSpeechUnimplemented";
+    names[0] = "QueryInterface";
+    names[1] = "AddRef";
+    names[2] = "Release";
+    names[8] = "XSpeechEnumerateVoices";
+    names[9] = "XSpeechCreate";
+    names[10] = "XSpeechClose";
+    names[11] = "XSpeechSetVoice";
+    names[12] = "XSpeechSetVoice";
+    names[13] = "XSpeechCreateStream";
+    names[14] = "XSpeechClose";
+    names[15] = "XSpeechStreamSize";
+    names[16] = "XSpeechStreamData";
+    names[21] = "XSpeechCreateStream";
+    return names;
+}();
+
+template <int Index>
+XGameResult BLACKWALL_GDK_CALLBACK SpeechUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    return LogUnimplemented(kSpeechSlotNames[Index], "3E241977", Index, a1, a2, a3);
+}
+
+template <size_t... I>
+std::array<Slot, kSpeechSlots> MakeSpeechVtbl(std::index_sequence<I...>) {
+    std::array<Slot, kSpeechSlots> t = {
+        reinterpret_cast<Slot>(&SpeechUnimplemented<static_cast<int>(I)>)...};
     t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
     t[1] = reinterpret_cast<Slot>(&TableAddRef);
     t[2] = reinterpret_cast<Slot>(&TableRelease);
-    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&SpeechClose);
     t[8] = reinterpret_cast<Slot>(&SpeechEnumerateVoices);
     t[9] = reinterpret_cast<Slot>(&SpeechCreate);
     t[10] = reinterpret_cast<Slot>(&SpeechClose);
@@ -2161,7 +2277,8 @@ std::array<Slot, 22> BuildSpeechVtbl() {
     t[21] = reinterpret_cast<Slot>(&SpeechCreateStream);
     return t;
 }
-const std::array<Slot, 22> kSpeechVtbl = BuildSpeechVtbl();
+const std::array<Slot, kSpeechSlots> kSpeechVtbl =
+    MakeSpeechVtbl(std::make_index_sequence<kSpeechSlots>{});
 
 // Discovery table for API ids nothing implements, enabled with
 // BLACKWALL_XGR_DISCOVER=1: every method logs its slot and first arguments
