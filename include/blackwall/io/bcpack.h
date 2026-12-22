@@ -86,4 +86,47 @@ Status DecodeBcPack(
     const BcPackHeader& header,
     std::vector<uint8_t>& out);
 
+// The environment switch that arms the accelerated CPU decoder paths.  Exact
+// `1` enables them when the host supports the instructions; any other value
+// or unset leaves the scalar reference decoder.
+inline constexpr const char* kBcPackAvx2Switch = "BLACKWALL_BCPACK_AVX2";
+
+// Whether the host CPU and operating system support the AVX2 state and AVX2
+// instructions (the 16-lane rANS fast path).
+bool BcPackCpuSupportsAvx2();
+
+// Whether the host CPU supports BMI2 (the packed BC7 reconstruction path).
+bool BcPackCpuSupportsBmi2();
+
+// Whether the accelerated path is armed for the next decode: the switch is
+// armed, the host has the features and no test override forces scalar.
+bool BcPackAccelerationEnabled();
+
+// What the accelerated paths did since the counters were reset.
+struct BcPackFastPathStats {
+    // 16-lane rANS rounds executed by the AVX2 path and by the scalar loop.
+    uint64_t rans_vector_rounds = 0;
+    uint64_t rans_scalar_rounds = 0;
+    // BC7 blocks reconstructed by the BMI2 packed-history path and by the
+    // scalar reference.
+    uint64_t bc7_fast_blocks = 0;
+    uint64_t bc7_scalar_blocks = 0;
+    bool avx2_available = false;
+    bool bmi2_available = false;
+    bool acceleration_enabled = false;
+};
+
+// The process-wide counters of the accelerated paths.
+BcPackFastPathStats BcPackFastPathStatsSnapshot();
+void ResetBcPackFastPathStats();
+
+// Test and diagnostics override for the dispatch: -1 automatic (the
+// environment switch decides), 0 force the scalar reference path, 1 force the
+// accelerated path when the host supports it.
+void SetBcPackFastPathOverride(int mode);
+int BcPackFastPathOverride();
+
+// "avx2+bmi2", "avx2" or "scalar": the path the next decode takes.
+const char* BcPackFastPathName();
+
 }  // namespace blackwall::io

@@ -5,17 +5,94 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <utility>
 #include <vector>
 
+#include "bcpack_avx2.h"
 #include "bcpack_bc67_tables.h"
 #include "bcpack_tables.h"
 #include "blackwall/io/bcpack_rans.h"
 
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#define BW_BCPACK_X86 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
 namespace blackwall::io {
 namespace {
+
+struct BcPackCpuFeatures {
+    bool avx2 = false;
+    bool bmi2 = false;
+};
+
+const BcPackCpuFeatures& CpuFeatures() {
+    static const BcPackCpuFeatures features = [] {
+        BcPackCpuFeatures out;
+#if defined(BW_BCPACK_X86) && defined(_MSC_VER)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, 0);
+        if (regs[0] >= 7) {
+            __cpuidex(regs, 1, 0);
+            const bool osxsave = (regs[2] & (1 << 27)) != 0;
+            const bool avx = (regs[2] & (1 << 28)) != 0;
+            if (osxsave && avx) {
+                const unsigned long long xcr0 = _xgetbv(0);
+                if ((xcr0 & 0x6ull) == 0x6ull) {
+                    __cpuidex(regs, 7, 0);
+                    out.avx2 = (regs[1] & (1 << 5)) != 0;
+                    out.bmi2 = (regs[1] & (1 << 8)) != 0;
+                }
+            }
+        }
+#elif defined(BW_BCPACK_X86)
+        __builtin_cpu_init();
+        out.avx2 = __builtin_cpu_supports("avx2") != 0;
+        out.bmi2 = __builtin_cpu_supports("bmi2") != 0;
+#endif
+        return out;
+    }();
+    return features;
+}
+
+std::atomic<int> g_fast_override{-1};
+std::atomic<uint64_t> g_rans_vector_rounds{0};
+std::atomic<uint64_t> g_rans_scalar_rounds{0};
+std::atomic<uint64_t> g_bc7_fast_blocks{0};
+std::atomic<uint64_t> g_bc7_scalar_blocks{0};
+
+bool FastSwitchArmed() {
+    const char* value = std::getenv(kBcPackAvx2Switch);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool FastRequested() {
+    const int mode = g_fast_override.load(std::memory_order_relaxed);
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 1) {
+        return true;
+    }
+    return FastSwitchArmed();
+}
+
+bool Avx2RansActive() {
+    return FastRequested() && CpuFeatures().avx2;
+}
+
+bool Bmi2Bc7Active() {
+    const BcPackCpuFeatures& features = CpuFeatures();
+    return FastRequested() && features.avx2 && features.bmi2;
+}
 
 // The number of blocks the references reach back over.
 constexpr size_t kHistory = 256;
@@ -209,14 +286,74 @@ Status Lanes(const BcPackModels& models, const uint8_t* widths, size_t width_cou
     }
     const size_t stride = width_count * per;
     const uint32_t full = static_cast<uint32_t>((1ull << width_count) - 1ull);
-    uint32_t pos = 0;
+    size_t pos = 0;
     uint32_t done = 0;
     size_t idle = 0;
     // Where the symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     size_t rec_at = 0;
     size_t in_at = 0;
     const size_t total = blocks * per;
+    const bool use_fast = width_count == 16 && Avx2RansActive();
+    uint8_t* const records_end = records + stride * blocks;
+    uint64_t vector_rounds = 0;
+    uint64_t scalar_rounds = 0;
+    auto finish = [&](Status status) {
+        if (vector_rounds != 0) {
+            g_rans_vector_rounds.fetch_add(vector_rounds, std::memory_order_relaxed);
+        }
+        if (scalar_rounds != 0) {
+            g_rans_scalar_rounds.fetch_add(scalar_rounds, std::memory_order_relaxed);
+        }
+        return status;
+    };
     while (pos < total) {
+        if (use_fast) {
+            bool payload = true;
+            for (size_t j = 0; j < 16; ++j) {
+                const FormatLane& ln = lanes[j];
+                if (ln.phase != 3 || ln.left <= 1) {
+                    payload = false;
+                    break;
+                }
+            }
+            if (payload) {
+                avx2::Rans16State state;
+                for (size_t j = 0; j < 16; ++j) {
+                    const FormatLane& ln = lanes[j];
+                    state.x[j] = ln.x;
+                    state.left[j] = ln.left;
+                    state.model[j] = ln.model;
+                    state.latch[j] = ln.latch;
+                    state.out[j] = ln.out;
+                    const uint32_t bit = 1u << j;
+                    if (ln.has_latch) state.has_latch_mask |= bit;
+                    if (ln.has_out) state.has_out_mask |= bit;
+                    if (ln.stalled) state.stalled_mask |= bit;
+                    if (ln.need) state.need_mask |= bit;
+                }
+                const size_t rounds = avx2::RunRans16Rounds(
+                    state, src, src_size, &in_at, records, records_end, &pos, &rec_at, &done,
+                    total, stride, per);
+                if (rounds > 0) {
+                    for (size_t j = 0; j < 16; ++j) {
+                        FormatLane& ln = lanes[j];
+                        ln.x = state.x[j];
+                        ln.left = state.left[j];
+                        ln.latch = static_cast<uint8_t>(state.latch[j]);
+                        ln.out = static_cast<uint8_t>(state.out[j]);
+                        const uint32_t bit = 1u << j;
+                        ln.has_latch = (state.has_latch_mask & bit) != 0;
+                        ln.has_out = (state.has_out_mask & bit) != 0;
+                        ln.stalled = (state.stalled_mask & bit) != 0;
+                        ln.need = (state.need_mask & bit) != 0;
+                    }
+                    vector_rounds += rounds;
+                    idle = 0;
+                    continue;
+                }
+            }
+        }
+        ++scalar_rounds;
         size_t taken = 0;
         bool moved = false;
         for (size_t j = 0; j < width_count; ++j) {
@@ -254,11 +391,11 @@ Status Lanes(const BcPackModels& models, const uint8_t* widths, size_t width_cou
         // on.
         idle = (taken > 0 || moved) ? 0 : idle + 1;
         if (idle > 3) {
-            return Status::Error(StatusCode::ParseError,
-                                 "the BCPack stream ends early or is corrupt");
+            return finish(Status::Error(StatusCode::ParseError,
+                                        "the BCPack stream ends early or is corrupt"));
         }
     }
-    return Status::Ok();
+    return finish(Status::Ok());
 }
 
 // The endpoints and indices of BC1, BC3, BC4 and BC5: small unsigned values,
@@ -1199,6 +1336,56 @@ Status DecodeBc6(const uint8_t* records, size_t blocks, size_t stride, uint8_t* 
 // The public interface
 // ---------------------------------------------------------------------------
 
+bool BcPackCpuSupportsAvx2() {
+    return CpuFeatures().avx2;
+}
+
+bool BcPackCpuSupportsBmi2() {
+    return CpuFeatures().bmi2;
+}
+
+bool BcPackAccelerationEnabled() {
+    return Avx2RansActive() || Bmi2Bc7Active();
+}
+
+BcPackFastPathStats BcPackFastPathStatsSnapshot() {
+    BcPackFastPathStats stats;
+    stats.rans_vector_rounds = g_rans_vector_rounds.load(std::memory_order_relaxed);
+    stats.rans_scalar_rounds = g_rans_scalar_rounds.load(std::memory_order_relaxed);
+    stats.bc7_fast_blocks = g_bc7_fast_blocks.load(std::memory_order_relaxed);
+    stats.bc7_scalar_blocks = g_bc7_scalar_blocks.load(std::memory_order_relaxed);
+    stats.avx2_available = CpuFeatures().avx2;
+    stats.bmi2_available = CpuFeatures().bmi2;
+    stats.acceleration_enabled = BcPackAccelerationEnabled();
+    return stats;
+}
+
+void ResetBcPackFastPathStats() {
+    g_rans_vector_rounds.store(0, std::memory_order_relaxed);
+    g_rans_scalar_rounds.store(0, std::memory_order_relaxed);
+    g_bc7_fast_blocks.store(0, std::memory_order_relaxed);
+    g_bc7_scalar_blocks.store(0, std::memory_order_relaxed);
+}
+
+void SetBcPackFastPathOverride(int mode) {
+    const int clamped = mode < -1 ? -1 : (mode > 1 ? 1 : mode);
+    g_fast_override.store(clamped, std::memory_order_relaxed);
+}
+
+int BcPackFastPathOverride() {
+    return g_fast_override.load(std::memory_order_relaxed);
+}
+
+const char* BcPackFastPathName() {
+    if (Avx2RansActive() && Bmi2Bc7Active()) {
+        return "avx2+bmi2";
+    }
+    if (Avx2RansActive()) {
+        return "avx2";
+    }
+    return "scalar";
+}
+
 Status DecodeBcPackSymbols(
     const uint8_t* data,
     size_t size,
@@ -1265,8 +1452,16 @@ Status DecodeBcPackBlocks(const BcPackSymbols& symbols, std::vector<uint8_t>& ou
             break;
         }
         case BcPackFormat::kBc7: {
-            const Status status = DecodeBc7(symbols.records.data(), blocks, symbols.stride,
-                                            out.data());
+            Status status = Status::Ok();
+            if (Bmi2Bc7Active()) {
+                g_bc7_fast_blocks.fetch_add(blocks, std::memory_order_relaxed);
+                status = avx2::DecodeBc7Fast(symbols.records.data(), blocks, symbols.stride,
+                                             out.data());
+            } else {
+                g_bc7_scalar_blocks.fetch_add(blocks, std::memory_order_relaxed);
+                status = DecodeBc7(symbols.records.data(), blocks, symbols.stride,
+                                   out.data());
+            }
             if (!status.ok()) {
                 return status;
             }
