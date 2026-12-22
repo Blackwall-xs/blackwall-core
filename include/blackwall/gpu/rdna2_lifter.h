@@ -977,6 +977,8 @@ public:
 
     LiftCacheStats Stats() const;
     size_t MemoryEntries() const;
+    // Issue #1018: the report table kept beside the resident modules.
+    size_t MemoryReportEntries() const;
     // Drops every memory entry.  The directory is left alone.
     void Clear();
 
@@ -1015,8 +1017,8 @@ private:
         std::list<uint64_t>::iterator lru_position;
     };
     // Inserts or updates one entry, moves it to the front of the LRU list and
-    // enforces the byte cap.
-    void StoreMemoryEntryLocked(uint64_t combined_key, const std::vector<uint8_t>& bytes);
+    // enforces the byte cap. Answers whether the entry is still resident.
+    bool StoreMemoryEntryLocked(uint64_t combined_key, const std::vector<uint8_t>& bytes);
     // Copies the entry into `out_dxbc` and moves it to the front of the LRU
     // list; false on a memory miss.
     bool TakeMemoryEntryLocked(uint64_t combined_key, std::vector<uint8_t>& out_dxbc);

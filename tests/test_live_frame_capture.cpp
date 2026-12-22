@@ -24,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <d3d12.h>
@@ -156,6 +157,74 @@ int TestCaptureCaps() {
     SX_CHECK(capture.summary().frames == 2);
     SX_CHECK(!std::filesystem::exists(path.string() + ".3"));
 
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
+// Issue #1018: concurrent shim calls and frame boundary calls share the
+// capture through its mutex, with no crash and a bounded summary.
+int TestConcurrentCaptureCalls() {
+    const std::filesystem::path dir = ScratchDirectory("concurrent");
+    const std::filesystem::path path = dir / "frame.capture";
+    LiveFrameCapture::Config config;
+    config.frames = 8;
+    config.path = path.string();
+    config.byte_cap = 4 * 1024 * 1024;
+    config.resource_cap = 32;
+    LiveFrameCapture capture(config);
+    capture.SetFrameSize(16, 16);
+
+    const std::uint8_t bytes[32] = {};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&capture, &bytes, t]() {
+            for (int i = 0; i < 80; ++i) {
+                capture.Wants();
+                capture.SetFrameSize(16, 16);
+                capture.SetClearColor(0.1f, 0.2f, 0.3f, 1.0f);
+                capture.NoteVertexStride(12);
+                PipelineSnapshot snapshot{};
+                snapshot.vertex_stride = 12;
+                capture.RegisterPipeline(static_cast<std::uint64_t>(t * 32 + (i % 8)), snapshot);
+                capture.SetPipelineState(static_cast<std::uint64_t>(i % 6));
+                capture.SetGraphicsRootDescriptorTable(0, 1, 2, capture::DescriptorKind::kShaderResource);
+                const std::uint32_t constants[4] = {1u, 2u, 3u, 4u};
+                capture.SetGraphicsRoot32BitConstants(1, 0, constants, 4);
+                capture.AddResource(static_cast<std::uint64_t>(t * 1000 + (i % 32)),
+                                    ResourceKind::kVertexBuffer, "vb", bytes, sizeof(bytes));
+                capture.DrawIndexedInstanced(3, 1, 0, 0, 0);
+                capture.Dispatch(1, 1, 1);
+                capture.ExecuteIndirect(capture::IndirectKind::kDraw, 0, 0, 1, 16);
+                capture.DispatchMesh(1, 1, 1);
+                capture.CopyBufferRegion(0, 0, 1, 0, 4);
+                capture.SetMarker("worker");
+                (void)capture.recording();
+                (void)capture.summary();
+                (void)capture.frame();
+                if ((i % 11) == 0) capture.FinishFrame();
+            }
+        });
+    }
+    for (std::thread& worker : workers) worker.join();
+    capture.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    capture.FinishFrame();
+    const capture::LiveCaptureSummary summary = capture.summary();
+    SX_CHECK(summary.frames <= config.frames);
+    SX_CHECK(summary.frames >= 1u);
+    SX_CHECK(summary.records > 0u);
+    std::string text;
+    for (unsigned f = 1; f <= summary.frames; ++f) {
+        const std::filesystem::path target =
+            f == 1 ? path : std::filesystem::path(path.string() + "." + std::to_string(f));
+        SX_CHECK(std::filesystem::exists(target));
+        if (f == 1) text = ReadText(target);
+    }
+    SX_CHECK(!text.empty());
+    Frame parsed;
+    std::string error;
+    SX_CHECK(capture::ReadCapture(text, &parsed, &error));
+    SX_CHECK(error.empty());
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     return 0;
@@ -482,6 +551,7 @@ int TestLiveShimCapture() {
 int main() {
 #if defined(_WIN32)
     if (TestCaptureCaps() != 0) return 1;
+    if (TestConcurrentCaptureCalls() != 0) return 1;
     if (TestLiveShimCapture() != 0) return 1;
     std::cout << "[test_live_frame_capture] caps and the live shim capture passed\n";
 #else

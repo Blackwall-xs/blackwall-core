@@ -127,9 +127,14 @@ public:
     // dirty state it is not uploading yet.
     Status PeekDirtyRanges(std::vector<DirtyRange>& out);
 
+    // Issue #1018: the page buffer and coalescing buffer reused across reads.
+    size_t ReadScratchCapacity() const { return read_addresses_.capacity(); }
+
 private:
     void* base_ = nullptr;
     size_t size_ = 0;
+    std::vector<void*> read_addresses_;
+    std::vector<DirtyRange> coalesced_scratch_;
 
     // The one read both the take and the peek run: `reset` decides whether
     // GetWriteWatch rearms the watch by the same read (its RESET flag does
@@ -1486,8 +1491,8 @@ public:
 
     // Releases every block that carries no live placement, in all three pools.
     // The live placements keep their block numbers and offsets, so nothing the
-    // caller holds changes address; only the block numbers after a released one
-    // are renumbered, and the allocations already handed out stay valid.
+    // caller holds changes address; a released block's index stays an empty
+    // slot until a later allocation reuses it.
     TexturePoolTrimStats Trim();
 
     struct Stats {

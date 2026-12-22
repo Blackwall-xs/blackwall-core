@@ -582,6 +582,19 @@ uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address, uint64_t list_t
             return 1;
         }
     }
+    // Issue #1018: a table with no empty slot can still have tombstones left
+    // by Forget; reuse one before evicting a live build generation.
+    if (tombstone != kRtRecordSlots) {
+        RtRecordSlot& target = data.slots[tombstone];
+        target = RtRecordSlot{};
+        target.address = address;
+        target.generation = 1;
+        target.build_frame = data.frame;
+        target.list_token = list_token;
+        target.submitted = submitted;
+        ++data.builds_seen;
+        return 1;
+    }
     // No free slot: the oldest build generation makes room for the new one.
     size_t oldest = start;
     for (size_t n = 1; n < kRtRecordSlots; ++n) {
