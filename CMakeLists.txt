@@ -1554,6 +1554,16 @@ if(NOT WIN32)
     target_link_libraries(test_vulkan_bridge_host PRIVATE Threads::Threads dl)
     add_test(NAME test_vulkan_bridge_host COMMAND test_vulkan_bridge_host)
     set_tests_properties(test_vulkan_bridge_host PROPERTIES LABELS "linux-safe;gpu;vulkan")
+    # Issue #1003: the device-free synchronization2 and timeline semaphore
+    # planning decisions, portable with no display and no GPU.
+    add_executable(test_vulkan_sync2_host EXCLUDE_FROM_ALL tests/test_vulkan_sync2.cpp)
+    target_include_directories(test_vulkan_sync2_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_vulkan_sync2_host)
+    add_test(NAME test_vulkan_sync2_host COMMAND test_vulkan_sync2_host)
+    set_tests_properties(test_vulkan_sync2_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
@@ -2050,6 +2060,10 @@ target_include_directories(test_dxr_rt_cache PRIVATE
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 set_tests_properties(test_vulkan_backend PROPERTIES LABELS "win32;gpu;vulkan")
+# Issue #1003: the device-free synchronization2 feature/barrier/timeline rules.
+blackwall_add_test(test_vulkan_sync2 tests/test_vulkan_sync2.cpp)
+blackwall_enable_warnings(test_vulkan_sync2)
+set_tests_properties(test_vulkan_sync2 PROPERTIES LABELS "win32;cpu;vulkan")
 # F60, scope item 4: the extension quirk table. Pure table logic: no device,
 # no loader, no Vulkan, so the same test runs wherever the library builds.
 blackwall_add_test(test_vulkan_quirks tests/test_vulkan_quirks.cpp)

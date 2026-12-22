@@ -1943,6 +1943,7 @@ class TestSanitizerCiLane(unittest.TestCase):
         "test_vulkan_descriptor_heap_host",
         "test_udmabuf_host",
         "test_vulkan_bridge_host",
+        "test_vulkan_sync2_host",
         "test_placed_shadow_slab_allocator_host",
     )
     CONFIGURE_FLAGS = (
@@ -2020,7 +2021,7 @@ class TestSanitizerCiLane(unittest.TestCase):
         self.assertNotIn("WARNINGS_AS_ERRORS", xmem)
         vulkan = self._workflow_block("vulkan-portable-linux")
         for needle in (
-            "test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host",
+            "test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host",
             "ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose",
             "name: vulkan-portable-linux-log",
         ):

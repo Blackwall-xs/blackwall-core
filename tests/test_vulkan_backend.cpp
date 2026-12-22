@@ -891,6 +891,170 @@ void RunPipelineLibraryStage(blackwall::VulkanBackend& vk) {
               << " blue=" << blue << "\n";
 }
 
+// --- Issue #1003: synchronization2 barriers and timeline semaphores --------
+
+constexpr uint32_t kImageUsageTransferDst = 0x00000002u;
+
+// Records a global memory barrier, a buffer barrier and image layout barriers
+// through the backend. When synchronization2 is enabled those calls take the
+// VkDependencyInfo/VkMemoryBarrier2/VkBufferMemoryBarrier2/VkImageMemoryBarrier2
+// path; the copy still reads back exactly, so either route is functional.
+void RunSynchronization2Stage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsSynchronization2()) {
+        std::cout << "[SKIP] synchronization2 barriers (the device does not enable the feature)\n";
+        return;
+    }
+    constexpr uint64_t kByteSize = 1024;
+    std::vector<uint8_t> input(kByteSize);
+    for (uint64_t i = 0; i < kByteSize; ++i) {
+        input[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+    }
+
+    blackwall::VulkanBackend::BufferDesc source_desc;
+    source_desc.size = kByteSize;
+    source_desc.host_visible = true;
+    source_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer source;
+    SX_REQUIRE(vk.CreateBuffer(source_desc, source).ok());
+    SX_REQUIRE(source.Write(input.data(), kByteSize));
+
+    blackwall::VulkanBackend::BufferDesc middle_desc;
+    middle_desc.size = kByteSize;
+    middle_desc.usage = kBufferUsageStorage;
+    middle_desc.host_visible = false;
+    middle_desc.device_local = true;
+    blackwall::VulkanBackend::Buffer middle;
+    SX_REQUIRE(vk.CreateBuffer(middle_desc, middle).ok());
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = kByteSize;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback).ok());
+
+    blackwall::VulkanBackend::ImageDesc image_desc;
+    image_desc.width = 4;
+    image_desc.height = 4;
+    image_desc.format = kFormatR8G8B8A8Unorm;
+    image_desc.usage = kImageUsageTransferSrc | kImageUsageTransferDst;
+    blackwall::VulkanBackend::Image image;
+    SX_REQUIRE(vk.CreateImage(image_desc, image).ok());
+
+    blackwall::VulkanBackend::CommandList list;
+    SX_REQUIRE(vk.BeginCommandList(list).ok());
+    vk.CmdBarrierMemory(list, blackwall::gpu::vk::kPipelineStageAllCommandsBit,
+                        blackwall::gpu::vk::kAccessMemoryWriteBit,
+                        blackwall::gpu::vk::kPipelineStageTransferBit,
+                        blackwall::gpu::vk::kAccessTransferReadBit);
+    vk.CmdBarrierBuffer(list, source, blackwall::gpu::vk::kPipelineStageAllCommandsBit,
+                        blackwall::gpu::vk::kAccessHostWriteBit,
+                        blackwall::gpu::vk::kPipelineStageTransferBit,
+                        blackwall::gpu::vk::kAccessTransferReadBit);
+    vk.CmdBarrierImage(list, image, blackwall::gpu::vk::kPipelineStageTopOfPipeBit, 0u,
+                       blackwall::gpu::vk::kPipelineStageTransferBit,
+                       blackwall::gpu::vk::kAccessTransferWriteBit,
+                       blackwall::gpu::vk::kImageLayoutUndefined,
+                       blackwall::gpu::vk::kImageLayoutTransferDstOptimal);
+    vk.CmdBarrierImage(list, image, blackwall::gpu::vk::kPipelineStageTransferBit,
+                       blackwall::gpu::vk::kAccessTransferWriteBit,
+                       blackwall::gpu::vk::kPipelineStageTransferBit,
+                       blackwall::gpu::vk::kAccessTransferReadBit,
+                       blackwall::gpu::vk::kImageLayoutTransferDstOptimal,
+                       blackwall::gpu::vk::kImageLayoutTransferSrcOptimal);
+    vk.CmdCopyBuffer(list, source, middle, 0, 0, kByteSize);
+    vk.CmdBarrierBuffer(list, middle, blackwall::gpu::vk::kPipelineStageTransferBit,
+                        blackwall::gpu::vk::kAccessTransferWriteBit,
+                        blackwall::gpu::vk::kPipelineStageTransferBit,
+                        blackwall::gpu::vk::kAccessTransferReadBit);
+    vk.CmdCopyBuffer(list, middle, readback, 0, 0, kByteSize);
+    vk.CmdBarrierMemory(list, blackwall::gpu::vk::kPipelineStageTransferBit,
+                        blackwall::gpu::vk::kAccessTransferWriteBit,
+                        blackwall::gpu::vk::kPipelineStageHostBit,
+                        blackwall::gpu::vk::kAccessHostReadBit);
+    SX_REQUIRE(vk.EndCommandList(list).ok());
+    SX_REQUIRE(vk.SubmitAndWait(list).ok());
+
+    const void* mapped = readback.Map();
+    SX_REQUIRE(mapped != nullptr);
+    SX_REQUIRE(std::memcmp(mapped, input.data(), kByteSize) == 0);
+    readback.Unmap();
+    std::cout << "[PASS] synchronization2 barriers: memory, buffer and image\n";
+}
+
+// Drives the queue's monotonic timeline semaphore through host signal/wait and
+// device-to-device submit ordering (wait on an earlier value, signal a later
+// one) with a copy between each submit.
+void RunTimelineStage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsTimelineSemaphores()) {
+        std::cout << "[SKIP] timeline semaphore queue (the device does not enable it)\n";
+        return;
+    }
+    uint64_t value = 0;
+    SX_REQUIRE(vk.ReadTimeline(&value).ok());
+    SX_REQUIRE(value == 0u);
+    SX_REQUIRE(!vk.WaitTimeline(1u, 0u).ok());
+    SX_REQUIRE(vk.SignalTimeline(1u).ok());
+    SX_REQUIRE(vk.WaitTimeline(1u, 1000000000ull).ok());
+    SX_REQUIRE(vk.ReadTimeline(&value).ok());
+    SX_REQUIRE(value == 1u);
+    SX_REQUIRE(!vk.SignalTimeline(1u).ok());
+    SX_REQUIRE(!vk.SignalTimeline(0u).ok());
+
+    constexpr uint64_t kByteSize = 512;
+    std::vector<uint8_t> input(kByteSize);
+    for (uint64_t i = 0; i < kByteSize; ++i) {
+        input[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+    }
+    blackwall::VulkanBackend::BufferDesc source_desc;
+    source_desc.size = kByteSize;
+    source_desc.host_visible = true;
+    source_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer source;
+    SX_REQUIRE(vk.CreateBuffer(source_desc, source).ok());
+    SX_REQUIRE(source.Write(input.data(), kByteSize));
+
+    blackwall::VulkanBackend::BufferDesc middle_desc;
+    middle_desc.size = kByteSize;
+    middle_desc.host_visible = false;
+    middle_desc.device_local = true;
+    blackwall::VulkanBackend::Buffer middle;
+    SX_REQUIRE(vk.CreateBuffer(middle_desc, middle).ok());
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = kByteSize;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback).ok());
+
+    blackwall::VulkanBackend::CommandList first;
+    SX_REQUIRE(vk.BeginCommandList(first).ok());
+    vk.CmdCopyBuffer(first, source, middle, 0, 0, kByteSize);
+    SX_REQUIRE(vk.EndCommandList(first).ok());
+
+    blackwall::VulkanBackend::CommandList second;
+    SX_REQUIRE(vk.BeginCommandList(second).ok());
+    vk.CmdCopyBuffer(second, middle, readback, 0, 0, kByteSize);
+    SX_REQUIRE(vk.EndCommandList(second).ok());
+
+    SX_REQUIRE(!vk.SubmitWithTimeline(first, 2u, 2u).ok());
+    SX_REQUIRE(!vk.SubmitWithTimeline(first, 0u, 1u).ok());
+    SX_REQUIRE(vk.SubmitWithTimeline(first, 1u, 2u).ok());
+    SX_REQUIRE(vk.SubmitWithTimeline(second, 2u, 3u).ok());
+    SX_REQUIRE(vk.WaitTimeline(3u, 5000000000ull).ok());
+    SX_REQUIRE(vk.ReadTimeline(&value).ok());
+    SX_REQUIRE(value == 3u);
+
+    const void* mapped = readback.Map();
+    SX_REQUIRE(mapped != nullptr);
+    SX_REQUIRE(std::memcmp(mapped, input.data(), kByteSize) == 0);
+    readback.Unmap();
+    SX_REQUIRE(vk.SignalTimeline(4u).ok());
+    SX_REQUIRE(vk.WaitTimeline(4u, 1000000000ull).ok());
+    std::cout << "[PASS] timeline semaphore queue: host signal/wait and device submit ordering\n";
+}
+
 int main() {
     // The stage reports must reach the log even when a driver call dies, which
     // is why the test does not rely on the stream's own buffering.
@@ -909,6 +1073,8 @@ int main() {
     SX_REQUIRE(info.api_version_major >= 1);
     SX_REQUIRE(vk.VerifyCommandSubmission().ok());
     SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
+    RunSynchronization2Stage(vk);
+    RunTimelineStage(vk);
 
     // The live pipelines and the swap chain need the same device, so every
     // stage runs before it is shut down.
@@ -1008,6 +1174,10 @@ int main() {
               << ", rt_pipe=" << info.supports_ray_tracing_pipeline
               << ", ray_query=" << info.supports_ray_query
               << ", dynamic_rendering=" << info.supports_dynamic_rendering
+              << ", sync2=" << info.supports_synchronization2 << "/"
+              << info.synchronization2_enabled
+              << ", timeline=" << info.supports_timeline_semaphore << "/"
+              << info.timeline_semaphore_enabled
               << ", vkd3d_proton=" << info.vkd3d_proton_available << ")\n";
     return 0;
 }
