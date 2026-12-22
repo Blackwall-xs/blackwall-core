@@ -54,6 +54,7 @@ constexpr uint32_t VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1;
 constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2;
 constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3;
 constexpr uint32_t VK_STRUCTURE_TYPE_SUBMIT_INFO = 4;
+constexpr uint32_t VK_STRUCTURE_TYPE_BIND_SPARSE_INFO = 7;
 constexpr uint32_t VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
 constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO = 1000207002u;
 constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO = 1000207005u;
@@ -82,10 +83,13 @@ constexpr uint32_t VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO = 1000044002
 constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES = 1000044003u;
 constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001u;
 constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002u;
+constexpr uint32_t VK_BUFFER_CREATE_SPARSE_BINDING_BIT = 0x00000001u;
+constexpr uint32_t VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT = 0x00000002u;
 constexpr uint32_t VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u;
 constexpr uint32_t VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004u;
 constexpr uint32_t VK_QUEUE_GRAPHICS_BIT = 0x00000001u;
 constexpr uint32_t VK_QUEUE_COMPUTE_BIT = 0x00000002u;
+constexpr uint32_t VK_QUEUE_SPARSE_BINDING_BIT = 0x00000010u;
 constexpr uint32_t VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002u;
 constexpr uint32_t VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
 constexpr uint32_t VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001u;
@@ -499,6 +503,35 @@ struct VkMemoryAllocateInfo {
     uint32_t memoryTypeIndex;
 };
 
+struct VkSparseMemoryBind {
+    VkDeviceSize resourceOffset;
+    VkDeviceSize size;
+    VkDeviceMemory memory;
+    VkDeviceSize memoryOffset;
+    VkFlags flags;
+};
+
+struct VkSparseBufferMemoryBindInfo {
+    VkBuffer buffer;
+    uint32_t bindCount;
+    const VkSparseMemoryBind* pBinds;
+};
+
+struct VkBindSparseInfo {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t waitSemaphoreCount;
+    const void* pWaitSemaphores;
+    uint32_t bufferBindCount;
+    const VkSparseBufferMemoryBindInfo* pBufferBinds;
+    uint32_t imageOpaqueBindCount;
+    const void* pImageOpaqueBinds;
+    uint32_t imageBindCount;
+    const void* pImageBinds;
+    uint32_t signalSemaphoreCount;
+    const void* pSignalSemaphores;
+};
+
 struct VkBufferCopy {
     VkDeviceSize srcOffset;
     VkDeviceSize dstOffset;
@@ -523,6 +556,7 @@ using PFN_vkCreateInstance = VkResult(VKAPI_PTR*)(const VkInstanceCreateInfo*, c
 using PFN_vkDestroyInstance = void(VKAPI_PTR*)(VkInstance, const void*);
 using PFN_vkEnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*, VkPhysicalDevice*);
 using PFN_vkGetPhysicalDeviceProperties = void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+using PFN_vkGetPhysicalDeviceFeatures = void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceFeatures*);
 using PFN_vkGetPhysicalDeviceQueueFamilyProperties = void(VKAPI_PTR*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 using PFN_vkEnumerateDeviceExtensionProperties = VkResult(VKAPI_PTR*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
 using PFN_vkCreateDevice = VkResult(VKAPI_PTR*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
@@ -538,6 +572,7 @@ using PFN_vkCreateFence = VkResult(VKAPI_PTR*)(VkDevice, const VkFenceCreateInfo
 using PFN_vkDestroyFence = void(VKAPI_PTR*)(VkDevice, VkFence, const void*);
 using PFN_vkWaitForFences = VkResult(VKAPI_PTR*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
 using PFN_vkQueueSubmit = VkResult(VKAPI_PTR*)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+using PFN_vkQueueBindSparse = VkResult(VKAPI_PTR*)(VkQueue, uint32_t, const VkBindSparseInfo*, VkFence);
 using PFN_vkGetPhysicalDeviceMemoryProperties = void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 using PFN_vkCreateBuffer = VkResult(VKAPI_PTR*)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*);
 using PFN_vkDestroyBuffer = void(VKAPI_PTR*)(VkDevice, VkBuffer, const void*);
@@ -620,6 +655,7 @@ constexpr uint32_t VK_COLOR_COMPONENT_A_BIT = 0x8u;
 constexpr uint32_t VK_INDEX_TYPE_UINT16 = 0;
 constexpr uint32_t VK_INDEX_TYPE_UINT32 = 1;
 constexpr uint32_t VK_SHARING_MODE_EXCLUSIVE = 0;
+constexpr uint32_t VK_SHARING_MODE_CONCURRENT = 1;
 constexpr uint32_t VK_COLOR_SPACE_SRGB_NONLINEAR_KHR = 0;
 constexpr uint32_t VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR = 0x00000001u;
 constexpr uint32_t VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR = 0x00000001u;
@@ -1435,6 +1471,9 @@ static_assert(sizeof(VkPhysicalDeviceSynchronization2Features) == 24,
               "ABI: VkPhysicalDeviceSynchronization2Features");
 static_assert(sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures) == 24,
               "ABI: VkPhysicalDeviceTimelineSemaphoreFeatures");
+static_assert(sizeof(VkSparseMemoryBind) == 40, "ABI: VkSparseMemoryBind");
+static_assert(sizeof(VkSparseBufferMemoryBindInfo) == 24, "ABI: VkSparseBufferMemoryBindInfo");
+static_assert(sizeof(VkBindSparseInfo) == 96, "ABI: VkBindSparseInfo");
 static_assert(sizeof(VkBufferImageCopy) == 56, "ABI: VkBufferImageCopy");
 static_assert(sizeof(VkRenderingAttachmentInfo) == 72, "ABI: VkRenderingAttachmentInfo");
 static_assert(sizeof(VkRenderingInfo) == 72, "ABI: VkRenderingInfo");
@@ -1564,6 +1603,10 @@ using PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR =
     VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
 using PFN_vkGetPhysicalDeviceSurfaceFormatsKHR =
     VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkSurfaceFormatKHR*);
+
+int32_t FindMemoryType(VkPhysicalDevice physical_device,
+                       PFN_vkGetPhysicalDeviceMemoryProperties get_props, uint32_t type_bits,
+                       VkFlags required, VkFlags preferred);
 
 }  // namespace
 
@@ -1715,6 +1758,149 @@ struct VulkanBackend::Impl {
         }
         *out_offset = set_offset + plan.offset;
         return true;
+    }
+
+    // Issue #1005: sparse binding queue and entry point.
+    VkQueue sparse_queue = nullptr;
+    uint32_t sparse_queue_family = 0;
+    PFN_vkQueueBindSparse queue_bind_sparse = nullptr;
+    // Issue #1005: tiered memory sub-allocator state and counters.
+    gpu::vk::VulkanSlabHeap card_heap;
+    gpu::vk::VulkanSlabHeap rebar_heap;
+    uint32_t card_memory_type = 0xFFFFFFFFu;
+    uint32_t rebar_memory_type = 0xFFFFFFFFu;
+    bool card_memory_type_valid = false;
+    bool rebar_memory_type_valid = false;
+    uint64_t suballocated_allocations = 0;
+    uint64_t direct_allocations = 0;
+    uint64_t trimmed_slabs = 0;
+    uint64_t trimmed_bytes = 0;
+    uint64_t sparse_bound_bytes = 0;
+
+    struct MemoryAllocation {
+        void* memory = nullptr;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint32_t slab_index = 0;
+        uint8_t pool = 0;
+    };
+
+    bool SlabsEnabled() const {
+        const char* value = std::getenv(gpu::vk::kVulkanMemorySlabsEnvVar);
+        return value != nullptr && gpu::vk::VulkanMemorySlabsEnabledValue(value);
+    }
+
+    bool AllocateResourceMemory(bool host_visible, bool device_local,
+                                const VkMemoryRequirements& reqs,
+                                MemoryAllocation* out) {
+        if (out == nullptr || reqs.size == 0) return false;
+        const gpu::vk::VulkanMemoryPlan plan =
+            gpu::vk::PlanVulkanMemory(SlabsEnabled(), host_visible, reqs.size);
+        if (plan.use_slab && alloc_mem && free_mem) {
+            gpu::vk::VulkanSlabHeap* heap = nullptr;
+            uint32_t type = 0xFFFFFFFFu;
+            bool type_valid = false;
+            uint8_t pool = 0;
+            if (plan.tier == gpu::vk::VulkanMemoryTier::kReBarHostVisible) {
+                heap = &rebar_heap;
+                type = rebar_memory_type;
+                type_valid = rebar_memory_type_valid;
+                pool = 2;
+            } else {
+                heap = &card_heap;
+                type = card_memory_type;
+                type_valid = card_memory_type_valid;
+                pool = 1;
+            }
+            if (heap != nullptr && type_valid && type < 32u &&
+                (reqs.memoryTypeBits & (1u << type)) != 0 &&
+                heap->SlabBytes() > 0 && reqs.size <= heap->SlabBytes() &&
+                reqs.alignment <= heap->SlabBytes()) {
+                gpu::vk::VulkanSlabAllocation allocation;
+                bool allocated = heap->Allocate(reqs.size, reqs.alignment, &allocation);
+                if (!allocated) {
+                    const uint64_t capacity = heap->SlabBytes();
+                    VkMemoryAllocateInfo slab_info{};
+                    slab_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    slab_info.allocationSize = capacity;
+                    slab_info.memoryTypeIndex = type;
+                    VkDeviceMemory slab_memory = nullptr;
+                    if (alloc_mem(device, &slab_info, nullptr, &slab_memory) == VK_SUCCESS &&
+                        slab_memory != nullptr) {
+                        uint32_t slab_index = 0;
+                        const bool added =
+                            heap->AddSlab(reinterpret_cast<void*>(slab_memory), capacity,
+                                          &slab_index);
+                        if (added) {
+                            allocated = heap->Allocate(reqs.size, reqs.alignment, &allocation);
+                        }
+                        if (!allocated) {
+                            if (added) {
+                                const gpu::vk::VulkanSlabTrim trim = heap->Trim(0);
+                                for (void* handle : trim.handles) {
+                                    free_mem(device, static_cast<VkDeviceMemory>(handle), nullptr);
+                                }
+                            } else {
+                                free_mem(device, slab_memory, nullptr);
+                            }
+                        }
+                    }
+                }
+                if (allocated) {
+                    out->memory = heap->SlabHandle(allocation.slab_index);
+                    out->offset = allocation.offset;
+                    out->size = allocation.size;
+                    out->slab_index = allocation.slab_index;
+                    out->pool = pool;
+                    suballocated_allocations++;
+                    return true;
+                }
+            }
+        }
+        if (!alloc_mem || !get_mem_props) return false;
+        const VkFlags required = host_visible
+                                     ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                     : 0u;
+        const VkFlags preferred = device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0u;
+        const int32_t mtype = FindMemoryType(physical_device, get_mem_props,
+                                             reqs.memoryTypeBits, required, preferred);
+        if (mtype < 0) return false;
+        VkMemoryAllocateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        info.allocationSize = reqs.size;
+        info.memoryTypeIndex = static_cast<uint32_t>(mtype);
+        VkDeviceMemory memory = nullptr;
+        if (alloc_mem(device, &info, nullptr, &memory) != VK_SUCCESS || !memory) {
+            return false;
+        }
+        out->memory = memory;
+        out->offset = 0;
+        out->size = reqs.size;
+        out->slab_index = 0;
+        out->pool = 0;
+        direct_allocations++;
+        return true;
+    }
+
+    void FreeResourceMemory(void* memory, uint64_t offset, uint64_t size,
+                            uint32_t slab_index, uint8_t pool) {
+        if (memory == nullptr) return;
+        if (pool == 0) {
+            if (device && free_mem) {
+                free_mem(device, static_cast<VkDeviceMemory>(memory), nullptr);
+            }
+            return;
+        }
+        gpu::vk::VulkanSlabAllocation allocation;
+        allocation.slab_index = slab_index;
+        allocation.offset = offset;
+        allocation.size = size;
+        if (pool == 2) {
+            rebar_heap.Free(allocation);
+        } else {
+            card_heap.Free(allocation);
+        }
     }
 
     void RecordMemoryBarrier(VkCommandBuffer cmd, uint32_t src_stage, uint32_t src_access,
@@ -2086,6 +2272,8 @@ Status VulkanBackend::Initialize() {
         get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
             load("vkGetPhysicalDeviceFeatures2KHR"));
     }
+    auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+        load("vkGetPhysicalDeviceFeatures"));
     auto get_qfam = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
         load("vkGetPhysicalDeviceQueueFamilyProperties"));
     auto enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -2169,6 +2357,7 @@ Status VulkanBackend::Initialize() {
     bool has_descriptor_buffer_ext = false;
     bool has_push_descriptor_ext = false;
     bool has_buffer_device_address_ext = false;
+    bool has_sparse_residency_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -2209,6 +2398,8 @@ Status VulkanBackend::Initialize() {
                     has_push_descriptor_ext = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_buffer_device_address") == 0) {
                     has_buffer_device_address_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_sparse_residency") == 0) {
+                    has_sparse_residency_ext = true;
                 }
             }
         }
@@ -2250,6 +2441,7 @@ Status VulkanBackend::Initialize() {
     bool timeline_feature = false;
     bool descriptor_buffer_feature = false;
     bool buffer_device_address_feature = false;
+    VkPhysicalDeviceFeatures core_features{};
     if (get_features2) {
         VkPhysicalDeviceSynchronization2Features sync2_query{};
         sync2_query.sType =
@@ -2283,6 +2475,9 @@ Status VulkanBackend::Initialize() {
         timeline_feature = timeline_query.timelineSemaphore != 0;
         buffer_device_address_feature = bda_query.bufferDeviceAddress != 0;
         descriptor_buffer_feature = db_query.descriptorBuffer != 0;
+        core_features = features2.features;
+    } else if (get_features) {
+        get_features(impl_->physical_device, &core_features);
     }
     gpu::vk::SyncFeatureCaps sync_caps;
     sync_caps.api_version_major = (effective_api >> 22) & 0x7Fu;
@@ -2386,6 +2581,15 @@ Status VulkanBackend::Initialize() {
     adapter_info_.push_descriptor_enabled =
         descriptor_buffer_plan.enable_push_descriptors;
     impl_->descriptor_buffer_props = descriptor_buffer_props;
+    // Issue #1005: sparse binding/residency capabilities. The core 1.0 feature
+    // bits drive the sparse virtual arena; VK_KHR_sparse_residency, when the
+    // device advertises it, is accepted beside the core residency feature.
+    const bool sparse_binding_feature = core_features.features[44] != 0;
+    const bool sparse_residency_feature = core_features.features[45] != 0;
+    adapter_info_.supports_sparse_binding = sparse_binding_feature;
+    adapter_info_.supports_sparse_residency =
+        sparse_residency_feature || has_sparse_residency_ext;
+    adapter_info_.sparse_binding_enabled = false;
 
     // Presentation requires both instance surface extensions and device swapchain extension.
 #if defined(_WIN32)
@@ -2454,6 +2658,31 @@ Status VulkanBackend::Initialize() {
     qci.queueFamilyIndex = chosen_qf;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    // Issue #1005: the sparse binding queue. Prefer the main queue family;
+    // otherwise request one queue from the first sparse-capable family.
+    uint32_t sparse_qf = chosen_qf;
+    bool has_sparse_qf = false;
+    for (uint32_t i = 0; i < qf_count; ++i) {
+        if ((qfams[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0) {
+            sparse_qf = i;
+            has_sparse_qf = true;
+            break;
+        }
+    }
+    if ((qfams[chosen_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0) {
+        sparse_qf = chosen_qf;
+        has_sparse_qf = true;
+    }
+    std::vector<VkDeviceQueueCreateInfo> queue_infos;
+    queue_infos.push_back(qci);
+    VkDeviceQueueCreateInfo sparse_qci{};
+    if (has_sparse_qf && sparse_qf != chosen_qf) {
+        sparse_qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        sparse_qci.queueFamilyIndex = sparse_qf;
+        sparse_qci.queueCount = 1;
+        sparse_qci.pQueuePriorities = &prio;
+        queue_infos.push_back(sparse_qci);
+    }
 
     std::vector<const char*> enabled_dev_exts;
     if (has_swapchain_ext) {
@@ -2540,10 +2769,17 @@ Status VulkanBackend::Initialize() {
         }
     }
 
+    bool sparse_feature_requested = sparse_binding_feature && has_sparse_qf;
+    VkPhysicalDeviceFeatures enabled_features{};
+    if (sparse_feature_requested) {
+        enabled_features.features[44] = 1u;
+        if (sparse_residency_feature) enabled_features.features[45] = 1u;
+    }
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = static_cast<uint32_t>(queue_infos.size());
+    dci.pQueueCreateInfos = queue_infos.data();
+    dci.pEnabledFeatures = sparse_feature_requested ? &enabled_features : nullptr;
     // The feature chain: dynamic rendering first (the present path records
     // into it), then the F60 features behind it.
     void* feature_chain = nullptr;
@@ -2680,6 +2916,8 @@ Status VulkanBackend::Initialize() {
         // path answers its own "no dynamic rendering" status through the
         // flags this clears.
         dci.pNext = nullptr;
+        dci.pEnabledFeatures = nullptr;
+        sparse_feature_requested = false;
         enabled_dev_exts.clear();
         if (has_swapchain_ext) {
             enabled_dev_exts.push_back("VK_KHR_swapchain");
@@ -2703,6 +2941,14 @@ Status VulkanBackend::Initialize() {
         return Status::Error(StatusCode::DeviceError, "vkCreateDevice failed");
     }
     get_queue(impl_->device, chosen_qf, 0, &impl_->queue);
+    if (sparse_feature_requested && has_sparse_qf) {
+        if (sparse_qf == chosen_qf) {
+            impl_->sparse_queue = impl_->queue;
+        } else {
+            get_queue(impl_->device, sparse_qf, 0, &impl_->sparse_queue);
+        }
+        impl_->sparse_queue_family = sparse_qf;
+    }
 
     // The device level functions (the command, the resource and the
     // descriptor ones) come from the device.
@@ -2778,6 +3024,10 @@ Status VulkanBackend::Initialize() {
             if (!impl_->cmd_pipeline_barrier2 || !impl_->queue_submit2) {
                 adapter_info_.synchronization2_enabled = false;
             }
+        }
+        if (sparse_feature_requested) {
+            impl_->queue_bind_sparse = reinterpret_cast<PFN_vkQueueBindSparse>(
+                load_device_any("vkQueueBindSparse", nullptr));
         }
         if (adapter_info_.timeline_semaphore_enabled) {
             impl_->get_semaphore_counter_value =
@@ -2903,6 +3153,59 @@ Status VulkanBackend::Initialize() {
         adapter_info_.descriptor_buffer_enabled = false;
         adapter_info_.push_descriptor_enabled = false;
     }
+    if (sparse_feature_requested && impl_->queue_bind_sparse && impl_->sparse_queue) {
+        adapter_info_.sparse_binding_enabled = true;
+    } else {
+        impl_->sparse_queue = nullptr;
+        impl_->queue_bind_sparse = nullptr;
+        adapter_info_.sparse_binding_enabled = false;
+    }
+
+    // Issue #1005: configure the two slab tiers and choose their memory types.
+    // Card memory must be device local and not host visible; ReBAR/upload
+    // memory is host visible and coherent, preferring a device-local heap.
+    impl_->card_heap.Configure(gpu::vk::kVulkanDeviceLocalSlabBytes, 256u);
+    impl_->rebar_heap.Configure(gpu::vk::kVulkanReBarSlabBytes, gpu::vk::kVulkanSparsePage64K);
+    impl_->card_memory_type = 0xFFFFFFFFu;
+    impl_->rebar_memory_type = 0xFFFFFFFFu;
+    impl_->card_memory_type_valid = false;
+    impl_->rebar_memory_type_valid = false;
+    if (impl_->get_mem_props) {
+        VkPhysicalDeviceMemoryProperties mem_props{};
+        impl_->get_mem_props(impl_->physical_device, &mem_props);
+        uint32_t rebar_fallback = 0xFFFFFFFFu;
+        bool rebar_fallback_valid = false;
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32u; ++i) {
+            const VkFlags flags = mem_props.memoryTypes[i].propertyFlags;
+            if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+                (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 &&
+                !impl_->card_memory_type_valid) {
+                impl_->card_memory_type = i;
+                impl_->card_memory_type_valid = true;
+            }
+            if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 &&
+                (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+                if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    if (!impl_->rebar_memory_type_valid) {
+                        impl_->rebar_memory_type = i;
+                        impl_->rebar_memory_type_valid = true;
+                    }
+                } else if (!rebar_fallback_valid) {
+                    rebar_fallback = i;
+                    rebar_fallback_valid = true;
+                }
+            }
+        }
+        if (!impl_->rebar_memory_type_valid && rebar_fallback_valid) {
+            impl_->rebar_memory_type = rebar_fallback;
+            impl_->rebar_memory_type_valid = true;
+        }
+    }
+    impl_->suballocated_allocations = 0;
+    impl_->direct_allocations = 0;
+    impl_->trimmed_slabs = 0;
+    impl_->trimmed_bytes = 0;
+    impl_->sparse_bound_bytes = 0;
 
     // Issue #1003: one monotonic timeline semaphore per queue. It starts at 0
     // and carries the host signal/wait and device-to-device submit ordering.
@@ -2937,11 +3240,24 @@ void VulkanBackend::Shutdown() {
     }
     impl_->queue_timeline = nullptr;
     impl_->queue_timeline_value = 0;
+    if (impl_->device && impl_->free_mem) {
+        for (gpu::vk::VulkanSlabHeap* heap : {&impl_->card_heap, &impl_->rebar_heap}) {
+            const gpu::vk::VulkanSlabTrim drained = heap->DrainAll();
+            for (void* handle : drained.handles) {
+                impl_->free_mem(impl_->device, static_cast<VkDeviceMemory>(handle), nullptr);
+            }
+        }
+    }
     if (impl_->device && impl_->destroy_device) {
         impl_->destroy_device(impl_->device, nullptr);
     }
     impl_->device = nullptr;
     impl_->queue = nullptr;
+    impl_->sparse_queue = nullptr;
+    impl_->sparse_queue_family = 0;
+    impl_->queue_bind_sparse = nullptr;
+    impl_->card_memory_type_valid = false;
+    impl_->rebar_memory_type_valid = false;
     impl_->cmd_pipeline_barrier2 = nullptr;
     impl_->queue_submit2 = nullptr;
     impl_->get_semaphore_counter_value = nullptr;
@@ -3172,10 +3488,21 @@ Status VulkanBackend::VerifyBufferRoundTrip(uint32_t byte_size) {
 // --- The resources -----------------------------------------------------------
 
 VulkanBackend::Buffer::Buffer(Buffer&& other) noexcept
-    : handle_(other.handle_), memory_(other.memory_), size_(other.size_), owner_(other.owner_) {
+    : handle_(other.handle_),
+      memory_(other.memory_),
+      size_(other.size_),
+      memory_offset_(other.memory_offset_),
+      memory_size_(other.memory_size_),
+      memory_slab_(other.memory_slab_),
+      memory_pool_(other.memory_pool_),
+      owner_(other.owner_) {
     other.handle_ = nullptr;
     other.memory_ = nullptr;
     other.size_ = 0;
+    other.memory_offset_ = 0;
+    other.memory_size_ = 0;
+    other.memory_slab_ = 0;
+    other.memory_pool_ = 0;
     other.owner_ = nullptr;
 }
 
@@ -3184,10 +3511,18 @@ VulkanBackend::Buffer& VulkanBackend::Buffer::operator=(Buffer&& other) noexcept
         handle_ = other.handle_;
         memory_ = other.memory_;
         size_ = other.size_;
+        memory_offset_ = other.memory_offset_;
+        memory_size_ = other.memory_size_;
+        memory_slab_ = other.memory_slab_;
+        memory_pool_ = other.memory_pool_;
         owner_ = other.owner_;
         other.handle_ = nullptr;
         other.memory_ = nullptr;
         other.size_ = 0;
+        other.memory_offset_ = 0;
+        other.memory_size_ = 0;
+        other.memory_slab_ = 0;
+        other.memory_pool_ = 0;
         other.owner_ = nullptr;
     }
     return *this;
@@ -3201,8 +3536,8 @@ VulkanBackend::Buffer::~Buffer() {
     if (impl.device && impl.destroy_buffer && handle_) {
         impl.destroy_buffer(impl.device, static_cast<VkBuffer>(handle_), nullptr);
     }
-    if (impl.device && impl.free_mem && memory_) {
-        impl.free_mem(impl.device, static_cast<VkDeviceMemory>(memory_), nullptr);
+    if (impl.device && memory_) {
+        impl.FreeResourceMemory(memory_, memory_offset_, memory_size_, memory_slab_, memory_pool_);
     }
 }
 
@@ -3215,7 +3550,9 @@ void* VulkanBackend::Buffer::Map() {
         return nullptr;
     }
     void* mapped = nullptr;
-    if (impl.map_mem(impl.device, static_cast<VkDeviceMemory>(memory_), 0, size_, 0, &mapped) !=
+    const uint64_t offset = memory_offset_;
+    const uint64_t size = memory_pool_ == 0 ? size_ : memory_size_;
+    if (impl.map_mem(impl.device, static_cast<VkDeviceMemory>(memory_), offset, size, 0, &mapped) !=
         VK_SUCCESS) {
         return nullptr;
     }
@@ -3252,6 +3589,10 @@ VulkanBackend::Image::Image(Image&& other) noexcept
       width_(other.width_),
       height_(other.height_),
       format_(other.format_),
+      memory_offset_(other.memory_offset_),
+      memory_size_(other.memory_size_),
+      memory_slab_(other.memory_slab_),
+      memory_pool_(other.memory_pool_),
       owner_(other.owner_) {
     other.handle_ = nullptr;
     other.memory_ = nullptr;
@@ -3259,6 +3600,10 @@ VulkanBackend::Image::Image(Image&& other) noexcept
     other.width_ = 0;
     other.height_ = 0;
     other.format_ = 0;
+    other.memory_offset_ = 0;
+    other.memory_size_ = 0;
+    other.memory_slab_ = 0;
+    other.memory_pool_ = 0;
     other.owner_ = nullptr;
 }
 
@@ -3270,6 +3615,10 @@ VulkanBackend::Image& VulkanBackend::Image::operator=(Image&& other) noexcept {
         width_ = other.width_;
         height_ = other.height_;
         format_ = other.format_;
+        memory_offset_ = other.memory_offset_;
+        memory_size_ = other.memory_size_;
+        memory_slab_ = other.memory_slab_;
+        memory_pool_ = other.memory_pool_;
         owner_ = other.owner_;
         other.handle_ = nullptr;
         other.memory_ = nullptr;
@@ -3277,6 +3626,10 @@ VulkanBackend::Image& VulkanBackend::Image::operator=(Image&& other) noexcept {
         other.width_ = 0;
         other.height_ = 0;
         other.format_ = 0;
+        other.memory_offset_ = 0;
+        other.memory_size_ = 0;
+        other.memory_slab_ = 0;
+        other.memory_pool_ = 0;
         other.owner_ = nullptr;
     }
     return *this;
@@ -3293,8 +3646,8 @@ VulkanBackend::Image::~Image() {
     if (impl.device && impl.destroy_image && handle_) {
         impl.destroy_image(impl.device, static_cast<VkImage>(handle_), nullptr);
     }
-    if (impl.device && impl.free_mem && memory_) {
-        impl.free_mem(impl.device, static_cast<VkDeviceMemory>(memory_), nullptr);
+    if (impl.device && memory_) {
+        impl.FreeResourceMemory(memory_, memory_offset_, memory_size_, memory_slab_, memory_pool_);
     }
 }
 
@@ -3350,34 +3703,26 @@ Status VulkanBackend::CreateBuffer(const BufferDesc& desc, Buffer& out) {
 
     VkMemoryRequirements reqs{};
     impl.get_buf_mem_reqs(impl.device, buffer, &reqs);
-    const VkFlags required = desc.host_visible
-                                 ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                                 : 0u;
-    const VkFlags preferred = desc.device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0u;
-    const int32_t mtype = FindMemoryType(impl.physical_device, impl.get_mem_props, reqs.memoryTypeBits,
-                                  required, preferred);
-    if (mtype < 0) {
+    Impl::MemoryAllocation allocation;
+    if (!impl.AllocateResourceMemory(desc.host_visible, desc.device_local, reqs,
+                                     &allocation)) {
         impl.destroy_buffer(impl.device, buffer, nullptr);
-        return Status::Error(StatusCode::DeviceError, "no suitable Vulkan memory type");
+        return Status::Error(StatusCode::DeviceError, "no suitable Vulkan memory type or allocation failed");
     }
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = reqs.size;
-    mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
-    VkDeviceMemory memory = nullptr;
-    if (impl.alloc_mem(impl.device, &mai, nullptr, &memory) != VK_SUCCESS || !memory) {
-        impl.destroy_buffer(impl.device, buffer, nullptr);
-        return Status::Error(StatusCode::DeviceError, "vkAllocateMemory failed");
-    }
-    if (impl.bind_buf_mem(impl.device, buffer, memory, 0) != VK_SUCCESS) {
-        impl.free_mem(impl.device, memory, nullptr);
+    const VkDeviceMemory memory = static_cast<VkDeviceMemory>(allocation.memory);
+    if (impl.bind_buf_mem(impl.device, buffer, memory, allocation.offset) != VK_SUCCESS) {
+        impl.FreeResourceMemory(allocation.memory, allocation.offset, allocation.size,
+                                allocation.slab_index, allocation.pool);
         impl.destroy_buffer(impl.device, buffer, nullptr);
         return Status::Error(StatusCode::DeviceError, "vkBindBufferMemory failed");
     }
     out.handle_ = buffer;
-    out.memory_ = memory;
+    out.memory_ = allocation.memory;
     out.size_ = desc.size;
+    out.memory_offset_ = allocation.offset;
+    out.memory_size_ = allocation.size;
+    out.memory_slab_ = allocation.slab_index;
+    out.memory_pool_ = allocation.pool;
     out.owner_ = this;
     return Status::Ok();
 }
@@ -3501,23 +3846,15 @@ Status VulkanBackend::CreateImage(const ImageDesc& desc, Image& out) {
 
     VkMemoryRequirements reqs{};
     impl.get_image_mem_reqs(impl.device, image, &reqs);
-    const int32_t mtype = FindMemoryType(impl.physical_device, impl.get_mem_props, reqs.memoryTypeBits, 0u,
-                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mtype < 0) {
+    Impl::MemoryAllocation allocation;
+    if (!impl.AllocateResourceMemory(false, true, reqs, &allocation)) {
         impl.destroy_image(impl.device, image, nullptr);
-        return Status::Error(StatusCode::DeviceError, "no suitable Vulkan memory type");
+        return Status::Error(StatusCode::DeviceError, "no suitable Vulkan memory type or allocation failed");
     }
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = reqs.size;
-    mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
-    VkDeviceMemory memory = nullptr;
-    if (impl.alloc_mem(impl.device, &mai, nullptr, &memory) != VK_SUCCESS || !memory) {
-        impl.destroy_image(impl.device, image, nullptr);
-        return Status::Error(StatusCode::DeviceError, "vkAllocateMemory failed");
-    }
-    if (impl.bind_image_mem(impl.device, image, memory, 0) != VK_SUCCESS) {
-        impl.free_mem(impl.device, memory, nullptr);
+    const VkDeviceMemory memory = static_cast<VkDeviceMemory>(allocation.memory);
+    if (impl.bind_image_mem(impl.device, image, memory, allocation.offset) != VK_SUCCESS) {
+        impl.FreeResourceMemory(allocation.memory, allocation.offset, allocation.size,
+                                allocation.slab_index, allocation.pool);
         impl.destroy_image(impl.device, image, nullptr);
         return Status::Error(StatusCode::DeviceError, "vkBindImageMemory failed");
     }
@@ -3534,16 +3871,21 @@ Status VulkanBackend::CreateImage(const ImageDesc& desc, Image& out) {
     vci.subresourceRange.layerCount = desc.cube ? 6u : 1u;
     VkImageView view = nullptr;
     if (impl.create_image_view(impl.device, &vci, nullptr, &view) != VK_SUCCESS || !view) {
-        impl.free_mem(impl.device, memory, nullptr);
+        impl.FreeResourceMemory(allocation.memory, allocation.offset, allocation.size,
+                                allocation.slab_index, allocation.pool);
         impl.destroy_image(impl.device, image, nullptr);
         return Status::Error(StatusCode::DeviceError, "vkCreateImageView failed");
     }
     out.handle_ = image;
-    out.memory_ = memory;
+    out.memory_ = allocation.memory;
     out.view_ = view;
     out.width_ = desc.width;
     out.height_ = desc.height;
     out.format_ = desc.format;
+    out.memory_offset_ = allocation.offset;
+    out.memory_size_ = allocation.size;
+    out.memory_slab_ = allocation.slab_index;
+    out.memory_pool_ = allocation.pool;
     out.owner_ = this;
     return Status::Ok();
 }
@@ -5086,6 +5428,349 @@ Status VulkanBackend::ReadTimeline(uint64_t* out_value) {
         return Status::Error(StatusCode::DeviceError, "vkGetSemaphoreCounterValue failed");
     }
     *out_value = value;
+    return Status::Ok();
+}
+
+VulkanBackend::MemoryStats VulkanBackend::GetMemoryStats() const noexcept {
+    MemoryStats stats;
+    if (!impl_) return stats;
+    const auto& card = impl_->card_heap.Stats();
+    const auto& rebar = impl_->rebar_heap.Stats();
+    stats.slab_count = card.slab_count + rebar.slab_count;
+    stats.slab_bytes = card.slab_bytes + rebar.slab_bytes;
+    stats.used_bytes = card.used_bytes + rebar.used_bytes;
+    stats.suballocated_allocations = impl_->suballocated_allocations;
+    stats.direct_allocations = impl_->direct_allocations;
+    stats.trimmed_slabs = impl_->trimmed_slabs;
+    stats.trimmed_bytes = impl_->trimmed_bytes;
+    stats.sparse_bound_bytes = impl_->sparse_bound_bytes;
+    stats.slabs_enabled = impl_->SlabsEnabled();
+    stats.sparse_binding_enabled = adapter_info_.sparse_binding_enabled;
+    return stats;
+}
+
+Status VulkanBackend::TrimMemory(uint64_t target_bytes) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!impl.free_mem) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan free function");
+    }
+    auto apply = [&](gpu::vk::VulkanSlabHeap& heap, uint64_t heap_target) {
+        const gpu::vk::VulkanSlabTrim trim = heap.Trim(heap_target);
+        for (void* handle : trim.handles) {
+            impl.free_mem(impl.device, static_cast<VkDeviceMemory>(handle), nullptr);
+        }
+        impl.trimmed_slabs += trim.slab_count;
+        impl.trimmed_bytes += trim.bytes;
+    };
+    if (target_bytes == 0) {
+        apply(impl.rebar_heap, 0);
+        apply(impl.card_heap, 0);
+    } else {
+        const uint64_t total = impl.rebar_heap.Stats().slab_bytes +
+                               impl.card_heap.Stats().slab_bytes;
+        if (total > target_bytes) {
+            apply(impl.rebar_heap, target_bytes);
+            const uint64_t rebar_now = impl.rebar_heap.Stats().slab_bytes;
+            const uint64_t card_target =
+                target_bytes > rebar_now ? target_bytes - rebar_now : 0;
+            apply(impl.card_heap, card_target);
+        }
+    }
+    return Status::Ok();
+}
+
+VulkanBackend::SparseBuffer::SparseBuffer(SparseBuffer&& other) noexcept
+    : handle_(other.handle_),
+      owner_(other.owner_),
+      size_(other.size_),
+      page_size_(other.page_size_),
+      memory_type_bits_(other.memory_type_bits_),
+      arena_(std::move(other.arena_)),
+      backing_memory_(std::move(other.backing_memory_)) {
+    other.handle_ = nullptr;
+    other.owner_ = nullptr;
+    other.size_ = 0;
+    other.page_size_ = 0;
+    other.memory_type_bits_ = 0;
+}
+
+VulkanBackend::SparseBuffer& VulkanBackend::SparseBuffer::operator=(
+    SparseBuffer&& other) noexcept {
+    if (this != &other) {
+        if (owner_ && owner_->impl_ && handle_) {
+            Impl& impl = *owner_->impl_;
+            if (impl.device && impl.destroy_buffer) {
+                impl.destroy_buffer(impl.device, static_cast<VkBuffer>(handle_), nullptr);
+            }
+            if (impl.device && impl.free_mem) {
+                for (void* memory : backing_memory_) {
+                    impl.free_mem(impl.device, static_cast<VkDeviceMemory>(memory), nullptr);
+                }
+            }
+        }
+        handle_ = other.handle_;
+        owner_ = other.owner_;
+        size_ = other.size_;
+        page_size_ = other.page_size_;
+        memory_type_bits_ = other.memory_type_bits_;
+        arena_ = std::move(other.arena_);
+        backing_memory_ = std::move(other.backing_memory_);
+        other.handle_ = nullptr;
+        other.owner_ = nullptr;
+        other.size_ = 0;
+        other.page_size_ = 0;
+        other.memory_type_bits_ = 0;
+    }
+    return *this;
+}
+
+VulkanBackend::SparseBuffer::~SparseBuffer() {
+    if (!owner_ || !owner_->impl_ || !handle_) return;
+    Impl& impl = *owner_->impl_;
+    if (arena_ && !arena_->Bindings().empty() && impl.device &&
+        impl.queue_bind_sparse && impl.sparse_queue && impl.create_fence &&
+        impl.destroy_fence && impl.wait_for_fences) {
+        std::vector<VkSparseMemoryBind> unbind_binds;
+        unbind_binds.reserve(arena_->Bindings().size());
+        for (const auto& entry : arena_->Bindings()) {
+            VkSparseMemoryBind bind{};
+            bind.resourceOffset = entry.second.resource_offset;
+            bind.size = entry.second.size;
+            bind.memory = nullptr;
+            bind.memoryOffset = 0;
+            bind.flags = 0;
+            unbind_binds.push_back(bind);
+        }
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence fence = nullptr;
+        if (impl.create_fence(impl.device, &fci, nullptr, &fence) == VK_SUCCESS && fence) {
+            VkSparseBufferMemoryBindInfo buffer_bind{};
+            buffer_bind.buffer = static_cast<VkBuffer>(handle_);
+            buffer_bind.bindCount = static_cast<uint32_t>(unbind_binds.size());
+            buffer_bind.pBinds = unbind_binds.data();
+            VkBindSparseInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+            info.bufferBindCount = 1;
+            info.pBufferBinds = &buffer_bind;
+            if (impl.queue_bind_sparse(impl.sparse_queue, 1, &info, fence) == VK_SUCCESS) {
+                (void)impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
+            }
+            impl.destroy_fence(impl.device, fence, nullptr);
+        }
+    }
+    if (impl.device && impl.destroy_buffer) {
+        impl.destroy_buffer(impl.device, static_cast<VkBuffer>(handle_), nullptr);
+    }
+    if (impl.device && impl.free_mem) {
+        for (void* memory : backing_memory_) {
+            impl.free_mem(impl.device, static_cast<VkDeviceMemory>(memory), nullptr);
+        }
+    }
+    const uint64_t bound = arena_ ? arena_->BoundBytes() : 0;
+    impl.sparse_bound_bytes = impl.sparse_bound_bytes > bound
+                                  ? impl.sparse_bound_bytes - bound
+                                  : 0;
+}
+
+uint64_t VulkanBackend::SparseBuffer::BoundBytes() const noexcept {
+    return arena_ ? arena_->BoundBytes() : 0;
+}
+
+uint64_t VulkanBackend::SparseBuffer::HoleBytes() const noexcept {
+    return arena_ ? arena_->HoleBytes() : 0;
+}
+
+Status VulkanBackend::CreateSparseBuffer(const SparseBufferDesc& desc, SparseBuffer& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.sparse_binding_enabled || !impl.queue_bind_sparse ||
+        !impl.sparse_queue) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no sparse binding queue");
+    }
+    if (desc.size == 0 || desc.size % desc.page_size != 0 ||
+        !gpu::vk::IsValidVulkanSparsePageSize(desc.page_size)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the sparse buffer size or page size is not valid");
+    }
+    if (!impl.create_buffer || !impl.destroy_buffer || !impl.get_buf_mem_reqs ||
+        !impl.alloc_mem || !impl.free_mem || !impl.create_fence ||
+        !impl.destroy_fence || !impl.wait_for_fences) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan sparse buffer functions");
+    }
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+    if (adapter_info_.supports_sparse_residency) {
+        bci.flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    }
+    bci.size = desc.size;
+    bci.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const uint32_t families[2] = {impl.queue_family, impl.sparse_queue_family};
+    if (impl.sparse_queue_family != impl.queue_family) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = families;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+    VkBuffer buffer = nullptr;
+    if (impl.create_buffer(impl.device, &bci, nullptr, &buffer) != VK_SUCCESS || !buffer) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateBuffer failed");
+    }
+    VkMemoryRequirements reqs{};
+    impl.get_buf_mem_reqs(impl.device, buffer, &reqs);
+    out.handle_ = buffer;
+    out.owner_ = this;
+    out.size_ = desc.size;
+    out.page_size_ = desc.page_size;
+    out.memory_type_bits_ = reqs.memoryTypeBits;
+    out.arena_ = std::make_shared<gpu::vk::VulkanSparseVirtualArena>(desc.size, desc.page_size);
+    out.backing_memory_.clear();
+    return Status::Ok();
+}
+
+Status VulkanBackend::BindSparseRange(SparseBuffer& buffer, uint64_t offset, uint64_t size) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.sparse_binding_enabled || !impl.queue_bind_sparse ||
+        !impl.sparse_queue || buffer.owner_ != this || !buffer.handle_ || !buffer.arena_) {
+        return Status::Error(StatusCode::DeviceError, "the sparse buffer is not usable");
+    }
+    if (size == 0 || offset % buffer.page_size_ != 0 || size % buffer.page_size_ != 0 ||
+        offset > buffer.size_ || size > buffer.size_ - offset) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the sparse bind range is not page aligned or in range");
+    }
+    const int32_t mtype = FindMemoryType(impl.physical_device, impl.get_mem_props,
+                                         buffer.memory_type_bits_, 0u,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mtype < 0) {
+        return Status::Error(StatusCode::DeviceError, "no device local sparse memory type");
+    }
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
+    VkDeviceMemory memory = nullptr;
+    if (impl.alloc_mem(impl.device, &mai, nullptr, &memory) != VK_SUCCESS || !memory) {
+        return Status::Error(StatusCode::DeviceError, "vkAllocateMemory failed for sparse bind");
+    }
+    const uint64_t memory_id = reinterpret_cast<uint64_t>(memory);
+    if (!buffer.arena_->Bind(offset, size, memory_id, 0)) {
+        impl.free_mem(impl.device, memory, nullptr);
+        return Status::Error(StatusCode::DeviceError, "the sparse range overlaps or is misaligned");
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = nullptr;
+    if (impl.create_fence(impl.device, &fci, nullptr, &fence) != VK_SUCCESS || !fence) {
+        buffer.arena_->Unbind(offset, size);
+        impl.free_mem(impl.device, memory, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
+    }
+    VkSparseMemoryBind sparse_bind{};
+    sparse_bind.resourceOffset = offset;
+    sparse_bind.size = size;
+    sparse_bind.memory = memory;
+    sparse_bind.memoryOffset = 0;
+    sparse_bind.flags = 0;
+    VkSparseBufferMemoryBindInfo buffer_bind{};
+    buffer_bind.buffer = static_cast<VkBuffer>(buffer.handle_);
+    buffer_bind.bindCount = 1;
+    buffer_bind.pBinds = &sparse_bind;
+    VkBindSparseInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+    info.bufferBindCount = 1;
+    info.pBufferBinds = &buffer_bind;
+    VkResult vr = impl.queue_bind_sparse(impl.sparse_queue, 1, &info, fence);
+    if (vr == VK_SUCCESS) {
+        vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
+    }
+    impl.destroy_fence(impl.device, fence, nullptr);
+    if (vr != VK_SUCCESS) {
+        buffer.arena_->Unbind(offset, size);
+        impl.free_mem(impl.device, memory, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkQueueBindSparse bind failed");
+    }
+    buffer.backing_memory_.push_back(memory);
+    impl.sparse_bound_bytes += size;
+    return Status::Ok();
+}
+
+Status VulkanBackend::UnbindSparseRange(SparseBuffer& buffer, uint64_t offset, uint64_t size) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    Impl& impl = *impl_;
+    if (!adapter_info_.sparse_binding_enabled || !impl.queue_bind_sparse ||
+        !impl.sparse_queue || buffer.owner_ != this || !buffer.handle_ || !buffer.arena_) {
+        return Status::Error(StatusCode::DeviceError, "the sparse buffer is not usable");
+    }
+    std::vector<gpu::vk::VulkanSparseBinding> removed;
+    if (!buffer.arena_->Unbind(offset, size, &removed) || removed.empty()) {
+        return Status::Error(StatusCode::InvalidArgument, "the sparse range is not bound");
+    }
+    std::vector<VkSparseMemoryBind> binds;
+    binds.reserve(removed.size());
+    for (const gpu::vk::VulkanSparseBinding& cut : removed) {
+        VkSparseMemoryBind bind{};
+        bind.resourceOffset = cut.resource_offset;
+        bind.size = cut.size;
+        bind.memory = nullptr;
+        bind.memoryOffset = 0;
+        bind.flags = 0;
+        binds.push_back(bind);
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = nullptr;
+    if (impl.create_fence(impl.device, &fci, nullptr, &fence) != VK_SUCCESS || !fence) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
+    }
+    VkSparseBufferMemoryBindInfo buffer_bind{};
+    buffer_bind.buffer = static_cast<VkBuffer>(buffer.handle_);
+    buffer_bind.bindCount = static_cast<uint32_t>(binds.size());
+    buffer_bind.pBinds = binds.data();
+    VkBindSparseInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+    info.bufferBindCount = 1;
+    info.pBufferBinds = &buffer_bind;
+    VkResult vr = impl.queue_bind_sparse(impl.sparse_queue, 1, &info, fence);
+    if (vr == VK_SUCCESS) {
+        vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
+    }
+    impl.destroy_fence(impl.device, fence, nullptr);
+    if (vr != VK_SUCCESS) {
+        return Status::Error(StatusCode::DeviceError, "vkQueueBindSparse unbind failed");
+    }
+    for (const gpu::vk::VulkanSparseBinding& cut : removed) {
+        if (impl.sparse_bound_bytes >= cut.size) impl.sparse_bound_bytes -= cut.size;
+    }
+    for (auto it = buffer.backing_memory_.begin(); it != buffer.backing_memory_.end();) {
+        bool referenced = false;
+        const uint64_t id = reinterpret_cast<uint64_t>(*it);
+        for (const auto& entry : buffer.arena_->Bindings()) {
+            if (entry.second.memory_id == id) {
+                referenced = true;
+                break;
+            }
+        }
+        if (!referenced) {
+            impl.free_mem(impl.device, static_cast<VkDeviceMemory>(*it), nullptr);
+            it = buffer.backing_memory_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     return Status::Ok();
 }
 

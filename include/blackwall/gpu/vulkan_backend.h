@@ -12,6 +12,7 @@
 
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/vulkan_bridge.h"
+#include "blackwall/gpu/vulkan_memory_allocator.h"
 #include "blackwall/gpu/vulkan_translate.h"
 
 namespace blackwall {
@@ -397,6 +398,11 @@ struct VulkanAdapterInfo {
     bool supports_timeline_semaphore = false;
     bool synchronization2_enabled = false;
     bool timeline_semaphore_enabled = false;
+    // Issue #1005: sparse virtual arena support, probed and enabled through
+    // the core sparseBinding/sparseResidencyBuffer features and vkQueueBindSparse.
+    bool supports_sparse_binding = false;
+    bool supports_sparse_residency = false;
+    bool sparse_binding_enabled = false;
 };
 
 // Cross-platform Vulkan GPU backend (dynamically loads vulkan-1.dll / libvulkan.so.1
@@ -485,6 +491,13 @@ public:
         void* handle_ = nullptr;
         void* memory_ = nullptr;
         uint64_t size_ = 0;
+        // Issue #1005: where this resource lives inside its memory. A direct
+        // allocation has memory_pool_ 0 and offset 0; the slab tiers are 1
+        // (card local) and 2 (ReBAR/host visible).
+        uint64_t memory_offset_ = 0;
+        uint64_t memory_size_ = 0;
+        uint32_t memory_slab_ = 0;
+        uint8_t memory_pool_ = 0;
         VulkanBackend* owner_ = nullptr;
     };
 
@@ -514,6 +527,10 @@ public:
         uint32_t width_ = 0;
         uint32_t height_ = 0;
         uint32_t format_ = 0;
+        uint64_t memory_offset_ = 0;
+        uint64_t memory_size_ = 0;
+        uint32_t memory_slab_ = 0;
+        uint8_t memory_pool_ = 0;
         VulkanBackend* owner_ = nullptr;
     };
 
@@ -1136,6 +1153,71 @@ public:
     Status WaitTimeline(uint64_t value, uint64_t timeout_ns = 5000000000ull);
     // Reads the queue timeline's current value through vkGetSemaphoreCounterValue.
     Status ReadTimeline(uint64_t* out_value);
+
+    // --- Slab/ReBAR memory sub-allocation, sparse arena and compaction (#1005) ---
+
+    // Aggregated statistics of the tiered allocator and compaction counters.
+    struct MemoryStats {
+        uint64_t slab_count = 0;
+        uint64_t slab_bytes = 0;
+        uint64_t used_bytes = 0;
+        uint64_t suballocated_allocations = 0;
+        uint64_t direct_allocations = 0;
+        uint64_t trimmed_slabs = 0;
+        uint64_t trimmed_bytes = 0;
+        uint64_t sparse_bound_bytes = 0;
+        bool slabs_enabled = false;
+        bool sparse_binding_enabled = false;
+    };
+
+    MemoryStats GetMemoryStats() const noexcept;
+    // Releases idle slabs from the two tiers until the slab bytes are at or
+    // below target_bytes; zero releases every idle slab. Bounded by the slab
+    // count and never touches a slab with live allocations.
+    Status TrimMemory(uint64_t target_bytes = 0);
+
+    // Whether the device enables sparse binding and vkQueueBindSparse.
+    bool SupportsSparseBinding() const noexcept {
+        return adapter_info_.sparse_binding_enabled;
+    }
+
+    struct SparseBufferDesc {
+        uint64_t size = 0;
+        uint32_t usage = 0;
+        // Sparse binding granularity: 64 KiB or 2 MiB.
+        uint64_t page_size = gpu::vk::kVulkanSparsePage64K;
+    };
+
+    // A sparsely bound buffer whose reserved virtual range may contain holes.
+    class SparseBuffer {
+    public:
+        SparseBuffer() = default;
+        SparseBuffer(const SparseBuffer&) = delete;
+        SparseBuffer& operator=(const SparseBuffer&) = delete;
+        SparseBuffer(SparseBuffer&& other) noexcept;
+        SparseBuffer& operator=(SparseBuffer&& other) noexcept;
+        ~SparseBuffer();
+
+        uint64_t Size() const noexcept { return size_; }
+        uint64_t PageSize() const noexcept { return page_size_; }
+        uint64_t BoundBytes() const noexcept;
+        uint64_t HoleBytes() const noexcept;
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+        uint64_t size_ = 0;
+        uint64_t page_size_ = 0;
+        uint32_t memory_type_bits_ = 0;
+        std::shared_ptr<gpu::vk::VulkanSparseVirtualArena> arena_;
+        std::vector<void*> backing_memory_;
+    };
+
+    Status CreateSparseBuffer(const SparseBufferDesc& desc, SparseBuffer& out);
+    Status BindSparseRange(SparseBuffer& buffer, uint64_t offset, uint64_t size);
+    Status UnbindSparseRange(SparseBuffer& buffer, uint64_t offset, uint64_t size);
 
 private:
     struct Impl;

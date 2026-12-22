@@ -506,6 +506,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_USER_XUID", "hex"},
     {"BLACKWALL_VRAM_SLABS", "bool"},
     {"BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS", "bool"},
+    {"BLACKWALL_VULKAN_MEMORY_SLABS", "bool"},
     {"BLACKWALL_WAIT_HOLDER_PROBE", "bool"},
     {"BLACKWALL_WATCHDOG", "bool"},
     {"BLACKWALL_WATCHDOG_POLL_MS", "uint"},
