@@ -412,8 +412,7 @@ class TestCtestSkipBudget(unittest.TestCase):
         ),
         (
             "test_d3d12_pipeline_library",
-            "[blackwall-skip] test=test_d3d12_pipeline_library reason=the lifted COM "
-            "state creation needs a 32-lane wave this device does not answer",
+            "[test_d3d12_pipeline_library] PASSED",
             8.0,
         ),
         (
@@ -465,7 +464,7 @@ class TestCtestSkipBudget(unittest.TestCase):
         self.assertEqual(report["failures"], [])
         self.assertEqual(
             [entry["test"] for entry in report["skips"]],
-            ["test_bcpack_gpu", "test_d3d12_pipeline_library"],
+            ["test_bcpack_gpu"],
         )
         self.assertEqual(len(report["summaries"]), 1)
         self.assertEqual(summary["count"], 4)
@@ -483,7 +482,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             with open(report_path, "r", encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["verdict"], "pass")
-        self.assertEqual(len(written["skips"]), 2)
+        self.assertEqual(len(written["skips"]), 1)
 
     def test_unexpected_skip_fails_with_test_name_and_reason(self):
         blocks = self.MATCHING + (
@@ -503,16 +502,16 @@ class TestCtestSkipBudget(unittest.TestCase):
     def test_removed_known_skip_fails(self):
         blocks = tuple(
             block for block in self.MATCHING
-            if block[0] != "test_d3d12_pipeline_library"
+            if block[0] != "test_bcpack_gpu"
         )
         report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
         self.assertEqual(report["verdict"], "fail")
         self.assertEqual(
             [entry["test"] for entry in report["missing"]],
-            ["test_d3d12_pipeline_library"],
+            ["test_bcpack_gpu"],
         )
         self.assertTrue(
-            any("missing known skip: test_d3d12_pipeline_library" in f
+            any("missing known skip: test_bcpack_gpu" in f
                 for f in report["failures"])
         )
 
@@ -557,7 +556,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             [("cpu.log", self._log(cpu_only))], partial=True
         )
         self.assertEqual(partial["verdict"], "pass")
-        self.assertEqual(len(partial["missing"]), 2)
+        self.assertEqual(len(partial["missing"]), 1)
         unexpected = cpu_only + (
             ("test_extra",
              "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
@@ -744,7 +743,6 @@ class TestCtestSkipBudget(unittest.TestCase):
             "windows-ctest-evidence",
             "ctest_repeat_sweep",
             "software adapter (WARP)",
-            "32-lane wave",
             "no adapter ran a live dispatch",
         ):
             self.assertIn(needle, testing)
@@ -2032,7 +2030,7 @@ class TestHardwareGpuStage4Lane(unittest.TestCase):
         block = self._workflow_block("live-gpu-windows")
         self.assertIn("runs-on: [self-hosted, windows, x64, gpu]", block)
         for needle in (
-            "--target blackwall blackwall_bench default_boot_probe",
+            "cmake --build build --config Release --parallel",
             "./build/blackwall.exe --doctor --json > " + self.DOCTOR,
             "--present-swapchain",
             "--budget-tier 30fps",
@@ -2042,7 +2040,7 @@ class TestHardwareGpuStage4Lane(unittest.TestCase):
         ):
             self.assertIn(needle, block)
         bench_at = block.index("--present-swapchain")
-        build_at = block.index("--target blackwall blackwall_bench")
+        build_at = block.index("cmake --build build --config Release --parallel")
         self.assertLess(build_at, bench_at)
 
     def test_lane_arms_the_frame_log_and_writes_the_log_file(self):
@@ -2050,6 +2048,7 @@ class TestHardwareGpuStage4Lane(unittest.TestCase):
         for needle in (
             'BLACKWALL_FRAME_LOG: "1"',
             "BLACKWALL_FRAME_LOG_PATH: " + self.FRAME_LOG,
+            'BLACKWALL_FRAME_LOG_GPU_US: "1"',
             "boot ./build/packages/default_boot_probe --gpu --frames 120",
             "test -s " + self.FRAME_LOG,
         ):

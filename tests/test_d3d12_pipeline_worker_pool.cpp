@@ -536,15 +536,19 @@ void DeviceLostFailuresAreNotPipelineFaults() {
     SX_REQUIRE(two.Submit(
         other,
         [&entered, &other_done]() -> Status {
-            entered.fetch_add(1);
             other_done.store(true);
+            entered.fetch_add(1);
             return Status::Ok();
         },
         []() { return false; }));
     // Let both compiles run together before either answers, so the clean one is
-    // genuinely in flight when the faulty one is charged.
+    // genuinely in flight when the faulty one is charged. Wait for both markers
+    // with a deadline so a preempted worker between the two stores cannot trip
+    // the assertion after entered reaches two.
     const auto enter_deadline = Clock::now() + std::chrono::seconds(5);
-    while (entered.load() < 2 && Clock::now() < enter_deadline) std::this_thread::yield();
+    while ((entered.load() < 2 || !other_done.load()) && Clock::now() < enter_deadline) {
+        std::this_thread::yield();
+    }
     SX_REQUIRE(entered.load() == 2);
     SX_REQUIRE(other_done.load());
     release.store(true);

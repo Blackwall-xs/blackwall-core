@@ -100,10 +100,12 @@ Skipped, not Passed, and the suite still exits 0. A skipped part inside a test w
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
-`BLACKWALL_PREFER_WARP=1` run the two skipped targets are `test_bcpack_gpu` and
-`test_d3d12_pipeline_library`, both Skipped on the WARP software adapter (the
-pass and skip figures are recorded in the tracker, not restated here); with
-`BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the
+`BLACKWALL_PREFER_WARP=1` run the skipped target is `test_bcpack_gpu`, which
+exits 77 on the WARP software adapter (the pass and skip figures are recorded in
+the tracker, not restated here). Issue #1023: `test_d3d12_pipeline_library`
+now inspects its lifted module's declared wave range, so its wave-free COM
+compute module runs on WARP and no longer whole-test skips there. With
+`BLACKWALL_PREFER_WARP=0` the other live-GPU targets run and pass on the
 hardware adapter while `test_bcpack_gpu` trips a pre-existing BC3 decode parity
 mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
 control. `python tools/generate_status.py --build-dir build` counts the skipped
@@ -127,14 +129,16 @@ to reason for the shared Windows runner:
 | Test | Expected reason fragment |
 | :--- | :--- |
 | `test_bcpack_gpu` | `software adapter (WARP)` |
-| `test_d3d12_pipeline_library` | `32-lane wave` |
 
 An expected reason matches when its normalised text is a substring of the
 reported reason. The tool exits non-zero on an unexpected skip (naming the
 test and reason), a missing known skip, a changed skip reason, or a malformed
 or empty log, and `--report` writes a small JSON skip report. Changing the
 expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
-same pull request. The shared runner skips these two targets. Issue #565: WARP
+same pull request. The shared runner skips this target. Issue #1023 removed the
+`test_d3d12_pipeline_library` entry: its wave-free COM compute module now runs
+on WARP, so it only skips when the host has no D3D12 device or lacks the shader
+model or wave range the lifted module declares. Issue #565: WARP
 compiles the wave-free lifted containers, so `test_rdna2_gpu_conformance` now
 runs its live half on the shared runner (three passes, the `trig_preop_f64`
 finding and the thirteen skips on WARP's four-lane wave: the six wave-using
@@ -232,17 +236,17 @@ contract; the suite history for it is at the top of
 ### Linux host targets
 
 The runner and `blackwall_core` are Windows-only, so a Linux configure builds
-only the standalone host targets: the eight targets below are excluded from the
+only the standalone host targets: the nine targets below are excluded from the
 default build and built by name. (CMake still writes a CTest entry for every
 target the file registers, so select the host ones by name or with
-`-R '_host$'`.) They carry `linux-safe`; the four CPU host tests also carry
+`-R '_host$'`.) They carry `linux-safe`; the five CPU host tests also carry
 `cpu` and the four Vulkan host tests also carry `vulkan`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-# The four pre-existing host targets (xmem mapping and the RDNA2 CPU hosts)
-cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host
+# The five CPU host targets (xmem mapping, the RDNA2 CPU hosts and the placed shadow slab allocator)
+cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host
 ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
 
 # The four portable Vulkan host targets
@@ -252,11 +256,13 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the eight CTest targets needs a display.
+`WAYLAND_DISPLAY` may be empty: none of the nine CTest targets needs a display.
 The `cpu-shader-linux` job also builds
-`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly,
-without a CTest entry, so the libstdc++ vector move-assignment path is
-exercised while the managed CTest target counts stay unchanged. The quirks
+`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly.
+Since issue #1023 it is registered as a CTest target with the `linux-safe;cpu`
+labels, so the `linux-safe` CTest selection (including the sanitizer lane's
+`ctest -L linux-safe -R '_host$'`) covers the libstdc++ vector
+move-assignment path as well. The quirks
 table, the descriptor-heap gate, the udmabuf plan and the bridge translation
 half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -270,10 +276,10 @@ pull request:
 
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
-| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py` and the golden corpus comparator test `tests/test_frame_diff.py`. |
+| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py`, `tests/test_isa_coverage_check.py` and the golden corpus comparator test `tests/test_frame_diff.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu` with JUnit XML, the `tools/check_ctest_skips.py` skip budget and duration summary uploaded as `windows-ctest-evidence` even on failure, and the opt-in `ctest_repeat_sweep` repeat of the `cpu` set (issue #858). |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
-| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (also a `linux-safe;cpu` CTest target since issue #1023). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 | `sanitizers-linux` (display name `Linux ASan and UBSan (portable host targets)`) | `ubuntu-latest` | Issue #775: the same portable Linux host targets in a separate `build-sanitize` tree configured with the address and undefined sanitizers, run with the documented sanitizer options and the log uploaded as `linux-sanitizers-log`. Not a required check. |
@@ -319,10 +325,11 @@ cmake -S . -B build-sanitize -G Ninja \
 optimizing. `-fno-sanitize-recover=all` turns every undefined behavior report
 into a non-zero exit instead of a warning line.
 
-The run step sets an empty `DISPLAY` and `WAYLAND_DISPLAY`, then runs the eight
-CTest host targets through
+The run step sets an empty `DISPLAY` and `WAYLAND_DISPLAY`, then runs the CTest
+host targets through
 `ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose`
-and `test_placed_shadow_slab_allocator_host` directly, with these exact
+(which includes `test_placed_shadow_slab_allocator_host` since issue #1023) and
+also runs `test_placed_shadow_slab_allocator_host` directly, with these exact
 sanitizer options:
 
 | Variable | Value |
@@ -367,7 +374,7 @@ run on a push or a pull request. Trigger one by hand with
 
 | Job | Runner requirements | What it runs | Evidence artifact |
 | :--- | :--- | :--- | :--- |
-| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build of `blackwall`, `blackwall_bench` and `default_boot_probe`, `blackwall --doctor --json`, `ctest -L gpu --output-on-failure`, then the Stage 4 benchmark on the hardware adapter (issue #743), the armed frame log probe boot and the report-only performance gate. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`, `stage4-hw-30fps.json`, `stage4-hw-bench.log`, `stage4-hw-frame-log.log`, `stage4-hw-gate.log`, `stage4-hw-gate-summary.json`. |
+| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and full tree build, `blackwall --doctor --json`, `ctest -L gpu --output-on-failure`, then the Stage 4 benchmark on the hardware adapter (issue #743), the armed frame log probe boot with `BLACKWALL_FRAME_LOG_GPU_US=1` and the report-only performance gate. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`, `stage4-hw-30fps.json`, `stage4-hw-bench.log`, `stage4-hw-frame-log.log`, `stage4-hw-gate.log`, `stage4-hw-gate-summary.json`. |
 | `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the four portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
 
 No runner with those labels is registered today, so a manual dispatch waits in
@@ -377,11 +384,13 @@ for diagnosis.
 
 On the Windows lane (issue #743) the Stage 4 benchmark runs on the hardware
 adapter with `blackwall_bench.exe --present-swapchain --budget-tier 30fps
---require-targets --json stage4-hw-30fps.json`, after the build step
-`cmake --build build --target blackwall blackwall_bench default_boot_probe`.
-The frame log is armed on the probe boot on the hardware adapter
+--require-targets --json stage4-hw-30fps.json`, after the full tree build step
+`cmake --build build --config Release --parallel` (issue #1023: the full build
+provides every test executable and shim the gpu label set and conformance
+triage run). The frame log is armed on the probe boot on the hardware adapter
 (`blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120`
-with `BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`),
+with `BLACKWALL_FRAME_LOG=1`, `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`
+and `BLACKWALL_FRAME_LOG_GPU_US=1` to match `build-and-test`),
 because the frame log writer lives in the runner's present path. The
 performance gate then runs `python tools/stage4_perf_gate.py --report
 stage4-hw-30fps.json --baseline tools/stage4_baseline.json

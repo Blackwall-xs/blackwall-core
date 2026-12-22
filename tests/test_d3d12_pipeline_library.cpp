@@ -31,9 +31,9 @@
 // has to leave a working empty library rather than a failed boot. What the D3D12
 // debug layer stored is drained from ID3D12InfoQueue on both devices and asserted
 // empty. A live half this host cannot run (no D3D12 device, or a device whose
-// widest wave cannot compile a lifted 32-lane module) reports a skip through the
-// CTest skip contract (`tests/skip_report.h`, exit 77) and CTest lists the test
-// as Skipped.
+// wave range cannot run a lifted module that declares a required wave) reports a
+// skip through the CTest skip contract (`tests/skip_report.h`, exit 77) and
+// CTest lists the test as Skipped.
 
 #include "sx_check.h"
 #include "skip_report.h"
@@ -3100,21 +3100,60 @@ intptr_t CallComObject(void* object, int slot, Args... args) {
     return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
-// Whether the device this part runs on can compile a module a lift emits. A
-// lifted console program declares a 32-lane host wave, which the software adapter
-// this machine exposes answers with a four-lane range and refuses; the live
-// creation is skipped there rather than reported as a defect of the translation.
-bool CompilesLiftedModules(uint64_t device) {
+// Whether the device this part runs on can compile the module the lift emits for
+// ConsoleComputeCode(). A lifted module that uses no wave operation declares no
+// required wave range (0..UINT32_MAX) and runs on any adapter wave size, the
+// software adapter's 4..4 included; a module that declares a width is matched
+// against the adapter's range the same way test_rdna2_gpu_conformance does.
+bool CompilesLiftedModules(uint64_t device, std::string* why = nullptr) {
+    const std::vector<uint8_t> container =
+        ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode());
+    blackwall::ShaderTranslationResult translated{};
+    if (!blackwall::TranslateXboxShaderToPc(container, translated).ok()) {
+        if (why) *why = "the compute container did not translate";
+        return false;
+    }
+    blackwall::ShaderModuleInfo module{};
+    if (!blackwall::InspectShaderContainer(translated.pc_bytecode, module).ok()) {
+        if (why) *why = "the translated compute module could not be inspected";
+        return false;
+    }
+
     void* native = nullptr;
-    if (D3D12XboxGetNativeDevice(device, &native) != 0 || native == nullptr) return false;
+    if (D3D12XboxGetNativeDevice(device, &native) != 0 || native == nullptr) {
+        if (why) *why = "the synthetic device has no native D3D12 device";
+        return false;
+    }
     blackwall::D3D12CoreCapabilities caps{};
     const bool probed = blackwall::ProbeD3D12Capabilities(native, caps).ok();
     static_cast<ID3D12Device*>(native)->Release();
-    if (!probed) return false;
+    if (!probed) {
+        if (why) *why = "the native device capabilities could not be probed";
+        return false;
+    }
     blackwall::D3D12CoreRequirements needs{};
-    needs.wave_lane_min = 32;
+    needs.shader_model = module.shader_model_major * 16u + module.shader_model_minor;
     needs.raytracing_tier = 0;
-    return blackwall::MissingD3D12Capabilities(caps, needs).empty();
+    needs.wave_lane_min = 0;
+    const std::vector<std::string> missing = blackwall::MissingD3D12Capabilities(caps, needs);
+    if (!missing.empty()) {
+        if (why) *why = missing.front();
+        return false;
+    }
+    const uint32_t declared_min = module.wave_lane_count_min;
+    const uint32_t declared_max = module.wave_lane_count_max;
+    if (declared_min == 0u && declared_max == 0xFFFFFFFFu) return true;
+    if (caps.wave_lane_max < declared_min || caps.wave_lane_min > declared_max) {
+        if (why) {
+            std::ostringstream reason;
+            reason << "the module declares a required wave of " << declared_min << ".."
+                   << declared_max << " lanes, the adapter runs " << caps.wave_lane_min << ".."
+                   << caps.wave_lane_max;
+            *why = reason.str();
+        }
+        return false;
+    }
+    return true;
 }
 
 // The device this part runs on: the discrete adapter when the host has one,
@@ -3163,7 +3202,8 @@ int TestComPipelineStateFromXdat() {
 
     uint64_t device = 0;
     SX_REQUIRE_DEVICE(CreateComTestDevice(&device), "COM");
-    const bool can_compile_lifted = CompilesLiftedModules(device);
+    std::string lifted_skip_reason;
+    const bool can_compile_lifted = CompilesLiftedModules(device, &lifted_skip_reason);
     void* guest_device = nullptr;
     const int32_t guest_ok = D3D12XboxCreateGuestDevice(device, &guest_device);
     SX_CHECK_EQ(guest_ok, 0);
@@ -3221,12 +3261,15 @@ int TestComPipelineStateFromXdat() {
     //    compute state is built from is one the host could not take directly, so a
     //    state built at all is a state built from a lifted module.
     if (!can_compile_lifted) {
-        // The device answers no 32-lane wave, so the lifted COM state creation
-        // is skipped on this host; the rest of the live halves still run.
+        // The device cannot run the lifted module's declared shader model or
+        // wave range, so the lifted COM state creation is skipped on this host;
+        // the rest of the live halves still run.
         CallComObject(guest_device, kGuestRelease);
         SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
         g_last_skip_reason =
-            "the lifted COM state creation needs a 32-lane wave this device does not answer";
+            "the lifted COM state creation cannot run on this device: " +
+            (lifted_skip_reason.empty() ? std::string("capability check refused")
+                                        : lifted_skip_reason);
         blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "lifted COM state",
                                            g_last_skip_reason);
         return blackwall::test::kSkipReturnCode;
