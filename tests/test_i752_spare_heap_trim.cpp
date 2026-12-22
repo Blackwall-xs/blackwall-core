@@ -418,17 +418,39 @@ void TestWorkerReadsSpareLive() {
     SX_REQUIRE(blackwall::runtime::SpareHeapTrimmerRunning());
 
     // The pool gains spare slabs after registration: the worker's tick reads
-    // the live figure and trims.
+    // the live figure and trims. Poll the predicate with a generous bound
+    // instead of sleeping a fixed time that can lose to a loaded host.
     spare.store(8192);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+    const auto trim_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (trims.load() == 0 && std::chrono::steady_clock::now() < trim_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     SX_REQUIRE(trims.load() >= 1);
     SX_REQUIRE(blackwall::runtime::SpareHeapTrimmerRunning());
 
     // The pool drains: the gate sees zero spare bytes and stops calling Trim.
+    // Wait until the trim count has been unchanged for one full tick interval
+    // plus margin, so an in-flight tick from before the drain is allowed to
+    // finish before the quiet window is measured.
     spare.store(0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const uint64_t settled = trims.load();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const auto quiet_required =
+        std::chrono::milliseconds(kSpareHeapTrimTickMs + 500);
+    const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto quiet_since = std::chrono::steady_clock::now();
+    uint64_t settled = trims.load();
+    bool quiet = false;
+    while (std::chrono::steady_clock::now() < quiet_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const uint64_t now = trims.load();
+        if (now != settled) {
+            settled = now;
+            quiet_since = std::chrono::steady_clock::now();
+        } else if (std::chrono::steady_clock::now() - quiet_since >= quiet_required) {
+            quiet = true;
+            break;
+        }
+    }
+    SX_REQUIRE(quiet);
     SX_REQUIRE(trims.load() == settled);
 
     blackwall::runtime::StopSpareHeapTrimmer();

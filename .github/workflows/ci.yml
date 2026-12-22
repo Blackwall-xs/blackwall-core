@@ -43,6 +43,7 @@ jobs:
       - name: Run tools unit tests
         run: |
           python3 -m unittest tests/test_tools_gates.py
+          python3 -m unittest tests/test_isa_coverage_check.py
           python3 -m unittest tests/test_doc_notes.py
           python3 -m unittest tests/test_gates_asset_policy.py
           python3 -m unittest tests/test_stage4_perf_gate.py
@@ -850,8 +851,8 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-      - name: Build the runner, the benchmark harness and the boot probe
-        run: cmake --build build --target blackwall blackwall_bench default_boot_probe
+      - name: Build the full tree
+        run: cmake --build build --config Release --parallel
 
       - name: Record the host adapter report
         run: ./build/blackwall.exe --doctor --json > live-gpu-adapter.json
@@ -905,6 +906,7 @@ jobs:
         env:
           BLACKWALL_FRAME_LOG: "1"
           BLACKWALL_FRAME_LOG_PATH: stage4-hw-frame-log.log
+          BLACKWALL_FRAME_LOG_GPU_US: "1"
         run: |
           ./build/blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120
           test -s stage4-hw-frame-log.log

@@ -226,6 +226,7 @@ struct WarpHost {
     ID3D12Resource* uav_buffer = nullptr;
     ID3D12Resource* readback = nullptr;
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+    std::string skip_reason;
 
     ~WarpHost() { Destroy(); }
 
@@ -249,8 +250,9 @@ struct WarpHost {
     bool Create() {
         ID3D12Debug* debug = nullptr;
         if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))) || debug == nullptr) {
+            skip_reason = "the D3D12 debug layer is not available on this host";
             std::cout << "[blackwall-skip-part] test=" << kTestName
-                      << " part=warp reason=the D3D12 debug layer is not available on this host\n";
+                      << " part=warp reason=" << skip_reason << "\n";
             std::cout.flush();
             return false;
         }
@@ -259,8 +261,9 @@ struct WarpHost {
 
         IDXGIFactory4* factory = nullptr;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+            skip_reason = "CreateDXGIFactory1 failed";
             std::cout << "[blackwall-skip-part] test=" << kTestName
-                      << " part=warp reason=CreateDXGIFactory1 failed\n";
+                      << " part=warp reason=" << skip_reason << "\n";
             std::cout.flush();
             return false;
         }
@@ -268,8 +271,9 @@ struct WarpHost {
         const HRESULT found = factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
         factory->Release();
         if (FAILED(found) || adapter == nullptr) {
+            skip_reason = "no WARP adapter on this host";
             std::cout << "[blackwall-skip-part] test=" << kTestName
-                      << " part=warp reason=no WARP adapter on this host\n";
+                      << " part=warp reason=" << skip_reason << "\n";
             std::cout.flush();
             return false;
         }
@@ -277,20 +281,48 @@ struct WarpHost {
             D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
         adapter->Release();
         if (FAILED(created) || device == nullptr) {
+            skip_reason = "D3D12CreateDevice failed (" + HresultText(created) + ")";
             std::cout << "[blackwall-skip-part] test=" << kTestName
-                      << " part=warp reason=D3D12CreateDevice failed (" << HresultText(created)
-                      << ")\n";
+                      << " part=warp reason=" << skip_reason << "\n";
             std::cout.flush();
             return false;
         }
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&info_queue)))) info_queue = nullptr;
+        D3D12_FEATURE_DATA_SHADER_MODEL shader_model{};
+        shader_model.HighestShaderModel = D3D_SHADER_MODEL_6_6;
+        const HRESULT shader_model_status = device->CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL, &shader_model, sizeof(shader_model));
+        if (FAILED(shader_model_status) ||
+            static_cast<uint32_t>(shader_model.HighestShaderModel) <
+                static_cast<uint32_t>(D3D_SHADER_MODEL_6_6)) {
+            std::ostringstream reason;
+            if (FAILED(shader_model_status)) {
+                reason << "D3D12_FEATURE_SHADER_MODEL query failed ("
+                       << HresultText(shader_model_status) << ")";
+            } else {
+                const uint32_t model = static_cast<uint32_t>(shader_model.HighestShaderModel);
+                reason << "inbox WARP reports shader model " << (model >> 4) << "."
+                       << (model & 0xFu) << ", lifted modules need 6.6";
+            }
+            skip_reason = reason.str();
+            std::cout << "[blackwall-skip-part] test=" << kTestName
+                      << " part=warp reason=" << skip_reason << "\n";
+            std::cout.flush();
+            return false;
+        }
+        std::cout << "[test_warp_shader_compile] warp shader model "
+                  << (static_cast<uint32_t>(shader_model.HighestShaderModel) >> 4) << "."
+                  << (static_cast<uint32_t>(shader_model.HighestShaderModel) & 0xFu) << "\n";
         if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1,
                                                    sizeof(options1)))) {
             std::cout << "[test_warp_shader_compile] warp wave lanes "
                       << options1.WaveLaneCountMin << ".." << options1.WaveLaneCountMax
                       << (options1.WaveOps ? "" : " (no wave operations)") << "\n";
         }
-        if (!MakeRootSignature() || !MakeResources()) return false;
+        if (!MakeRootSignature() || !MakeResources()) {
+            skip_reason = "the WARP host root signature or resources could not be created";
+            return false;
+        }
         return true;
     }
 
@@ -459,9 +491,10 @@ int main() {
     //    clean and its dispatch reads the constant back.
     WarpHost host;
     if (!host.Create()) {
-        std::cout << "[test_warp_shader_compile] live half skipped: no WARP host with a debug "
-                     "layer on this machine\n";
-        return 0;
+        return ReportSkip(kTestName, host.skip_reason.empty()
+                                       ? std::string("no WARP host with a debug layer on this "
+                                                     "machine")
+                                       : host.skip_reason);
     }
     if (host.info_queue == nullptr) {
         return ReportSkip(kTestName, "the WARP device carries no debug layer to check");
