@@ -7,9 +7,13 @@
 #include "blackwall/runtime/frame_log_session.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1592,6 +1596,321 @@ std::string FormatFrameLogSessionSummary(const FramePeriodStatistics& period) {
                 " gpu_max_us=" + Unsigned(period.gpu_max_us);
     }
     return line;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1000: the lock-free 64-frame CPU frame-gap flight recorder.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct CpuFlightRingSlot {
+    std::atomic<uint64_t> frame{0};
+    std::atomic<uint64_t> timestamp_us{0};
+    std::atomic<uint64_t> frame_gap_us{0};
+    std::atomic<uint64_t> pre_submit_gap_us{0};
+};
+
+// Mailbox slot states: 0 empty, 1 being written or read, 2 full.
+struct CpuFlightMailboxSlot {
+    std::atomic<uint32_t> state{0};
+    CpuFlightSnapshot snapshot{};
+};
+
+std::atomic<CpuFlightRecorder*>& CpuFlightProcessSlot() noexcept {
+    static std::atomic<CpuFlightRecorder*> slot{nullptr};
+    return slot;
+}
+
+std::mutex& CpuFlightProcessMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+}  // namespace
+
+struct CpuFlightRecorder::State {
+    Config config{};
+    ClockFn clock;
+    SinkFn sink;
+
+    // The 64-frame ring: the recording thread is the only writer, each slot
+    // field is a relaxed atomic and the mailbox copy reads them relaxed too.
+    std::array<CpuFlightRingSlot, kCpuFlightRecorderRingFrames> ring{};
+    uint64_t write_count = 0;
+    std::atomic_flag copy_flag = ATOMIC_FLAG_INIT;
+
+    // The two-slot lock-free mailbox between the recording path and the
+    // background formatter thread.
+    std::array<CpuFlightMailboxSlot, kCpuFlightRecorderMailboxSlots> mailbox{};
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<uint64_t> next_trigger_us{0};
+    std::atomic<uint64_t> snapshots{0};
+    std::atomic<uint64_t> suppressed{0};
+
+    // Formatter thread lifecycle: control path only, never touched on the hot
+    // path.
+    std::thread formatter;
+    std::atomic<bool> running{false};
+    std::mutex control_mutex;
+    std::mutex sink_mutex;
+
+    uint64_t NowUs() const {
+        if (clock) return clock();
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    }
+
+    void SpinLockCopy() noexcept {
+        while (copy_flag.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+    }
+    void SpinUnlockCopy() noexcept { copy_flag.clear(std::memory_order_release); }
+
+    void EmitIntoMailbox(const CpuFlightSnapshot& snapshot) noexcept {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            for (std::size_t i = 0; i < kCpuFlightRecorderMailboxSlots; ++i) {
+                CpuFlightMailboxSlot& slot = mailbox[i];
+                uint32_t expected = 0;
+                if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+                    slot.snapshot = snapshot;
+                    slot.state.store(2, std::memory_order_release);
+                    return;
+                }
+            }
+            // Both slots are full: drop the older one (slot 0) to make room for
+            // this snapshot; a slot the formatter holds right now is left alone.
+            CpuFlightMailboxSlot& oldest = mailbox[0];
+            uint32_t expected = 2;
+            if (oldest.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+                oldest.snapshot = snapshot;
+                oldest.state.store(2, std::memory_order_release);
+                suppressed.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::this_thread::yield();
+        }
+        suppressed.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Caller holds the copy lock. Copies the ring oldest first into a fixed
+    // snapshot and publishes it to the mailbox; allocates nothing.
+    void PublishSnapshot(bool armed) noexcept {
+        CpuFlightSnapshot snapshot{};
+        snapshot.sequence = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        snapshot.armed_snapshot = armed;
+        const uint64_t count = write_count < kCpuFlightRecorderRingFrames
+                                   ? write_count
+                                   : kCpuFlightRecorderRingFrames;
+        snapshot.count = static_cast<uint32_t>(count);
+        if (count > 0) {
+            const uint64_t newest = (write_count - 1) % kCpuFlightRecorderRingFrames;
+            snapshot.trigger_frame = ring[newest].frame.load(std::memory_order_relaxed);
+            snapshot.trigger_frame_gap_us =
+                ring[newest].frame_gap_us.load(std::memory_order_relaxed);
+            snapshot.trigger_pre_submit_gap_us =
+                ring[newest].pre_submit_gap_us.load(std::memory_order_relaxed);
+            snapshot.frame_gap_exceeded =
+                snapshot.trigger_frame_gap_us > config.frame_gap_threshold_us;
+            snapshot.pre_submit_gap_exceeded =
+                snapshot.trigger_pre_submit_gap_us > config.pre_submit_gap_threshold_us;
+            const uint64_t start = write_count >= kCpuFlightRecorderRingFrames
+                                       ? write_count % kCpuFlightRecorderRingFrames
+                                       : 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                const CpuFlightRingSlot& slot =
+                    ring[(start + i) % kCpuFlightRecorderRingFrames];
+                CpuFlightFrame& out = snapshot.frames[i];
+                out.frame = slot.frame.load(std::memory_order_relaxed);
+                out.timestamp_us = slot.timestamp_us.load(std::memory_order_relaxed);
+                out.frame_gap_us = slot.frame_gap_us.load(std::memory_order_relaxed);
+                out.pre_submit_gap_us = slot.pre_submit_gap_us.load(std::memory_order_relaxed);
+            }
+        }
+        EmitIntoMailbox(snapshot);
+    }
+
+    void Deliver(const std::string& text) {
+        snapshots.fetch_add(1, std::memory_order_relaxed);
+        SinkFn sink_copy;
+        {
+            std::lock_guard<std::mutex> lock(sink_mutex);
+            sink_copy = sink;
+        }
+        if (sink_copy) {
+            sink_copy(text);
+        } else {
+            std::fprintf(stderr, "%s\n", text.c_str());
+        }
+    }
+
+    void FormatterLoop() {
+        while (running.load(std::memory_order_acquire)) {
+            bool did_work = false;
+            for (std::size_t i = 0; i < kCpuFlightRecorderMailboxSlots; ++i) {
+                CpuFlightMailboxSlot& slot = mailbox[i];
+                uint32_t expected = 2;
+                if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+                    CpuFlightSnapshot snapshot = slot.snapshot;
+                    slot.state.store(0, std::memory_order_release);
+                    Deliver(FormatCpuFlightSnapshot(snapshot));
+                    did_work = true;
+                }
+            }
+            if (!did_work) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+bool CpuFlightRecorderSwitchOn(const char* value) noexcept {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+std::atomic<bool>& CpuFlightRecorderArmedFlag() noexcept {
+    static std::atomic<bool> armed{
+        CpuFlightRecorderSwitchOn(std::getenv(kCpuFlightRecorderSwitchName))};
+    return armed;
+}
+
+std::string FormatCpuFlightSnapshot(const CpuFlightSnapshot& snapshot) {
+    std::string out;
+    out.reserve(160 + 96 * static_cast<std::size_t>(snapshot.count));
+    char line[192] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][cpu-flight] snapshot=%llu trigger_frame=%llu "
+                  "frame_gap_us=%llu pre_submit_gap_us=%llu frame_gap_exceeded=%u "
+                  "pre_submit_gap_exceeded=%u armed=%u frames=%u",
+                  static_cast<unsigned long long>(snapshot.sequence),
+                  static_cast<unsigned long long>(snapshot.trigger_frame),
+                  static_cast<unsigned long long>(snapshot.trigger_frame_gap_us),
+                  static_cast<unsigned long long>(snapshot.trigger_pre_submit_gap_us),
+                  snapshot.frame_gap_exceeded ? 1u : 0u,
+                  snapshot.pre_submit_gap_exceeded ? 1u : 0u,
+                  snapshot.armed_snapshot ? 1u : 0u, static_cast<unsigned>(snapshot.count));
+    out += line;
+    for (uint32_t i = 0; i < snapshot.count; ++i) {
+        const CpuFlightFrame& frame = snapshot.frames[i];
+        std::snprintf(line, sizeof(line),
+                      "\nframe=%llu timestamp_us=%llu frame_gap_us=%llu "
+                      "pre_submit_gap_us=%llu",
+                      static_cast<unsigned long long>(frame.frame),
+                      static_cast<unsigned long long>(frame.timestamp_us),
+                      static_cast<unsigned long long>(frame.frame_gap_us),
+                      static_cast<unsigned long long>(frame.pre_submit_gap_us));
+        out += line;
+    }
+    return out;
+}
+
+CpuFlightRecorder::CpuFlightRecorder(Config config) : state_(std::make_unique<State>()) {
+    state_->config = config;
+}
+
+CpuFlightRecorder::~CpuFlightRecorder() { Stop(); }
+
+void CpuFlightRecorder::Start() {
+    if (!state_) return;
+    State& state = *state_;
+    std::lock_guard<std::mutex> lock(state.control_mutex);
+    if (state.running.load(std::memory_order_acquire)) return;
+    state.running.store(true, std::memory_order_release);
+    state.formatter = std::thread([&state] { state.FormatterLoop(); });
+}
+
+void CpuFlightRecorder::Stop() {
+    if (!state_) return;
+    State& state = *state_;
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> lock(state.control_mutex);
+        if (!state.running.load(std::memory_order_acquire)) return;
+        state.running.store(false, std::memory_order_release);
+        worker = std::move(state.formatter);
+    }
+    if (worker.joinable()) worker.join();
+}
+
+void CpuFlightRecorder::SetClock(ClockFn clock) {
+    if (state_) state_->clock = std::move(clock);
+}
+
+void CpuFlightRecorder::SetSink(SinkFn sink) {
+    if (!state_) return;
+    std::lock_guard<std::mutex> lock(state_->sink_mutex);
+    state_->sink = std::move(sink);
+}
+
+void CpuFlightRecorder::RecordFrame(uint64_t frame, uint64_t frame_gap_us,
+                                    uint64_t pre_submit_gap_us) noexcept {
+    if (!state_) return;
+    State& state = *state_;
+    const uint64_t timestamp = state.NowUs();
+    CpuFlightRingSlot& slot = state.ring[state.write_count % kCpuFlightRecorderRingFrames];
+    slot.frame.store(frame, std::memory_order_relaxed);
+    slot.timestamp_us.store(timestamp, std::memory_order_relaxed);
+    slot.frame_gap_us.store(frame_gap_us, std::memory_order_relaxed);
+    slot.pre_submit_gap_us.store(pre_submit_gap_us, std::memory_order_relaxed);
+    ++state.write_count;
+
+    const bool frame_gap_hit = frame_gap_us > state.config.frame_gap_threshold_us;
+    const bool pre_submit_hit = pre_submit_gap_us > state.config.pre_submit_gap_threshold_us;
+    if (!frame_gap_hit && !pre_submit_hit) return;
+    if (timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
+        state.suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    state.SpinLockCopy();
+    if (timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
+        state.SpinUnlockCopy();
+        state.suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    state.next_trigger_us.store(timestamp + state.config.cooldown_us,
+                                std::memory_order_relaxed);
+    state.PublishSnapshot(false);
+    state.SpinUnlockCopy();
+}
+
+void CpuFlightRecorder::TriggerSnapshot(bool ignore_cooldown) noexcept {
+    if (!state_) return;
+    State& state = *state_;
+    const uint64_t timestamp = state.NowUs();
+    state.SpinLockCopy();
+    if (!ignore_cooldown &&
+        timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
+        state.suppressed.fetch_add(1, std::memory_order_relaxed);
+        state.SpinUnlockCopy();
+        return;
+    }
+    state.next_trigger_us.store(timestamp + state.config.cooldown_us,
+                                std::memory_order_relaxed);
+    state.PublishSnapshot(true);
+    state.SpinUnlockCopy();
+}
+
+uint64_t CpuFlightRecorder::snapshot_count() const noexcept {
+    return state_ ? state_->snapshots.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t CpuFlightRecorder::suppressed_count() const noexcept {
+    return state_ ? state_->suppressed.load(std::memory_order_relaxed) : 0;
+}
+
+CpuFlightRecorder* CpuFlightRecorder::FromEnvironment() {
+    std::atomic<CpuFlightRecorder*>& slot = CpuFlightProcessSlot();
+    CpuFlightRecorder* existing = slot.load(std::memory_order_acquire);
+    if (existing != nullptr) return existing;
+    (void)CpuFlightRecorderArmedFlag();
+    if (!CpuFlightRecorderArmed()) return nullptr;
+    std::lock_guard<std::mutex> lock(CpuFlightProcessMutex());
+    existing = slot.load(std::memory_order_acquire);
+    if (existing != nullptr) return existing;
+    auto* recorder = new CpuFlightRecorder();
+    recorder->Start();
+    slot.store(recorder, std::memory_order_release);
+    return recorder;
 }
 
 std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(

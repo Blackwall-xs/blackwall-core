@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,12 +37,34 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "sx_check.h"
 
+// Issue #1000: thread-local allocation counting for the recorder hot path. Only
+// the thread that arms the flag counts, so the background formatter thread of
+// the CPU recorder (a different executable) and this test's own setup never
+// contribute.
+namespace {
+thread_local bool t_count_allocations = false;
+thread_local std::size_t t_allocations = 0;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (t_count_allocations) ++t_allocations;
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) throw std::bad_alloc();
+    return memory;
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+
 namespace capture = blackwall::gpu::capture;
 namespace replay = blackwall::gpu::replay;
 using capture::Frame;
 using replay::FrameResult;
 using capture::LiveFrameCapture;
 using capture::PipelineSnapshot;
+using capture::GpuBurstFlightRecorder;
 using capture::Recorder;
 using capture::ResourceKind;
 
@@ -546,14 +569,160 @@ int TestLiveShimCapture() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Issue #1000: the 4-frame burst GPU flight recorder, device-free
+// ---------------------------------------------------------------------------
+int TestGpuFlightRecorder() {
+    SX_CHECK(!capture::GpuFlightRecorderSwitchOn(nullptr));
+    SX_CHECK(!capture::GpuFlightRecorderSwitchOn(""));
+    SX_CHECK(!capture::GpuFlightRecorderSwitchOn("0"));
+    SX_CHECK(!capture::GpuFlightRecorderSwitchOn("true"));
+    SX_CHECK(!capture::GpuFlightRecorderSwitchOn("01"));
+    SX_CHECK(capture::GpuFlightRecorderSwitchOn("1"));
+
+    // Idle: switch off and no anomaly burst window. Notes are ignored, allocate
+    // nothing and leave the recorder idle.
+    GpuBurstFlightRecorder idle;
+    SX_CHECK(!idle.active());
+    // The allocation counter itself is live: a deliberate heap allocation on
+    // this thread is counted, so a zero reading below is a real measurement.
+    t_allocations = 0;
+    t_count_allocations = true;
+    {
+        std::string deliberate(256, 'x');
+        SX_CHECK(!deliberate.empty());
+    }
+    t_count_allocations = false;
+    SX_CHECK(t_allocations > 0);
+    t_allocations = 0;
+    t_count_allocations = true;
+    for (int i = 0; i < 64; ++i) {
+        idle.NoteCommand(static_cast<std::uint32_t>(i), 10, 20, 30);
+        idle.NoteBarrier(2, 11, 40, 50);
+        idle.NotePass(3, 100);
+        idle.FinishFrame();
+    }
+    t_count_allocations = false;
+    SX_CHECK(t_allocations == 0);
+    SX_CHECK(!idle.active());
+    SX_CHECK(idle.burst_count() == 0);
+    SX_CHECK(idle.Snapshot().frame_count == 0);
+
+    // Switch armed: four frames captured continuously into the ring, oldest
+    // first, with commands, barriers and passes in order.
+    GpuBurstFlightRecorder armed;
+    std::vector<std::string> armed_blocks;
+    armed.SetSink([&armed_blocks](const std::string& text) { armed_blocks.push_back(text); });
+    armed.SetSwitchArmed(true);
+    SX_CHECK(armed.active());
+    for (std::uint64_t frame = 0; frame < 4; ++frame) {
+        armed.NotePass(1, 1000 + frame);
+        armed.NoteCommand(static_cast<std::uint32_t>(frame), 10 + frame, 1, 2);
+        armed.NoteBarrier(3, 20 + frame, 4, 5);
+        armed.FinishFrame();
+    }
+    SX_CHECK(armed.burst_count() == 0);
+    capture::GpuBurstSnapshot armed_snapshot = armed.Snapshot();
+    SX_CHECK(armed_snapshot.switch_armed);
+    SX_CHECK(armed_snapshot.anomaly == 0);
+    SX_CHECK(armed_snapshot.frame_count == 4);
+    for (std::uint32_t frame = 0; frame < 4; ++frame) {
+        const capture::GpuFlightFrame& recorded = armed_snapshot.frames[frame];
+        SX_CHECK(recorded.frame == frame + 1);
+        SX_CHECK(recorded.pass_count == 1);
+        SX_CHECK(recorded.node_count == 3);
+        SX_CHECK(recorded.anomaly == 0);
+        SX_CHECK(recorded.nodes[0].kind == capture::GpuFlightOpKind::Pass);
+        SX_CHECK(recorded.nodes[0].resource == 1000 + frame);
+        SX_CHECK(recorded.nodes[0].pass == 0);
+        SX_CHECK(recorded.nodes[1].kind == capture::GpuFlightOpKind::Command);
+        SX_CHECK(recorded.nodes[1].code == frame);
+        SX_CHECK(recorded.nodes[1].pass == 0);
+        SX_CHECK(recorded.nodes[2].kind == capture::GpuFlightOpKind::Barrier);
+        SX_CHECK(recorded.nodes[2].resource == 20 + frame);
+    }
+    // A fifth frame rotates the four-frame ring, oldest frame first.
+    armed.NoteCommand(9, 99);
+    armed.FinishFrame();
+    armed_snapshot = armed.Snapshot();
+    SX_CHECK(armed_snapshot.frame_count == 4);
+    SX_CHECK(armed_snapshot.frames[0].frame == 2);
+    SX_CHECK(armed_snapshot.frames[3].frame == 5);
+    SX_CHECK(armed_snapshot.frames[3].node_count == 1);
+    armed.SetSwitchArmed(false);
+    SX_CHECK(!armed.active());
+
+    // The node bound: one frame never grows past 128 nodes; the overflow is
+    // counted instead of dropped silently.
+    armed.SetSwitchArmed(true);
+    for (int i = 0; i < 200; ++i) armed.NoteCommand(static_cast<std::uint32_t>(i), 1);
+    armed.FinishFrame();
+    armed_snapshot = armed.Snapshot();
+    const capture::GpuFlightFrame& bounded = armed_snapshot.frames[3];
+    SX_CHECK(bounded.node_count == capture::kGpuFlightBurstMaxNodes);
+    SX_CHECK(bounded.dropped_nodes == 200 - capture::kGpuFlightBurstMaxNodes);
+    armed.SetSwitchArmed(false);
+
+    // Anomaly trigger with the switch off: the following four frames are
+    // captured, the burst closes itself and the hot path goes idle again.
+    GpuBurstFlightRecorder triggered;
+    std::vector<std::string> burst_blocks;
+    triggered.SetSink([&burst_blocks](const std::string& text) { burst_blocks.push_back(text); });
+    triggered.NoteCommand(1, 1);
+    triggered.FinishFrame();
+    SX_CHECK(triggered.Snapshot().frame_count == 0);
+    triggered.NoteAnomaly(capture::kGpuFlightAnomalyDeviceRemoved);
+    SX_CHECK(triggered.active());
+    for (std::uint64_t frame = 0; frame < 4; ++frame) {
+        triggered.NotePass(1, 2000 + frame);
+        triggered.NoteBarrier(1, 30 + frame);
+        triggered.NoteCommand(static_cast<std::uint32_t>(frame), 40 + frame);
+        triggered.FinishFrame();
+    }
+    SX_CHECK(!triggered.active());
+    SX_CHECK(triggered.burst_count() == 1);
+    SX_CHECK(burst_blocks.size() == 1);
+    const capture::GpuBurstSnapshot burst = triggered.Snapshot();
+    SX_CHECK(burst.frame_count == 4);
+    SX_CHECK(burst.anomaly == capture::kGpuFlightAnomalyDeviceRemoved);
+    SX_CHECK(!burst.switch_armed);
+    for (std::uint32_t frame = 0; frame < 4; ++frame) {
+        const capture::GpuFlightFrame& recorded = burst.frames[frame];
+        SX_CHECK(recorded.anomaly == capture::kGpuFlightAnomalyDeviceRemoved);
+        SX_CHECK(recorded.node_count == 3);
+        SX_CHECK(recorded.pass_count == 1);
+        SX_CHECK(recorded.nodes[0].kind == capture::GpuFlightOpKind::Pass);
+        SX_CHECK(recorded.nodes[1].kind == capture::GpuFlightOpKind::Barrier);
+        SX_CHECK(recorded.nodes[2].kind == capture::GpuFlightOpKind::Command);
+    }
+    SX_CHECK(burst_blocks[0].find("anomaly=1 ") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("switch_armed=0 ") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("frames=4") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("burst_frame=3 ") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("kind=pass ") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("kind=barrier ") != std::string::npos);
+    SX_CHECK(burst_blocks[0].find("kind=command ") != std::string::npos);
+    SX_CHECK(armed_blocks.empty());
+    // An idle note after the burst closes is dropped again.
+    triggered.NoteCommand(7, 7);
+    triggered.FinishFrame();
+    const capture::GpuBurstSnapshot after = triggered.Snapshot();
+    SX_CHECK(after.frame_count == 4);
+    SX_CHECK(after.frames[0].frame == burst.frames[0].frame);
+    SX_CHECK(triggered.burst_count() == 1);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    if (TestGpuFlightRecorder() != 0) return 1;
 #if defined(_WIN32)
     if (TestCaptureCaps() != 0) return 1;
     if (TestConcurrentCaptureCalls() != 0) return 1;
     if (TestLiveShimCapture() != 0) return 1;
-    std::cout << "[test_live_frame_capture] caps and the live shim capture passed\n";
+    std::cout << "[test_live_frame_capture] caps, the live shim capture and the GPU flight "
+                 "recorder passed\n";
 #else
     std::cout << "[test_live_frame_capture] skipped: the shim capture needs Windows\n";
 #endif
