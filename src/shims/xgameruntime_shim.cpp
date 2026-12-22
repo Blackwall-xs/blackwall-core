@@ -170,12 +170,14 @@ struct XGameSaveProvider {
 };
 
 struct XGameSaveContainer {
+    std::atomic<int32_t> ref_count{1};
     XGameSaveProvider* provider = nullptr;
     std::string name;
     fs::path dir_path;
 };
 
 struct XGameSaveUpdate {
+    std::atomic<int32_t> ref_count{1};
     XGameSaveContainer* container = nullptr;
     std::string display_name;
     std::map<std::string, std::vector<uint8_t>> pending_writes;
@@ -1398,13 +1400,20 @@ XGameResult XGameSaveInitializeProviderAsync(
         return XGR_E_INVALIDARG;
     }
     std::string cfg = configurationId;
-    return BeginAsyncOperation(async, [requestingUser, cfg, syncOnDemand](XAsyncState* st) {
-        XGameSaveProviderHandle prov = nullptr;
-        XGameResult hr = XGameSaveInitializeProvider(
-            requestingUser, cfg.c_str(), syncOnDemand, &prov);
-        st->result_handle = prov;
-        CompleteAsyncState(st, hr, sizeof(XGameSaveProviderHandle));
-    });
+    requestingUser->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(
+        async, [requestingUser, cfg, syncOnDemand](XAsyncState* st) {
+            XGameSaveProviderHandle prov = nullptr;
+            const XGameResult init_hr = XGameSaveInitializeProvider(
+                requestingUser, cfg.c_str(), syncOnDemand, &prov);
+            XUserCloseHandle(requestingUser);
+            st->result_handle = prov;
+            CompleteAsyncState(st, init_hr, sizeof(XGameSaveProviderHandle));
+        });
+    if (hr != XGR_S_OK) {
+        XUserCloseHandle(requestingUser);
+    }
+    return hr;
 }
 
 XGameResult XGameSaveInitializeProviderResult(
@@ -1516,6 +1525,9 @@ XGameResult XGameSaveCreateContainer(
 
 void XGameSaveCloseContainer(XGameSaveContainerHandle context) {
     if (!context) {
+        return;
+    }
+    if (context->ref_count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
         return;
     }
     XGameSaveProviderHandle prov = context->provider;
@@ -1683,6 +1695,7 @@ XGameResult XGameSaveCreateUpdate(
     if (!u) {
         return XGR_E_OUTOFMEMORY;
     }
+    container->ref_count.fetch_add(1, std::memory_order_relaxed);
     u->container = container;
     u->display_name = displayName ? displayName : container->name;
     RegisterValidHandle(u);
@@ -1694,8 +1707,15 @@ void XGameSaveCloseUpdate(XGameSaveUpdateHandle context) {
     if (!context) {
         return;
     }
+    if (context->ref_count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+    XGameSaveContainerHandle container = context->container;
     UnregisterValidHandle(context);
     delete context;
+    if (container) {
+        XGameSaveCloseContainer(container);
+    }
 }
 
 XGameResult XGameSaveSubmitBlobWrite(
@@ -1927,10 +1947,16 @@ XGameResult XGameSaveSubmitUpdateAsync(
     if (!updateContext || !async) {
         return XGR_E_INVALIDARG;
     }
-    return BeginAsyncOperation(async, [updateContext](XAsyncState* st) {
-        XGameResult hr = XGameSaveSubmitUpdate(updateContext);
-        CompleteAsyncState(st, hr, 0);
+    updateContext->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(async, [updateContext](XAsyncState* st) {
+        const XGameResult submit_hr = XGameSaveSubmitUpdate(updateContext);
+        XGameSaveCloseUpdate(updateContext);
+        CompleteAsyncState(st, submit_hr, 0);
     });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseUpdate(updateContext);
+    }
+    return hr;
 }
 
 XGameResult XGameSaveSubmitUpdateResult(XAsyncBlock* async) {
@@ -1973,10 +1999,16 @@ XGameResult XGameSaveReadBlobData(
             return XGR_E_GS_BLOB_NOT_FOUND;
         }
         const std::streamsize fsize = ifs.tellg();
+        if (fsize < 0) {
+            return XGR_E_FAIL;
+        }
         ifs.seekg(0, std::ios::beg);
+        if (!ifs) {
+            return XGR_E_FAIL;
+        }
 
         const size_t name_len = name.size() + 1;
-        const size_t data_len = static_cast<size_t>(fsize > 0 ? fsize : 0);
+        const size_t data_len = static_cast<size_t>(fsize);
         if (cursor + name_len + data_len > blobsSize) {
             return XGR_E_GS_PROVIDED_BUFFER_TOO_SMALL;
         }
@@ -1988,6 +2020,9 @@ XGameResult XGameSaveReadBlobData(
         uint8_t* data_dst = base + cursor;
         if (data_len > 0) {
             ifs.read(reinterpret_cast<char*>(data_dst), fsize);
+            if (!ifs) {
+                return XGR_E_FAIL;
+            }
         }
         cursor += data_len;
 
@@ -2026,9 +2061,11 @@ XGameResult XGameSaveReadBlobDataAsync(
         names.emplace_back(blobNames[i]);
     }
 
-    return BeginAsyncOperation(async, [container, names = std::move(names)](XAsyncState* st) {
+    container->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(
+        async, [container, names = std::move(names)](XAsyncState* st) {
         auto* provider = container->provider;
-        std::lock_guard<std::mutex> lock(provider->mutex);
+        std::unique_lock<std::mutex> lock(provider->mutex);
 
         // Compute packed payload size: [uint32_t count] + per-blob (name_len, data_len, name, data)
         // Also compute GDK caller buffer requirement for XGameSaveReadBlobDataResult.
@@ -2040,6 +2077,8 @@ XGameResult XGameSaveReadBlobDataAsync(
             fs::path file_path = container->dir_path / SanitizeSaveName(name);
             std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
             if (!ifs) {
+                lock.unlock();
+                XGameSaveCloseContainer(container);
                 CompleteAsyncState(st, XGR_E_GS_BLOB_NOT_FOUND, 0);
                 return;
             }
@@ -2080,8 +2119,14 @@ XGameResult XGameSaveReadBlobDataAsync(
             }
         }
         st->result_payload = std::move(packed);
+        lock.unlock();
+        XGameSaveCloseContainer(container);
         CompleteAsyncState(st, XGR_S_OK, required_gdk_size);
     });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseContainer(container);
+    }
+    return hr;
 }
 
 XGameResult XGameSaveReadBlobDataResult(

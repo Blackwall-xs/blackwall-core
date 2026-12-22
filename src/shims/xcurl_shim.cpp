@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +33,9 @@ struct XCurlEasyHandle {
     std::string method = "GET";
     std::string user_agent;
     std::vector<uint8_t> post_data;
+    const char* post_source = nullptr;
+    long post_fields_size = -1;
+    std::vector<std::string> request_headers;
     curl_write_callback write_cb = nullptr;
     void* write_data = nullptr;
     int64_t timeout_sec = 30;
@@ -141,7 +145,11 @@ CURLcode PerformWinHttpEasy(XCurlEasyHandle& h, std::vector<uint8_t>& body) {
         0);
     if (!hSession) return CURLE_COULDNT_CONNECT;
 
-    const int timeout_ms = static_cast<int>(h.timeout_sec * 1000);
+    constexpr int64_t kMaxTimeoutSeconds =
+        static_cast<int64_t>(std::numeric_limits<int>::max() / 1000);
+    const int timeout_ms = h.timeout_sec > kMaxTimeoutSeconds
+        ? std::numeric_limits<int>::max()
+        : static_cast<int>(h.timeout_sec < 0 ? 0 : h.timeout_sec * 1000);
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
@@ -163,6 +171,15 @@ CURLcode PerformWinHttpEasy(XCurlEasyHandle& h, std::vector<uint8_t>& body) {
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return CURLE_COULDNT_CONNECT;
+    }
+
+    for (const auto& header : h.request_headers) {
+        const std::wstring whdr = Utf8ToWide(header);
+        WinHttpAddRequestHeaders(
+            hRequest,
+            whdr.c_str(),
+            static_cast<DWORD>(whdr.size()),
+            WINHTTP_ADDREQ_FLAG_REPLACE | WINHTTP_ADDREQ_FLAG_ADD);
     }
 
     const LPVOID post_ptr = h.post_data.empty() ? WINHTTP_NO_REQUEST_DATA : h.post_data.data();
@@ -318,15 +335,30 @@ CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
         }
         case CURLOPT_POSTFIELDS: {
             const char* p = va_arg(args, const char*);
+            h.post_source = p;
             if (p) {
-                const size_t len = std::strlen(p);
+                const size_t len = h.post_fields_size >= 0
+                    ? static_cast<size_t>(h.post_fields_size)
+                    : std::strlen(p);
                 h.post_data.assign(reinterpret_cast<const uint8_t*>(p),
                                    reinterpret_cast<const uint8_t*>(p) + len);
+            } else {
+                h.post_data.clear();
             }
             break;
         }
         case CURLOPT_POSTFIELDSIZE: {
-            (void)va_arg(args, long);
+            const long size = va_arg(args, long);
+            h.post_fields_size = size;
+            if (h.post_source) {
+                const size_t len = size >= 0
+                    ? static_cast<size_t>(size)
+                    : std::strlen(h.post_source);
+                h.post_data.assign(reinterpret_cast<const uint8_t*>(h.post_source),
+                                   reinterpret_cast<const uint8_t*>(h.post_source) + len);
+            } else if (size == 0) {
+                h.post_data.clear();
+            }
             break;
         }
         case CURLOPT_WRITEFUNCTION: {
@@ -338,7 +370,13 @@ CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
             break;
         }
         case CURLOPT_HTTPHEADER: {
-            (void)va_arg(args, curl_slist*);
+            curl_slist* list = va_arg(args, curl_slist*);
+            h.request_headers.clear();
+            for (curl_slist* node = list; node != nullptr; node = node->next) {
+                if (node->data && node->data[0] != '\0') {
+                    h.request_headers.emplace_back(node->data);
+                }
+            }
             break;
         }
         case CURLOPT_TIMEOUT: {
@@ -363,13 +401,14 @@ CURLcode curl_easy_perform(CURL* curl) {
     void* ud = nullptr;
     std::vector<uint8_t> body;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::unique_lock<std::mutex> lock(g_mutex);
         auto it = g_handles.find(curl);
         if (it == g_handles.end()) return CURLE_BAD_FUNCTION_ARGUMENT;
         auto& h = *it->second;
         if (h.url.empty()) return CURLE_URL_MALFORMAT;
 
         bool matched = false;
+        bool performed_host = false;
         for (const auto& rule : g_mocks) {
             if (h.url.rfind(rule.url_prefix, 0) == 0) {
                 h.response_code = rule.response_code;
@@ -382,10 +421,26 @@ CURLcode curl_easy_perform(CURL* curl) {
         if (!matched) {
 #if defined(_WIN32)
             if (IsHostSocketsEnabled()) {
-                const CURLcode rc = PerformWinHttpEasy(h, body);
+                XCurlEasyHandle snapshot = h;
+                lock.unlock();
+                const CURLcode rc = PerformWinHttpEasy(snapshot, body);
+                lock.lock();
+                auto updated = g_handles.find(curl);
+                if (updated != g_handles.end()) {
+                    updated->second->response_code = snapshot.response_code;
+                    updated->second->content_type = snapshot.content_type;
+                }
                 if (rc != CURLE_OK) {
                     return rc;
                 }
+                if (updated == g_handles.end()) {
+                    return CURLE_BAD_FUNCTION_ARGUMENT;
+                }
+                auto& current = *updated->second;
+                current.downloaded_bytes = static_cast<int64_t>(body.size());
+                cb = current.write_cb;
+                ud = current.write_data;
+                performed_host = true;
             } else
 #endif
             {
@@ -395,9 +450,11 @@ CURLcode curl_easy_perform(CURL* curl) {
                 body.assign(fallback.begin(), fallback.end());
             }
         }
-        h.downloaded_bytes = static_cast<int64_t>(body.size());
-        cb = h.write_cb;
-        ud = h.write_data;
+        if (!performed_host) {
+            h.downloaded_bytes = static_cast<int64_t>(body.size());
+            cb = h.write_cb;
+            ud = h.write_data;
+        }
     }
 
     if (cb && !body.empty()) {

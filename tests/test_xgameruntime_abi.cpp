@@ -342,6 +342,130 @@ int main() {
   CHECK(XTaskQueueDispatch(tp_q, XTaskQueuePort_Completion, 500) == true);
   CHECK(g_async_comp_hits.load() == 1);
 
+  // 4b. Tier-1 QueryApiImpl COM slots reject unmapped calls instead of
+  // dereferencing their first argument as an XAsyncBlock*, the speech stream
+  // emits a valid 44-byte RIFF/WAVE PCM header, and the HDR slot reflects
+  // BLACKWALL_HDR10.
+  {
+    struct Guid16 {
+      uint32_t data1;
+      uint16_t data2;
+      uint16_t data3;
+      uint8_t data4[8];
+    };
+    constexpr Guid16 kApiStore = {
+        0x0DD112ACu, 0x7C24u, 0x448Cu,
+        {0xB9, 0x2B, 0x39, 0x60, 0xFB, 0x5B, 0xD3, 0x0C}};
+    constexpr Guid16 kIidStore2026 = {
+        0xB09D803Cu, 0x2414u, 0x4A05u,
+        {0x82, 0xC6, 0x66, 0xDF, 0xDC, 0x9E, 0x9A, 0x44}};
+    constexpr Guid16 kApiGameUi = {
+        0xDFCD4649u, 0x4FF8u, 0x4043u,
+        {0xBA, 0x07, 0x35, 0xD6, 0x07, 0xDF, 0x98, 0xB0}};
+    constexpr Guid16 kIidGameUi2026 = {
+        0xEAF669DFu, 0x5542u, 0x4590u,
+        {0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC}};
+    constexpr Guid16 kApiSpeech = {
+        0x3E241977u, 0x6237u, 0x41E9u,
+        {0x85, 0x59, 0x10, 0x2C, 0x2D, 0x99, 0x83, 0xF1}};
+    constexpr Guid16 kIidSpeech = {
+        0xD722B373u, 0x8C4Du, 0x4692u,
+        {0x9E, 0x51, 0xD6, 0xAD, 0x9B, 0x37, 0xAA, 0x7D}};
+    constexpr Guid16 kApiHdr = {
+        0x03F0FE74u, 0xFDD9u, 0x4E5Cu,
+        {0xB6, 0x30, 0xF9, 0x33, 0x9C, 0x47, 0xAC, 0xC5}};
+    constexpr Guid16 kIidHdr = {
+        0x35F07670u, 0x706Eu, 0x4BFBu,
+        {0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3}};
+    using FnRelease = uint32_t(BLACKWALL_GDK_CALLBACK *)(void *);
+    using FnUnimpl = XGameResult(BLACKWALL_GDK_CALLBACK *)(
+        void *, uintptr_t, uintptr_t, uintptr_t);
+    using FnSpeechCreate = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, void **);
+    using FnSpeechStream = XGameResult(BLACKWALL_GDK_CALLBACK *)(
+        void *, void *, const char *, void **);
+    using FnSpeechSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, void *, size_t *);
+    using FnSpeechData = XGameResult(BLACKWALL_GDK_CALLBACK *)(
+        void *, void *, size_t, void *, size_t *);
+    using FnTryHdr = int32_t(BLACKWALL_GDK_CALLBACK *)(void *, uint32_t *, void *);
+    auto set_env = [](const char *name, const char *value) {
+#if defined(_WIN32)
+      _putenv_s(name, value ? value : "");
+#else
+      if (value) {
+        setenv(name, value, 1);
+      } else {
+        unsetenv(name);
+      }
+#endif
+    };
+
+    void *store = nullptr;
+    CHECK(QueryApiImpl(&kApiStore, &kIidStore2026, &store) == XGR_S_OK &&
+          store != nullptr);
+    CHECK(TableSlot<FnUnimpl>(store, 7)(store, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    CHECK(TableSlot<FnUnimpl>(store, 11)(store, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    CHECK(TableSlot<FnRelease>(store, 2)(store) == 0u);
+
+    void *ui = nullptr;
+    CHECK(QueryApiImpl(&kApiGameUi, &kIidGameUi2026, &ui) == XGR_S_OK &&
+          ui != nullptr);
+    CHECK(TableSlot<FnUnimpl>(ui, 3)(ui, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    CHECK(TableSlot<FnUnimpl>(ui, 16)(ui, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    CHECK(TableSlot<FnRelease>(ui, 2)(ui) == 0u);
+
+    void *speech = nullptr;
+    CHECK(QueryApiImpl(&kApiSpeech, &kIidSpeech, &speech) == XGR_S_OK &&
+          speech != nullptr);
+    CHECK(TableSlot<FnUnimpl>(speech, 3)(speech, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    CHECK(TableSlot<FnUnimpl>(speech, 20)(speech, 0x1234u, 0u, 0u) == XGR_E_NOTIMPL);
+    void *synth = nullptr;
+    void *stream = nullptr;
+    CHECK(TableSlot<FnSpeechCreate>(speech, 9)(speech, &synth) == XGR_S_OK &&
+          synth != nullptr);
+    CHECK(TableSlot<FnSpeechStream>(speech, 13)(speech, synth, "Hello", &stream) ==
+              XGR_S_OK &&
+          stream != nullptr);
+    size_t stream_size = 0;
+    CHECK(TableSlot<FnSpeechSize>(speech, 15)(speech, stream, &stream_size) ==
+              XGR_S_OK &&
+          stream_size == 44u);
+    uint8_t wav[48]{};
+    size_t wav_used = 0;
+    CHECK(TableSlot<FnSpeechData>(speech, 16)(speech, stream, sizeof(wav), wav,
+                                              &wav_used) == XGR_S_OK);
+    CHECK(wav_used == 44u);
+    auto le16 = [&](size_t off) {
+      return static_cast<uint16_t>(wav[off] | (wav[off + 1] << 8));
+    };
+    auto le32 = [&](size_t off) {
+      return static_cast<uint32_t>(wav[off]) |
+             (static_cast<uint32_t>(wav[off + 1]) << 8) |
+             (static_cast<uint32_t>(wav[off + 2]) << 16) |
+             (static_cast<uint32_t>(wav[off + 3]) << 24);
+    };
+    CHECK(std::memcmp(wav, "RIFF", 4) == 0 && le32(4) == 36u);
+    CHECK(std::memcmp(wav + 8, "WAVE", 4) == 0);
+    CHECK(std::memcmp(wav + 12, "fmt ", 4) == 0 && le32(16) == 16u);
+    CHECK(le16(20) == 1u && le16(22) == 1u);
+    CHECK(le32(24) == 16000u && le32(28) == 32000u);
+    CHECK(le16(32) == 2u && le16(34) == 16u);
+    CHECK(std::memcmp(wav + 36, "data", 4) == 0 && le32(40) == 0u);
+    CHECK(TableSlot<FnRelease>(speech, 2)(speech) == 0u);
+
+    void *hdr = nullptr;
+    CHECK(QueryApiImpl(&kApiHdr, &kIidHdr, &hdr) == XGR_S_OK && hdr != nullptr);
+    uint32_t hdr_mode = 99u;
+    set_env("BLACKWALL_HDR10", "0");
+    CHECK(TableSlot<FnTryHdr>(hdr, 3)(hdr, &hdr_mode, nullptr) == XGR_S_OK &&
+          hdr_mode == 0u);
+    set_env("BLACKWALL_HDR10", "1");
+    hdr_mode = 99u;
+    CHECK(TableSlot<FnTryHdr>(hdr, 3)(hdr, &hdr_mode, nullptr) == XGR_S_OK &&
+          hdr_mode == 1u);
+    set_env("BLACKWALL_HDR10", nullptr);
+    CHECK(TableSlot<FnRelease>(hdr, 2)(hdr) == 0u);
+  }
+
   // 5. XUser
   XAsyncBlock user_async{};
   user_async.queue = tp_q;
@@ -493,6 +617,77 @@ int main() {
   CHECK(async_blob_out[0].info.size == payload.size());
   CHECK(std::memcmp(async_blob_out[0].data, payload.data(), payload.size()) ==
         0);
+
+  // Async handle retention: closing the caller's user, update or container
+  // immediately after starting the async call must not free it before the
+  // worker runs.
+  {
+    XTaskQueueHandle manual_q = nullptr;
+    CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_Manual,
+                           XTaskQueueDispatchMode_Manual, &manual_q) == XGR_S_OK &&
+          manual_q != nullptr);
+
+    XAsyncBlock user_ab{};
+    user_ab.queue = manual_q;
+    CHECK(XUserAddAsync(XUserAddOptions_AddDefaultUserSilently, &user_ab) ==
+          XGR_S_OK);
+    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    XUserHandle temp_user = nullptr;
+    CHECK(XUserAddResult(&user_ab, &temp_user) == XGR_S_OK && temp_user != nullptr);
+    XAsyncBlock init_ab{};
+    init_ab.queue = manual_q;
+    CHECK(XGameSaveInitializeProviderAsync(
+              temp_user, "00000000-0000-0000-0000-00005ca00002", false, &init_ab) ==
+          XGR_S_OK);
+    XUserCloseHandle(temp_user);
+    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    XGameSaveProviderHandle temp_provider = nullptr;
+    CHECK(XGameSaveInitializeProviderResult(&init_ab, &temp_provider) ==
+              XGR_S_OK &&
+          temp_provider != nullptr);
+    XGameSaveCloseProvider(temp_provider);
+
+    XGameSaveContainerHandle held_container = nullptr;
+    CHECK(XGameSaveCreateContainer(provider, "slot_async_hold",
+                                   &held_container) == XGR_S_OK &&
+          held_container != nullptr);
+    XGameSaveUpdateHandle held_update = nullptr;
+    CHECK(XGameSaveCreateUpdate(held_container, "Async Hold", &held_update) ==
+              XGR_S_OK &&
+          held_update != nullptr);
+    const std::string async_payload = "held-across-close";
+    CHECK(XGameSaveSubmitBlobWrite(
+              held_update, "hold.dat",
+              reinterpret_cast<const uint8_t *>(async_payload.data()),
+              async_payload.size()) == XGR_S_OK);
+    XAsyncBlock held_submit{};
+    held_submit.queue = manual_q;
+    CHECK(XGameSaveSubmitUpdateAsync(held_update, &held_submit) == XGR_S_OK);
+    XGameSaveCloseUpdate(held_update);
+    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XGameSaveSubmitUpdateResult(&held_submit) == XGR_S_OK);
+
+    const char *held_names[] = {"hold.dat"};
+    XAsyncBlock held_read{};
+    held_read.queue = manual_q;
+    CHECK(XGameSaveReadBlobDataAsync(held_container, held_names, 1, &held_read) ==
+          XGR_S_OK);
+    XGameSaveCloseContainer(held_container);
+    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XAsyncGetStatus(&held_read, true) == XGR_S_OK);
+    size_t held_size = 0;
+    CHECK(XAsyncGetResultSize(&held_read, &held_size) == XGR_S_OK &&
+          held_size >= sizeof(XGameSaveBlob) + async_payload.size());
+    std::vector<uint8_t> held_buf(held_size, 0);
+    uint32_t held_count = 0;
+    auto *held_blob = reinterpret_cast<XGameSaveBlob *>(held_buf.data());
+    CHECK(XGameSaveReadBlobDataResult(&held_read, held_buf.size(), held_blob,
+                                      &held_count) == XGR_S_OK);
+    CHECK(held_count == 1 && held_blob[0].info.size == async_payload.size());
+    CHECK(std::memcmp(held_blob[0].data, async_payload.data(),
+                      async_payload.size()) == 0);
+    XTaskQueueCloseHandle(manual_q);
+  }
 
   // Blob delete + verify empty enumeration
   XGameSaveUpdateHandle del_update = nullptr;

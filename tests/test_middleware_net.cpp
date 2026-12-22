@@ -298,6 +298,34 @@ int main() {
         SX_CHECK(HCHttpCallResponseGetHeader(call, "Content-Type", &ct) == SX_S_OK);
         SX_CHECK(ct && std::string(ct) == "application/json");
         SX_CHECK(HCHttpCallCloseHandle(call) == SX_S_OK);
+
+        // A queued perform runs through XAsyncRun: XAsyncGetStatus reports the
+        // completion, and a large timeout does not overflow the WinHTTP clamp.
+        XTaskQueueHandle hc_queue = nullptr;
+        SX_CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_ThreadPool,
+                                  XTaskQueueDispatchMode_Manual, &hc_queue) == XGR_S_OK);
+        HCCallHandle queued_call = nullptr;
+        SX_CHECK(HCHttpCallCreate(&queued_call) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(queued_call, "GET",
+                                         "https://title.mgt.xboxlive.com/config") == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetTimeout(queued_call, 0xFFFFFFFFu) == SX_S_OK);
+        int queued_callbacks = 0;
+        XAsyncBlock queued_async{};
+        queued_async.queue = hc_queue;
+        queued_async.context = &queued_callbacks;
+        queued_async.callback = [](XAsyncBlock* ab) {
+            ++*static_cast<int*>(ab->context);
+        };
+        SX_CHECK(HCHttpCallPerformAsync(queued_call, &queued_async) == SX_S_OK);
+        SX_CHECK(XAsyncGetStatus(&queued_async, true) == SX_S_OK);
+        SX_CHECK(queued_callbacks == 0);
+        SX_CHECK(XTaskQueueDispatch(hc_queue, XTaskQueuePort_Completion, 2000));
+        SX_CHECK(queued_callbacks == 1);
+        uint32_t queued_status = 0;
+        SX_CHECK(HCHttpCallResponseGetStatusCode(queued_call, &queued_status) == SX_S_OK);
+        SX_CHECK(queued_status == 200);
+        SX_CHECK(HCHttpCallCloseHandle(queued_call) == SX_S_OK);
+        XTaskQueueCloseHandle(hc_queue);
         HCCleanup();
     }
 
@@ -693,6 +721,99 @@ int main() {
         curl_easy_cleanup(c2);
         curl_easy_cleanup(c1);
         curl_global_cleanup();
+
+        // XCurl binary POST: CURLOPT_POSTFIELDSIZE keeps the embedded NUL bytes
+        // and CURLOPT_HTTPHEADER is sent on the wire.
+        SOCKET bsrv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        SX_CHECK(bsrv != INVALID_SOCKET);
+        sockaddr_in baddr{};
+        baddr.sin_family = AF_INET;
+        baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        baddr.sin_port = 0;
+        SX_CHECK(bind(bsrv, reinterpret_cast<sockaddr*>(&baddr), sizeof(baddr)) == 0);
+        int baddr_len = sizeof(baddr);
+        SX_CHECK(getsockname(bsrv, reinterpret_cast<sockaddr*>(&baddr), &baddr_len) == 0);
+        const uint16_t bport = ntohs(baddr.sin_port);
+        SX_CHECK(listen(bsrv, 1) == 0);
+        std::string captured_request;
+        std::thread bsrv_thread([bsrv, &captured_request]() {
+            SOCKET cli = accept(bsrv, nullptr, nullptr);
+            if (cli == INVALID_SOCKET) return;
+            std::string request;
+            size_t header_end = std::string::npos;
+            size_t content_length = 0;
+            char buf[4096];
+            for (;;) {
+                const int got = recv(cli, buf, sizeof(buf), 0);
+                if (got <= 0) break;
+                request.append(buf, static_cast<size_t>(got));
+                if (header_end == std::string::npos) {
+                    header_end = request.find("\r\n\r\n");
+                    if (header_end != std::string::npos) {
+                        std::string headers = request.substr(0, header_end);
+                        std::string lower = headers;
+                        for (char& ch : lower) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                        const size_t cl = lower.find("content-length:");
+                        if (cl != std::string::npos) {
+                            content_length = static_cast<size_t>(
+                                std::strtoul(headers.c_str() + cl + 15, nullptr, 10));
+                        }
+                    }
+                }
+                if (header_end != std::string::npos &&
+                    request.size() >= header_end + 4 + content_length) {
+                    break;
+                }
+            }
+            captured_request = request;
+            const std::string body = "{\"binary\":true}";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Connection: close\r\n\r\n" + body;
+            send(cli, resp.data(), static_cast<int>(resp.size()), 0);
+            closesocket(cli);
+        });
+
+        SX_CHECK(curl_global_init(0) == CURLE_OK);
+        xcurl_clear_mocks();
+        CURL* bc = curl_easy_init();
+        SX_CHECK(bc != nullptr);
+        const unsigned char binary_payload[] = {'A', 'B', 0, 'C', 'D', 0xFF};
+        curl_slist* bhdrs = curl_slist_append(nullptr, "X-Client: BlackwallBinary");
+        bhdrs = curl_slist_append(bhdrs, "Content-Type: application/octet-stream");
+        std::string bbody;
+        const std::string burl = "http://127.0.0.1:" + std::to_string(bport) + "/binary";
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_URL, burl.c_str()) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_POST, 1L) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_POSTFIELDS,
+                                  reinterpret_cast<const char*>(binary_payload)) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_POSTFIELDSIZE,
+                                  static_cast<long>(sizeof(binary_payload))) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_HTTPHEADER, bhdrs) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_WRITEFUNCTION, &CurlWriteToString) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(bc, CURLOPT_WRITEDATA, &bbody) == CURLE_OK);
+        SX_CHECK(curl_easy_perform(bc) == CURLE_OK);
+        long bcode = 0;
+        SX_CHECK(curl_easy_getinfo(bc, CURLINFO_RESPONSE_CODE, &bcode) == CURLE_OK);
+        SX_CHECK(bcode == 200 && bbody == "{\"binary\":true}");
+        curl_slist_free_all(bhdrs);
+        curl_easy_cleanup(bc);
+        curl_global_cleanup();
+        bsrv_thread.join();
+        closesocket(bsrv);
+        SX_CHECK(captured_request.find("X-Client: BlackwallBinary") != std::string::npos);
+        SX_CHECK(captured_request.find("Content-Type: application/octet-stream") !=
+                 std::string::npos);
+        const size_t captured_header_end = captured_request.find("\r\n\r\n");
+        SX_CHECK(captured_header_end != std::string::npos);
+        const std::string captured_body = captured_request.substr(captured_header_end + 4);
+        SX_CHECK(captured_body.size() == sizeof(binary_payload));
+        SX_CHECK(std::memcmp(captured_body.data(), binary_payload,
+                             sizeof(binary_payload)) == 0);
 
         _putenv_s("BLACKWALL_NET_HOST_SOCKETS", "");
         srv_thread.join();
