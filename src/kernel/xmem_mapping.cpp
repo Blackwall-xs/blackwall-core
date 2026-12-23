@@ -740,6 +740,14 @@ void XMemPhysicalPageStore::ReleaseSectionLocked(size_t cluster) {
 Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
 #if defined(_WIN32)
     std::lock_guard<std::mutex> lock(mutex_);
+    if (map_page_refusals_after_for_test_ != static_cast<size_t>(-1)) {
+        if (map_page_refusals_after_for_test_ == 0) {
+            map_page_refusals_after_for_test_ = static_cast<size_t>(-1);
+            return Status::Error(StatusCode::DeviceError,
+                                 "MapViewOfFile3 at the identity address refused by the test hook");
+        }
+        --map_page_refusals_after_for_test_;
+    }
     if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
     }
@@ -767,6 +775,15 @@ Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
 }
 
 Status XMemPhysicalPageStore::MapClusterAtIdentity(XMemPfn base_pfn, void* address) {
+    return MapClusterAtIdentityInternal(base_pfn, address, true);
+}
+
+Status XMemPhysicalPageStore::MapClusterAtIdentityWithoutWatch(XMemPfn base_pfn, void* address) {
+    return MapClusterAtIdentityInternal(base_pfn, address, false);
+}
+
+Status XMemPhysicalPageStore::MapClusterAtIdentityInternal(XMemPfn base_pfn, void* address,
+                                                          bool watch) {
 #if defined(_WIN32)
     std::lock_guard<std::mutex> lock(mutex_);
     if (base_pfn == kXMemInvalidPfn || base_pfn % kXMemClusterPages != 0 ||
@@ -794,14 +811,17 @@ Status XMemPhysicalPageStore::MapClusterAtIdentity(XMemPfn base_pfn, void* addre
         return Status::Error(StatusCode::DeviceError,
                              "MapViewOfFile3 failed at the 2 MiB identity address");
     }
-    for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
-        WatchViewLocked(base_pfn + i,
-                        static_cast<uint8_t*>(address) + static_cast<size_t>(i) * kXMemPageBytes);
+    if (watch) {
+        for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
+            WatchViewLocked(base_pfn + i,
+                            static_cast<uint8_t*>(address) + static_cast<size_t>(i) * kXMemPageBytes);
+        }
     }
     return Status::Ok();
 #else
     (void)base_pfn;
     (void)address;
+    (void)watch;
     return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
 #endif
 }
@@ -869,6 +889,11 @@ Status XMemPhysicalPageStore::CopyPageToStore(XMemPfn pfn, const void* src, size
 void XMemPhysicalPageStore::SetRefuseCopiesToStoreForTest(bool refuse) {
     std::lock_guard<std::mutex> lock(mutex_);
     refuse_copies_to_store_for_test_ = refuse;
+}
+
+void XMemPhysicalPageStore::SetRefuseMapPageAtIdentityAfterForTest(size_t successful_maps) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    map_page_refusals_after_for_test_ = successful_maps;
 }
 
 Status XMemPhysicalPageStore::RemapPageAtIdentity(XMemPfn pfn, void* address) {
@@ -962,6 +987,30 @@ void XMemPhysicalPageStore::ForgetDirtyWatch(void* address, size_t bytes) noexce
         return;
     }
     XMemDirtyPageWatch::Instance().Unwatch(address, bytes);
+}
+
+void XMemPhysicalPageStore::SuspendDirtyWatch(
+    void* address, size_t bytes, std::vector<XMemDirtyWatchSavedPage>& out_saved) noexcept {
+    if (!options_.dirty_page_tracking) {
+        return;
+    }
+    XMemDirtyPageWatch::Instance().SuspendWatchUnderToken(address, bytes, watch_token_, out_saved);
+}
+
+void XMemPhysicalPageStore::RestoreDirtyWatch(
+    const std::vector<XMemDirtyWatchSavedPage>& saved) noexcept {
+    if (!options_.dirty_page_tracking) {
+        return;
+    }
+    XMemDirtyPageWatch::Instance().RestoreWatch(saved, watch_token_);
+}
+
+void XMemPhysicalPageStore::RestoreDirtyWatchBits(
+    const std::vector<XMemDirtyWatchSavedPage>& saved) noexcept {
+    if (!options_.dirty_page_tracking) {
+        return;
+    }
+    XMemDirtyPageWatch::Instance().RestoreDirtyBits(saved, watch_token_);
 }
 
 size_t XMemPhysicalPageStore::WatchedPageCount() const {
@@ -1682,16 +1731,27 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
         return Status::Error(StatusCode::NotFound, "The 2 MiB cluster view is not tracked");
     }
     const XMemPfn base_pfn = cv_it->second.base_pfn;
+    // Issue #1065: the watches the cluster view holds are suspended, not just
+    // forgotten, so every failure path that puts the cluster view back re-arms
+    // exactly the pages that were watched, with the dirty pages still pending.
+    std::vector<XMemDirtyWatchSavedPage> suspended_watches;
     for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
-        store_.ForgetDirtyWatch(reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
-                                static_cast<size_t>(kXMemPageBytes));
+        store_.SuspendDirtyWatch(
+            reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
+            static_cast<size_t>(kXMemPageBytes), suspended_watches);
     }
     if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(cluster_base),
                                  MEM_PRESERVE_PLACEHOLDER)) {
+        // The cluster view still stands; re-arm the watches it had.
+        store_.RestoreDirtyWatch(suspended_watches);
         return Status::Error(StatusCode::DeviceError, "UnmapViewOfFile2 failed for the 2 MiB cluster view");
     }
     if (!VirtualFree(reinterpret_cast<void*>(cluster_base), 0, MEM_RELEASE)) {
-        (void)store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base));
+        if (store_.MapClusterAtIdentityWithoutWatch(base_pfn,
+                                                    reinterpret_cast<void*>(cluster_base))
+                .ok()) {
+            store_.RestoreDirtyWatch(suspended_watches);
+        }
         return Status::Error(StatusCode::DeviceError, "The 2 MiB placeholder could not be split");
     }
     size_t reserved = 0;
@@ -1704,8 +1764,11 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
         for (size_t p = 0; p < reserved; ++p) {
             ReleasePlaceholder(cluster_base + p * kXMemPageBytes);
         }
-        if (ReservePlaceholder(cluster_base, kXMemClusterBytes)) {
-            (void)store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base));
+        if (ReservePlaceholder(cluster_base, kXMemClusterBytes) &&
+            store_.MapClusterAtIdentityWithoutWatch(base_pfn,
+                                                    reinterpret_cast<void*>(cluster_base))
+                .ok()) {
+            store_.RestoreDirtyWatch(suspended_watches);
         }
         return Status::Error(StatusCode::OutOfMemory,
                              "The 2 MiB placeholder could not be split into 64 KiB placeholders");
@@ -1748,6 +1811,27 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
             pit->second.cluster_base = 0;
             pit->second.exact_view = true;
         }
+        // The mapped pages were re-watched one at a time by MapPageAtIdentity;
+        // put the dirty bits that were pending before the demote back on them.
+        if (!suspended_watches.empty()) {
+            std::vector<XMemDirtyWatchSavedPage> kept_dirty;
+            std::set<uintptr_t> mapped_cluster_pages;
+            for (uint32_t i : mapped_pages) {
+                mapped_cluster_pages.insert(cluster_base +
+                                            static_cast<uintptr_t>(i) * kXMemPageBytes);
+            }
+            for (const XMemDirtyWatchSavedPage& saved : suspended_watches) {
+                if (saved.dirty == 0) {
+                    continue;
+                }
+                const uintptr_t saved_page = static_cast<uintptr_t>(saved.page) & ~
+                                             static_cast<uintptr_t>(kXMemPageBytes - 1);
+                if (mapped_cluster_pages.find(saved_page) != mapped_cluster_pages.end()) {
+                    kept_dirty.push_back(saved);
+                }
+            }
+            store_.RestoreDirtyWatchBits(kept_dirty);
+        }
         cluster_views_.erase(cv_it);
         metrics_.RecordTwoMiBViewReleased();
         InvalidateHostPermissionCache();
@@ -1773,7 +1857,12 @@ Status XMemVirtualAllocator::DemoteClusterView(uintptr_t cluster_base, uint32_t 
             ReleasePlaceholder(cluster_base + p * kXMemPageBytes);
         }
         if (ReservePlaceholder(cluster_base, kXMemClusterBytes) &&
-            store_.MapClusterAtIdentity(base_pfn, reinterpret_cast<void*>(cluster_base)).ok()) {
+            store_.MapClusterAtIdentityWithoutWatch(base_pfn,
+                                                    reinterpret_cast<void*>(cluster_base))
+                .ok()) {
+            // Issue #1065: the cluster view is back, so re-arm the watches the
+            // demote suspended, including any dirty pages still pending.
+            store_.RestoreDirtyWatch(suspended_watches);
             InvalidateHostPermissionCache();
             return first_error;
         }
@@ -1816,12 +1905,18 @@ Status XMemVirtualAllocator::UnbindWholeCluster(uintptr_t cluster_base,
     }
     bool dropped = false;
 #if defined(_WIN32)
+    std::vector<XMemDirtyWatchSavedPage> suspended_watches;
     for (uint32_t i = 0; i < kXMemClusterPages; ++i) {
-        store_.ForgetDirtyWatch(reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
-                                static_cast<size_t>(kXMemPageBytes));
+        store_.SuspendDirtyWatch(
+            reinterpret_cast<void*>(cluster_base + static_cast<uintptr_t>(i) * kXMemPageBytes),
+            static_cast<size_t>(kXMemPageBytes), suspended_watches);
     }
     dropped = MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(cluster_base),
                                        MEM_PRESERVE_PLACEHOLDER) != FALSE;
+    if (!dropped) {
+        // Issue #1065: the cluster view still stands, so put its watches back.
+        store_.RestoreDirtyWatch(suspended_watches);
+    }
 #endif
     if (!dropped && !force_drop) {
         return Status::Error(StatusCode::DeviceError, "UnmapViewOfFile2 failed for the 2 MiB cluster view");

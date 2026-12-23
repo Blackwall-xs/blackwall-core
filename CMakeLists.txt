@@ -1195,6 +1195,19 @@ set_tests_properties(test_child_run_state PROPERTIES LABELS "win32;cpu")
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
+if(WIN32)
+    # Issue #1065: a second module with its own copy of the shared singletons,
+    # loaded by test_xmem_mapping to prove they are bridged across DLLs.
+    add_library(xmem_shared_singleton_probe SHARED tests/test_shared_singleton_probe.cpp
+        src/core/memory_hotspots.cpp
+        src/core/status.cpp
+        src/kernel/xmem_release_queue.cpp
+        src/kernel/xmem_dirty_watch.cpp)
+    target_include_directories(xmem_shared_singleton_probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    blackwall_enable_warnings(xmem_shared_singleton_probe)
+    add_dependencies(test_xmem_mapping xmem_shared_singleton_probe)
+endif()
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 # Issue #767: Part B drives the placed-resource path through the d3d12_xs shim.
 target_link_libraries(test_xmem_existing_heaps PRIVATE d3d12_xs)

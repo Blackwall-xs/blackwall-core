@@ -60,6 +60,8 @@
 
 namespace blackwall {
 
+struct XMemDirtyWatchSavedPage;
+
 inline constexpr uint64_t kXMemPageBytes = 64ull * 1024ull;
 inline constexpr uint64_t kXMemClusterBytes = 2ull * 1024ull * 1024ull;
 inline constexpr uint32_t kXMemClusterPages = static_cast<uint32_t>(kXMemClusterBytes / kXMemPageBytes);
@@ -316,6 +318,11 @@ public:
     // path maps the cluster page by page.
     Status MapClusterAtIdentity(XMemPfn base_pfn, void* address);
 
+    // Issue #1065: maps the whole 2 MiB cluster without arming the dirty-page
+    // watch. The demote rollback uses it after restoring the watches it saved,
+    // so the cluster comes back with exactly the watch state it had.
+    Status MapClusterAtIdentityWithoutWatch(XMemPfn base_pfn, void* address);
+
     Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
     Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
 
@@ -323,6 +330,12 @@ public:
     // instead of writing, so the refused teardown copy path can be exercised
     // on any host. The default is false and no production caller sets it.
     void SetRefuseCopiesToStoreForTest(bool refuse);
+
+    // Issue #1065 test hook: refuses MapPageAtIdentity once `successful_maps`
+    // calls have been allowed through, so a partial cluster demote and its
+    // rollback can be exercised on any host. A value of SIZE_MAX (the default)
+    // disables the hook.
+    void SetRefuseMapPageAtIdentityAfterForTest(size_t successful_maps);
 
     // Drops whatever view stands at `address` and maps the page store's view
     // of `pfn` back into its placeholder. The section promotion's rollback
@@ -368,6 +381,14 @@ public:
     // go away. Safe to call for an address that was never watched.
     void ForgetDirtyWatch(void* address, size_t bytes) noexcept;
 
+    // Issue #1065: suspends this store's watch over [address, address + bytes)
+    // before a view is replaced, saving the watched host pages and their dirty
+    // state so RestoreDirtyWatch can put them back exactly on rollback.
+    void SuspendDirtyWatch(void* address, size_t bytes,
+                           std::vector<XMemDirtyWatchSavedPage>& out_saved) noexcept;
+    void RestoreDirtyWatch(const std::vector<XMemDirtyWatchSavedPage>& saved) noexcept;
+    void RestoreDirtyWatchBits(const std::vector<XMemDirtyWatchSavedPage>& saved) noexcept;
+
     // Watches a view of the frame at `address` when the run asked for the
     // dirty-page watch. `MapPageAtIdentity` watches the view it maps; this is
     // the same call for a view the allocator mapped itself.
@@ -383,6 +404,7 @@ private:
     };
 
     Status CopyToFromStore(bool to_store, XMemPfn pfn, void* buffer, size_t bytes);
+    Status MapClusterAtIdentityInternal(XMemPfn base_pfn, void* address, bool watch);
     void* EnsureSectionLocked(size_t cluster);
     void ReleaseSectionLocked(size_t cluster);
     // Watches a view of one 64 KiB frame, when the run asked for it.
@@ -395,6 +417,7 @@ private:
     std::vector<Cluster> clusters_;
     XMemSectionOptions options_;
     bool refuse_copies_to_store_for_test_ = false;
+    size_t map_page_refusals_after_for_test_ = static_cast<size_t>(-1);
     // The token this store's pages are watched under, unique per store.
     uint64_t watch_token_ = 0;
 };

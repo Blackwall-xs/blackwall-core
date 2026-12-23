@@ -90,8 +90,9 @@ struct MemoryHotspotSnapshot {
     MemoryStallSample stalls[static_cast<size_t>(MemoryStallKind::Count)]{};
 };
 
-// The process's profiler. A static library linked into a shim DLL keeps one
-// instance per module, the same way every other counter in this tree does.
+// The process's profiler. Issue #1065: blackwall_core is linked into several
+// modules of one process, so the profiler is bridged through a PID-scoped
+// named mapping that holds a pointer to the one process-wide instance.
 class MemoryHotspotProfiler {
 public:
     MemoryHotspotProfiler();
@@ -181,5 +182,9 @@ std::string FormatMemoryHotspotsSummary(const MemoryHotspotSnapshot& snapshot);
 // The summary as one JSON document (no trailing newline), the shape the
 // `--diag-mcp` memory_hotspots tool answers.
 std::string MemoryHotspotsJson(const MemoryHotspotSnapshot& snapshot);
+
+// Issue #1065: the process-scoped shared profiler pointer as a fresh
+// attachment to the PID mapping reads it. Test seam only.
+const MemoryHotspotProfiler* ReadMemoryHotspotProfilerSharedPointerForTest();
 
 }  // namespace blackwall

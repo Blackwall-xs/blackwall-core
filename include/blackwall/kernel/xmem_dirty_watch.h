@@ -34,6 +34,13 @@ struct XMemDirtyWatchProbe {
     XMemDirtyWatchBackend backend = XMemDirtyWatchBackend::None;
 };
 
+// Issue #1065: one watched host page saved before a remap forgets it.
+struct XMemDirtyWatchSavedPage {
+    uint64_t page = 0;
+    uint32_t index = 0;
+    uint32_t dirty = 0;
+};
+
 // A read-only write watch for section views.
 //
 // The host's `MEM_WRITE_WATCH` flag belongs to `VirtualAlloc`, so it cannot be
@@ -102,6 +109,21 @@ public:
     // Stops watching every page of `token`, for a region that is going away.
     void Forget(uint64_t token) noexcept;
 
+    // Issue #1065: suspends the watch of [address, address + bytes) under
+    // `token` for a view that is about to be replaced, recording every host
+    // page that was watched under that token and whether it was waiting in the
+    // dirty journal. RestoreWatch puts the saved pages back with the same token
+    // and index and restores their dirty bits, so a failed remap rollback leaves
+    // the watch exactly as it found it.
+    void SuspendWatchUnderToken(void* address, size_t bytes, uint64_t token,
+                                std::vector<XMemDirtyWatchSavedPage>& out_saved) noexcept;
+    void RestoreWatch(const std::vector<XMemDirtyWatchSavedPage>& saved,
+                      uint64_t token) noexcept;
+    // Marks the saved pages that are already watched under `token` dirty again,
+    // without touching their protection, for a remap that re-armed them itself.
+    void RestoreDirtyBits(const std::vector<XMemDirtyWatchSavedPage>& saved,
+                          uint64_t token) noexcept;
+
     // Range registration (issue #847). A guest XMem allocation is armed with
     // the dirty-page watch before any host view of it exists: the range it
     // names is recorded here, so the watch answers which guest ranges a run
@@ -158,6 +180,10 @@ struct XMemDirtyWatchSharedView {
 };
 
 XMemDirtyWatchSharedView ReadXMemDirtyWatchSharedViewForTest();
+
+// Issue #1065: the process-shared shard table pointer as a fresh attachment to
+// the PID mapping reads it. Test seam only.
+const void* ReadXMemDirtyWatchShardsPointerForTest();
 
 // Issue #1009 test seam: force the signal fallback backend (mprotect plus a
 // SA_SIGINFO SIGSEGV handler) so the fallback path is exercised even on a host
