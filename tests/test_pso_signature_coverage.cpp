@@ -19,7 +19,6 @@
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
-#include "sx_check.h"
 
 #include <cstdint>
 #include <cstdio>

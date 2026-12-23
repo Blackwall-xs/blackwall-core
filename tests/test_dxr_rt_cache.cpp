@@ -31,6 +31,8 @@
 // level its instance names is kept and counted as built, while a top level
 // naming a structure nothing built is dropped and counted.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "sx_check.h"
 
 #include <algorithm>

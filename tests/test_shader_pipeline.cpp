@@ -1886,6 +1886,7 @@ int main() {
                 }
                 SX_CHECK(vr.passed);
             }
+            return 0;
         };
 
         // (a) A compute program naming a root CBV (b2, space 0), a raw buffer
@@ -2128,7 +2129,7 @@ int main() {
             write_u32_at(rec_off + 0x14u, src.wave64 ? 0u : (1u << 5));
             write_u32_at(rec_off + 0x28u, layout_off);
             write_u32_at(rec_off + 0x2Cu, static_cast<uint32_t>(layout_off >> 32));
-            write_u32_at(rec_off + 0x30u, used_off);
+            write_u32_at(rec_off + 0x30u, static_cast<uint32_t>(used_off));
             write_u32_at(rec_off + 0x34u, static_cast<uint32_t>(used_off >> 32));
             write_u32_at(rec_off + 0x38u, static_cast<uint32_t>(src.layout.size()));
             write_u32_at(rec_off + 0x3Cu, static_cast<uint32_t>(src.used.size()));
@@ -2315,6 +2316,7 @@ int main() {
             if (st.ok()) std::printf("[test_shader_pipeline] metadata refusal not raised: %s\n", what);
             SX_CHECK(!st.ok());
             SX_CHECK(refused.layout.empty() && refused.used.empty());
+            return 0;
         };
         std::vector<uint8_t> bad_header = block;
         bad_header[4] = 0x11u;
@@ -2345,6 +2347,7 @@ int main() {
                 }
                 SX_CHECK(vr.passed);
             }
+            return 0;
         };
         blackwall::rdna2::NativeProgram bare{};
         bare.stage = blackwall::rdna2::HwStage::Cs;
@@ -2421,6 +2424,7 @@ int main() {
             }
             SX_CHECK(!st.ok());
             SX_CHECK(refused.empty());
+            return 0;
         };
         refuse_signature({}, "empty blob");
         const auto patch = [](std::vector<uint8_t>& blob, size_t at, uint32_t v) {
@@ -2504,6 +2508,7 @@ int main() {
                 }
                 SX_CHECK(vr.passed);
             }
+            return 0;
         };
         NativeProgram split{};
         split.stage = HwStage::Cs;

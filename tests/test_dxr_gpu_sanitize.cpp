@@ -163,15 +163,15 @@ struct Gpu {
     // layer reports as an illegal Map.
     void CountDebugMessages() {
         if (!debug_layer) return;
-        ID3D12InfoQueue* queue = nullptr;
-        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || queue == nullptr) return;
-        const UINT64 count = queue->GetNumStoredMessages();
+        ID3D12InfoQueue* info_queue = nullptr;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&info_queue))) || info_queue == nullptr) return;
+        const UINT64 count = info_queue->GetNumStoredMessages();
         for (UINT64 i = 0; i < count; ++i) {
             SIZE_T length = 0;
-            if (FAILED(queue->GetMessage(i, nullptr, &length)) || length == 0) continue;
+            if (FAILED(info_queue->GetMessage(i, nullptr, &length)) || length == 0) continue;
             std::vector<char> bytes(length);
             auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-            if (FAILED(queue->GetMessage(i, message, &length))) continue;
+            if (FAILED(info_queue->GetMessage(i, message, &length))) continue;
             if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
                 ++debug_corruptions;
                 std::printf("[test_dxr_gpu_sanitize] debug: %s\n", message->pDescription);
@@ -179,7 +179,7 @@ struct Gpu {
                 ++debug_errors;
             }
         }
-        queue->Release();
+        info_queue->Release();
     }
 };
 

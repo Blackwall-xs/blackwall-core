@@ -27,6 +27,8 @@
 // A subsystem a run cannot use (a backend with no raster path of ours, a host
 // with no GameInput device) is reported as a skip instead of failing the run.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>

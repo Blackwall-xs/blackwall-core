@@ -16,6 +16,8 @@
 // a refused pipeline state moved. With the switch off the same presents print
 // no HUD line and move no HUD counter.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>

@@ -6,6 +6,9 @@
 // with the same deterministic offline data every run. No Xbox Live request is
 // made, and a title that never initializes XSAPI is told so instead of being
 // handed a live-looking answer.
+
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

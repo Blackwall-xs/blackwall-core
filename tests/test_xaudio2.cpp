@@ -365,10 +365,10 @@ int main() {
                 SX_CHECK_EQ(out[static_cast<size_t>(f) * channels + 1u], 0.0f);
             }
 
-            XAUDIO2_VOICE_STATE st{};
-            SX_CHECK_EQ(XAudio2VoiceGetState(voice, &st), 0);
-            SX_CHECK_EQ(st.SamplesPlayed, static_cast<uint64_t>(frames));
-            SX_CHECK_EQ(st.BuffersQueued, 0u);
+            XAUDIO2_VOICE_STATE live_st{};
+            SX_CHECK_EQ(XAudio2VoiceGetState(voice, &live_st), 0);
+            SX_CHECK_EQ(live_st.SamplesPlayed, static_cast<uint64_t>(frames));
+            SX_CHECK_EQ(live_st.BuffersQueued, 0u);
 
             if (with_meter) {
                 BLACKWALL_FX_VOLUME_METER_PARAMETERS meter{};

@@ -32,6 +32,8 @@
 // binding through `D3D12XboxGetSpillArenaStats` and leave `ID3D12InfoQueue`
 // empty.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>

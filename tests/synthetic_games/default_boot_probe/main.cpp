@@ -10,6 +10,8 @@
 // present enough frames through the default boot path for frame-log period and
 // hitch statistics.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>

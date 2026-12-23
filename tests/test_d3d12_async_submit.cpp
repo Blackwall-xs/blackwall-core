@@ -49,6 +49,8 @@
 // failure fall back inline and count, missing callbacks are refused, and with
 // the switch off nothing is buffered and every counter stays zero.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1377,7 +1379,6 @@ int TestLive(bool use_warp, const char* adapter_name) {
     // Two pages are written, one of them the last page of the buffer whose copy
     // is shorter than a page: the pass reports exactly those, in order.
     const uint64_t first_page = 8;
-    const uint64_t second_page = 64;
     std::vector<uint8_t> written(static_cast<size_t>(gpu::kDirtyDiffPageBytes), 0xAB);
     CHECK(WriteThroughUpload(live, current, first_page * gpu::kDirtyDiffPageBytes, written.data(),
                              gpu::kDirtyDiffPageBytes));

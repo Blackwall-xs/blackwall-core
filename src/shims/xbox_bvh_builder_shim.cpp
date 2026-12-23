@@ -884,7 +884,7 @@ bool CopyVertices(ID3D12Device5* device,
                   uint32_t vertex_count,
                   GeometryUpload* out) {
     const DXGI_FORMAT format = tris.VertexFormat;
-    const uint32_t stride = tris.VertexBuffer.StrideInBytes;
+    const uint32_t stride = static_cast<uint32_t>(tris.VertexBuffer.StrideInBytes);
     if (vertex_count == 0 || stride == 0) {
         return true;
     }

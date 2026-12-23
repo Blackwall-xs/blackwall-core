@@ -5,6 +5,9 @@
 // mapped image, the side-by-side package DLL route, the section copy bounds, the
 // LOAD_CONFIG directory, the ApiSet namespace reader and the console allocation
 // translation.
+
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -977,7 +980,7 @@ std::vector<uint8_t> MakeSyntheticPe(uint32_t virtual_size, uint32_t raw_size, u
     constexpr uint32_t kHeaders = 0x200;
     constexpr uint32_t kTextRva = 0x1000;
     std::vector<uint8_t> file(kHeaders + raw_size, 0xA5);
-    std::fill(file.begin(), file.begin() + kHeaders, 0);
+    std::fill(file.begin(), file.begin() + kHeaders, uint8_t{0});
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(file.data());
     dos->e_magic = IMAGE_DOS_SIGNATURE;
     dos->e_lfanew = 0x80;
