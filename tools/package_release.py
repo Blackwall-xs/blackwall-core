@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = os.path.join(REPO_ROOT, "VERSION")
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-MANIFEST_SCHEMA = "blackwall.package-manifest/1"
+MANIFEST_SCHEMA = "lilith.package-manifest/1"
 
 
 def read_repo_version(version_file: str = VERSION_FILE) -> str:
