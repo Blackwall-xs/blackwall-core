@@ -191,7 +191,7 @@ std::string RedactUserFoldersInLine(std::string_view line, std::size_t& count_ou
             continue;
         }
 
-        // 2. Drive-letter Users path: X:\Users\<name> or X:/Users/<name>
+        // 2. Drive-letter profile path: <drive>:<sep>Users<sep><name>
         if (i + 9 < line.size() &&
             std::isalpha(static_cast<unsigned char>(line[i])) &&
             line[i + 1] == ':' &&
