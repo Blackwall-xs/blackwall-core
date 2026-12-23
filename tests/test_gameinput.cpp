@@ -580,16 +580,16 @@ int main() {
         Call(device, 2);
 
         // The three things the test title reads from the device information.
-        const auto* info = reinterpret_cast<const uint8_t*>(Call(device, kDevGetDeviceInfo));
-        SX_CHECK(info != nullptr);
+        const auto* device_info = reinterpret_cast<const uint8_t*>(Call(device, kDevGetDeviceInfo));
+        SX_CHECK(device_info != nullptr);
         uint32_t supported = 0;
-        std::memcpy(&supported, info + 0x68, sizeof(supported));
+        std::memcpy(&supported, device_info + 0x68, sizeof(supported));
         SX_CHECK((supported & kKindGamepad) != 0);
         bool id_set = false;
-        for (int i = 0; i < 32; ++i) id_set = id_set || info[0x20 + i] != 0;
+        for (int i = 0; i < 32; ++i) id_set = id_set || device_info[0x20 + i] != 0;
         SX_CHECK(id_set);
         const uint8_t* name = nullptr;
-        std::memcpy(&name, info + 0x130, sizeof(name));
+        std::memcpy(&name, device_info + 0x130, sizeof(name));
         SX_CHECK(name != nullptr);
         const char* name_text = nullptr;
         std::memcpy(&name_text, name + 8, sizeof(name_text));
@@ -738,22 +738,22 @@ int main() {
 
         // A neutral starting snapshot, then two injected state changes polled
         // through GetCurrentReading.
-        void* r0 = nullptr;
+        void* r0_reading = nullptr;
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
-                         &r0),
+                         &r0_reading),
                     intptr_t{0});
-        SX_CHECK(r0 != nullptr);
-        const intptr_t seq0 = Call(r0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+        SX_CHECK(r0_reading != nullptr);
+        const intptr_t seq0 = Call(r0_reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
 
         GAMEINPUT_GAMEPAD_STATE step1{};
         step1.Buttons = GAMEINPUT_GAMEPAD_A;
         step1.LeftThumbstickX = 0.5f;
         SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step1), 0);
-        void* r1 = nullptr;
+        void* r1_reading = nullptr;
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
-                         &r1),
+                         &r1_reading),
                     intptr_t{0});
-        const intptr_t seq1 = Call(r1, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+        const intptr_t seq1 = Call(r1_reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
         SX_CHECK_EQ(seq1, seq0 + 1);
         SX_CHECK_EQ(reading_events.count, 1);
         SX_CHECK_EQ(reading_events.token, reading_token);
@@ -772,18 +772,18 @@ int main() {
         step2.Buttons = GAMEINPUT_GAMEPAD_B;
         step2.RightTrigger = 0.75f;
         SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step2), 0);
-        void* r2 = nullptr;
+        void* r2_reading = nullptr;
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
-                         &r2),
+                         &r2_reading),
                     intptr_t{0});
         SX_CHECK_EQ(reading_events.count, 2);
         SX_CHECK_EQ(reading_events.buttons, static_cast<uint32_t>(GAMEINPUT_GAMEPAD_B));
-        SX_CHECK_EQ(Call(r2, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1 + 1);
+        SX_CHECK_EQ(Call(r2_reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1 + 1);
 
         // GetNextReading (slot 5) and GetPreviousReading (slot 6) walk the
         // bounded ring of snapshots.
         void* next1 = nullptr;
-        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0_reading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
                          &next1),
                     intptr_t{0});
         SX_CHECK(next1 != nullptr);
@@ -799,7 +799,7 @@ int main() {
         SX_CHECK_EQ(Call(next2, kReadGetGamepadState, &got_next) & 0xFF, intptr_t{1});
         SX_CHECK_EQ(got_next.Buttons, step2.Buttons);
         void* previous1 = nullptr;
-        SX_CHECK_EQ(Call(input, kGiGetPreviousReading, r2, uintptr_t{kKindGamepad},
+        SX_CHECK_EQ(Call(input, kGiGetPreviousReading, r2_reading, uintptr_t{kKindGamepad},
                          static_cast<void*>(nullptr), &previous1),
                     intptr_t{0});
         SX_CHECK(previous1 != nullptr);
@@ -807,14 +807,14 @@ int main() {
         SX_CHECK_EQ(got_next.Buttons, step1.Buttons);
         SX_CHECK_EQ(Call(previous1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq1);
         void* none = nullptr;
-        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2_reading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
                          &none),
                     kReadingNotFound);
         SX_CHECK(none == nullptr);
         // A device pointer filter that names another device finds no gamepad
         // reading, and a reference that is not a reading pointer is invalid.
         void* pad_device = nullptr;
-        Call(r0, kReadGetDevice, &pad_device);
+        Call(r0_reading, kReadGetDevice, &pad_device);
         SX_CHECK(pad_device != nullptr);
         void* keyboard_reading = nullptr;
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
@@ -826,14 +826,14 @@ int main() {
             Call(keyboard_reading, 2);
         }
         SX_CHECK(keyboard_device != nullptr && keyboard_device != pad_device);
-        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, keyboard_device, &none),
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0_reading, uintptr_t{kKindGamepad}, keyboard_device, &none),
                     kReadingNotFound);
         void* pad_next = nullptr;
-        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, pad_device, &pad_next),
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r0_reading, uintptr_t{kKindGamepad}, pad_device, &pad_next),
                     intptr_t{0});
         SX_CHECK(pad_next != nullptr);
         Call(pad_next, 2);
-        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
+        SX_CHECK_EQ(Call(input, kGiGetNextReading, r2_reading, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
                          &none),
                     kReadingNotFound);
         SX_CHECK_EQ(Call(input, kGiGetNextReading, uintptr_t{1}, uintptr_t{kKindGamepad},
@@ -885,9 +885,9 @@ int main() {
                     intptr_t{0});
         SX_CHECK_EQ(threshold_events.count, 1);
         SX_CHECK_EQ(Call(input, kGiUnregisterCallback, threshold_token, uint64_t{0}), intptr_t{1});
-        Call(r0, 2);
-        Call(r1, 2);
-        Call(r2, 2);
+        Call(r0_reading, 2);
+        Call(r1_reading, 2);
+        Call(r2_reading, 2);
         Call(r3, 2);
         Call(r4, 2);
         Call(r5, 2);
@@ -969,10 +969,10 @@ int main() {
 
         // FindDeviceFromId matches the 32-byte device id at +0x20 of the device
         // information block and refuses an id no virtual device carries.
-        const auto* info = reinterpret_cast<const uint8_t*>(Call(pad_device, kDevGetDeviceInfo));
-        SX_CHECK(info != nullptr);
+        const auto* pad_info = reinterpret_cast<const uint8_t*>(Call(pad_device, kDevGetDeviceInfo));
+        SX_CHECK(pad_info != nullptr);
         alignas(8) uint8_t id_bytes[32] = {};
-        std::memcpy(id_bytes, info + 0x20, sizeof(id_bytes));
+        std::memcpy(id_bytes, pad_info + 0x20, sizeof(id_bytes));
         found = nullptr;
         SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(id_bytes), &found), intptr_t{0});
         SX_CHECK(found == pad_device);

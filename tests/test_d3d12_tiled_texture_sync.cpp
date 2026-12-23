@@ -67,6 +67,9 @@ namespace xg = blackwall::gpu::xg;
 
 namespace {
 
+#undef SX_CHECK
+#undef SX_CHECK_EQ
+
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \

@@ -817,7 +817,6 @@ std::vector<uint8_t> BuildSliceFrame(const SliceFrameSpec& spec) {
     const uint32_t mb_cols = (spec.width + 15u) / 16u;
     const uint32_t mb_rows = (spec.height + 15u) / 16u;
     const uint32_t cw = (spec.width + 1u) / 2u;
-    const uint32_t ch = (spec.height + 1u) / 2u;
     const auto blocks_of = [](uint32_t dimension) { return (dimension + 7u) / 8u; };
 
     BitWriter bw;
@@ -1883,6 +1882,7 @@ int TestSliceRefusals(const std::filesystem::path& dir) {
         SX_CHECK_EQ(bnk->ReadError, 1u);
         SX_CHECK(std::string(BinkGetError()).find(error_text) != std::string::npos);
         BinkClose(bnk);
+        return 0;
     };
 
     // No slices at all.
@@ -2106,6 +2106,7 @@ int TestAudioDct4(const std::filesystem::path& dir) {
 
     const auto read_packet = [&](std::vector<int16_t>& out, uint32_t samples) {
         SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, out.data(), samples), samples);
+        return 0;
     };
 
     SX_CHECK_EQ(BinkDoFrame(bnk), 0);
@@ -2201,6 +2202,7 @@ int TestAudioRdft(const std::filesystem::path& dir) {
 
     const auto read_packet = [&](std::vector<int16_t>& out, uint32_t samples) {
         SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, out.data(), samples), samples);
+        return 0;
     };
 
     // The mirror: the spectrum the packet codes, the inverse real DFT, the

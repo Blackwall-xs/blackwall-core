@@ -626,7 +626,6 @@ int TestLiveHeapWrites() {
         SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, nullptr, 32u, 42u,
                                                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
                     -1);
-        uint32_t words[27] = {};
         SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 2u, nullptr, 0), -1);
     }
 
@@ -1695,7 +1694,6 @@ int TestComMirrorExecuteDrainsReleasedTokens() {
     constexpr int kAllocReset = 8;
     constexpr int kListClose = 9;
     constexpr int kListReset = 10;
-    constexpr int kComSlotRelease = 2;
 
     uint64_t device = 0;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};

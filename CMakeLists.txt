@@ -611,6 +611,7 @@ blackwall_enable_warnings_for_source(src/gpu/frame_replay.cpp)
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
 # ---------------------------------------------------------------------------
 add_executable(hello_scarlett tests/synthetic_games/hello_scarlett/main.cpp)
+blackwall_enable_warnings(hello_scarlett)
 target_link_libraries(hello_scarlett PRIVATE d3d12_xs xgameruntime XboxBvhBuilder)
 target_include_directories(hello_scarlett PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set_target_properties(hello_scarlett PROPERTIES
@@ -623,6 +624,7 @@ add_custom_command(TARGET hello_scarlett POST_BUILD
 )
 
 add_executable(rt_showcase tests/synthetic_games/rt_showcase/main.cpp)
+blackwall_enable_warnings(rt_showcase)
 target_link_libraries(rt_showcase PRIVATE d3d12_xs xgameruntime XboxBvhBuilder)
 target_include_directories(rt_showcase PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set_target_properties(rt_showcase PROPERTIES
@@ -737,6 +739,7 @@ endif()
 
 # Synthetic Scarlett Game 4: scarlett_arena (full-stack Gen9 E2E demo)
 add_executable(scarlett_arena tests/synthetic_games/scarlett_arena/main.cpp)
+blackwall_enable_warnings(scarlett_arena)
 target_link_libraries(scarlett_arena PRIVATE
     xgameruntime
     d3d12_xs
@@ -775,6 +778,7 @@ add_custom_command(TARGET scarlett_arena POST_BUILD
 # reports.
 # ---------------------------------------------------------------------------
 add_executable(gen9_bringup tests/synthetic_games/gen9_bringup/main.cpp)
+blackwall_enable_warnings(gen9_bringup)
 target_link_libraries(gen9_bringup PRIVATE
     xgameruntime
     d3d12_xs
@@ -812,6 +816,7 @@ add_custom_command(TARGET gen9_bringup POST_BUILD
 # with no boot flag set.
 if(WIN32)
     add_executable(default_boot_probe tests/synthetic_games/default_boot_probe/main.cpp)
+    blackwall_enable_warnings(default_boot_probe)
     target_link_libraries(default_boot_probe PRIVATE d3d12_xs xgameruntime xaudio2_9 GameInput)
     target_include_directories(default_boot_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(default_boot_probe PROPERTIES
@@ -832,6 +837,7 @@ if(WIN32)
     # a null pointer at once, so a boot with --report exercises the
     # guest-fault path of the boot report end to end.
     add_executable(fault_probe tests/synthetic_games/fault_probe/main.cpp)
+    blackwall_enable_warnings(fault_probe)
     target_include_directories(fault_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(fault_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/fault_probe"
@@ -845,6 +851,7 @@ if(WIN32)
     # sleeps past a short stall threshold, so a boot with the frame-stall switch
     # armed exercises the watchdog report and exit code end to end.
     add_executable(stall_probe tests/synthetic_games/stall_probe/main.cpp)
+    blackwall_enable_warnings(stall_probe)
     target_link_libraries(stall_probe PRIVATE d3d12_xs xgameruntime)
     target_include_directories(stall_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(stall_probe PROPERTIES
@@ -863,6 +870,7 @@ if(WIN32)
     # device but presents no frame, so a child boot with the child run-state
     # page reports the page present with zero frames.
     add_executable(silent_probe tests/synthetic_games/silent_probe/main.cpp)
+    blackwall_enable_warnings(silent_probe)
     target_link_libraries(silent_probe PRIVATE d3d12_xs xgameruntime)
     target_include_directories(silent_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(silent_probe PROPERTIES
@@ -881,6 +889,7 @@ if(WIN32)
     # presents a fixed budget of frames, so the runner's frame cap enforcement
     # is what ends the run cleanly at the Nth presented frame.
     add_executable(unbounded_probe tests/synthetic_games/unbounded_probe/main.cpp)
+    blackwall_enable_warnings(unbounded_probe)
     target_link_libraries(unbounded_probe PRIVATE d3d12_xs xgameruntime)
     target_include_directories(unbounded_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(unbounded_probe PROPERTIES
@@ -899,6 +908,7 @@ if(WIN32)
     # device and reports the removal through a present call, then exits zero,
     # so a boot with --report exercises the removal latch's boot report fields.
     add_executable(device_lost_probe tests/synthetic_games/device_lost_probe/main.cpp)
+    blackwall_enable_warnings(device_lost_probe)
     target_link_libraries(device_lost_probe PRIVATE d3d12_xs xgameruntime)
     target_include_directories(device_lost_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_target_properties(device_lost_probe PROPERTIES
@@ -967,6 +977,7 @@ blackwall_add_test(test_skip_contract tests/test_skip_contract.cpp)
 blackwall_enable_warnings(test_skip_contract)
 set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
+blackwall_enable_warnings(test_title_profile)
 if(WIN32)
     # Issue #860: the test runs the built runner's `profile validate` verb.
     add_dependencies(test_title_profile blackwall)
@@ -1007,18 +1018,23 @@ if(WIN32)
     add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
+blackwall_enable_warnings(test_game_config)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
+blackwall_enable_warnings(test_pe_loader)
 blackwall_add_test(test_import_router tests/test_import_router.cpp)
+blackwall_enable_warnings(test_import_router)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 
 if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
+    blackwall_enable_warnings(test_inproc_loader)
     add_dependencies(test_inproc_loader iat_probe xtitleside xgameruntime)
     # F33: the guest loader's own fidelity test maps a package module with the
     # loader (TLS slot-0 redirection, GetProcAddress on a mapped image, the
     # side-by-side DLL route and the section copy bounds), so it needs the
     # synthetic package and the TLS module built.
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
+    blackwall_enable_warnings(test_guest_loader)
     add_dependencies(test_guest_loader iat_probe xtitleside tls_probe)
     # Issue #1012: the PE mapper contracts that do not need a built package - a
     # forwarded export refused by name and by ordinal, and one package-module
@@ -1077,6 +1093,7 @@ if(WIN32)
     # `Local\BlackwallAvTrace-<pid>` page and this test (the runner's reader)
     # must see those records across the module boundary.
     blackwall_add_test(test_av_trace_ring tests/test_av_trace_ring.cpp)
+    blackwall_enable_warnings(test_av_trace_ring)
     add_dependencies(test_av_trace_ring av_trace_probe)
     # The i338 register-capture probe runs the same trap-and-step protocol on
     # its own RWX page: five calls through a mov/mov/ret site patched on the
@@ -1195,6 +1212,7 @@ blackwall_enable_warnings(test_child_run_state)
 set_tests_properties(test_child_run_state PROPERTIES LABELS "win32;cpu")
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
+blackwall_enable_warnings(test_kernel_hle)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 if(WIN32)
     # Issue #1065: a second module with its own copy of the shared singletons,
@@ -1210,6 +1228,7 @@ if(WIN32)
     add_dependencies(test_xmem_mapping xmem_shared_singleton_probe)
 endif()
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+blackwall_enable_warnings(test_xmem_existing_heaps)
 # Issue #767: Part B drives the placed-resource path through the d3d12_xs shim.
 target_link_libraries(test_xmem_existing_heaps PRIVATE d3d12_xs)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
@@ -1218,6 +1237,7 @@ if(WIN32)
     target_link_libraries(test_xmem_filebacked_veh PRIVATE xgameruntime)
 endif()
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
+blackwall_enable_warnings(test_xmem_section_promotion)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 # Issue #683: a bounded 16-slot cache of host VirtualQuery answers; device-free
 # and deterministic, so it runs in the cpu lane.
@@ -1576,9 +1596,6 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_udmabuf_host)
     add_test(NAME test_udmabuf_host COMMAND test_udmabuf_host)
     set_tests_properties(test_udmabuf_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
-    # The reusable Vulkan sources are not warning-clean at -Werror on GCC (the
-    # Windows build keeps blackwall_core out of the strict set for the same
-    # reason), so this target builds without the warnings-as-errors flag.
     add_executable(test_vulkan_bridge_host EXCLUDE_FROM_ALL
         tests/test_vulkan_bridge.cpp
         src/gpu/vulkan_backend.cpp
@@ -1597,6 +1614,7 @@ if(NOT WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
+    blackwall_enable_warnings(test_vulkan_bridge_host)
     target_link_libraries(test_vulkan_bridge_host PRIVATE Threads::Threads dl)
     add_test(NAME test_vulkan_bridge_host COMMAND test_vulkan_bridge_host)
     set_tests_properties(test_vulkan_bridge_host PROPERTIES LABELS "linux-safe;gpu;vulkan")
@@ -1662,6 +1680,7 @@ if(NOT WIN32)
     set_tests_properties(test_runtime_parity_host PROPERTIES LABELS "linux-safe;cpu")
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
+blackwall_enable_warnings(test_xgameruntime_abi)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 if(WIN32)
     # Issue #745: the mount-path test runs a synthetic boot of the probe guest.
@@ -1681,20 +1700,26 @@ blackwall_enable_warnings(test_save_roots)
 # exercises the mapping engine host build instead.
 if(WIN32)
     blackwall_add_test(test_xmem_console_reservation tests/test_xmem_console_reservation.cpp)
+    blackwall_enable_warnings(test_xmem_console_reservation)
     target_link_libraries(test_xmem_console_reservation PRIVATE xgameruntime)
     blackwall_add_test(test_xmem_allocator_window tests/test_xmem_allocator_window.cpp)
     target_link_libraries(test_xmem_allocator_window PRIVATE xgameruntime)
     blackwall_enable_warnings(test_xmem_allocator_window)
 endif()
 blackwall_add_test(test_xwinrt_activation tests/test_xwinrt_activation.cpp)
+blackwall_enable_warnings(test_xwinrt_activation)
 target_link_libraries(test_xwinrt_activation PRIVATE xgameruntime)
 blackwall_add_test(test_xbl_offline tests/test_xbl_offline.cpp)
+blackwall_enable_warnings(test_xbl_offline)
 target_link_libraries(test_xbl_offline PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
+blackwall_enable_warnings(test_query_api_impl)
 target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
+blackwall_enable_warnings(test_xtaskqueue_xasync)
 target_link_libraries(test_xtaskqueue_xasync PRIVATE xgameruntime)
 blackwall_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
+blackwall_enable_warnings(test_d3d12_warp)
 if(WIN32)
     # Issue #1070: the regression half drives a synthetic shim device and
     # BlackwallShutdownD3D12Shim through the d3d12_xs shim.
@@ -1723,6 +1748,7 @@ blackwall_enable_warnings(test_ecoqos)
 blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)
 blackwall_enable_warnings(test_diagnostic_hud)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
+blackwall_enable_warnings(test_xg_layout)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
 # Issue #1018: the LiftOptionsDigest metadata fold and report cleanup, the
 # coherence descriptor/SRV/pool/drain/write-watch fixes, the rt_bvh tombstone
@@ -1752,15 +1778,19 @@ target_include_directories(test_bcpack PRIVATE
 )
 set_tests_properties(test_bcpack PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
+blackwall_enable_warnings(test_d3d12_guest_texture)
 target_link_libraries(test_d3d12_guest_texture PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_guest_texture PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 blackwall_add_test(test_d3d12_list_layout tests/test_d3d12_list_layout.cpp)
+blackwall_enable_warnings(test_d3d12_list_layout)
 target_link_libraries(test_d3d12_list_layout PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_list_layout PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 blackwall_add_test(test_d3d12_present_window tests/test_d3d12_present_window.cpp)
+blackwall_enable_warnings(test_d3d12_present_window)
 target_link_libraries(test_d3d12_present_window PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_present_window PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 blackwall_add_test(test_d3d12_frame_pacing tests/test_d3d12_frame_pacing.cpp)
+blackwall_enable_warnings(test_d3d12_frame_pacing)
 target_link_libraries(test_d3d12_frame_pacing PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 # F21: the present schedule itself, with the clock, the timer and the vblank wait
@@ -1786,22 +1816,28 @@ blackwall_enable_warnings_for_source(src/gpu/frame_gen_hooks.cpp)
 # swap chain, and the telemetry the ABI hands out about it.
 if(WIN32)
     blackwall_add_test(test_d3d12_present_pacing tests/test_d3d12_present_pacing.cpp)
+    blackwall_enable_warnings(test_d3d12_present_pacing)
     target_link_libraries(test_d3d12_present_pacing PRIVATE d3d12_xs)
     set_tests_properties(test_d3d12_present_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 endif()
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
+blackwall_enable_warnings(test_d3d12_xs_abi)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
 blackwall_add_test(test_d3d12_console_descriptor tests/test_d3d12_console_descriptor.cpp)
+blackwall_enable_warnings(test_d3d12_console_descriptor)
 target_link_libraries(test_d3d12_console_descriptor PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12_bindless_root_sig tests/test_d3d12_bindless_root_sig.cpp)
+blackwall_enable_warnings(test_d3d12_bindless_root_sig)
 target_link_libraries(test_d3d12_bindless_root_sig PRIVATE d3d12_xs)
 # D1: the per-submission sync of a buffer's shadow and the readback that follows
 # it. The unit half plans the ranges one submission copies; the live half drives
 # the guest COM path on WARP, so a dispatch reads what the CPU wrote through the
 # shadow and the CPU reads the shader's output back.
 blackwall_add_test(test_d3d12_shadow_draw_sync tests/test_d3d12_shadow_draw_sync.cpp)
+blackwall_enable_warnings(test_d3d12_shadow_draw_sync)
 target_link_libraries(test_d3d12_shadow_draw_sync PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12_spill_arena tests/test_d3d12_spill_arena.cpp)
+blackwall_enable_warnings(test_d3d12_spill_arena)
 target_link_libraries(test_d3d12_spill_arena PRIVATE d3d12_xs)
 # D2: placed and tiled texture coherence. The unit half resolves a dirty byte
 # range to subresources, rows and 4 KB blocks and checks the detile/retile round
@@ -1809,6 +1845,7 @@ target_link_libraries(test_d3d12_spill_arena PRIVATE d3d12_xs)
 # WARP, samples it, reads it back retiled, and drives a reserved resource's tile
 # mappings.
 blackwall_add_test(test_d3d12_tiled_texture_sync tests/test_d3d12_tiled_texture_sync.cpp)
+blackwall_enable_warnings(test_d3d12_tiled_texture_sync)
 target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
 # F10: asynchronous submission, the GPU-side dirty-page diff and the automatic
 # UAV writeback. The first half runs a background submission queue and checks the
@@ -1822,6 +1859,7 @@ target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
 # barrier, a refused or failed call falls back inline and counts, and the switch
 # off leaves the inline path unchanged.
 blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
+blackwall_enable_warnings(test_d3d12_async_submit)
 # F81: dependency-closed submission splitting, sliced GPU fence waits with
 # early device-removed detection, and the idle driver-cache working-set
 # trimmer. All three are planned device-free, so the tests drive the pure
@@ -1844,6 +1882,7 @@ blackwall_enable_warnings(test_f81_driver_cache_trim)
 # is a header the shim builds with the rest of its sources, and the test builds it
 # too so it can drive the same dispatch, so `src/shims` is on its include path.
 blackwall_add_test(test_d3d12_gpu_indirect_clamp tests/test_d3d12_gpu_indirect_clamp.cpp)
+blackwall_enable_warnings(test_d3d12_gpu_indirect_clamp)
 target_link_libraries(test_d3d12_gpu_indirect_clamp PRIVATE d3d12_xs)
 target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
@@ -1857,12 +1896,14 @@ target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
 # and executing both without a compile, and a corrupt, truncated and bare blob
 # each leaving a working empty library.
 blackwall_add_test(test_d3d12_pipeline_library tests/test_d3d12_pipeline_library.cpp)
+blackwall_enable_warnings(test_d3d12_pipeline_library)
 target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 # i314: the VS-PS linkage repair. The rules are decided over synthetic DXBC
 # containers without a device; the live half compiles an unlinked vertex and
 # pixel stage, requires the host to refuse the pair and accept the repaired
 # one, and drives the guest creation path, all on WARP.
 blackwall_add_test(test_d3d12_xs_linkage tests/test_d3d12_xs_linkage.cpp)
+blackwall_enable_warnings(test_d3d12_xs_linkage)
 target_link_libraries(test_d3d12_xs_linkage PRIVATE d3d12_xs)
 # i316: the pipeline-cache record shapes the boot's refused class carries - the
 # NULL-export pixel stages, the input-signature blob's walk-end size word, the
@@ -1870,13 +1911,16 @@ target_link_libraries(test_d3d12_xs_linkage PRIVATE d3d12_xs)
 # shim skips and counts. Part A decodes without a device; part B answers a
 # record with a state on WARP.
 blackwall_add_test(test_d3d12_xs_cache_decoder tests/test_d3d12_xs_cache_decoder.cpp)
+blackwall_enable_warnings(test_d3d12_xs_cache_decoder)
 target_link_libraries(test_d3d12_xs_cache_decoder PRIVATE d3d12_xs)
 # i342: the descriptor coverage of the signature a cache-desc record's state is
 # built under - what the lift's declared spans are, whether the signature binds
 # them, and the coverage repair that answers the under-bind.
 blackwall_add_test(test_pso_signature_coverage tests/test_pso_signature_coverage.cpp)
+blackwall_enable_warnings(test_pso_signature_coverage)
 target_link_libraries(test_pso_signature_coverage PRIVATE blackwall_core)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
+blackwall_enable_warnings(test_title_bringup_tdr)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 # i378: the DXIL pass-through decision as a three-state switch
 # (BLACKWALL_DXIL_PASSTHROUGH, auto/on/off) resolved from the active
@@ -1996,6 +2040,7 @@ blackwall_add_test(test_i754_memory_shared_spill_guard tests/test_i754_memory_sh
 blackwall_enable_warnings(test_i754_memory_shared_spill_guard)
 set_tests_properties(test_i754_memory_shared_spill_guard PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+blackwall_enable_warnings(test_d3d12x_translate)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
 blackwall_add_test(test_d3d12x_pso_store tests/test_d3d12x_pso_store.cpp)
@@ -2006,6 +2051,7 @@ blackwall_enable_warnings(test_d3d12x_pso_store)
 # pipeline state, a sample-mask override, a rectangle list and a bottom-of-pipe
 # write and wait are all seen by a real host device.
 blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
+blackwall_enable_warnings(test_d3d12x_extended_slots)
 target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 add_dependencies(test_d3d12x_extended_slots xgameruntime)
 # Issue #635: the written slot map of the device and command-list proxy
@@ -2020,6 +2066,7 @@ set_tests_properties(test_d3d12x_vtable_slot_map PROPERTIES LABELS "win32;cpu")
 # one per unique state: a second compile means the path behind the pool built
 # the state again and left the pooled one unreleased.
 blackwall_add_test(test_d3d12_pso_pool_once tests/test_d3d12_pso_pool_once.cpp)
+blackwall_enable_warnings(test_d3d12_pso_pool_once)
 target_link_libraries(test_d3d12_pso_pool_once PRIVATE d3d12_xs)
 # Issue #1016: a deferred graphics state is built from the shim's own copies of
 # its geometry, hull, domain and cached-PSO payloads after the creation body's
@@ -2027,12 +2074,14 @@ target_link_libraries(test_d3d12_pso_pool_once PRIVATE d3d12_xs)
 # states, each with a real driver cached blob, defer with E_PENDING and adopt
 # the worker's result on retry, with the debug layer silent.
 blackwall_add_test(test_i1016_deferred_pso_payloads tests/test_i1016_deferred_pso_payloads.cpp)
+blackwall_enable_warnings(test_i1016_deferred_pso_payloads)
 target_link_libraries(test_i1016_deferred_pso_payloads PRIVATE d3d12_xs)
 # The allocation-hook binding is read out of a mapped title image and bound
 # through the xgameruntime shim, both of which this run builds first. The
 # synthetic package the table is read out of is Windows-only, so the test is.
 if(WIN32)
     blackwall_add_test(test_xmem_alloc_hooks tests/test_xmem_alloc_hooks.cpp)
+    blackwall_enable_warnings(test_xmem_alloc_hooks)
     add_dependencies(test_xmem_alloc_hooks iat_probe rt_showcase xgameruntime)
 endif()
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
@@ -2115,12 +2164,14 @@ blackwall_add_test(test_pso_const_twins tests/test_pso_const_twins.cpp)
 blackwall_enable_warnings(test_pso_const_twins)
 set_tests_properties(test_pso_const_twins PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_pso_const_twins_warp tests/test_pso_const_twins_warp.cpp)
+blackwall_enable_warnings(test_pso_const_twins_warp)
 target_link_libraries(test_pso_const_twins_warp PRIVATE d3d12_xs)
 set_tests_properties(test_pso_const_twins_warp PROPERTIES LABELS "win32;gpu")
 # Issue #576: the recorded pipeline book is preloaded at device creation and the
 # synthetic frame on WARP reuses the preloaded state with no duplicate lift and
 # no second driver compile.
 blackwall_add_test(test_pipeline_preload_warp tests/test_pipeline_preload_warp.cpp)
+blackwall_enable_warnings(test_pipeline_preload_warp)
 target_link_libraries(test_pipeline_preload_warp PRIVATE d3d12_xs)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
 # slot handover and the late answer, over a fake blocking sink.
@@ -2148,6 +2199,7 @@ blackwall_enable_warnings_for_source(src/gpu/state_shadow_wiring.cpp)
 # own, so it opts into the strict flags as well.
 blackwall_enable_warnings_for_source(src/gpu/root_binding.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
+blackwall_enable_warnings(test_rt_pipeline)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
 # the rest of the builder, and the test builds it too so it can drive the same
@@ -2155,6 +2207,7 @@ target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # well, so the test can call `BwXboxBvhBuildSingle`, the entry that decides
 # which form a geometry needs, instead of only the header's passes.
 blackwall_add_test(test_dxr_gpu_sanitize tests/test_dxr_gpu_sanitize.cpp)
+blackwall_enable_warnings(test_dxr_gpu_sanitize)
 target_sources(test_dxr_gpu_sanitize PRIVATE src/shims/xbox_bvh_builder_shim.cpp)
 target_include_directories(test_dxr_gpu_sanitize PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
@@ -2163,11 +2216,13 @@ target_include_directories(test_dxr_gpu_sanitize PRIVATE
 # logic on its own and driven through the shim's own build entry against a
 # live device (skipped where the device has no DXR, like D4's round trip).
 blackwall_add_test(test_dxr_rt_cache tests/test_dxr_rt_cache.cpp)
+blackwall_enable_warnings(test_dxr_rt_cache)
 target_sources(test_dxr_rt_cache PRIVATE src/shims/xbox_bvh_builder_shim.cpp)
 target_include_directories(test_dxr_rt_cache PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
 )
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
+blackwall_enable_warnings(test_vulkan_backend)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 set_tests_properties(test_vulkan_backend PROPERTIES LABELS "win32;gpu;vulkan")
 # Issue #1003: the device-free synchronization2 feature/barrier/timeline rules.
@@ -2217,11 +2272,13 @@ blackwall_enable_warnings(test_frame_capture)
 # switch need no device; the live half drives two indexed triangles through the
 # guest COM path on WARP and replays the capture against a reference frame.
 blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
+blackwall_enable_warnings(test_live_frame_capture)
 target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
 # Issue #625: the diagnostic HUD feed of the D3D12.X present path. The switch,
 # cadence and coverage image cases need no device; the shim half presents three
 # frames on a WARP synthetic device and reads the HUD state and stderr.
 blackwall_add_test(test_diagnostic_hud_feed tests/test_diagnostic_hud_feed.cpp)
+blackwall_enable_warnings(test_diagnostic_hud_feed)
 target_link_libraries(test_diagnostic_hud_feed PRIVATE d3d12_xs)
 # Issue #854: the synthetic golden frame corpus. Renders one clear and textured
 # raster scene and one compute readback scene on the default software-raster
@@ -2232,6 +2289,7 @@ blackwall_add_test(test_golden_frame_corpus tests/test_golden_frame_corpus.cpp)
 target_link_libraries(test_golden_frame_corpus PRIVATE d3d12_xs)
 blackwall_enable_warnings(test_golden_frame_corpus)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
+blackwall_enable_warnings(test_dstorage_xvd)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
 # SHA-256 hash tree over the stored blocks checked block by block against the
@@ -2240,27 +2298,34 @@ target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 blackwall_add_test(test_xvd_container tests/test_xvd_container.cpp)
 blackwall_enable_warnings(test_xvd_container)
 blackwall_add_test(test_dstorage_streaming_pagefault tests/test_dstorage_streaming_pagefault.cpp)
+blackwall_enable_warnings(test_dstorage_streaming_pagefault)
 target_link_libraries(test_dstorage_streaming_pagefault PRIVATE dstorage)
 # The byte-exact BCPack vectors: the test's clean-room rANS encoder codes the
 # synthetic records against the format's own model tables, so the test builds
 # against src/io.
 blackwall_add_test(test_bcpack_rans_vectors tests/test_bcpack_rans_vectors.cpp)
+blackwall_enable_warnings(test_bcpack_rans_vectors)
 target_link_libraries(test_bcpack_rans_vectors PRIVATE dstorage)
 target_include_directories(test_bcpack_rans_vectors PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io
 )
 blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)
+blackwall_enable_warnings(test_xaudio2)
 target_link_libraries(test_xaudio2 PRIVATE xaudio2_9)
 blackwall_add_test(test_xaudio2_guest tests/test_xaudio2_guest.cpp)
+blackwall_enable_warnings(test_xaudio2_guest)
 target_link_libraries(test_xaudio2_guest PRIVATE xaudio2_9)
 blackwall_add_test(test_xaudio2_effects tests/test_xaudio2_effects.cpp)
+blackwall_enable_warnings(test_xaudio2_effects)
 target_link_libraries(test_xaudio2_effects PRIVATE xaudio2_9)
 # Issue #641: WAVE_FORMAT_EXTENSIBLE on the flat XAudio2 exports. The shim is
 # device-free and deterministic, so the target is audited to the cpu lane.
 blackwall_add_test(test_xaudio2_extensible tests/test_xaudio2_extensible.cpp)
+blackwall_enable_warnings(test_xaudio2_extensible)
 target_link_libraries(test_xaudio2_extensible PRIVATE xaudio2_9)
 set_tests_properties(test_xaudio2_extensible PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_bink2_bitstream tests/test_bink2_bitstream.cpp)
+blackwall_enable_warnings(test_bink2_bitstream)
 target_link_libraries(test_bink2_bitstream PRIVATE Bink2Scarlett)
 if(WIN32)
     # The routing check in this test maps the synthetic bink_imports title with
@@ -2269,12 +2334,16 @@ if(WIN32)
     add_dependencies(test_bink2_bitstream bink_imports)
 endif()
 blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
+blackwall_enable_warnings(test_dstorage_guest)
 target_link_libraries(test_dstorage_guest PRIVATE xcrdapi blackwall_core)
 blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
+blackwall_enable_warnings(test_gameinput)
 target_link_libraries(test_gameinput PRIVATE GameInput)
 blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
+blackwall_enable_warnings(test_gameinput_hid)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
 blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
+blackwall_enable_warnings(test_gameinput_haptics)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
 # Issue #632: the reading getters, the raw HID report snapshot and the device
 # vtable answers. Device-free: pure synthetic reports through the COM vtable.
@@ -2290,6 +2359,7 @@ target_link_libraries(test_input_evidence PRIVATE GameInput)
 blackwall_enable_warnings(test_input_evidence)
 set_tests_properties(test_input_evidence PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
+blackwall_enable_warnings(test_xapu_opus)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
 
 # F61: the ABI struct layout contract suite, the rate-stretch controller and
@@ -2327,8 +2397,10 @@ blackwall_enable_warnings(test_impact_counter)
 target_sources(test_xapu_opus PRIVATE src/shims/opus_celt.cpp src/shims/opus_celt_tables.cpp
                                      src/shims/opus_range.cpp)
 blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
+blackwall_enable_warnings(test_chad_convolve)
 target_link_libraries(test_chad_convolve PRIVATE chad)
 blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
+blackwall_enable_warnings(test_acphal_heap)
 target_link_libraries(test_acphal_heap PRIVATE AcpHal)
 
 # Issue #408: the atomic persistence retry, the periodic memory telemetry
@@ -2341,8 +2413,10 @@ target_sources(test_i408_hardening PRIVATE src/shims/xma2_decoder.cpp src/shims/
 blackwall_enable_warnings(test_i408_hardening)
 
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
+blackwall_enable_warnings(test_shader_pipeline)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
+blackwall_enable_warnings(test_rdna2_cfg)
 # Issue #1007: RDNA2 structured IR to SPIR-V 1.5 emitter tests. Device-free
 # structural checks plus a live VulkanBackend compute dispatch and readback.
 blackwall_add_test(test_rdna2_spirv tests/test_rdna2_spirv.cpp)
@@ -2508,6 +2582,7 @@ blackwall_enable_warnings(test_f70_torture_harness)
 # warning scrolled past. Links the shim to drive its own BLACKWALL_GBV
 # switch. The debug-layer modes skip on a host without Graphics Tools.
 blackwall_add_test(test_f70_validation_matrix tests/test_f70_validation_matrix.cpp)
+blackwall_enable_warnings(test_f70_validation_matrix)
 target_link_libraries(test_f70_validation_matrix PRIVATE d3d12_xs)
 # Issue #634: the CTest skip contract. Every test that can skip returns exit
 # code 77 from the shared tests/skip_report.h helper and prints one
@@ -2548,6 +2623,7 @@ target_link_libraries(test_ffx_fsr_temporal PRIVATE
 )
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
+blackwall_enable_warnings(test_middleware_net)
 target_link_libraries(test_middleware_net PRIVATE
     Bink2Scarlett
     amd_fidelityfx_loader_xbox
@@ -2579,6 +2655,7 @@ if(WIN32)
 endif()
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
+blackwall_enable_warnings(test_scarlett_arena_e2e)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
 
 # F21: the full-stack Gen9 bring-up harness. One test that runs the whole runner:
@@ -2588,6 +2665,7 @@ target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
 # backend, and the console-layout texture leg. It drives the shims through their
 # exported ABI, so it links the DLL targets the title itself imports.
 blackwall_add_test(test_gen9_bringup_e2e tests/test_gen9_bringup_e2e.cpp)
+blackwall_enable_warnings(test_gen9_bringup_e2e)
 target_link_libraries(test_gen9_bringup_e2e PRIVATE
     d3d12_xs
     dstorage
@@ -2600,9 +2678,11 @@ target_link_libraries(test_gen9_bringup_e2e PRIVATE
 add_dependencies(test_gen9_bringup_e2e gen9_bringup blackwall)
 
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
+blackwall_enable_warnings(test_tier12_parity)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
 add_dependencies(test_tier12_parity xmem XboxBvhBuilder)
 blackwall_add_test(test_tier3_runtime tests/test_tier3_runtime.cpp)
+blackwall_enable_warnings(test_tier3_runtime)
 target_link_libraries(test_tier3_runtime PRIVATE dstorage)
 add_dependencies(test_scarlett_arena_e2e
     scarlett_arena

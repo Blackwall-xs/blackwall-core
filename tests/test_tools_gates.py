@@ -26,6 +26,7 @@ sys.path.insert(0, TOOLS_DIR)
 
 import check_ctest_skips  # noqa: E402
 import check_gates  # noqa: E402
+import classify_docs_only  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
 
@@ -215,6 +216,167 @@ class TestGateG3(unittest.TestCase):
             self.assertEqual(len(failures), 1)
             self.assertIn("G3: syntax error", failures[0])
             self.assertEqual(count, 1)
+
+
+class TestDocsOnlyClassifier(unittest.TestCase):
+    """The docs-only fast-path allowlist and classifier (issue #1080)."""
+
+    PURE_PYTHON_GATE_TESTS = (
+        "tests/test_compatibility_matrix.py",
+        "tests/test_doc_notes.py",
+        "tests/test_frame_diff.py",
+        "tests/test_gates_asset_policy.py",
+        "tests/test_isa_coverage_check.py",
+        "tests/test_redaction_check.py",
+        "tests/test_schema_docs.py",
+        "tests/test_stage4_bench_retry.py",
+        "tests/test_stage4_perf_gate.py",
+        "tests/test_test_labels.py",
+        "tests/test_tools_gates.py",
+    )
+
+    def test_every_pure_python_gate_test_is_allowlisted(self):
+        for path in self.PURE_PYTHON_GATE_TESTS:
+            with self.subTest(path=path):
+                self.assertTrue(classify_docs_only.is_docs_only_path(path))
+
+    def test_docs_and_readme_are_allowlisted(self):
+        self.assertTrue(classify_docs_only.is_docs_only_path("docs/TESTING.md"))
+        self.assertTrue(classify_docs_only.is_docs_only_path("docs/notes/issue-1080.md"))
+        self.assertTrue(classify_docs_only.is_docs_only_path("README.md"))
+
+    def test_build_inputs_are_not_allowlisted(self):
+        for path in (
+            "CMakeLists.txt",
+            "src/main.cpp",
+            ".github/workflows/ci.yml",
+            "tests/test_version.cpp",
+            "tests/test_tools_gates.cpp",
+            "tools/check_gates.py",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(classify_docs_only.is_docs_only_path(path))
+
+    def test_classify_paths_requires_a_non_empty_change_set(self):
+        self.assertFalse(classify_docs_only.classify_paths([]))
+        self.assertTrue(classify_docs_only.classify_paths(["docs/TESTING.md"]))
+        self.assertFalse(
+            classify_docs_only.classify_paths(["docs/TESTING.md", "CMakeLists.txt"])
+        )
+
+    def test_workflow_dispatch_never_skips_the_build(self):
+        def fail_git(args):
+            self.fail("workflow_dispatch must not query git: %r" % (args,))
+
+        self.assertFalse(
+            classify_docs_only.classify_change_set(
+                "workflow_dispatch", "base", "before", "head", git=fail_git
+            )
+        )
+
+    def test_pull_request_uses_a_three_dot_diff(self):
+        calls = []
+
+        def fake_git(args):
+            calls.append(args)
+            if args[:2] == ["cat-file", "-e"]:
+                return 0, ""
+            if args[:1] == ["diff"]:
+                return 0, "docs/TESTING.md\ntests/test_test_labels.py\n"
+            return 1, ""
+
+        self.assertTrue(
+            classify_docs_only.classify_change_set(
+                "pull_request", "base-sha", "", "head-sha", git=fake_git
+            )
+        )
+        self.assertEqual(calls[0], ["cat-file", "-e", "base-sha^{commit}"])
+        self.assertEqual(
+            calls[1],
+            ["diff", "--name-only", "--no-renames", "base-sha...head-sha"],
+        )
+
+    def test_push_without_previous_tip_falls_back_to_first_parent(self):
+        calls = []
+
+        def fake_git(args):
+            calls.append(args)
+            if args[:3] == ["rev-parse", "--verify", "HEAD^1"]:
+                return 0, "parent-sha\n"
+            if args[:2] == ["cat-file", "-e"]:
+                return 0, ""
+            if args[:1] == ["diff"]:
+                return 0, "README.md\n"
+            return 1, ""
+
+        self.assertTrue(
+            classify_docs_only.classify_change_set(
+                "push", "", "0" * 40, "head-sha", git=fake_git
+            )
+        )
+        self.assertIn(["rev-parse", "--verify", "HEAD^1"], calls)
+        self.assertIn(
+            ["diff", "--name-only", "--no-renames", "parent-sha..head-sha"],
+            calls,
+        )
+
+    def test_non_allowlisted_or_empty_change_set_runs_the_full_job(self):
+        def fake_git(output, code=0):
+            def run(args):
+                if args[:2] == ["cat-file", "-e"]:
+                    return 0, ""
+                if args[:1] == ["diff"]:
+                    return code, output
+                return 1, ""
+
+            return run
+
+        self.assertFalse(
+            classify_docs_only.classify_change_set(
+                "pull_request", "base", "", "head", git=fake_git("")
+            )
+        )
+        self.assertFalse(
+            classify_docs_only.classify_change_set(
+                "pull_request", "base", "", "head", git=fake_git("docs/a.md\nsrc/a.cpp\n")
+            )
+        )
+        self.assertFalse(
+            classify_docs_only.classify_change_set(
+                "pull_request", "base", "", "head", git=fake_git("docs/a.md\n", code=1)
+            )
+        )
+
+    def test_missing_base_commit_runs_the_full_job(self):
+        def fake_git(args):
+            if args[:2] == ["cat-file", "-e"]:
+                return 1, ""
+            return 0, "docs/a.md\n"
+
+        self.assertFalse(
+            classify_docs_only.classify_change_set(
+                "pull_request", "missing-base", "", "head", git=fake_git
+            )
+        )
+
+    def test_main_writes_the_github_output_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, "github-output.txt")
+            classify_docs_only.main(
+                {
+                    "EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_OUTPUT": output,
+                }
+            )
+            with open(output, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "docs_only=false\n")
+
+    def test_workflow_uses_the_shared_classifier_action(self):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertEqual(workflow.count("uses: ./.github/actions/classify-docs-only"), 6)
+        self.assertNotIn("echo \"docs_only=$docs_only\" >> \"$GITHUB_OUTPUT\"", workflow)
+        self.assertNotIn("tests/test_tools_gates\\.py|tests/test_doc_notes\\.py", workflow)
 
 
 class TestGenerateStatus(unittest.TestCase):

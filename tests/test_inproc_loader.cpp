@@ -696,7 +696,7 @@ int main() {
                 using ProbeRelocFn = uint64_t (*)();
                 using ProbeThrowFn = int (*)(int);
                 using ProbeTlsFn = int (*)();
-                const auto probe_reloc = reinterpret_cast<ProbeRelocFn>(
+                const auto unwind_probe_reloc = reinterpret_cast<ProbeRelocFn>(
                     image.GetExportAddress("ProbeRelocatedGlobal"));
                 const auto probe_throw = reinterpret_cast<ProbeThrowFn>(
                     image.GetExportAddress("ProbeThrowCatch"));
@@ -706,8 +706,8 @@ int main() {
                     image.GetExportAddress("ProbeMissingNamedStub"));
                 const auto probe_delay = reinterpret_cast<ProbeRelocFn>(
                     image.GetExportAddress("ProbeDelayLoadStub"));
-                SX_REQUIRE(probe_reloc && probe_throw && probe_tls && probe_named && probe_delay);
-                SX_REQUIRE(probe_reloc() == 0x5CA81E7700001234ull);
+                SX_REQUIRE(unwind_probe_reloc && probe_throw && probe_tls && probe_named && probe_delay);
+                SX_REQUIRE(unwind_probe_reloc() == 0x5CA81E7700001234ull);
                 SX_REQUIRE(probe_throw(round) == round + 1);
                 SX_REQUIRE(probe_tls() == 42);
                 int on_thread = 0;

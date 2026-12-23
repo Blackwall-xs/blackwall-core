@@ -224,7 +224,7 @@ public:
         for (const std::vector<uint8_t>* bytes :
              {&stages.vs, &stages.ps, &stages.gs, &stages.hs, &stages.ds, &cached}) {
             if (bytes->empty()) continue;
-            blocks_.emplace_back(bytes->size(), 0xCD);
+            blocks_.emplace_back(bytes->size(), uint8_t{0xCD});
             blocks_.back().front() = 0xCD;
             blocks_.back().back() = 0xCD;
         }

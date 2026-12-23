@@ -236,6 +236,14 @@ BLACKWALL_XGR_API XGameResult XAsyncGetResult(
 // ---------------------------------------------------------------------------
 // XSystem.h
 // ---------------------------------------------------------------------------
+// The version fields are read both as four 16-bit components and as one
+// 64-bit value, the shape the console header uses. MSVC reports the anonymous
+// struct inside the anonymous union as C4201 at /W4; the layout is intentional
+// and matches the ABI, so silence that one warning around the declaration.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4201)
+#endif
 struct XVersion {
     union {
         struct {
@@ -247,6 +255,9 @@ struct XVersion {
         uint64_t Value;
     };
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct XSystemAnalyticsInfo {
     XVersion osVersion;

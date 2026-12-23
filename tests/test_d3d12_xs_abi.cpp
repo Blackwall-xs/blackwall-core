@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -335,6 +337,7 @@ int RunComSamplerSlotDecodeLive(void* device) {
         SX_CHECK_EQ(D3D12XboxGetConsoleSamplerSlotStats(&counters), 0);
         SX_CHECK_EQ(counters.Decoded, decoded);
         SX_CHECK_EQ(counters.Fallback, fallback);
+        return 0;
     };
     expect_counters(0, 0);
     const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
@@ -2262,6 +2265,7 @@ int RunConsoleSamplerSlotDecodeDeviceFree() {
         const ConsoleSamplerSlotPlan bad_plan = plan_of(bad, sizeof(bad));
         SX_CHECK(!bad_plan.decoded);
         SX_CHECK_EQ(bad_plan.desc.filter, linear_wrap.filter);
+        return 0;
     };
     invalid(1u, 4u);
     invalid(2u, 9u);

@@ -35,6 +35,8 @@
 // skip through the CTest skip contract (`tests/skip_report.h`, exit 77) and
 // CTest lists the test as Skipped.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "sx_check.h"
 #include "skip_report.h"
 
@@ -788,7 +790,7 @@ struct ProgramAsm {
         program.stage = HwStage::Cs;
         program.wave64 = false;
         program.threads = {64u, 1u, 1u};
-        program.vgprs = vgprs;
+        program.vgprs = static_cast<uint16_t>(vgprs);
         program.sgprs = 32;
         program.lds_bytes = 1024u;
         program.code = code;

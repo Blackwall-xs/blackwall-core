@@ -418,7 +418,8 @@ void Test64KMipTail() {
         SX_REQUIRE(p.MipLayout[m].SizeBytes == sizes[m]);
         SX_REQUIRE(p.MipLayout[m].Reserved64 == (m >= 2 ? 1u : 0u));
         SX_REQUIRE(p.MipLayout[m].SwizzleMode ==
-                   (m >= 2 ? XG_SWIZZLE_MODE_256B_S : XG_SWIZZLE_MODE_64KB_S));
+                   static_cast<uint32_t>(m >= 2 ? XG_SWIZZLE_MODE_256B_S
+                                                 : XG_SWIZZLE_MODE_64KB_S));
     }
     // The tail block is one 64 KB block, and the smallest mip is an 8x8 region
     // inside it.
@@ -847,7 +848,7 @@ void TestParallelDetile() {
         for (uint32_t mip = 0; mip < l->MipLevels; ++mip) {
             const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[mip];
             const uint32_t pitch = m.WidthElements * 4;
-            staging.emplace_back(static_cast<size_t>(pitch) * m.HeightElements, 0);
+            staging.emplace_back(static_cast<size_t>(pitch) * m.HeightElements, uint8_t{0});
             xg::DirtyCopyRequest request;
             request.mip = mip;
             request.slice = slice;

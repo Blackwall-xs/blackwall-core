@@ -86,8 +86,8 @@ int main() {
         bytes[0] = 'M';
         bytes[1] = 'Z';
         MalformedPeFile file("truncated_dos_header", bytes);
-        auto st = blackwall::InspectPeFile(file.path().string(), redirects, info);
-        SX_REQUIRE(!st.ok());
+        auto st_truncated = blackwall::InspectPeFile(file.path().string(), redirects, info);
+        SX_REQUIRE(!st_truncated.ok());
     }
 
     // b) Valid 64-byte DOS header ("MZ") with out-of-bounds e_lfanew past EOF.
@@ -98,8 +98,8 @@ int main() {
         uint32_t e_lfanew = 0x10000000u;
         std::memcpy(bytes.data() + 0x3c, &e_lfanew, 4);
         MalformedPeFile file("out_of_bounds_efanew", bytes);
-        auto st = blackwall::InspectPeFile(file.path().string(), redirects, info);
-        SX_REQUIRE(!st.ok());
+        auto st_efanew = blackwall::InspectPeFile(file.path().string(), redirects, info);
+        SX_REQUIRE(!st_efanew.ok());
     }
 
     // c) Valid DOS header pointing to an invalid PE signature ("NOPE").
@@ -114,8 +114,8 @@ int main() {
         bytes[66] = 'P';
         bytes[67] = 'E';
         MalformedPeFile file("invalid_pe_signature", bytes);
-        auto st = blackwall::InspectPeFile(file.path().string(), redirects, info);
-        SX_REQUIRE(!st.ok());
+        auto st_badsig = blackwall::InspectPeFile(file.path().string(), redirects, info);
+        SX_REQUIRE(!st_badsig.ok());
     }
 
     // d) Valid PE32+ header ("PE\0\0", machine 0x8664) with NumberOfSections = 0.
@@ -134,8 +134,8 @@ int main() {
         std::memcpy(bytes.data() + 68, &machine, 2);
         std::memcpy(bytes.data() + 70, &num_sections, 2);
         MalformedPeFile file("pe32plus_zero_sections", bytes);
-        auto st = blackwall::InspectPeFile(file.path().string(), redirects, info);
-        SX_REQUIRE(!st.ok());
+        auto st_nosections = blackwall::InspectPeFile(file.path().string(), redirects, info);
+        SX_REQUIRE(!st_nosections.ok());
     }
 
     std::cout << "[test_pe_loader] PASSED (imports=" << info.imports.size() << ")\n";

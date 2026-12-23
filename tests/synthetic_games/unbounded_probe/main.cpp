@@ -13,6 +13,8 @@
 // shape a retail title presents in. That covers the cap stop on a thread the
 // guest entry's SEH frame does not cover (issue #834 review).
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdint>
 #include <cstdlib>
 #include <thread>

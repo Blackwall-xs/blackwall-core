@@ -6,6 +6,8 @@
 // profile handling. blackwall-core carries no bundled game profiles: this
 // test ships none and checks none by name.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "sx_check.h"
 
 #include <algorithm>
@@ -740,8 +742,8 @@ int main() {
     {
         const std::string path = TempProfilePath("PRECEDENCE");
         WriteProfile(path, "{\"prefer_warp\": true, \"skip_bink\": false}");
-        putenv(const_cast<char*>("BLACKWALL_PREFER_WARP=0"));
-        putenv(const_cast<char*>("BLACKWALL_SKIP_BINK=1"));
+        _putenv_s("BLACKWALL_PREFER_WARP", "0");
+        _putenv_s("BLACKWALL_SKIP_BINK", "1");
 
         blackwall::TitleProfile profile;
         auto st = blackwall::LoadTitleProfile(path, profile);

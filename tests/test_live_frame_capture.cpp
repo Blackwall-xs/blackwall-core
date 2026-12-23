@@ -38,7 +38,6 @@
 #include "blackwall/gpu/frame_replay.h"
 #include "blackwall/gpu/live_frame_capture.h"
 #include "blackwall/gpu/shader_ir.h"
-#include "sx_check.h"
 
 // Issue #1000: thread-local allocation counting for the recorder hot path. Only
 // the thread that arms the flag counts, so the background formatter thread of
@@ -718,9 +717,9 @@ int TestGpuFlightRecorder() {
     // and the recorder stays live while the switch stays armed.
     {
         GpuBurstFlightRecorder armed_burst;
-        std::vector<std::string> burst_blocks;
+        std::vector<std::string> armed_burst_blocks;
         armed_burst.SetSink(
-            [&burst_blocks](const std::string& text) { burst_blocks.push_back(text); });
+            [&armed_burst_blocks](const std::string& text) { armed_burst_blocks.push_back(text); });
         armed_burst.SetSwitchArmed(true);
         armed_burst.NoteAnomaly(capture::kGpuFlightAnomalyPresentRefused);
         for (std::uint64_t frame = 0; frame < 4; ++frame) {
@@ -729,11 +728,11 @@ int TestGpuFlightRecorder() {
             armed_burst.FinishFrame();
         }
         SX_CHECK(armed_burst.burst_count() == 1);
-        SX_CHECK(burst_blocks.size() == 1);
+        SX_CHECK(armed_burst_blocks.size() == 1);
         SX_CHECK(armed_burst.active());
-        SX_CHECK(burst_blocks[0].find("switch_armed=1 ") != std::string::npos);
-        SX_CHECK(burst_blocks[0].find("anomaly=2 ") != std::string::npos);
-        SX_CHECK(burst_blocks[0].find("frames=4") != std::string::npos);
+        SX_CHECK(armed_burst_blocks[0].find("switch_armed=1 ") != std::string::npos);
+        SX_CHECK(armed_burst_blocks[0].find("anomaly=2 ") != std::string::npos);
+        SX_CHECK(armed_burst_blocks[0].find("frames=4") != std::string::npos);
         armed_burst.SetSwitchArmed(false);
         SX_CHECK(!armed_burst.active());
     }

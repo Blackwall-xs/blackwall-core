@@ -6,6 +6,9 @@
 // zlib source, a GDeflate tile stream, a BCPack block source, a swizzled
 // destination, physical-memory views, and the queue's fence signals,
 // cancellation, query and error record.
+
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1023,15 +1026,15 @@ int main() {
         // was written for the request that decoded, and the same request again is
         // answered from the disk without decoding.
         {
-            std::vector<uint8_t> again(4096, 0);
+            std::vector<uint8_t> again_blocks(4096, 0);
             Request rsame = rbc;
-            rsame.destination = again.data();
+            rsame.destination = again_blocks.data();
             VCall<void>(mem_queue, kEnqueueRequest, &rsame);
             VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
             VCall<void>(mem_queue, kSubmit);
             SX_CHECK(WaitComplete(status, 0));
             SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
-            SX_CHECK(again == blocks);
+            SX_CHECK(again_blocks == blocks);
             blackwall::io::BcPackCacheStats cache_stats{};
             SX_CHECK(BlackwallDStorageGuestBcPackCacheStats(&cache_stats) == 0);
             SX_CHECK(cache_stats.stores == 1 && cache_stats.hits == 1);

@@ -48,7 +48,7 @@
 // 4, an AMD ID no window names, another vendor, and the driver-age warning the
 // probe prints for an RDNA 3 or 4 board whose driver answers no D3D12_OPTIONS22.
 
-#include "sx_check.h"
+#define _CRT_SECURE_NO_WARNINGS
 
 #include <cstdint>
 #include <cstdio>

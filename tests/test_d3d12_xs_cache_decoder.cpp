@@ -46,6 +46,10 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/structural_validators.h"
 
+#undef SX_CHECK
+#undef SX_CHECK_EQ
+#undef SX_REQUIRE
+
 #define SX_CHECK(cond)                                                                \
     do {                                                                              \
         if (!(cond)) {                                                                \
@@ -517,7 +521,6 @@ int TestDecodes() {
         // class.  A pixel program's interpolated input feeds the store, so the
         // held value is f32.
         {
-            constexpr uint32_t kMubufStoreDword = 0x01cu;
             std::vector<uint8_t> code;
             // v4 = interp(attribute 0, channel 0), held as an f32.
             put(code, (0x32u << 26) | (4u << 18) | (0u << 10) | (0u << 8) | 0u);
@@ -1265,10 +1268,10 @@ int TestRecordsLiveOnWarp() {
     // stage is still refused with its own answer and counted as refused.
     {
         BlackwallResetPipelineCacheDescStats();
-        D3D12XBOX_PIPELINE_CACHE_DESC_STATS before{};
-        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&before), 0);
-        SX_CHECK_EQ(before.Seen, uint64_t{0});
-        SX_CHECK_EQ(before.DepthOnly, uint64_t{0});
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS before_stats{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&before_stats), 0);
+        SX_CHECK_EQ(before_stats.Seen, uint64_t{0});
+        SX_CHECK_EQ(before_stats.DepthOnly, uint64_t{0});
 
         const std::vector<uint8_t> vertex_only_record =
             BuildRecord(root_signature, fixed_function, second_structure, vs_code, vs_meta, {},

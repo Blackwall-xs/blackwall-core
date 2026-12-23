@@ -48,6 +48,8 @@
 // part, and a count word that does not fit its count buffer is refused instead of
 // copied from outside it.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +72,9 @@
 namespace gpu = blackwall::gpu;
 
 namespace {
+
+#undef SX_CHECK
+#undef SX_CHECK_EQ
 
 #define SX_CHECK(cond)                                                       \
     do {                                                                     \
@@ -612,6 +617,7 @@ bool CloseSubmitReset(Live& live) {
 // Zeroes a device-local buffer through the CPU's copy of it, so the dwords a
 // clamped dispatch should not reach are known to hold nothing before it runs.
 bool ZeroBuffer(Live& live, void* resource, uint32_t bytes) {
+    (void)live;
     void* mapped = nullptr;
     if (CallGuest(resource, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) != 0 ||
         mapped == nullptr) {

@@ -65,44 +65,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Run sccache-cache
         if: steps.changes.outputs.docs_only != 'true'
@@ -352,44 +319,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Run sccache-cache
         if: steps.changes.outputs.docs_only != 'true'
@@ -522,44 +456,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Configure CMake
         if: steps.changes.outputs.docs_only != 'true'
@@ -589,44 +490,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Configure CMake
         if: steps.changes.outputs.docs_only != 'true'
@@ -655,44 +523,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Configure CMake
         if: steps.changes.outputs.docs_only != 'true'
@@ -738,44 +573,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Issue #920: docs-only fast path. A pull request or main push whose
-      # change set is non-empty and entirely inside the docs and gate-test
-      # allowlist skips the compile, test and measurement steps below and
-      # still reports this job as success. workflow_dispatch, an empty diff,
-      # or any path outside the allowlist runs the full job. pull_request
-      # uses a three-dot diff against the PR base sha; push diffs the pushed
-      # range from the previous tip (github.event.before), falling back to
-      # the head first parent when the previous tip is absent.
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
       - name: Classify changed files for the docs-only fast path
         id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          docs_only=false
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              range="${base}...${GITHUB_SHA}"
-            else
-              base="$PUSH_BEFORE"
-              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
-              fi
-              range="${base}..${GITHUB_SHA}"
-            fi
-            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
-              changed="$(git diff --name-only --no-renames "$range")"
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
-                docs_only=true
-              fi
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/classify-docs-only
 
       - name: Configure CMake with ASan and UBSan
         if: steps.changes.outputs.docs_only != 'true'

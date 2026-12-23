@@ -1,0 +1,27 @@
+name: Classify docs-only changes
+description: >-
+  Compute the docs_only output for the docs-only fast path from the allowlist
+  in tools/classify_docs_only.py. A pull request or main push whose change set
+  is non-empty and entirely inside the docs and pure-Python gate-test allowlist
+  sets docs_only=true; workflow_dispatch, an empty diff, or any path outside the
+  allowlist sets docs_only=false.
+outputs:
+  docs_only:
+    description: "'true' when the change set may skip the C++ build work"
+    value: ${{ steps.classify.outputs.docs_only }}
+runs:
+  using: composite
+  steps:
+    - name: Classify changed files for the docs-only fast path
+      id: classify
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          python "$GITHUB_WORKSPACE/tools/classify_docs_only.py"
+        else
+          python3 "$GITHUB_WORKSPACE/tools/classify_docs_only.py"
+        fi

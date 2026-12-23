@@ -58,6 +58,9 @@
 // and, for the equality form, the values seen, and they end the run instead of
 // unwinding, so a failure in a void test names itself before anything else
 // runs.
+#undef SX_CHECK
+#undef SX_CHECK_EQ
+
 #define SX_CHECK(cond)                                                             \
     do {                                                                           \
         if (!(cond)) {                                                             \

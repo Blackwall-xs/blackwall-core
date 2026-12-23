@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -681,25 +683,25 @@ int main() {
   // immediately after starting the async call must not free it before the
   // worker runs.
   {
-    XTaskQueueHandle manual_q = nullptr;
+    XTaskQueueHandle async_q = nullptr;
     CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_Manual,
-                           XTaskQueueDispatchMode_Manual, &manual_q) == XGR_S_OK &&
-          manual_q != nullptr);
+                           XTaskQueueDispatchMode_Manual, &async_q) == XGR_S_OK &&
+          async_q != nullptr);
 
     XAsyncBlock user_ab{};
-    user_ab.queue = manual_q;
+    user_ab.queue = async_q;
     CHECK(XUserAddAsync(XUserAddOptions_AddDefaultUserSilently, &user_ab) ==
           XGR_S_OK);
-    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XTaskQueueDispatch(async_q, XTaskQueuePort_Work, 1000) == true);
     XUserHandle temp_user = nullptr;
     CHECK(XUserAddResult(&user_ab, &temp_user) == XGR_S_OK && temp_user != nullptr);
     XAsyncBlock init_ab{};
-    init_ab.queue = manual_q;
+    init_ab.queue = async_q;
     CHECK(XGameSaveInitializeProviderAsync(
               temp_user, "00000000-0000-0000-0000-00005ca00002", false, &init_ab) ==
           XGR_S_OK);
     XUserCloseHandle(temp_user);
-    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XTaskQueueDispatch(async_q, XTaskQueuePort_Work, 1000) == true);
     XGameSaveProviderHandle temp_provider = nullptr;
     CHECK(XGameSaveInitializeProviderResult(&init_ab, &temp_provider) ==
               XGR_S_OK &&
@@ -720,19 +722,19 @@ int main() {
               reinterpret_cast<const uint8_t *>(async_payload.data()),
               async_payload.size()) == XGR_S_OK);
     XAsyncBlock held_submit{};
-    held_submit.queue = manual_q;
+    held_submit.queue = async_q;
     CHECK(XGameSaveSubmitUpdateAsync(held_update, &held_submit) == XGR_S_OK);
     XGameSaveCloseUpdate(held_update);
-    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XTaskQueueDispatch(async_q, XTaskQueuePort_Work, 1000) == true);
     CHECK(XGameSaveSubmitUpdateResult(&held_submit) == XGR_S_OK);
 
     const char *held_names[] = {"hold.dat"};
     XAsyncBlock held_read{};
-    held_read.queue = manual_q;
+    held_read.queue = async_q;
     CHECK(XGameSaveReadBlobDataAsync(held_container, held_names, 1, &held_read) ==
           XGR_S_OK);
     XGameSaveCloseContainer(held_container);
-    CHECK(XTaskQueueDispatch(manual_q, XTaskQueuePort_Work, 1000) == true);
+    CHECK(XTaskQueueDispatch(async_q, XTaskQueuePort_Work, 1000) == true);
     CHECK(XAsyncGetStatus(&held_read, true) == XGR_S_OK);
     size_t held_size = 0;
     CHECK(XAsyncGetResultSize(&held_read, &held_size) == XGR_S_OK &&
@@ -745,7 +747,7 @@ int main() {
     CHECK(held_count == 1 && held_blob[0].info.size == async_payload.size());
     CHECK(std::memcmp(held_blob[0].data, async_payload.data(),
                       async_payload.size()) == 0);
-    XTaskQueueCloseHandle(manual_q);
+    XTaskQueueCloseHandle(async_q);
   }
 
   // Blob delete + verify empty enumeration
@@ -885,8 +887,8 @@ int main() {
   {
     XUserLocalId lid{};
     CHECK(XUserGetLocalId(user, &lid) == XGR_S_OK);
-    uint64_t xuid = 0;
-    CHECK(XUserGetId(user, &xuid) == XGR_S_OK);
+    uint64_t user_xuid = 0;
+    CHECK(XUserGetId(user, &user_xuid) == XGR_S_OK);
 
     XUserHandle by_local = nullptr;
     CHECK(XUserFindUserByLocalId(lid, &by_local) == XGR_S_OK &&
@@ -895,7 +897,7 @@ int main() {
     XUserCloseHandle(by_local);
 
     XUserHandle by_id = nullptr;
-    CHECK(XUserFindUserById(xuid, &by_id) == XGR_S_OK && by_id != nullptr);
+    CHECK(XUserFindUserById(user_xuid, &by_id) == XGR_S_OK && by_id != nullptr);
     CHECK(XUserCompare(user, by_id) == 0);
     XUserCloseHandle(by_id);
 
@@ -983,19 +985,19 @@ int main() {
     CHECK(XUserDuplicateHandle(user, &dup_user) == XGR_S_OK &&
           dup_user == user);
     uint64_t dup_xuid = 0;
-    CHECK(XUserGetId(dup_user, &dup_xuid) == XGR_S_OK && dup_xuid == xuid);
+    CHECK(XUserGetId(dup_user, &dup_xuid) == XGR_S_OK && dup_xuid == user_xuid);
     XUserCloseHandle(dup_user);
     CHECK(XSystemIsHandleValid(user));
 
     // Gamertag component & insufficient-buffer / null-guard checks
-    size_t gt_used = 0;
+    size_t gt_used_local = 0;
     CHECK(XUserGetGamertag(user, XUserGamertagComponent_UniqueModern, 0,
-                           nullptr, &gt_used) == XGR_E_NOT_SUFFICIENT_BUFFER &&
-          gt_used > 1);
+                           nullptr, &gt_used_local) == XGR_E_NOT_SUFFICIENT_BUFFER &&
+          gt_used_local > 1);
     char tiny_gt[2]{};
     CHECK(XUserGetGamertag(user, XUserGamertagComponent_UniqueModern,
                            sizeof(tiny_gt), tiny_gt,
-                           &gt_used) == XGR_E_NOT_SUFFICIENT_BUFFER);
+                           &gt_used_local) == XGR_E_NOT_SUFFICIENT_BUFFER);
     CHECK(XUserCheckPrivilege(nullptr, XUserPrivilegeOptions_None,
                               XUserPrivilege_Multiplayer, nullptr,
                               nullptr) == XGR_E_INVALIDARG);
@@ -1319,9 +1321,9 @@ int main() {
     CHECK(XGameSaveCreateContainer(gs_p, "f18_tail", &gs_c) == XGR_S_OK);
     XGameSaveUpdateHandle gs_u = nullptr;
     CHECK(XGameSaveCreateUpdate(gs_c, "f18_tail", &gs_u) == XGR_S_OK);
-    const uint8_t payload[4] = {1, 2, 3, 4};
-    CHECK(XGameSaveSubmitBlobWrite(gs_u, "alpha_blob", payload, sizeof(payload)) == XGR_S_OK);
-    CHECK(XGameSaveSubmitBlobWrite(gs_u, "beta_blob", payload, sizeof(payload)) == XGR_S_OK);
+    const uint8_t save_payload[4] = {1, 2, 3, 4};
+    CHECK(XGameSaveSubmitBlobWrite(gs_u, "alpha_blob", save_payload, sizeof(save_payload)) == XGR_S_OK);
+    CHECK(XGameSaveSubmitBlobWrite(gs_u, "beta_blob", save_payload, sizeof(save_payload)) == XGR_S_OK);
     CHECK(XGameSaveSubmitUpdate(gs_u) == XGR_S_OK);
     XGameSaveCloseUpdate(gs_u);
 
@@ -1847,13 +1849,13 @@ int main() {
         // Async install of a package that is not installed: the begin call
         // schedules, the completion carries the not-installed result, and the
         // result reports it without a monitor.
-        XAsyncBlock missing_async{};
+        XAsyncBlock missing_pkg_async{};
         CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, other_package, 1,
                                                                   &tag_selector, 1000u, false,
-                                                                  &missing_async) == XGR_S_OK);
-        CHECK(XAsyncGetStatus(&missing_async, true) == kNoPackageId);
+                                                                  &missing_pkg_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&missing_pkg_async, true) == kNoPackageId);
         uint64_t missing_async_monitor = 7ull;
-        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &missing_async,
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &missing_pkg_async,
                                                                     &missing_async_monitor) ==
               kNoPackageId);
         CHECK(missing_async_monitor == 0ull);
@@ -2030,10 +2032,10 @@ int main() {
     CHECK(TableSlot<FnPathSize>(table, 27)(table, handle, &size) == XGR_S_OK);
     CHECK(size == expected.size() + 1u);
     std::string path(size, '\0');
-    size_t used = 0;
-    CHECK(TableSlot<FnPath>(table, 31)(table, handle, path.size(), path.data(), &used) ==
+    size_t path_used = 0;
+    CHECK(TableSlot<FnPath>(table, 31)(table, handle, path.size(), path.data(), &path_used) ==
           XGR_S_OK);
-    CHECK(used == size);
+    CHECK(path_used == size);
     path.pop_back();
     CHECK(path == expected);
     CHECK(TableSlot<FnCloseMount>(table, 26)(table, handle));

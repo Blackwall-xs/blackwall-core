@@ -371,22 +371,22 @@ void TestCommandQueue() {
     // 4. PCM copy keeps the bytes and zero fills the tail.
     {
         const float samples[4] = {0.25f, -0.5f, 0.75f, -1.0f};
-        float out[8];
-        for (float& v : out) v = 9.0f;
+        float pcm_out[8];
+        for (float& v : pcm_out) v = 9.0f;
         XAPU_COMMAND_ID command{};
         command.CommandType = XAPU_COMMAND_PCM_COPY;
         command.InputBuffer = samples;
         command.InputSize = sizeof(samples);
-        command.OutputBuffer = out;
-        command.OutputSize = sizeof(out);
+        command.OutputBuffer = pcm_out;
+        command.OutputSize = sizeof(pcm_out);
         CHECK_EQ(XApuEnqueueCommand(apu, &command, nullptr), 0);
         XAPU_RESULT result{};
         CHECK_EQ(XApuDequeueResult(apu, &result), 0);
         CHECK_EQ(result.Status, 0);
-        CHECK_EQ(result.BytesWritten, static_cast<uint32_t>(sizeof(out)));
-        CHECK(std::memcmp(out, samples, sizeof(samples)) == 0);
-        CHECK_EQ(out[4], 0.0f);
-        CHECK_EQ(out[7], 0.0f);
+        CHECK_EQ(result.BytesWritten, static_cast<uint32_t>(sizeof(pcm_out)));
+        CHECK(std::memcmp(pcm_out, samples, sizeof(samples)) == 0);
+        CHECK_EQ(pcm_out[4], 0.0f);
+        CHECK_EQ(pcm_out[7], 0.0f);
     }
 
     // 5. A NOP zeroes whatever the caller left in the output buffer, and the
