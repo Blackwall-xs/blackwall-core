@@ -3910,6 +3910,10 @@ struct XboxD3D12DescriptorHeapProxy {
     // through. It is null on a heap the host made whole, which is every heap of a
     // run that did not arm the mirror.
     std::unique_ptr<blackwall::gpu::DescriptorMirror> mirror;
+    // Issue #1077: the heap's bounded descriptor-write pre-copy queue, offered
+    // an entry on every write into a twinned slot while BLACKWALL_BUFAHEAD_PRECOPY
+    // is armed and drained on a strict per-frame budget at the frame boundary.
+    blackwall::gpu::BufaheadPrecopyQueue bufahead;
     // The host device behind the heap, so a recycled slot can be cleared with a
     // null view before it is written again.
     ID3D12Device* native_device = nullptr;
@@ -4030,6 +4034,11 @@ std::atomic<uint32_t> g_heap_proxy_count{0};
 // whose mirrors are untwinned (the default off switch) does no lock or loop
 // work there.
 std::atomic<uint32_t> g_twinned_mirror_count{0};
+// Issue #1077: the bounded descriptor-write pre-copy queue counters the
+// descriptor write path and the frame boundary move, declared ahead of both.
+std::atomic<uint64_t> g_bufahead_precopy_enqueued{0};
+std::atomic<uint64_t> g_bufahead_precopy_drained{0};
+std::atomic<uint64_t> g_bufahead_precopy_refused{0};
 // F44: the bulk descriptor copies that were staged one descriptor at a time and
 // those that were refused, so a run can say the staging path was really taken
 // and a refused copy is not a silent no-op.
@@ -4336,6 +4345,18 @@ void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_
     if (heap->mirror->twin_slots()) {
         heap->mirror->NoteBinding(console_slot, resource_token,
                                   blackwall::gpu::DescriptorUavKindOfSlotKind(kind));
+        // Issue #1077: with the bufahead switch armed, the descriptor write
+        // offers the slot's fixed-size record to the heap's bounded pre-copy
+        // queue. An entry the item, byte or per-item cap refuses is counted
+        // and dropped; the execute-time sync still owns correctness.
+        if (blackwall::gpu::BufaheadPrecopyEnabled() && heap->increment != 0) {
+            const uint64_t generation = heap->mirror->SlotGeneration(console_slot);
+            if (heap->bufahead.Enqueue(console_slot, heap->increment, generation).ok()) {
+                g_bufahead_precopy_enqueued.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_bufahead_precopy_refused.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 }
 
@@ -4458,6 +4479,46 @@ void SyncMirroredHeapsBeforeExecute() {
         copy.heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type);
         for (const blackwall::gpu::DescriptorMirrorSync& entry : pass.slots) {
             heap->mirror->CopySyncedSlot(entry, &CopySyncedMirrorDescriptor, &copy);
+        }
+    }
+    ReleaseHeapProxySnapshot(heaps);
+}
+
+// Issue #1077: the frame-boundary drain of the bounded descriptor-write
+// pre-copy queues. Each twinned heap opens a frame, drains at most the frame's
+// item and byte budget, and copies each drained entry from its write twin into
+// its read view when the slot still holds the generation the write left on it.
+// The execute-time sync stays the correctness authority: it re-checks the
+// generation and copies anything this pass skipped or that changed since.
+void ServiceBufaheadPrecopyFrameBoundary() {
+    if (!blackwall::gpu::BufaheadPrecopyEnabled()) return;
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
+    std::vector<XboxD3D12DescriptorHeapProxy*> heaps = SnapshotHeapProxies();
+    std::vector<blackwall::gpu::BufaheadPrecopyEntry> drained;
+    for (XboxD3D12DescriptorHeapProxy* heap : heaps) {
+        if (heap == nullptr || heap->mirror == nullptr || !heap->mirror->twin_slots()) continue;
+        heap->bufahead.BeginFrame();
+        if (heap->native_device == nullptr || heap->increment == 0) continue;
+        if (heap->bufahead.DrainFrame(drained) == 0) continue;
+        for (const blackwall::gpu::BufaheadPrecopyEntry& entry : drained) {
+            if (entry.bytes != heap->increment) continue;
+            if (!heap->mirror->SlotStale(entry.slot)) continue;
+            if (heap->mirror->SlotGeneration(entry.slot) != entry.generation) continue;
+            const uint32_t twin = heap->mirror->TwinSlot(entry.slot);
+            // On a twinned mirror the host slot a console slot maps to is its
+            // read slot; the write twin is that slot offset into the twin half.
+            const uint32_t read = heap->mirror->HostSlot(entry.slot);
+            if (twin == blackwall::gpu::kInvalidDescriptorSlot ||
+                read == blackwall::gpu::kInvalidDescriptorSlot || twin == read) {
+                continue;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = heap->cpu_start;
+            dst.ptr += static_cast<SIZE_T>(read) * heap->increment;
+            D3D12_CPU_DESCRIPTOR_HANDLE src = heap->cpu_start;
+            src.ptr += static_cast<SIZE_T>(twin) * heap->increment;
+            heap->native_device->CopyDescriptorsSimple(
+                1, dst, src, static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type));
+            g_bufahead_precopy_drained.fetch_add(1, std::memory_order_relaxed);
         }
     }
     ReleaseHeapProxySnapshot(heaps);
@@ -9968,6 +10029,11 @@ std::atomic<uint64_t> g_immutable_range_skips{0};
 std::atomic<uint64_t> g_transient_const_fills{0};
 std::atomic<uint64_t> g_transient_const_fill_bytes{0};
 std::atomic<uint64_t> g_transient_const_closes{0};
+// Issue #1077: list-close indirect record zeroing and the bounded descriptor
+// write pre-copy queue, both behind class B switches off by default.
+std::atomic<uint64_t> g_indirect_close_zeroed_records{0};
+std::atomic<uint64_t> g_indirect_close_zeroed_words{0};
+std::atomic<uint64_t> g_indirect_close_closes{0};
 std::mutex g_buffer_shadows_mutex;
 std::unordered_map<uint64_t, XboxD3D12ResourceProxy*> g_buffer_shadows;
 
@@ -12662,6 +12728,25 @@ struct XboxD3D12GraphicsCommandListProxy {
     // Issue #998: transient-pool execute-read constant table fills recorded on
     // this list, copied on the recording thread when the list closes.
     blackwall::gpu::ListCloseTransientConstantFills transient_const_fills;
+    // Issue #1077: the shape of every ExecuteIndirect call recorded on this
+    // list while BLACKWALL_ZERO_INDIRECT_AT_CLOSE is armed, kept so the list
+    // close can zero the count words of the records the call never runs. The
+    // signature's arguments are copied at record time because the guest may
+    // release the signature before the list closes.
+    struct IndirectCloseRecord {
+        static constexpr uint32_t kMaxArgs = 8;
+        XboxD3D12ResourceProxy* arguments = nullptr;
+        uint64_t argument_offset = 0;
+        XboxD3D12ResourceProxy* counts = nullptr;
+        uint64_t count_offset = 0;
+        uint32_t max_count = 0;
+        uint32_t stride = 0;
+        uint32_t kind = 0;
+        uint32_t arg_count = 0;
+        uint32_t arg_type[kMaxArgs] = {};
+        uint32_t arg_dwords[kMaxArgs] = {};
+    };
+    std::vector<IndirectCloseRecord> indirect_close_records;
 #endif
 };
 void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy) {
@@ -13526,6 +13611,87 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListGetType(void* self, uintptr_t, uintptr_t,
 #endif
     return 0;
 }
+#if defined(_WIN32)
+// Issue #1077: zeroes the count words of the indirect argument records a
+// closing list recorded that the call never runs. For each recorded call the
+// effective count is the count-buffer word bounded by the call's own maximum
+// (or every record when it reads no count buffer); the words of the records
+// past that count are zeroed in the CPU-mappable argument buffer, so a stale
+// or never-written count there cannot turn into a draw or a dispatch of an
+// undefined size. The used records are left exactly as the call wrote them.
+// Answers the count words zeroed and moves the stats counters.
+uint64_t ApplyIndirectCloseZeroing(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (obj == nullptr) return 0;
+    uint64_t zeroed_records = 0;
+    uint64_t zeroed_words = 0;
+    for (const auto& record : obj->indirect_close_records) {
+        if (record.arguments == nullptr || record.arguments->pc_res == nullptr) continue;
+        if (record.stride == 0 || record.arg_count == 0 || record.max_count == 0) continue;
+        ID3D12Resource* args = record.arguments->pc_res;
+        const D3D12_RESOURCE_DESC desc = args->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) continue;
+        const uint64_t total = static_cast<uint64_t>(record.max_count) * record.stride;
+        if (record.argument_offset > desc.Width || total > desc.Width - record.argument_offset) {
+            continue;
+        }
+        // The count the call runs: the count buffer's word, bounded by the
+        // call's maximum, or every record when no count buffer is read.
+        uint32_t effective = record.max_count;
+        if (record.counts != nullptr) {
+            ID3D12Resource* counts = record.counts->pc_res;
+            if (counts == nullptr) continue;
+            void* mapped_counts = nullptr;
+            const D3D12_RANGE count_range{static_cast<SIZE_T>(record.count_offset),
+                                          static_cast<SIZE_T>(record.count_offset + 4)};
+            if (FAILED(counts->Map(0, &count_range, &mapped_counts)) || mapped_counts == nullptr) {
+                continue;
+            }
+            uint32_t word = 0;
+            std::memcpy(&word,
+                        static_cast<const uint8_t*>(mapped_counts) + record.count_offset,
+                        sizeof(word));
+            const D3D12_RANGE read_nothing{0, 0};
+            counts->Unmap(0, &read_nothing);
+            effective = word < record.max_count ? word : record.max_count;
+        }
+        if (effective >= record.max_count) continue;
+        std::vector<blackwall::gpu::IndirectArgumentDesc> descs;
+        descs.reserve(record.arg_count);
+        for (uint32_t i = 0; i < record.arg_count; ++i) {
+            blackwall::gpu::IndirectArgumentDesc arg;
+            arg.type = static_cast<blackwall::gpu::IndirectArgument>(record.arg_type[i]);
+            arg.constant_dwords = record.arg_dwords[i];
+            descs.push_back(arg);
+        }
+        blackwall::gpu::IndirectCloseZeroPlan plan{};
+        if (!blackwall::gpu::PlanIndirectCloseZero(record.kind, record.stride, record.max_count,
+                                                   effective, descs.data(), descs.size(), plan)
+                 .ok()) {
+            continue;
+        }
+        if (plan.zeroed_records == 0) continue;
+        void* mapped_args = nullptr;
+        const D3D12_RANGE args_range{static_cast<SIZE_T>(record.argument_offset),
+                                     static_cast<SIZE_T>(record.argument_offset + total)};
+        if (FAILED(args->Map(0, &args_range, &mapped_args)) || mapped_args == nullptr) continue;
+        auto* base = static_cast<uint8_t*>(mapped_args) + record.argument_offset;
+        const blackwall::Status st = blackwall::gpu::ApplyIndirectCloseZero(
+            plan, base, desc.Width - record.argument_offset);
+        args->Unmap(0, &args_range);
+        if (st.ok()) {
+            zeroed_records += plan.zeroed_records;
+            zeroed_words += plan.zeroed_words;
+        }
+    }
+    if (zeroed_words > 0) {
+        g_indirect_close_zeroed_records.fetch_add(zeroed_records, std::memory_order_relaxed);
+        g_indirect_close_zeroed_words.fetch_add(zeroed_words, std::memory_order_relaxed);
+        g_indirect_close_closes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return zeroed_words;
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -13533,6 +13699,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, u
         // Issue #763: the list's waiting calls reach the host list before it
         // closes, so the closed list holds every call the title recorded.
         DrainDeferredShimCalls(obj);
+        // Issue #1077: with the class B switch armed, the unused indirect
+        // argument records the list recorded are zeroed before the host list
+        // closes, so a stale count in one of them never reaches the GPU.
+        if (blackwall::gpu::ZeroIndirectAtCloseEnabled()) {
+            (void)ApplyIndirectCloseZeroing(obj);
+        }
+        obj->indirect_close_records.clear();
         if (blackwall::gpu::ListCloseTransientConstEnabled()) {
             std::vector<blackwall::gpu::StagedTransientConstantFill> committed;
             if (obj->transient_const_fills.Commit(committed).ok()) {
@@ -13572,6 +13745,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     // Issue #763: a reset list discards the recording it never finished, so
     // any call it was still holding is dropped and its numbering restarts.
     ForgetDeferredShimCalls(obj);
+    // Issue #1077: the indirect calls a reset list recorded are dropped too,
+    // because the recording they described is gone.
+    obj->indirect_close_records.clear();
     // i401: a reset list has transitioned nothing and copied nothing, so what it
     // believes about each key goes with the recording it described.
     obj->coherence.Reset();
@@ -14047,6 +14223,34 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
                       << countBufferOffset << "))\n";
         }
         return 0;
+    }
+
+    // Issue #1077: with the class B switch armed, the call's shape is kept so
+    // the list close can zero the count words of the unused records. Only a
+    // call whose argument buffer (and count buffer, when it reads one) the CPU
+    // can map is kept: the close pass reads both to learn which records the
+    // call never runs, and a GPU-only heap has no CPU view to zero. The shape
+    // is copied out of the signature because the guest may release it before
+    // the list closes.
+    if (blackwall::gpu::ZeroIndirectAtCloseEnabled() && describable && fits_buffer &&
+        !IsGpuOnlyBuffer(arg) &&
+        (pCountBuffer == 0 || !IsGpuOnlyBuffer(counts_proxy)) &&
+        sig->indirect_arg_count > 0 &&
+        sig->indirect_arg_count <= XboxD3D12GraphicsCommandListProxy::IndirectCloseRecord::kMaxArgs) {
+        XboxD3D12GraphicsCommandListProxy::IndirectCloseRecord record;
+        record.arguments = arg;
+        record.argument_offset = argumentBufferOffset;
+        record.counts = pc_counts != nullptr ? counts_proxy : nullptr;
+        record.count_offset = countBufferOffset;
+        record.max_count = static_cast<uint32_t>(maxCount);
+        record.stride = sig->indirect_stride;
+        record.kind = sig->indirect_kind;
+        record.arg_count = sig->indirect_arg_count;
+        for (uint32_t i = 0; i < record.arg_count; ++i) {
+            record.arg_type[i] = sig->indirect_arg_type[i];
+            record.arg_dwords[i] = sig->indirect_arg_dwords[i];
+        }
+        obj->indirect_close_records.push_back(record);
     }
 
     bool clamped = false;
@@ -14977,6 +15181,10 @@ constexpr uint32_t kConsoleWordTimestamp = 2u;
 std::atomic<uint64_t> g_sample_mask_binds{0};
 std::atomic<uint64_t> g_rect_list_draws{0};
 std::atomic<uint64_t> g_rect_list_refusals{0};
+// Issue #1077: rectangle and quad lists served by the per-quad expansion, and
+// the quads those expansions recorded.
+std::atomic<uint64_t> g_rect_list_expansions{0};
+std::atomic<uint64_t> g_rect_list_expanded_quads{0};
 std::atomic<uint64_t> g_sample_mask_refusals{0};
 
 bool ConsoleTopologyOf(uint32_t value, d3d12x::ConsolePrimitiveTopology* out) {
@@ -15227,6 +15435,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
         // assembles the same four vertices, which is a triangle strip. A draw the
         // substitution cannot serve is dropped and counted rather than recorded
         // with a topology the state was not written for.
+        bool rect_list_expanded = false;
         if (ExtendedSlotsEnabled() && obj->has_console_topology) {
             d3d12x::RectListDraw rect_draw;
             if (ConsoleTopologyOf(obj->console_topology, &rect_draw.topology)) {
@@ -15248,12 +15457,38 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
+                if (plan.action == d3d12x::RectListAction::ExpandQuads) {
+                    // Issue #1077: more than one quad, or a state whose own
+                    // geometry shader owns the primitive. One strip over the
+                    // whole list would connect quad i to quad i+1, so each
+                    // quad is recorded as its own four-vertex strip draw over
+                    // its own four vertices: the two triangles of the quad,
+                    // and no triangle between two quads. The topology goes in
+                    // front of the list in host order, so the calls already
+                    // waiting drain before it, and the draw is not deferred
+                    // because the deferred record carries one draw only.
+                    DrainDeferredShimCalls(obj);
+                    obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    for (UINT quad = 0; quad < plan.expansion_draw_count; ++quad) {
+                        obj->pc_list->DrawInstanced(
+                            d3d12x::kRectListVerticesPerQuad, static_cast<UINT>(iCount),
+                            static_cast<UINT>(startV) + quad * d3d12x::kRectListVerticesPerQuad,
+                            static_cast<UINT>(startI));
+                    }
+                    g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
+                    g_rect_list_expansions.fetch_add(1, std::memory_order_relaxed);
+                    g_rect_list_expanded_quads.fetch_add(plan.expansion_draw_count,
+                                                         std::memory_order_relaxed);
+                    rect_list_expanded = true;
+                }
             }
         }
         // Issue #763: with the switch on the draw waits in the list's deferred
         // batch and reaches the host list in its own place at the next drain;
-        // with the switch off the host call is the one it always was.
-        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDraw,
+        // with the switch off the host call is the one it always was. A draw
+        // the per-quad expansion already recorded is not recorded a second time.
+        if (!rect_list_expanded &&
+            !TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDraw,
                                        (static_cast<uint64_t>(vCount) & 0xFFFFFFFFull) |
                                            (static_cast<uint64_t>(iCount) << 32),
                                        (static_cast<uint64_t>(startV) & 0xFFFFFFFFull) |
@@ -15333,6 +15568,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         // F8: an indexed rectangle list names four indices per rectangle, which
         // is the same substitution an indexed draw of the console's own
         // topology takes.
+        bool rect_list_expanded = false;
         if (ExtendedSlotsEnabled() && obj->has_console_topology) {
             d3d12x::RectListDraw rect_draw;
             if (ConsoleTopologyOf(obj->console_topology, &rect_draw.topology)) {
@@ -15354,12 +15590,33 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
+                if (plan.action == d3d12x::RectListAction::ExpandQuads) {
+                    // Issue #1077: the same per-quad expansion the non-indexed
+                    // draw takes, over the list's four indices per quad: each
+                    // quad is its own four-index strip draw, so quad i never
+                    // connects to quad i+1.
+                    DrainDeferredShimCalls(obj);
+                    obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    for (UINT quad = 0; quad < plan.expansion_draw_count; ++quad) {
+                        obj->pc_list->DrawIndexedInstanced(
+                            d3d12x::kRectListVerticesPerQuad, static_cast<UINT>(instCount),
+                            static_cast<UINT>(startIdx) + quad * d3d12x::kRectListVerticesPerQuad,
+                            static_cast<INT>(baseVertex), static_cast<UINT>(startInst));
+                    }
+                    g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
+                    g_rect_list_expansions.fetch_add(1, std::memory_order_relaxed);
+                    g_rect_list_expanded_quads.fetch_add(plan.expansion_draw_count,
+                                                         std::memory_order_relaxed);
+                    rect_list_expanded = true;
+                }
             }
         }
         // Issue #763: with the switch on the draw waits in the list's deferred
         // batch and reaches the host list in its own place at the next drain;
-        // with the switch off the host call is the one it always was.
-        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDrawIndexed,
+        // with the switch off the host call is the one it always was. A draw
+        // the per-quad expansion already recorded is not recorded a second time.
+        if (!rect_list_expanded &&
+            !TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDrawIndexed,
                                        (static_cast<uint64_t>(idxCount) & 0xFFFFFFFFull) |
                                            (static_cast<uint64_t>(instCount) << 32),
                                        (static_cast<uint64_t>(startIdx) & 0xFFFFFFFFull) |
@@ -19501,6 +19758,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
         // Issue #578: a frame boundary consults the card-memory residency
         // priority policy while the class B switch is on.
         ServiceResidencyPolicyFrameBoundary(obj->pc_device);
+        // Issue #1077: the frame boundary is also where the bounded descriptor
+        // write pre-copy queues spend their per-frame budget.
+        ServiceBufaheadPrecopyFrameBoundary();
     }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
@@ -30012,6 +30272,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
             }
             // Issue #578: the handle-based present is a frame boundary too.
             ServiceResidencyPolicyFrameBoundary(present_device);
+            // Issue #1077: and it spends the pre-copy queue's per-frame budget.
+            ServiceBufaheadPrecopyFrameBoundary();
         }
     }
 #endif
@@ -31089,6 +31351,18 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
         g_transient_const_fill_bytes.load(std::memory_order_relaxed);
     out_stats->TransientConstCloses =
         g_transient_const_closes.load(std::memory_order_relaxed);
+    out_stats->IndirectCloseZeroedRecords =
+        g_indirect_close_zeroed_records.load(std::memory_order_relaxed);
+    out_stats->IndirectCloseZeroedWords =
+        g_indirect_close_zeroed_words.load(std::memory_order_relaxed);
+    out_stats->IndirectCloseCloses =
+        g_indirect_close_closes.load(std::memory_order_relaxed);
+    out_stats->BufaheadPrecopyEnqueued =
+        g_bufahead_precopy_enqueued.load(std::memory_order_relaxed);
+    out_stats->BufaheadPrecopyDrained =
+        g_bufahead_precopy_drained.load(std::memory_order_relaxed);
+    out_stats->BufaheadPrecopyRefused =
+        g_bufahead_precopy_refused.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -31204,6 +31478,9 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
             if (auto* present_device =
                     static_cast<ID3D12Device*>(entry.second->backend->NativeDevice())) {
                 ServiceResidencyPolicyFrameBoundary(present_device);
+                // Issue #1077: the headless frame boundary spends the pre-copy
+                // queue's per-frame budget the same way a present does.
+                ServiceBufaheadPrecopyFrameBoundary();
                 break;
             }
         }

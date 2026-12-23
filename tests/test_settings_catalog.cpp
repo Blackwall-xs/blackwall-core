@@ -316,6 +316,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_BDD_NEWEST_AT_ROOT", "bool"},
     {"BLACKWALL_BVH_SOFTWARE_RAYNODES", "bool"},
     {"BLACKWALL_BOOT_TRACE", "bool"},
+    {"BLACKWALL_BUFAHEAD_PRECOPY", "bool"},
     {"BLACKWALL_CACHE_DUMP_DIR", "path"},
     {"BLACKWALL_CAPTURE_FRAMES", "uint"},
     {"BLACKWALL_CAPTURE_PATH", "path"},
@@ -525,6 +526,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_XMEM_PROMOTION", "bool"},
     {"BLACKWALL_XMEM_SECTION_DIR", "path"},
     {"BLACKWALL_XMEM_VEH_WATCH", "bool"},
+    {"BLACKWALL_ZERO_INDIRECT_AT_CLOSE", "bool"},
 };
 
 // Reader-derived expected clamp for every switch whose clamp is not "none".

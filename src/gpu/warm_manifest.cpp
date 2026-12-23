@@ -553,6 +553,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // bytes and is folded into the lift key.
         {"BLACKWALL_BVH_SOFTWARE_RAYNODES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1077: the descriptor-write pre-copy queue moves run-time copy
+        // work only; it changes no cached bytes or cache identity.
+        {"BLACKWALL_BUFAHEAD_PRECOPY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #628: the live frame capture observes the boundary calls only;
         // it changes no cached bytes and no cache identity.
@@ -865,6 +868,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_XMEM_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_SECTION_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_VEH_WATCH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1077: the list-close indirect record zeroing writes run-time
+        // argument buffers only; it changes no cached bytes or cache identity.
+        {"BLACKWALL_ZERO_INDIRECT_AT_CLOSE", WarmEnvCacheClass::kRuntimeOnly},
     };
     return kClasses;
 }

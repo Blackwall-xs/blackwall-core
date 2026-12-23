@@ -1812,6 +1812,295 @@ IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records) {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1077: indirect argument record zeroing at list close
+// ---------------------------------------------------------------------------
+
+bool ZeroIndirectAtCloseEnabled() noexcept {
+    const char* value = std::getenv(kZeroIndirectAtCloseEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+Status PlanIndirectCloseZero(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t commands,
+    uint32_t effective_count,
+    const IndirectArgumentDesc* descs,
+    size_t desc_count,
+    IndirectCloseZeroPlan& out) {
+    out = IndirectCloseZeroPlan{};
+    if (kind > 2u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "An indirect command is a draw, a dispatch or a mesh dispatch");
+    }
+    if (stride == 0 || (stride % 4u) != 0u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "An argument record is a whole number of dwords");
+    }
+    if (commands == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A call that may run no command holds no record to zero");
+    }
+    if (!descs || desc_count == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A command signature names its arguments");
+    }
+    // A count past the call's own maximum runs nothing extra, so it is bounded
+    // here the same way the count clamp bounds it.
+    const uint32_t bounded = effective_count > commands ? commands : effective_count;
+
+    IndirectCloseZeroPlan plan;
+    plan.ok = true;
+    plan.effective_count = bounded;
+    plan.commands = commands;
+    plan.stride = stride;
+    plan.first_unused = bounded;
+    plan.zeroed_records = commands - bounded;
+
+    // The walk over the signature's arguments in order, the same walk
+    // `PlanIndirectClamp` takes: the count words of an argument sit where the
+    // signature puts them, and a word that is not a count is never touched.
+    uint64_t cursor = 0;
+    bool saw_command = false;
+    const auto add_word = [&](uint32_t offset_dwords) -> Status {
+        if (plan.word_count >= kIndirectClampSiteCount) {
+            return Status::Error(
+                StatusCode::InvalidArgument,
+                "A record holds more count words than the close zeroing pass serves");
+        }
+        plan.word_offsets_dwords[plan.word_count] = offset_dwords;
+        ++plan.word_count;
+        return Status::Ok();
+    };
+    for (size_t i = 0; i < desc_count; ++i) {
+        const IndirectArgumentDesc& desc = descs[i];
+        uint64_t bytes = 0;
+        if (desc.type == IndirectArgument::kConstant) {
+            if (desc.constant_dwords == 0) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "A constant argument carries at least one dword");
+            }
+            bytes = static_cast<uint64_t>(desc.constant_dwords) * 4ull;
+        } else {
+            bytes = FixedArgumentBytes(desc.type);
+            if (bytes == 0) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "A command signature names a known argument kind");
+            }
+        }
+        if (cursor + bytes > stride) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A signature's arguments run past the stride of its record");
+        }
+        const uint32_t at = static_cast<uint32_t>(cursor / 4ull);
+        switch (desc.type) {
+            case IndirectArgument::kDraw:
+                if (kind != 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A draw record stands in a dispatch signature");
+                }
+                saw_command = true;
+                if (auto st = add_word(at + 0u); !st.ok()) return st;
+                if (auto st = add_word(at + 1u); !st.ok()) return st;
+                break;
+            case IndirectArgument::kDrawIndexed:
+                if (kind != 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "An indexed draw stands in a dispatch signature");
+                }
+                saw_command = true;
+                if (auto st = add_word(at + 0u); !st.ok()) return st;
+                if (auto st = add_word(at + 1u); !st.ok()) return st;
+                break;
+            case IndirectArgument::kDispatch:
+            case IndirectArgument::kDispatchMesh:
+                if (kind == 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A dispatch record stands in a draw signature");
+                }
+                if ((desc.type == IndirectArgument::kDispatchMesh) != (kind == 2u)) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A mesh signature and its record disagree");
+                }
+                saw_command = true;
+                for (uint32_t k = 0; k < 3u; ++k) {
+                    if (auto st = add_word(at + k); !st.ok()) return st;
+                }
+                break;
+            default:
+                // A buffer view, a descriptor or a block of constants: no count
+                // of the record's own, so nothing here is zeroed.
+                break;
+        }
+        cursor += bytes;
+    }
+    if (!saw_command) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A command signature runs a draw or a dispatch");
+    }
+    plan.zeroed_words = static_cast<uint64_t>(plan.zeroed_records) * plan.word_count;
+    out = plan;
+    return Status::Ok();
+}
+
+Status ApplyIndirectCloseZero(const IndirectCloseZeroPlan& plan, uint8_t* records,
+                              uint64_t records_bytes) {
+    if (!plan.ok) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A close zeroing pass needs a planned call");
+    }
+    if (plan.zeroed_records == 0) {
+        return Status::Ok();
+    }
+    if (records == nullptr) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A close zeroing pass needs the argument records");
+    }
+    if (plan.stride == 0 || plan.word_count == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A close zeroing plan names a stride and its count words");
+    }
+    const uint64_t end_record = static_cast<uint64_t>(plan.first_unused) +
+                                static_cast<uint64_t>(plan.zeroed_records);
+    const uint64_t needed = end_record * static_cast<uint64_t>(plan.stride);
+    if (end_record != 0 && needed / end_record != plan.stride) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The records a close zeroing plan names do not fit 64 bits");
+    }
+    if (needed > records_bytes) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The argument buffer does not hold the records the plan names");
+    }
+    for (uint32_t r = plan.first_unused; r < plan.first_unused + plan.zeroed_records; ++r) {
+        uint8_t* record = records + static_cast<size_t>(r) * static_cast<size_t>(plan.stride);
+        for (uint32_t w = 0; w < plan.word_count; ++w) {
+            const uint32_t offset = plan.word_offsets_dwords[w] * 4u;
+            if (offset + 4u > plan.stride) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "A count word stands past the stride of its record");
+            }
+            std::memset(record + offset, 0, 4u);
+        }
+    }
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1077: bounded descriptor-write pre-copy ahead of use (bufahead)
+// ---------------------------------------------------------------------------
+
+bool BufaheadPrecopyEnabled() noexcept {
+    const char* value = std::getenv(kBufaheadPrecopyEnvVar);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+BufaheadPrecopyQueue::BufaheadPrecopyQueue(BufaheadPrecopyBudget budget) : budget_(budget) {}
+
+Status BufaheadPrecopyQueue::Enqueue(uint32_t slot, uint32_t bytes, uint64_t generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (bytes == 0 || bytes > budget_.max_item_bytes) {
+        stats_.refused_invalid += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "a pre-copy entry needs bytes within the per-item cap");
+    }
+    if (queue_.size() >= budget_.max_queue_items ||
+        bytes > budget_.max_queue_bytes - queued_bytes_) {
+        stats_.refused_full += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the pre-copy queue is at its item or byte cap");
+    }
+    queue_.push_back(BufaheadPrecopyEntry{slot, bytes, generation});
+    queued_bytes_ += bytes;
+    stats_.enqueued += 1;
+    stats_.enqueued_bytes += bytes;
+    if (queue_.size() > stats_.peak_items) stats_.peak_items = queue_.size();
+    if (queued_bytes_ > stats_.peak_bytes) stats_.peak_bytes = queued_bytes_;
+    return Status::Ok();
+}
+
+void BufaheadPrecopyQueue::BeginFrame() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    frame_drained_items_ = 0;
+    frame_drained_bytes_ = 0;
+    stats_.frames += 1;
+}
+
+namespace {
+
+// The shared drain both the frame drain and the idle drain use: at most
+// `item_budget` entries and at most the frame's remaining byte budget, oldest
+// entry first. An entry that would pass the byte budget stays queued.
+std::size_t DrainBufaheadLocked(BufaheadPrecopyQueue::Stats& stats,
+                                const BufaheadPrecopyBudget& budget,
+                                std::deque<BufaheadPrecopyEntry>& queue, uint64_t& queued_bytes,
+                                uint32_t& frame_items, uint64_t& frame_bytes,
+                                uint32_t item_budget,
+                                std::vector<BufaheadPrecopyEntry>& out) {
+    out.clear();
+    const uint32_t item_cap = item_budget < budget.items_per_frame ? item_budget : budget.items_per_frame;
+    while (!queue.empty() && frame_items < item_cap) {
+        const BufaheadPrecopyEntry& head = queue.front();
+        if (frame_bytes >= budget.bytes_per_frame) break;
+        if (head.bytes > budget.bytes_per_frame - frame_bytes) break;
+        frame_bytes += head.bytes;
+        frame_items += 1;
+        queue.pop_front();
+        queued_bytes -= head.bytes;
+        stats.drained += 1;
+        stats.drained_bytes += head.bytes;
+        out.push_back(head);
+    }
+    return out.size();
+}
+
+}  // namespace
+
+size_t BufaheadPrecopyQueue::DrainFrame(std::vector<BufaheadPrecopyEntry>& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DrainBufaheadLocked(stats_, budget_, queue_, queued_bytes_, frame_drained_items_,
+                               frame_drained_bytes_, budget_.items_per_frame, out);
+}
+
+size_t BufaheadPrecopyQueue::DrainIdle(std::vector<BufaheadPrecopyEntry>& out, uint32_t idle_items) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DrainBufaheadLocked(stats_, budget_, queue_, queued_bytes_, frame_drained_items_,
+                               frame_drained_bytes_, idle_items, out);
+}
+
+size_t BufaheadPrecopyQueue::pending_items() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queue_.size();
+}
+
+uint64_t BufaheadPrecopyQueue::pending_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queued_bytes_;
+}
+
+uint32_t BufaheadPrecopyQueue::frame_drained_items() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return frame_drained_items_;
+}
+
+uint64_t BufaheadPrecopyQueue::frame_drained_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return frame_drained_bytes_;
+}
+
+BufaheadPrecopyQueue::Stats BufaheadPrecopyQueue::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void BufaheadPrecopyQueue::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.clear();
+    queued_bytes_ = 0;
+    frame_drained_items_ = 0;
+    frame_drained_bytes_ = 0;
+}
+
+// ---------------------------------------------------------------------------
 // The memory layer's changes, turned into shadows
 // ---------------------------------------------------------------------------
 
