@@ -835,6 +835,42 @@ int main() {
         SX_CHECK(CloseHandle(error_event));
     }
 
+    // DSTORAGE_REQUEST::Name is the title's string and stays the title's: it may
+    // be overwritten or freed the moment EnqueueRequest returns. The failure
+    // record must still carry the name the request was enqueued with, copied at
+    // enqueue rather than read through the caller's pointer when the request
+    // fails.
+    {
+        std::vector<uint8_t> short_read(64, 0);
+        char stack_name[40];
+        std::strcpy(stack_name, "transient stack name");
+        Request stack_request = FileRead(file, kFileSize - 10, short_read.data(),
+                                         static_cast<uint32_t>(short_read.size()));
+        stack_request.name = stack_name;
+        VCall<void>(queue, kEnqueueRequest, &stack_request);
+        // The title reuses the buffer before the request has run.
+        std::strcpy(stack_name, "OVERWRITTEN AFTER ENQUEUE");
+
+        std::string heap_name = "transient heap name";
+        Request heap_request = FileRead(file, kFileSize - 10, short_read.data(),
+                                        static_cast<uint32_t>(short_read.size()));
+        heap_request.name = heap_name.c_str();
+        VCall<void>(queue, kEnqueueRequest, &heap_request);
+        // The title releases the string before the request has run.
+        heap_name.assign(512, 'z');
+        heap_name.shrink_to_fit();
+        heap_name.clear();
+
+        VCall<void>(queue, kEnqueueStatus, status, 2u);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 2));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 2u) < 0);
+        ErrorRecord record{};
+        VCall<void>(queue, kRetrieveErrorRecord, &record);
+        SX_CHECK(record.failure_count == 2u && record.first_failure < 0);
+        SX_CHECK(std::strcmp(record.failed_request_name, "transient stack name") == 0);
+    }
+
     VCall<void>(queue, kEnqueueRequest, &rb);
     VCall<void>(queue, kEnqueueStatus, status, 2u);
     VCall<void>(queue, kSubmit);
