@@ -77,6 +77,11 @@ bool InstallVectoredHandler();
 void RemoveVectoredHandler();
 uint64_t EmulatedInstructionCount();
 uint64_t PatchedSiteCount();
+// Issue #1073 test seam: installs the executable CLZERO-loop stub for the
+// 12-byte loop at `rip` and patches its 5-byte entry jump exactly as the VEH
+// path does, without needing an illegal-instruction fault first. Returns false
+// on non-Windows or when the site or loop shape is refused.
+bool PatchClzeroLoopForTest(uintptr_t rip, const uint8_t* code12);
 // How many faulting CLWB/CLFLUSH instructions against unreadable addresses
 // were stepped over (Rip advanced, memory untouched).
 uint64_t FlushSkipCount();

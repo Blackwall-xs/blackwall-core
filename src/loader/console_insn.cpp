@@ -106,7 +106,14 @@ void* g_veh_handle = nullptr;
 
 uintptr_t g_stub_pool = 0;
 size_t g_stub_used = 0;
+size_t g_stub_count = 0;
+bool g_stub_table_registered = false;
 constexpr size_t kStubPoolBytes = 64u * 1024u;
+constexpr size_t kStubMaxEntries = 1024u;
+constexpr size_t kStubTableOffset = kStubPoolBytes;
+constexpr size_t kStubTableBytes = kStubMaxEntries * sizeof(RUNTIME_FUNCTION);
+constexpr size_t kStubUnwindOffset = kStubTableOffset + kStubTableBytes;
+constexpr size_t kStubAllocBytes = kStubUnwindOffset + 64u;
 
 bool EncodeJumpRel32(uintptr_t from, uintptr_t to, uint8_t out_jmp[5]) {
     const int64_t diff = static_cast<int64_t>(to) - (static_cast<int64_t>(from) + 5ll);
@@ -121,12 +128,12 @@ uintptr_t AllocNearStubPool(uintptr_t near_addr) {
     const uintptr_t base = near_addr & ~static_cast<uintptr_t>(0xFFFFu);
     for (uintptr_t d = 0x100000u; d < 0x70000000u; d += 0x100000u) {
         if (base > d) {
-            void* p = VirtualAlloc(reinterpret_cast<void*>(base - d), kStubPoolBytes,
+            void* p = VirtualAlloc(reinterpret_cast<void*>(base - d), kStubAllocBytes,
                                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (p) return reinterpret_cast<uintptr_t>(p);
         }
         if (base + d > base) {
-            void* p = VirtualAlloc(reinterpret_cast<void*>(base + d), kStubPoolBytes,
+            void* p = VirtualAlloc(reinterpret_cast<void*>(base + d), kStubAllocBytes,
                                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (p) return reinterpret_cast<uintptr_t>(p);
         }
@@ -191,8 +198,20 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     if (!g_stub_pool) {
         g_stub_pool = AllocNearStubPool(rip);
         g_stub_used = 0;
+        g_stub_count = 0;
+        g_stub_table_registered = false;
+        if (g_stub_pool) {
+            // One UNWIND_INFO shared by every stub: Version 1, prologue
+            // `push rcx` at offset 1 (UWOP_PUSH_NONVOL rcx), physical pad slot
+            // after the odd code count kept out of CountOfCodes.
+            const uint8_t unwind_info[8] = {0x01, 0x01, 0x01, 0x00,
+                                            0x01, 0x10, 0x00, 0x00};
+            std::memcpy(reinterpret_cast<void*>(g_stub_pool + kStubUnwindOffset),
+                        unwind_info, sizeof(unwind_info));
+        }
     }
     if (!g_stub_pool) return false;
+    if (g_stub_count >= kStubMaxEntries) return false;
 
     const uintptr_t stub = g_stub_pool + g_stub_used;
     uint8_t body[128] = {};
@@ -219,6 +238,24 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     std::memcpy(reinterpret_cast<void*>(stub), body, len);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(stub), len);
     g_stub_used += (len + 15u) & ~static_cast<size_t>(15u);
+
+    // Register the new stub with the OS unwinder as a dynamic function table
+    // entry so SEH and stack dumps unwind through the stub frame instead of
+    // treating it as a leaf function with no metadata.
+    auto* table = reinterpret_cast<PRUNTIME_FUNCTION>(g_stub_pool + kStubTableOffset);
+    table[g_stub_count].BeginAddress = static_cast<DWORD>(stub - g_stub_pool);
+    table[g_stub_count].EndAddress = static_cast<DWORD>(stub - g_stub_pool) +
+                                     static_cast<DWORD>(len);
+    table[g_stub_count].UnwindData = static_cast<DWORD>(kStubUnwindOffset);
+    ++g_stub_count;
+    if (g_stub_table_registered) {
+        RtlDeleteFunctionTable(table);
+        g_stub_table_registered = false;
+    }
+    if (RtlAddFunctionTable(table, static_cast<DWORD>(g_stub_count),
+                            static_cast<DWORD64>(g_stub_pool))) {
+        g_stub_table_registered = true;
+    }
 
     // Release g_patch_mutex temporarily? No, avoid deadlock by calling AtomicPatchCode-like body inline:
     uintptr_t word_addr = rip & ~static_cast<uintptr_t>(15u);
@@ -629,6 +666,16 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
 
 }  // namespace
 
+bool PatchClzeroLoopForTest(uintptr_t rip, const uint8_t* code12) {
+#if defined(_WIN32)
+    return TryPatchClzeroLoop(rip, code12);
+#else
+    (void)rip;
+    (void)code12;
+    return false;
+#endif
+}
+
 // The linear address a flush instruction targets, from the instruction bytes
 // and the faulting thread's registers. Only the forms console code emits are
 // evaluated: base [+ index*scale] [+ disp], and the RIP-relative form. A
@@ -998,6 +1045,21 @@ void RemoveVectoredHandler() {
     if (g_veh_handle) {
         RemoveVectoredExceptionHandler(g_veh_handle);
         g_veh_handle = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> patch_lock(g_patch_mutex);
+        if (g_stub_pool != 0) {
+            auto* table =
+                reinterpret_cast<PRUNTIME_FUNCTION>(g_stub_pool + kStubTableOffset);
+            if (g_stub_table_registered) {
+                RtlDeleteFunctionTable(table);
+                g_stub_table_registered = false;
+            }
+            VirtualFree(reinterpret_cast<void*>(g_stub_pool), 0, MEM_RELEASE);
+            g_stub_pool = 0;
+            g_stub_used = 0;
+            g_stub_count = 0;
+        }
     }
 #endif
 }

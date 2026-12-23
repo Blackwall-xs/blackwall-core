@@ -391,6 +391,164 @@ void TestTlsArrayLoadScanExtrqImmediates() {
     SX_REQUIRE(sites[0].offset == 6 && sites[0].target_register == 1);  // rcx
 }
 
+// Issue #1073: `.pdata` bound TLS scanning and multi-module slot-0 replay.
+void PokeU16(uint8_t* at, uint16_t value) { std::memcpy(at, &value, sizeof(value)); }
+void PokeU32(uint8_t* at, uint32_t value) { std::memcpy(at, &value, sizeof(value)); }
+
+uint8_t* AllocTlsPdataTestImage() {
+    auto* image = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    SX_REQUIRE(image != nullptr);
+    std::memset(image, 0, 0x10000);
+    PokeU16(image, 0x5A4Du);  // IMAGE_DOS_SIGNATURE
+    PokeU32(image + 0x3C, 0x80u);
+    PokeU32(image + 0x80, 0x00004550u);  // IMAGE_NT_SIGNATURE
+    uint8_t* optional = image + 0x80 + 24;
+    PokeU16(optional, 0x20Bu);  // PE32+
+    PokeU32(optional + 108, 16u);
+    PokeU32(optional + 112 + 3 * 8, 0x2000u);  // exception directory RVA
+    return image;
+}
+
+void TestTlsPdataBoundedScan() {
+    uint8_t* image = AllocTlsPdataTestImage();
+    const uint8_t tls_load_rax[9] = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0};
+    const uint8_t tls_load_rcx[9] = {0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0};
+    // Function 1: padding then a real load, ending in ret.
+    std::memset(image + 0x1000, 0x90, 16);
+    std::memcpy(image + 0x1010, tls_load_rax, sizeof(tls_load_rax));
+    image[0x1019] = 0xC3;
+    std::memset(image + 0x101A, 0xCC, 0x26);
+    // Inline data in the gap between the two functions: the same byte pattern,
+    // but not inside any RUNTIME_FUNCTION range and not a leaf function.
+    std::memset(image + 0x1040, 0xCC, 0x10);
+    std::memcpy(image + 0x1050, tls_load_rax, sizeof(tls_load_rax));
+    std::memset(image + 0x1059, 0xCC, 0x27);
+    // Function 2: a load at its entry.
+    std::memcpy(image + 0x1080, tls_load_rcx, sizeof(tls_load_rcx));
+    image[0x1089] = 0xC3;
+    std::memset(image + 0x108A, 0xCC, 0x36);
+
+    uint8_t* pdata = image + 0x2000;
+    PokeU32(pdata + 0, 0x1000u);
+    PokeU32(pdata + 4, 0x1040u);
+    PokeU32(pdata + 12, 0x1080u);
+    PokeU32(pdata + 16, 0x10C0u);
+    PokeU32(image + 0x80 + 24 + 112 + 3 * 8 + 4, 24u);
+
+    std::vector<blackwall::TlsCodeRange> functions;
+    SX_REQUIRE(blackwall::DecodeRuntimeFunctionRanges(image, 0x10000, &functions) == 2);
+    SX_REQUIRE(functions.size() == 2);
+    SX_REQUIRE(functions[0].start == image + 0x1000 && functions[0].size == 0x40);
+    SX_REQUIRE(functions[1].start == image + 0x1080 && functions[1].size == 0x40);
+
+    std::vector<blackwall::TlsArrayLoadSite> bounded;
+    SX_REQUIRE(blackwall::FindTlsArrayLoadsInFunctions(image, 0x10000, functions, &bounded) == 2);
+    SX_REQUIRE(bounded.size() == 2);
+    SX_REQUIRE(bounded[0].offset == 0x1010 && bounded[0].target_register == 0);
+    SX_REQUIRE(bounded[1].offset == 0x1080 && bounded[1].target_register == 1);
+    // The old blind byte walk would also count the inline constant.
+    SX_REQUIRE(blackwall::FindTlsArrayLoads(image + 0x1000, 0x200, nullptr) == 3);
+
+    const std::vector<blackwall::TlsCodeRange> ranges{blackwall::TlsCodeRange{image + 0x1000, 0x200}};
+    blackwall::TlsSlot0Redirect redirect;
+    const Status installed = redirect.Install(image, 0x10000, ranges);
+    SX_REQUIRE(installed.ok());
+    SX_REQUIRE(redirect.Stats().sites_found == 2);
+    SX_REQUIRE(redirect.Stats().sites_patched == 2);
+    SX_REQUIRE(std::memcmp(image + 0x1010, tls_load_rax, sizeof(tls_load_rax)) != 0);
+    SX_REQUIRE(std::memcmp(image + 0x1080, tls_load_rcx, sizeof(tls_load_rcx)) != 0);
+    SX_REQUIRE(std::memcmp(image + 0x1050, tls_load_rax, sizeof(tls_load_rax)) == 0);
+    redirect.Remove();
+    SX_REQUIRE(std::memcmp(image + 0x1010, tls_load_rax, sizeof(tls_load_rax)) == 0);
+    SX_REQUIRE(std::memcmp(image + 0x1080, tls_load_rcx, sizeof(tls_load_rcx)) == 0);
+    VirtualFree(image, 0, MEM_RELEASE);
+}
+
+void TestTlsPdataRedundantLoadElision() {
+    uint8_t* image = AllocTlsPdataTestImage();
+    const uint8_t tls_load_rcx[9] = {0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0};
+    std::memcpy(image + 0x1000, tls_load_rcx, sizeof(tls_load_rcx));
+    // mov rax, [rcx]: reads rcx, so the next load into rcx is redundant.
+    image[0x1009] = 0x48;
+    image[0x100A] = 0x8B;
+    image[0x100B] = 0x01;
+    std::memcpy(image + 0x100C, tls_load_rcx, sizeof(tls_load_rcx));
+    image[0x1015] = 0xC3;
+    std::memset(image + 0x1016, 0xCC, 0x2A);
+    uint8_t* pdata = image + 0x2000;
+    PokeU32(pdata + 0, 0x1000u);
+    PokeU32(pdata + 4, 0x1040u);
+    PokeU32(image + 0x80 + 24 + 112 + 3 * 8 + 4, 12u);
+
+    const std::vector<blackwall::TlsCodeRange> ranges{blackwall::TlsCodeRange{image + 0x1000, 0x40}};
+    blackwall::TlsSlot0Options options;
+    options.elide_redundant_loads = true;
+    blackwall::TlsSlot0Redirect redirect;
+    SX_REQUIRE(redirect.Install(image, 0x10000, ranges, options).ok());
+    SX_REQUIRE(redirect.Stats().sites_found == 2);
+    SX_REQUIRE(redirect.Stats().sites_patched == 1);
+    SX_REQUIRE(redirect.Stats().sites_elided == 1);
+    SX_REQUIRE(image[0x1000] == 0xE8);
+    for (int i = 0; i < 9; ++i) {
+        SX_REQUIRE(image[0x100C + i] == 0x90);
+    }
+    redirect.Remove();
+    SX_REQUIRE(std::memcmp(image + 0x1000, tls_load_rcx, sizeof(tls_load_rcx)) == 0);
+    SX_REQUIRE(std::memcmp(image + 0x100C, tls_load_rcx, sizeof(tls_load_rcx)) == 0);
+    VirtualFree(image, 0, MEM_RELEASE);
+}
+
+void TestTlsSlot0MultiModuleIsolation() {
+    FakeImage image_a;
+    FakeImage image_b;
+    InitFakeImage(&image_a);
+    InitFakeImage(&image_b);
+    image_a.tls_data[0] = 0xA1;
+    image_b.tls_data[0] = 0xB2;
+
+    uint8_t* code_a = AllocateGuestCode(kGuestTlsSlot0Code, sizeof(kGuestTlsSlot0Code));
+    uint8_t* code_b = AllocateGuestCode(kGuestTlsSlot0Code, sizeof(kGuestTlsSlot0Code));
+    guest::TlsBinding binding_a;
+    guest::TlsBinding binding_b;
+    SX_REQUIRE(guest::AttachTls(code_a, &image_a.directory, true, &binding_a, 0x1000).ok());
+    SX_REQUIRE(guest::AttachTls(code_b, &image_b.directory, true, &binding_b, 0x1000).ok());
+    uint8_t* block_a = GuestBlock(image_a, true);
+    uint8_t* block_b = GuestBlock(image_b, true);
+    SX_REQUIRE(block_a != nullptr && block_b != nullptr && block_a != block_b);
+    SX_REQUIRE(block_a[0] == 0xA1 && block_b[0] == 0xB2);
+    void* const host_slot0 = TlsArray()[0];
+
+    blackwall::TlsSlot0Redirect redirect_a;
+    blackwall::TlsSlot0Redirect redirect_b;
+    SX_REQUIRE(redirect_a.Install(code_a, 0x1000,
+                                  {blackwall::TlsCodeRange{code_a, 0x1000}}).ok());
+    SX_REQUIRE(redirect_b.Install(code_b, 0x1000,
+                                  {blackwall::TlsCodeRange{code_b, 0x1000}}).ok());
+    using Slot0Fn = void* (*)();
+    auto slot0_a = reinterpret_cast<Slot0Fn>(code_a);
+    auto slot0_b = reinterpret_cast<Slot0Fn>(code_b);
+    SX_REQUIRE(slot0_a() == block_a);
+    SX_REQUIRE(slot0_b() == block_b);
+    SX_REQUIRE(slot0_a() == block_a);
+    SX_REQUIRE(slot0_b() == block_b);
+    void** array_a = static_cast<void**>(
+        guest::GuestTlsArrayForCurrentThread(reinterpret_cast<uintptr_t>(code_a) + 5));
+    void** array_b = static_cast<void**>(
+        guest::GuestTlsArrayForCurrentThread(reinterpret_cast<uintptr_t>(code_b) + 5));
+    SX_REQUIRE(array_a != nullptr && array_b != nullptr && array_a != array_b);
+    SX_REQUIRE(array_a[0] == block_a);
+    SX_REQUIRE(array_b[0] == block_b);
+    SX_REQUIRE(TlsArray()[0] == host_slot0);
+
+    redirect_a.Remove();
+    redirect_b.Remove();
+    guest::DetachTls(&binding_a);
+    guest::DetachTls(&binding_b);
+    VirtualFree(code_a, 0, MEM_RELEASE);
+    VirtualFree(code_b, 0, MEM_RELEASE);
+}
+
 void TestTlsSlot0XmmPreservation() {
     FakeImage image;
     InitFakeImage(&image);
@@ -487,6 +645,15 @@ void TestTlsSlot0Redirect() {
     SX_REQUIRE(redirect.Stats().sites_found == 1);
     SX_REQUIRE(redirect.Stats().sites_patched == 1);
     SX_REQUIRE(redirect.ThunkPage() != nullptr);
+    {
+        const auto thunk_page = reinterpret_cast<DWORD64>(redirect.ThunkPage());
+        DWORD64 unwind_base = 0;
+        SX_REQUIRE(RtlLookupFunctionEntry(thunk_page, &unwind_base, nullptr) != nullptr);
+        SX_REQUIRE(unwind_base == thunk_page);
+        DWORD64 inner_base = 0;
+        SX_REQUIRE(RtlLookupFunctionEntry(thunk_page + 16, &inner_base, nullptr) != nullptr);
+        SX_REQUIRE(inner_base == thunk_page);
+    }
 
     // The same instruction now reads the guest's slot 0 ...
     SX_REQUIRE(slot0() == guest_block);
@@ -514,9 +681,15 @@ void TestTlsSlot0Redirect() {
         SX_REQUIRE(on_thread != TlsArray()[0]);
     }
 
-    // Removing the redirect puts the original instruction back.
+    // Removing the redirect puts the original instruction back and deregisters
+    // the thunk function table.
+    const DWORD64 removed_thunk_page = reinterpret_cast<DWORD64>(redirect.ThunkPage());
     redirect.Remove();
     SX_REQUIRE(!redirect.IsInstalled());
+    {
+        DWORD64 gone_base = 0;
+        SX_REQUIRE(RtlLookupFunctionEntry(removed_thunk_page, &gone_base, nullptr) == nullptr);
+    }
     SX_REQUIRE(slot0() == TlsArray()[0]);
     SX_REQUIRE(TlsArray()[0] == host_slot0);
 
@@ -1186,6 +1359,9 @@ int main(int argc, char** argv) {
     TestModuleQueries();
     TestTlsArrayLoadScan();
     TestTlsArrayLoadScanExtrqImmediates();
+    TestTlsPdataBoundedScan();
+    TestTlsPdataRedundantLoadElision();
+    TestTlsSlot0MultiModuleIsolation();
     TestTlsSlot0Redirect();
     TestTlsSlot0RemoveFlush();
     TestTlsSlot0XmmPreservation();

@@ -1374,7 +1374,8 @@ Status MappedPeImage::MapFileInternal(const std::string& pe_path,
                     return redirect_st;
                 }
             }
-            Status tls_st = guest::AttachTls(mapped_base_, tls_directory, !is_dll_, &state->tls);
+            Status tls_st = guest::AttachTls(mapped_base_, tls_directory, !is_dll_, &state->tls,
+                                             size_of_image_);
             if (!tls_st.ok()) {
                 Unmap();
                 return tls_st;
