@@ -4761,6 +4761,193 @@ MemoryBudgetMeasurement EvaluateMemoryBudget(const MemoryBudgetUsage& usage,
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1078: dynamic 4-class VRAM budgeter
+// ---------------------------------------------------------------------------
+
+bool VramDynamicBudgetFromValue(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+namespace {
+
+void SplitVramClassCaps(uint64_t total, uint64_t caps[kVramBudgetClassCount]) noexcept {
+    const uint64_t eighth = total / 8ull;
+    const uint64_t remainder = total % 8ull;
+    caps[static_cast<size_t>(VramBudgetClass::kCache)] = eighth;
+    caps[static_cast<size_t>(VramBudgetClass::kPlaceable)] = total / 4ull;
+    caps[static_cast<size_t>(VramBudgetClass::kTitleDemand)] =
+        eighth * 3ull + (remainder * 3ull) / 8ull;
+    caps[static_cast<size_t>(VramBudgetClass::kRequired)] =
+        total - caps[static_cast<size_t>(VramBudgetClass::kCache)] -
+        caps[static_cast<size_t>(VramBudgetClass::kPlaceable)] -
+        caps[static_cast<size_t>(VramBudgetClass::kTitleDemand)];
+}
+
+}  // namespace
+
+VramClassBudgetPolicy VramClassBudgetPolicyForBand(VramBand band) noexcept {
+    VramClassBudgetPolicy policy;
+    policy.band = band;
+    policy.total_bytes = MemoryBudgetPolicyForBand(band).limits.gpu_bytes;
+    policy.margin_permille = blackwall::kVramBudgetDefaultMarginPermille;
+    SplitVramClassCaps(policy.total_bytes, policy.class_cap_bytes);
+    return policy;
+}
+
+VramClassBudgetPolicy VramClassBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept {
+    return VramClassBudgetPolicyForBand(ClassifyVramBand(dedicated_vram_bytes));
+}
+
+DynamicVramBudgeter::DynamicVramBudgeter() : tracker_() {
+    Configure(VramClassBudgetPolicyForBand(VramBand::kUnder4GiB));
+}
+
+DynamicVramBudgeter::DynamicVramBudgeter(const VramClassBudgetPolicy& policy,
+                                         blackwall::VramBudgetOptions options)
+    : tracker_(options) {
+    Configure(policy, options);
+}
+
+blackwall::VramBudgetOptions DynamicVramBudgeter::EffectiveOptionsLocked() const {
+    blackwall::VramBudgetOptions effective = options_;
+    if (policy_.total_bytes != 0) {
+        effective.hard_ceiling_bytes = policy_.total_bytes;
+    }
+    return effective;
+}
+
+void DynamicVramBudgeter::Configure(const VramClassBudgetPolicy& policy,
+                                   blackwall::VramBudgetOptions options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    policy_ = policy;
+    options_ = options;
+    if (policy_.margin_permille != 0 && options_.margin_permille ==
+                                          blackwall::kVramBudgetDefaultMarginPermille) {
+        // The band policy carries the default margin; an explicit option wins.
+        options_.margin_permille = policy_.margin_permille;
+    }
+    tracker_.Configure(last_info_, EffectiveOptionsLocked());
+}
+
+void DynamicVramBudgeter::ConfigureForBand(VramBand band,
+                                           blackwall::VramBudgetOptions options) {
+    Configure(VramClassBudgetPolicyForBand(band), options);
+}
+
+void DynamicVramBudgeter::ConfigureForDevice(uint64_t dedicated_vram_bytes,
+                                            blackwall::VramBudgetOptions options) {
+    Configure(VramClassBudgetPolicyForDevice(dedicated_vram_bytes), options);
+}
+
+VramClassBudgetPolicy DynamicVramBudgeter::Policy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return policy_;
+}
+
+blackwall::VramBudgetOptions DynamicVramBudgeter::Options() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return EffectiveOptionsLocked();
+}
+
+void DynamicVramBudgeter::FillSnapshotLocked(uint64_t frame) {
+    cached_.frame = frame;
+    cached_.valid = true;
+    cached_.band = policy_.band;
+    cached_.limit_bytes = tracker_.LimitBytes();
+    cached_.used_bytes = 0;
+    cached_.required_bytes = 0;
+    cached_.evictable_bytes = 0;
+    for (size_t i = 0; i < kVramBudgetClassCount; ++i) {
+        cached_.used_by_class[i] =
+            tracker_.UsedBytes(static_cast<VramBudgetClass>(i));
+        cached_.used_bytes += cached_.used_by_class[i];
+    }
+    cached_.required_bytes =
+        cached_.used_by_class[static_cast<size_t>(VramBudgetClass::kRequired)];
+    cached_.evictable_bytes = cached_.used_bytes - cached_.required_bytes;
+    cached_.over_budget_bytes =
+        cached_.used_bytes > cached_.limit_bytes
+            ? cached_.used_bytes - cached_.limit_bytes
+            : 0ull;
+    SplitVramClassCaps(cached_.limit_bytes, cached_.cap_by_class);
+}
+
+VramDynamicBudgetSnapshot DynamicVramBudgeter::BeginFrame(
+    uint64_t frame_index, const blackwall::VramBudgetInfo& info) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_info_ = info;
+    tracker_.Configure(info, EffectiveOptionsLocked());
+    FillSnapshotLocked(frame_index);
+    return cached_;
+}
+
+VramDynamicBudgetSnapshot DynamicVramBudgeter::Query() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++query_count_;
+    return cached_;
+}
+
+blackwall::VramBudgetPlan DynamicVramBudgeter::Plan(VramBudgetClass cls,
+                                                   uint64_t bytes) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.Plan(cls, bytes);
+}
+
+blackwall::VramBudgetPlan DynamicVramBudgeter::Reserve(VramBudgetClass cls, uint64_t id,
+                                                      uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    blackwall::VramBudgetPlan plan = tracker_.Reserve(cls, id, bytes);
+    if (cached_.valid) FillSnapshotLocked(cached_.frame);
+    return plan;
+}
+
+bool DynamicVramBudgeter::Release(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool released = tracker_.Release(id);
+    if (released && cached_.valid) FillSnapshotLocked(cached_.frame);
+    return released;
+}
+
+blackwall::VramBudgetPlan DynamicVramBudgeter::PlanReclaim(
+    VramBudgetClass highest_evictable) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.PlanReclaim(highest_evictable);
+}
+
+blackwall::VramBudgetPlan DynamicVramBudgeter::Reclaim(
+    VramBudgetClass highest_evictable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    blackwall::VramBudgetPlan plan = tracker_.Reclaim(highest_evictable);
+    if (cached_.valid) FillSnapshotLocked(cached_.frame);
+    return plan;
+}
+
+uint64_t DynamicVramBudgeter::UsedBytes(VramBudgetClass cls) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.UsedBytes(cls);
+}
+
+uint64_t DynamicVramBudgeter::UsedBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.UsedBytes();
+}
+
+uint64_t DynamicVramBudgeter::LimitBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.LimitBytes();
+}
+
+size_t DynamicVramBudgeter::ReservationCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracker_.ReservationCount();
+}
+
+uint64_t DynamicVramBudgeter::QueryCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return query_count_;
+}
+
+// ---------------------------------------------------------------------------
 // The spare-heap trimmer (issue #752)
 // ---------------------------------------------------------------------------
 

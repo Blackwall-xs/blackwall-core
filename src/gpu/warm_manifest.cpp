@@ -29,6 +29,7 @@ constexpr uint64_t kFnvOffset = 1469598103934665603ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
 constexpr std::string_view kShaderPrefix = kPipelineShaderPrefix;
 constexpr std::string_view kPsoPrefix = kPsoBlobPrefix;
+constexpr std::string_view kPackfilePrefix = kPsoPackfilePrefix;
 constexpr std::string_view kBinSuffix = ".bin";
 constexpr std::string_view kLiftSuffix = ".dxilcache";
 
@@ -106,6 +107,7 @@ bool IsShaderBlobName(std::string_view name) {
 std::string ArtifactKind(std::string_view name) {
     if (IsHexName(name, kShaderPrefix, kBinSuffix)) return "shader";
     if (IsHexName(name, kPsoPrefix, kBinSuffix)) return "psoblob";
+    if (IsHexName(name, kPackfilePrefix, kBinSuffix)) return "psopack";
     if (IsLiftCacheName(name)) return "dxilcache";
     return std::string();
 }
@@ -116,6 +118,8 @@ uint64_t ArtifactIdentity(std::string_view name) {
         ParseHex16(name.substr(kShaderPrefix.size(), 16), &key);
     } else if (IsHexName(name, kPsoPrefix, kBinSuffix)) {
         ParseHex16(name.substr(kPsoPrefix.size(), 16), &key);
+    } else if (IsHexName(name, kPackfilePrefix, kBinSuffix)) {
+        ParseHex16(name.substr(kPackfilePrefix.size(), 16), &key);
     } else if (IsLiftCacheName(name)) {
         ParseHex16(name.substr(0, 16), &key);
     }
@@ -662,6 +666,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // background standing copy slabs are memory-policy choices over host
         // staging bytes; they change no cached shader bytes or cache identity.
         {"BLACKWALL_GPU_UPLOAD_SUBALLOC_SLABS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1078: the watchdog observes live values and changes no cached
+        // bytes or cache identity.
+        {"BLACKWALL_GPU_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPUVA_FAULTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GUEST_BP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GUEST_CPU_TOPOLOGY", WarmEnvCacheClass::kRuntimeOnly},
@@ -761,6 +768,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_HOTSET_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_OOM_GUARD", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1078: the sharded packfile layout is a storage policy; it is
+        // keyed by the translation certificate, not the cache identity.
+        {"BLACKWALL_PSO_PACKFILE_SHARDED", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_RESIDENT_MAX", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RASTER_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RDNA2_CLASS", WarmEnvCacheClass::kCacheAffecting},
@@ -845,6 +855,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // translations of a program that uses an unlowered form.
         {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_USER_XUID", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1078: the dynamic VRAM budget is a memory policy and changes
+        // no cached shader bytes or cache identity.
+        {"BLACKWALL_VRAM_DYNAMIC_BUDGET", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #1004: the descriptor buffer and push descriptor binding paths
         // change runtime binding work only; no cached bytes or identity change.

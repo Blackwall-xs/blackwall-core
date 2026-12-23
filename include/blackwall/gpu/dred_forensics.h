@@ -166,4 +166,34 @@ void ResetDeviceRemovalState();
 // allocations. It ends without a trailing newline.
 std::string FormatDredForensics(const DredForensics& forensics);
 
+// Issue #1078: structured enrichment of a device-removed crash dump beside the
+// DRED breadcrumbs. The enrichment carries the removal latch's reason and the
+// GPU watchdog's last finding as plain values, so the formatter is pure and a
+// test can state a device without one. The structured block is key=value text;
+// when the DRED capture holds anything, the full DRED forensics block follows.
+struct DeviceRemovedCrashEnrichment {
+    bool device_removed = false;
+    uint32_t hresult = 0;
+    bool watchdog_armed = false;
+    std::string watchdog_finding = "none";  // "none", "nan", "inf" or "flicker"
+    uint64_t watchdog_target_id = 0;
+    uint64_t watchdog_frame = 0;
+    uint64_t watchdog_observations = 0;
+    uint64_t watchdog_nan_values = 0;
+    uint64_t watchdog_inf_values = 0;
+    uint64_t watchdog_flicker_findings = 0;
+};
+
+// Reads the published device-removal latch and, when the watchdog is armed, the
+// process watchdog's counters. With the watchdog unarmed it allocates nothing
+// and reports finding none with every watchdog counter zero.
+DeviceRemovedCrashEnrichment BuildDeviceRemovedCrashEnrichment();
+
+// Renders one device-removed crash-dump enrichment block. The first lines are
+// structured key=value fields for the latch, the watchdog and the DRED summary,
+// followed by FormatDredForensics when the capture is not empty. Ends without a
+// trailing newline.
+std::string FormatDeviceRemovedCrashDump(const DredForensics& forensics,
+                                         const DeviceRemovedCrashEnrichment& enrichment);
+
 }  // namespace blackwall::gpu

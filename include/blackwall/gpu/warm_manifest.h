@@ -45,7 +45,8 @@ uint64_t WarmManifestDigest64(const void* data, size_t size);
 uint64_t WarmManifestBodyDigest(std::string_view body);
 
 // True only for a cache artifact name Blackwall itself writes: a console
-// shader blob, a per-state driver blob or a lifted DXIL entry.
+// shader blob, a per-state driver blob, a sharded packfile shard or a lifted
+// DXIL entry.
 bool IsBlackwallWarmArtifactName(std::string_view name);
 // True for an artifact name or one of Blackwall's own cache bookkeeping files
 // (the book, the journal, the faulted-pipeline list and the manifest).

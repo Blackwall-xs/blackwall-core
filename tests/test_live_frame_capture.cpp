@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <fstream>
 #include <iostream>
 #include <new>
@@ -32,6 +33,7 @@
 #include <d3d12.h>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/frame_capture.h"
 #include "blackwall/gpu/frame_replay.h"
 #include "blackwall/gpu/live_frame_capture.h"
@@ -796,10 +798,141 @@ int TestGpuFlightRecorder() {
     return 0;
 }
 
+// Issue #1078: the dormant-until-armed NaN/Inf and flicker watchdog, and the
+// structured device-removed crash-dump enrichment beside the DRED block.
+int TestGpuWatchdog() {
+    using capture::GpuWatchdog;
+    using capture::GpuWatchdogConfig;
+    using capture::GpuWatchdogFinding::kFlicker;
+    using capture::GpuWatchdogFinding::kInf;
+    using capture::GpuWatchdogFinding::kNaN;
+    using capture::GpuWatchdogFinding::kNone;
+
+    SX_CHECK(capture::GpuWatchdogSwitchOn("1"));
+    SX_CHECK(!capture::GpuWatchdogSwitchOn("0"));
+    SX_CHECK(!capture::GpuWatchdogSwitchOn("true"));
+    SX_CHECK(!capture::GpuWatchdogSwitchOn(nullptr));
+    SX_CHECK(std::string(capture::GpuWatchdogFindingName(kNone)) == "none");
+    SX_CHECK(std::string(capture::GpuWatchdogFindingName(kNaN)) == "nan");
+    SX_CHECK(std::string(capture::GpuWatchdogFindingName(kInf)) == "inf");
+    SX_CHECK(std::string(capture::GpuWatchdogFindingName(kFlicker)) == "flicker");
+
+    // Unarmed: the watchdog is dormant on NaN, Inf and flickering inputs.
+    {
+        GpuWatchdog dormant(GpuWatchdogConfig{}, false);
+        std::vector<float> rt(64, 0.0f);
+        rt[0] = std::numeric_limits<float>::quiet_NaN();
+        SX_CHECK(dormant.ObserveRenderTarget(7, rt.data(), rt.size()) == kNone);
+        rt[0] = std::numeric_limits<float>::infinity();
+        SX_CHECK(dormant.ObserveRenderTarget(7, rt.data(), rt.size()) == kNone);
+        std::vector<float> clean(64, 0.0f);
+        SX_CHECK(dormant.ObserveRenderTarget(8, clean.data(), clean.size()) == kNone);
+        std::fill(clean.begin(), clean.end(), 1.0f);
+        SX_CHECK(dormant.ObserveRenderTarget(8, clean.data(), clean.size()) == kNone);
+        const capture::GpuWatchdogStats stats = dormant.Stats();
+        SX_CHECK(stats.observations == 0u);
+        SX_CHECK(stats.nan_findings == 0u);
+        SX_CHECK(stats.inf_findings == 0u);
+        SX_CHECK(stats.flicker_findings == 0u);
+        SX_CHECK(stats.watched_targets == 0u);
+        SX_CHECK(stats.last_finding == kNone);
+    }
+
+    // Armed: NaN and Inf on a synthetic render target and compute output.
+    {
+        GpuWatchdog watchdog(GpuWatchdogConfig{}, true);
+        watchdog.BeginFrame(5);
+        std::vector<float> rt(64, 0.0f);
+        SX_CHECK(watchdog.ObserveRenderTarget(7, rt.data(), rt.size()) == kNone);
+        rt[3] = std::numeric_limits<float>::quiet_NaN();
+        SX_CHECK(watchdog.ObserveRenderTarget(7, rt.data(), rt.size()) == kNaN);
+        capture::GpuWatchdogStats stats = watchdog.Stats();
+        SX_CHECK(stats.nan_values == 1u);
+        SX_CHECK(stats.nan_findings == 1u);
+        SX_CHECK(stats.last_finding == kNaN);
+        SX_CHECK(stats.last_target == 7u);
+        SX_CHECK(stats.last_frame == 5u);
+
+        std::vector<float> compute(16, 1.0f);
+        compute[2] = std::numeric_limits<float>::infinity();
+        SX_CHECK(watchdog.ObserveComputeOutput(2, compute.data(), compute.size()) == kInf);
+        stats = watchdog.Stats();
+        SX_CHECK(stats.inf_values == 1u);
+        SX_CHECK(stats.inf_findings == 1u);
+        SX_CHECK(stats.last_finding == kInf);
+        SX_CHECK(stats.last_target == 2u);
+    }
+
+    // Armed: a synthetic render target that toggles across frames trips the
+    // flicker detector, while a static target does not.
+    {
+        GpuWatchdog watchdog(GpuWatchdogConfig{}, true);
+        std::vector<float> frame(32, 0.0f);
+        watchdog.BeginFrame(1);
+        SX_CHECK(watchdog.ObserveRenderTarget(9, frame.data(), frame.size()) == kNone);
+        watchdog.BeginFrame(2);
+        SX_CHECK(watchdog.ObserveRenderTarget(9, frame.data(), frame.size()) == kNone);
+        std::fill(frame.begin(), frame.end(), 1.0f);
+        watchdog.BeginFrame(3);
+        SX_CHECK(watchdog.ObserveRenderTarget(9, frame.data(), frame.size()) == kFlicker);
+        const capture::GpuWatchdogStats stats = watchdog.Stats();
+        SX_CHECK(stats.flicker_findings == 1u);
+        SX_CHECK(stats.last_finding == kFlicker);
+        SX_CHECK(stats.last_target == 9u);
+        SX_CHECK(stats.last_frame == 3u);
+        // A static target observed on consecutive frames is not flicker.
+        GpuWatchdog static_watchdog(GpuWatchdogConfig{}, true);
+        const std::vector<float> steady(32, 0.25f);
+        SX_CHECK(static_watchdog.ObserveRenderTarget(4, steady.data(), steady.size()) == kNone);
+        SX_CHECK(static_watchdog.ObserveRenderTarget(4, steady.data(), steady.size()) == kNone);
+        SX_CHECK(static_watchdog.Stats().flicker_findings == 0u);
+    }
+
+    // Structured device-removed crash-dump enrichment beside the DRED block.
+    {
+        blackwall::gpu::DredForensics forensics;
+        forensics.device_state = 6;
+        forensics.page_fault_va = 0x1234;
+        forensics.page_fault_allocations = true;
+        blackwall::gpu::DredBreadcrumbNode node;
+        node.command_list_name = "list";
+        node.command_queue_name = "queue";
+        node.command_history = {3, 6, 15};
+        node.last_completed = 1;
+        forensics.breadcrumbs.push_back(node);
+
+        blackwall::gpu::DeviceRemovedCrashEnrichment enrichment;
+        enrichment.device_removed = true;
+        enrichment.hresult = 0x887A0005u;
+        enrichment.watchdog_armed = true;
+        enrichment.watchdog_finding = "flicker";
+        enrichment.watchdog_target_id = 9;
+        enrichment.watchdog_frame = 3;
+        enrichment.watchdog_observations = 4;
+        enrichment.watchdog_flicker_findings = 1;
+        const std::string text =
+            blackwall::gpu::FormatDeviceRemovedCrashDump(forensics, enrichment);
+        SX_CHECK(text.find("device_removed=1") != std::string::npos);
+        SX_CHECK(text.find("hresult=0x887A0005") != std::string::npos);
+        SX_CHECK(text.find("watchdog_armed=1") != std::string::npos);
+        SX_CHECK(text.find("watchdog_finding=flicker") != std::string::npos);
+        SX_CHECK(text.find("watchdog_flicker_findings=1") != std::string::npos);
+        SX_CHECK(text.find("dred_breadcrumbs=1") != std::string::npos);
+        SX_CHECK(text.find("dred_stalled_node=0") != std::string::npos);
+        SX_CHECK(text.find("dred_stalled_op=dispatch") != std::string::npos);
+        SX_CHECK(text.find("DRED forensics") != std::string::npos);
+        const blackwall::gpu::DeviceRemovedCrashEnrichment built =
+            blackwall::gpu::BuildDeviceRemovedCrashEnrichment();
+        SX_CHECK(!built.watchdog_finding.empty());
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     if (TestGpuFlightRecorder() != 0) return 1;
+    if (TestGpuWatchdog() != 0) return 1;
 #if defined(_WIN32)
     if (TestCaptureCaps() != 0) return 1;
     if (TestConcurrentCaptureCalls() != 0) return 1;

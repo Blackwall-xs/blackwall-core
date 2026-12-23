@@ -2893,6 +2893,113 @@ struct MemoryBudgetPolicy {
 MemoryBudgetPolicy MemoryBudgetPolicyForBand(VramBand band) noexcept;
 MemoryBudgetPolicy MemoryBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept;
 
+// ---------------------------------------------------------------------------
+// Issue #1078: dynamic 4-class VRAM budgeter (class B)
+// ---------------------------------------------------------------------------
+//
+// The static band policy above gives one tracked-GPU ceiling per VRAM band.
+// The dynamic budgeter extends that ceiling into four residency classes -
+// Cache, Placeable, TitleDemand and Required - with a frame-cached budget
+// query and the eviction order Cache -> Placeable -> TitleDemand, never
+// evicting Required. Class caps split the band's GPU budget in fixed shares
+// (1/8 cache, 1/4 placeable, 3/8 title demand, 1/4 required); the live limit
+// comes from the device's reported budget scaled by the margin, or from the
+// band policy's ceiling when the device reports none.
+//
+// The switch is exact "1" and off by default; with it unset no shim allocation
+// is charged to the budgeter and no trim is driven by it.
+
+using VramBudgetClass = blackwall::VramBudgetClass;
+inline constexpr size_t kVramBudgetClassCount =
+    static_cast<size_t>(blackwall::VramBudgetClass::Count);
+inline constexpr std::string_view kVramDynamicBudgetEnvVar = "BLACKWALL_VRAM_DYNAMIC_BUDGET";
+bool VramDynamicBudgetFromValue(const char* value);
+
+struct VramClassBudgetPolicy {
+    VramBand band = VramBand::kUnder4GiB;
+    uint64_t total_bytes = 0;
+    uint64_t class_cap_bytes[static_cast<size_t>(blackwall::VramBudgetClass::Count)] = {};
+    uint32_t margin_permille = blackwall::kVramBudgetDefaultMarginPermille;
+};
+
+// The four-class policy of one band, built from MemoryBudgetPolicyForBand's
+// tracked-GPU ceiling.
+VramClassBudgetPolicy VramClassBudgetPolicyForBand(VramBand band) noexcept;
+VramClassBudgetPolicy VramClassBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept;
+
+// The frame-cached snapshot Query answers. `over_budget_bytes` is
+// used_bytes - limit_bytes when positive, zero otherwise; `evictable_bytes`
+// excludes the Required class.
+struct VramDynamicBudgetSnapshot {
+    uint64_t frame = 0;
+    bool valid = false;
+    VramBand band = VramBand::kUnder4GiB;
+    uint64_t limit_bytes = 0;
+    uint64_t used_bytes = 0;
+    uint64_t over_budget_bytes = 0;
+    uint64_t used_by_class[static_cast<size_t>(blackwall::VramBudgetClass::Count)] = {};
+    uint64_t cap_by_class[static_cast<size_t>(blackwall::VramBudgetClass::Count)] = {};
+    uint64_t evictable_bytes = 0;
+    uint64_t required_bytes = 0;
+};
+
+// The dynamic 4-class budgeter: a VramBudgetTracker configured from a band
+// policy, with the budget query cached per frame. Thread-safe.
+class DynamicVramBudgeter {
+public:
+    DynamicVramBudgeter();
+    explicit DynamicVramBudgeter(const VramClassBudgetPolicy& policy,
+                                 blackwall::VramBudgetOptions options = {});
+    DynamicVramBudgeter(const DynamicVramBudgeter&) = delete;
+    DynamicVramBudgeter& operator=(const DynamicVramBudgeter&) = delete;
+
+    void Configure(const VramClassBudgetPolicy& policy,
+                   blackwall::VramBudgetOptions options = {});
+    void ConfigureForBand(VramBand band, blackwall::VramBudgetOptions options = {});
+    void ConfigureForDevice(uint64_t dedicated_vram_bytes,
+                            blackwall::VramBudgetOptions options = {});
+    VramClassBudgetPolicy Policy() const;
+    blackwall::VramBudgetOptions Options() const;
+
+    // Starts a frame: rebinds the tracker to `info` under the configured band
+    // policy, recomputes and caches the snapshot, and answers that snapshot.
+    // Repeated Query calls in the same frame return the cached value without
+    // re-querying the tracker or the device.
+    VramDynamicBudgetSnapshot BeginFrame(uint64_t frame_index,
+                                         const blackwall::VramBudgetInfo& info);
+    VramDynamicBudgetSnapshot Query() const;
+
+    blackwall::VramBudgetPlan Plan(blackwall::VramBudgetClass cls, uint64_t bytes) const;
+    blackwall::VramBudgetPlan Reserve(blackwall::VramBudgetClass cls, uint64_t id,
+                                      uint64_t bytes);
+    bool Release(uint64_t id);
+    // Reclaim evicts classes strictly below highest_evictable in the order
+    // Cache -> Placeable -> TitleDemand; the default kRequired never evicts a
+    // Required reservation.
+    blackwall::VramBudgetPlan PlanReclaim(
+        blackwall::VramBudgetClass highest_evictable = blackwall::VramBudgetClass::kRequired) const;
+    blackwall::VramBudgetPlan Reclaim(
+        blackwall::VramBudgetClass highest_evictable = blackwall::VramBudgetClass::kRequired);
+
+    uint64_t UsedBytes(blackwall::VramBudgetClass cls) const;
+    uint64_t UsedBytes() const;
+    uint64_t LimitBytes() const;
+    size_t ReservationCount() const;
+    uint64_t QueryCount() const;
+
+private:
+    blackwall::VramBudgetOptions EffectiveOptionsLocked() const;
+    void FillSnapshotLocked(uint64_t frame);
+
+    mutable std::mutex mutex_;  // dynamic budgeter state
+    VramClassBudgetPolicy policy_{};
+    blackwall::VramBudgetOptions options_{};
+    blackwall::VramBudgetInfo last_info_{};
+    blackwall::VramBudgetTracker tracker_{};
+    VramDynamicBudgetSnapshot cached_{};
+    mutable uint64_t query_count_ = 0;
+};
+
 // The status of `used_bytes` against `limit_bytes`: pass at or below 80
 // percent, warn above 80 percent up to the limit inclusive, fail above the
 // limit. A zero limit is an unset budget: zero usage passes and any usage

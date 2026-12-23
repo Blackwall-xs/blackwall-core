@@ -1312,6 +1312,10 @@ struct D3D12XsDeviceState {
     // says which of those states the device still holds in host memory, so a
     // graphics state whose blob is on disk can be dropped and rebuilt from it.
     blackwall::gpu::PsoBlobCache pso_blobs;
+    // Issue #1078: the sharded append-only packfile store the per-state blobs
+    // are written to when the class B switch is armed.
+    blackwall::gpu::ShardedPsoPackfile pso_packfiles;
+    std::unordered_map<uint64_t, blackwall::gpu::PsoTranslationCertificate> pso_certificates;
     // Issue #575: compute states whose driver compile faulted, refused by the
     // guard. A repeat request is answered with the named refusal and no driver
     // call, so the title cannot drive the compiler in a tight loop.
@@ -7215,6 +7219,60 @@ bool PsoBlobPrefetchArmed() {
     return armed;
 }
 
+// Issue #1078: whether the per-state blobs are stored in sharded packfiles
+// rather than one file per state. Exact "1", read once per process.
+bool PsoPackfileArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoPackfileShardedEnvVar);
+        return blackwall::gpu::PsoPackfileShardedFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// Issue #1078: the translation certificate a graphics state's blob is bound to.
+// Every stage's lift options digest and shader IR identity are folded into one
+// certificate, so a state built under different options or shader IR is refused
+// by the packfile instead of being handed to the driver as a hit.
+blackwall::gpu::PsoTranslationCertificate GraphicsTranslationCertificate(
+    const blackwall::ShaderTranslationResult& vs,
+    const blackwall::ShaderTranslationResult& ps,
+    const blackwall::ShaderTranslationResult* gs = nullptr,
+    const blackwall::ShaderTranslationResult* hs = nullptr,
+    const blackwall::ShaderTranslationResult* ds = nullptr) {
+    uint64_t options = 0x9E3779B97F4A7C15ull;
+    uint64_t ir = 0x517CC1B727220A95ull;
+    const blackwall::ShaderTranslationResult* stages[5] = {&vs, &ps, gs, hs, ds};
+    for (const blackwall::ShaderTranslationResult* stage : stages) {
+        options = CacheFold(options, stage != nullptr ? stage->lift_options_digest : 0ull);
+        ir = CacheFold(ir, stage != nullptr ? stage->shader_ir_digest : 0ull);
+    }
+    blackwall::gpu::PsoTranslationCertificate certificate;
+    certificate.lift_options_digest = options;
+    certificate.shader_ir_digest = ir;
+    return certificate;
+}
+
+blackwall::gpu::PsoTranslationCertificate ComputeTranslationCertificate(
+    const blackwall::ShaderTranslationResult& cs) {
+    return GraphicsTranslationCertificate(cs, blackwall::ShaderTranslationResult{});
+}
+
+void NotePsoCertificate(D3D12XsDeviceState& dev, uint64_t digest,
+                        const blackwall::gpu::PsoTranslationCertificate& certificate) {
+    if (!PsoPackfileArmed()) return;
+    std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
+    dev.pso_certificates[digest] = certificate;
+}
+
+blackwall::gpu::PsoTranslationCertificate PsoCertificateOf(D3D12XsDeviceState& dev,
+                                                          uint64_t digest) {
+    std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
+    const auto found = dev.pso_certificates.find(digest);
+    return found != dev.pso_certificates.end()
+               ? found->second
+               : blackwall::gpu::PsoTranslationCertificate{};
+}
+
 // Whether cold graphics states are released from host memory. It is off unless the
 // run asks for it: releasing a state changes what a later creation costs, so it is
 // a decision the run makes and not one a shim makes for it.
@@ -7344,27 +7402,35 @@ void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
     const blackwall::gpu::PsoBlobScope scope = PsoScopeOf(device);
     if (scope_set) {
         dev.pso_blobs.SetScope(scope);
+        if (PsoPackfileArmed()) dev.pso_packfiles.SetScope(scope);
         return;
     }
     std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
     // Another thread may have set the cache up while the scope was queried.
     if (dev.pso_blob_scope_set) {
         dev.pso_blobs.SetScope(scope);
+        if (PsoPackfileArmed()) dev.pso_packfiles.SetScope(scope);
         return;
     }
     dev.pso_blobs.SetDirectory(directory);
     dev.pso_blobs.SetScope(scope);
+    if (PsoPackfileArmed()) {
+        dev.pso_packfiles.SetDirectory(directory);
+        dev.pso_packfiles.SetScope(scope);
+    }
     // Issue #577: both options are off unless their switch is armed, so with
     // them unset the cache reads and writes as it did. The prefetch reads the
     // recorded per-state blobs of the warm manifest in the cache directory ahead
     // of the loads, bounded by the default byte budget and checked against the
     // manifest and the blob header.
-    if (PsoBlobAsyncArmed()) {
-        dev.pso_blobs.EnableAsyncWriter(blackwall::gpu::kDefaultPsoBlobPendingBytes);
-    }
-    if (PsoBlobPrefetchArmed()) {
-        dev.pso_blobs.EnablePrefetch(blackwall::gpu::kDefaultPsoBlobPrefetchBytes);
-        dev.pso_blobs.PrefetchFromWarmManifest();
+    if (!PsoPackfileArmed()) {
+        if (PsoBlobAsyncArmed()) {
+            dev.pso_blobs.EnableAsyncWriter(blackwall::gpu::kDefaultPsoBlobPendingBytes);
+        }
+        if (PsoBlobPrefetchArmed()) {
+            dev.pso_blobs.EnablePrefetch(blackwall::gpu::kDefaultPsoBlobPrefetchBytes);
+            dev.pso_blobs.PrefetchFromWarmManifest();
+        }
     }
     dev.pso_blob_scope_set = true;
 }
@@ -7372,7 +7438,8 @@ void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
 // A driver that hands out no cached blob directly still serializes one state
 // through a one-state library, which is the other documented way to get the bytes.
 bool StoreBlobThroughLibrary(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
-                             ID3D12PipelineState* pso) {
+                             ID3D12PipelineState* pso,
+                             const blackwall::gpu::PsoTranslationCertificate* certificate = nullptr) {
     if (device == nullptr || pso == nullptr) return false;
     ID3D12Device1* device1 = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1))) || device1 == nullptr) return false;
@@ -7389,7 +7456,14 @@ bool StoreBlobThroughLibrary(D3D12XsDeviceState& dev, ID3D12Device* device, uint
         if (bytes != 0 && bytes <= blackwall::gpu::kPsoBlobMaxBytes) {
             std::vector<uint8_t> blob(static_cast<size_t>(bytes));
             if (SUCCEEDED(library->Serialize(blob.data(), blob.size()))) {
-                stored = dev.pso_blobs.Store(state_digest, blob.data(), blob.size());
+                if (PsoPackfileArmed()) {
+                    const blackwall::gpu::PsoTranslationCertificate cert =
+                        certificate != nullptr ? *certificate
+                                               : blackwall::gpu::PsoTranslationCertificate{};
+                    stored = dev.pso_packfiles.Append(state_digest, cert, blob.data(), blob.size());
+                } else {
+                    stored = dev.pso_blobs.Store(state_digest, blob.data(), blob.size());
+                }
             }
         }
     }
@@ -7401,7 +7475,8 @@ bool StoreBlobThroughLibrary(D3D12XsDeviceState& dev, ID3D12Device* device, uint
 // the device state's bookkeeping takes the device's blob lock itself and the
 // write runs with `g_mutex` released, so callers need not hold the device lock.
 bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
-                    ID3D12PipelineState* pso) {
+                    ID3D12PipelineState* pso,
+                    const blackwall::gpu::PsoTranslationCertificate* certificate = nullptr) {
     if (pso == nullptr || !PsoBlobCacheArmed()) return false;
     // The file this device already wrote for this state is the one a later run
     // reads; writing it again would only cost a write per sweep.
@@ -7410,15 +7485,27 @@ bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t stat
         if (dev.pso_blob_written.find(state_digest) != dev.pso_blob_written.end()) return true;
     }
     EnsurePsoBlobCache(dev, device);
-    if (dev.pso_blobs.directory().empty()) return false;
+    if (PsoPackfileArmed() ? dev.pso_packfiles.directory().empty()
+                           : dev.pso_blobs.directory().empty()) {
+        return false;
+    }
+    if (certificate != nullptr) NotePsoCertificate(dev, state_digest, *certificate);
     bool stored = false;
     ID3DBlob* cached = nullptr;
     if (SUCCEEDED(pso->GetCachedBlob(&cached)) && cached != nullptr) {
-        stored = dev.pso_blobs.Store(state_digest, cached->GetBufferPointer(),
-                                     static_cast<size_t>(cached->GetBufferSize()));
+        if (PsoPackfileArmed()) {
+            const blackwall::gpu::PsoTranslationCertificate cert =
+                certificate != nullptr ? *certificate
+                                       : blackwall::gpu::PsoTranslationCertificate{};
+            stored = dev.pso_packfiles.Append(state_digest, cert, cached->GetBufferPointer(),
+                                              static_cast<size_t>(cached->GetBufferSize()));
+        } else {
+            stored = dev.pso_blobs.Store(state_digest, cached->GetBufferPointer(),
+                                         static_cast<size_t>(cached->GetBufferSize()));
+        }
         cached->Release();
     }
-    if (!stored) stored = StoreBlobThroughLibrary(dev, device, state_digest, pso);
+    if (!stored) stored = StoreBlobThroughLibrary(dev, device, state_digest, pso, certificate);
     if (stored) {
         std::lock_guard<std::mutex> lock(dev.pso_blob_mutex);
         dev.pso_blob_written.insert(state_digest);
@@ -7434,9 +7521,23 @@ bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t stat
 // a compiled state back to it. Issue #1016: the cache's read runs with `g_mutex`
 // released; the caller holds the device state by reference instead.
 bool LoadPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
-                 std::vector<uint8_t>& out) {
+                 std::vector<uint8_t>& out,
+                 const blackwall::gpu::PsoTranslationCertificate* certificate = nullptr) {
     if (!PsoBlobCacheArmed()) return false;
     EnsurePsoBlobCache(dev, device);
+    if (PsoPackfileArmed()) {
+        if (dev.pso_packfiles.directory().empty()) return false;
+        const blackwall::gpu::PsoTranslationCertificate cert =
+            certificate != nullptr ? *certificate
+                                   : blackwall::gpu::PsoTranslationCertificate{};
+        if (!dev.pso_packfiles.Lookup(state_digest, cert, out)) {
+            ++dev.pso_blob_misses;
+            return false;
+        }
+        if (certificate != nullptr) NotePsoCertificate(dev, state_digest, *certificate);
+        ++dev.pso_blob_loads;
+        return true;
+    }
     if (dev.pso_blobs.directory().empty()) return false;
     if (!dev.pso_blobs.Load(state_digest, out)) {
         ++dev.pso_blob_misses;
@@ -7495,7 +7596,10 @@ blackwall::gpu::PsoEvictionOutcome PersistAndReleaseCached(
             if (by_digest == dev.pso_cache_key_of_digest.end()) return false;
             auto cached = dev.pso_cache.find(by_digest->second);
             if (cached == dev.pso_cache.end() || cached->second == nullptr) return false;
-            return PersistPsoBlob(dev, native_device, digest, cached->second);
+            const blackwall::gpu::PsoTranslationCertificate certificate =
+                PsoCertificateOf(dev, digest);
+            return PersistPsoBlob(dev, native_device, digest, cached->second,
+                                  PsoPackfileArmed() ? &certificate : nullptr);
         },
         [&dev](uint64_t digest) { ReleaseCachedPso(dev, digest); });
 }
@@ -10968,6 +11072,88 @@ uint64_t QueryShadowBudgetBytes(ID3D12Device* device) {
 // body of ReleaseBufferShadow and the step the pool's eviction takes.
 void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj);
 
+// ---------------------------------------------------------------------------
+// Issue #1078: dynamic 4-class VRAM budgeter wiring (class B)
+// ---------------------------------------------------------------------------
+//
+// With BLACKWALL_VRAM_DYNAMIC_BUDGET=1 the shim charges the pools it controls
+// to the process-wide DynamicVramBudgeter: the kept-mip store as Cache, idle
+// detile arenas as Placeable and the buffer shadows as TitleDemand. A frame
+// boundary refreshes the device budget once and the plan the budgeter names is
+// applied here; Cache is trimmed first, then Placeable, then the oldest
+// TitleDemand shadows, and Required is never offered for eviction.
+
+constexpr uint64_t kDynamicVramCacheReservation = 1;
+constexpr uint64_t kDynamicVramStagingReservation = 2;
+
+bool VramDynamicBudgetArmed() {
+    const std::string name(blackwall::gpu::kVramDynamicBudgetEnvVar);
+    return blackwall::gpu::VramDynamicBudgetFromValue(std::getenv(name.c_str()));
+}
+
+blackwall::gpu::DynamicVramBudgeter& ShimDynamicVramBudgeter() {
+    static blackwall::gpu::DynamicVramBudgeter* budgeter =
+        new blackwall::gpu::DynamicVramBudgeter();
+    return *budgeter;
+}
+
+void ApplyDynamicVramPlan(const blackwall::VramBudgetPlan& plan, bool shadow_lock_held) {
+    for (const blackwall::VramEvictedReservation& victim : plan.evicted) {
+        if (victim.cls == blackwall::VramBudgetClass::kCache) {
+            blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+            const uint64_t held = store.HeldBytes();
+            store.Trim(held > victim.bytes ? held - victim.bytes : 0);
+        } else if (victim.cls == blackwall::VramBudgetClass::kPlaceable) {
+            const uint64_t now_ms = TexturePressureNowMs();
+            (void)SharedTexturePressureWiring().TrimArenasForCommitValve(victim.bytes, now_ms);
+            ServiceTexturePressureArenas();
+        } else if (victim.cls == blackwall::VramBudgetClass::kTitleDemand) {
+            if (shadow_lock_held) {
+                auto it = g_buffer_shadows.find(victim.id);
+                if (it != g_buffer_shadows.end()) ReleaseBufferShadowLocked(it->second);
+            } else {
+                std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+                auto it = g_buffer_shadows.find(victim.id);
+                if (it != g_buffer_shadows.end()) ReleaseBufferShadowLocked(it->second);
+            }
+        }
+    }
+}
+
+void ServiceDynamicVramBudget(ID3D12Device* device) {
+    if (!VramDynamicBudgetArmed() || !device) return;
+    uint64_t budget = 0;
+    uint64_t used = 0;
+    blackwall::VramBudgetInfo info;
+    if (QueryResidencyPolicyBudget(device, &budget, &used)) {
+        info.budget_bytes = budget;
+        info.current_usage_bytes = used;
+    }
+    static std::atomic<uint64_t> frame_counter{0};
+    const uint64_t frame = frame_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    blackwall::gpu::DynamicVramBudgeter& budgeter = ShimDynamicVramBudgeter();
+    (void)budgeter.BeginFrame(frame, info);
+    const uint64_t cache_bytes = TextureMipDedupStore().HeldBytes();
+    if (cache_bytes != 0 || budgeter.UsedBytes(blackwall::VramBudgetClass::kCache) != 0) {
+        const blackwall::VramBudgetPlan plan = budgeter.Reserve(
+            blackwall::VramBudgetClass::kCache, kDynamicVramCacheReservation, cache_bytes);
+        ApplyDynamicVramPlan(plan, false);
+    }
+    const uint64_t staging_bytes = SharedTexturePressureWiring().IdleArenaBytes();
+    if (staging_bytes != 0 ||
+        budgeter.UsedBytes(blackwall::VramBudgetClass::kPlaceable) != 0) {
+        const blackwall::VramBudgetPlan plan = budgeter.Reserve(
+            blackwall::VramBudgetClass::kPlaceable, kDynamicVramStagingReservation, staging_bytes);
+        ApplyDynamicVramPlan(plan, false);
+    }
+    const blackwall::gpu::VramDynamicBudgetSnapshot snapshot = budgeter.Query();
+    if (snapshot.over_budget_bytes != 0) {
+        const blackwall::VramBudgetPlan plan =
+            budgeter.Reclaim(blackwall::VramBudgetClass::kRequired);
+        ApplyDynamicVramPlan(plan, false);
+    }
+}
+
 // The least recently used shadow other than `keep`, or null when there is none.
 XboxD3D12ResourceProxy* OldestShadowLocked(XboxD3D12ResourceProxy* keep) {
     XboxD3D12ResourceProxy* oldest = nullptr;
@@ -11111,8 +11297,39 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
         g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    // Issue #1078: charge the shadow to the dynamic budgeter as TitleDemand
+    // before the shadow map lock is taken, so a plan that evicts lower classes
+    // never runs while that lock is held. A shadow the plan refuses leaves the
+    // pool exactly as it was.
+    bool dynamic_reserved = false;
+    if (VramDynamicBudgetArmed()) {
+        blackwall::gpu::DynamicVramBudgeter& budgeter = ShimDynamicVramBudgeter();
+        const blackwall::VramBudgetPlan cache_plan = budgeter.Reserve(
+            blackwall::VramBudgetClass::kCache, kDynamicVramCacheReservation,
+            TextureMipDedupStore().HeldBytes());
+        ApplyDynamicVramPlan(cache_plan, false);
+        const blackwall::VramBudgetPlan staging_plan = budgeter.Reserve(
+            blackwall::VramBudgetClass::kPlaceable, kDynamicVramStagingReservation,
+            SharedTexturePressureWiring().IdleArenaBytes());
+        ApplyDynamicVramPlan(staging_plan, false);
+        const blackwall::VramBudgetPlan plan =
+            budgeter.Reserve(blackwall::VramBudgetClass::kTitleDemand, va, size);
+        ApplyDynamicVramPlan(plan, false);
+        if (!plan.admit) {
+            g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        dynamic_reserved = true;
+    }
     std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    const auto release_dynamic_reservation = [&]() {
+        if (dynamic_reserved) {
+            ShimDynamicVramBudgeter().Release(va);
+            dynamic_reserved = false;
+        }
+    };
     if (g_buffer_shadows.find(va) != g_buffer_shadows.end()) {
+        release_dynamic_reservation();
         return;
     }
     // F30: the pool is held to a share of the device's budget, and the least
@@ -11136,11 +11353,13 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
             budget, g_shadow_bytes.load(std::memory_order_relaxed), size, kMaxShadowTotalBytes);
     }
     if (!decision.admit) {
+        release_dynamic_reservation();
         g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     auto shadow = std::make_unique<GuestBufferShadow>();
     if (!shadow->watch.Allocate(static_cast<size_t>(size)).ok()) {
+        release_dynamic_reservation();
         g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -11153,6 +11372,7 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
         const D3D12_RANGE no_read{0, 0};
         void* gpu_map = nullptr;
         if (FAILED(obj->pc_res->Map(0, &no_read, &gpu_map)) || !gpu_map) {
+            release_dynamic_reservation();
             g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -11224,6 +11444,9 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
     if (!shadow) {
         return;
     }
+    // Issue #1078: the shadow's TitleDemand reservation leaves the dynamic
+    // budgeter with the shadow it stood for.
+    if (VramDynamicBudgetArmed()) ShimDynamicVramBudgeter().Release(shadow->guest_va);
     g_buffer_shadows.erase(shadow->guest_va);
     // F38: the directory's entry goes with the shadow, so a later shadow of the
     // same address records itself rather than finding a copy that is gone.
@@ -19761,6 +19984,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
         // Issue #1077: the frame boundary is also where the bounded descriptor
         // write pre-copy queues spend their per-frame budget.
         ServiceBufaheadPrecopyFrameBoundary();
+        // Issue #1078: the frame boundary refreshes the dynamic 4-class VRAM
+        // budget and applies the trim plan it names.
+        ServiceDynamicVramBudget(obj->pc_device);
     }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
@@ -22728,6 +22954,9 @@ intptr_t CreateGraphicsPipelineStateBody(
     // carries and the per-state blob on disk - so it is computed once.
     const uint64_t state_digest =
         ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    // Issue #1078: the translation certificate the state's blob is bound to.
+    const blackwall::gpu::PsoTranslationCertificate translation_certificate =
+        GraphicsTranslationCertificate(vs_tr, ps_tr, &gs_tr, &hs_tr, &ds_tr);
     // Issue #852: the manifest pipeline key the hot set line carries beside the
     // draw-time digest. The colour format and sample count take the same
     // defaults the handle creation path gives them, so both surfaces name the
@@ -22765,7 +22994,8 @@ intptr_t CreateGraphicsPipelineStateBody(
         // stalls no other device lookup.
         if (std::shared_ptr<D3D12XsDeviceState> device_state =
                 DeviceStateRef(obj->owner_device_handle)) {
-            LoadPsoBlob(*device_state, obj->pc_device, state_digest, cached_blob);
+            LoadPsoBlob(*device_state, obj->pc_device, state_digest, cached_blob,
+                        &translation_certificate);
         }
     }
     if (!cached_blob.empty()) {
@@ -22774,7 +23004,8 @@ intptr_t CreateGraphicsPipelineStateBody(
     }
     // The state's blob is written once the driver has built it, so the next run of
     // this state is answered from the disk instead of by the compiler.
-    const auto persist_blob = [&obj, &state_digest, &answered_by_library, &pc_pso, &cached_blob]() {
+    const auto persist_blob = [&obj, &state_digest, &answered_by_library, &pc_pso,
+                               &cached_blob, &translation_certificate]() {
         // A state whose blob was already handed to the driver is not written again:
         // the file on disk is the one it was read from, so rewriting it would only
         // cost a write on every boot.
@@ -22783,7 +23014,8 @@ intptr_t CreateGraphicsPipelineStateBody(
         // state held by reference and `g_mutex` released.
         if (std::shared_ptr<D3D12XsDeviceState> device_state =
                 DeviceStateRef(obj->owner_device_handle)) {
-            PersistPsoBlob(*device_state, obj->pc_device, state_digest, pc_pso);
+            PersistPsoBlob(*device_state, obj->pc_device, state_digest, pc_pso,
+                           &translation_certificate);
         }
     };
     // i311: one retry under the runtime-coverage twin, shared by every compile
@@ -23342,6 +23574,8 @@ intptr_t CreateComputePipelineStateBody(
     library.library = ActivePipelineLibraryOf(obj);
     // F29: the state's stable digest, which names it in both caches.
     const uint64_t state_digest = CacheFold(cs_tr.translated_hash, 0xC0DE0001ull);
+    const blackwall::gpu::PsoTranslationCertificate translation_certificate =
+        ComputeTranslationCertificate(cs_tr);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
@@ -23361,7 +23595,8 @@ intptr_t CreateComputePipelineStateBody(
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = DeviceTable().find(obj->owner_device_handle);
         if (it != DeviceTable().end()) {
-            LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob);
+            LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob,
+                        &translation_certificate);
         }
     }
     if (!cached_blob.empty()) {
@@ -23426,7 +23661,8 @@ intptr_t CreateComputePipelineStateBody(
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = DeviceTable().find(obj->owner_device_handle);
         if (it != DeviceTable().end()) {
-            PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
+            PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso,
+                           &translation_certificate);
         }
     }
     if (pc_pso != nullptr && !twin_built && !answered_by_library && library.library != nullptr &&
@@ -29753,6 +29989,9 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
             hud_budget = state->backend->AdapterInfo().dedicated_video_memory;
         }
         g_hud_vram_budget_bytes.store(hud_budget, std::memory_order_relaxed);
+        if (VramDynamicBudgetArmed()) {
+            ShimDynamicVramBudgeter().ConfigureForDevice(hud_budget);
+        }
     }
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
@@ -30274,6 +30513,7 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
             ServiceResidencyPolicyFrameBoundary(present_device);
             // Issue #1077: and it spends the pre-copy queue's per-frame budget.
             ServiceBufaheadPrecopyFrameBoundary();
+            ServiceDynamicVramBudget(present_device);
         }
     }
 #endif
@@ -31481,6 +31721,7 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
                 // Issue #1077: the headless frame boundary spends the pre-copy
                 // queue's per-frame budget the same way a present does.
                 ServiceBufaheadPrecopyFrameBoundary();
+                ServiceDynamicVramBudget(present_device);
                 break;
             }
         }
@@ -34060,6 +34301,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
             vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
             rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
+        const blackwall::gpu::PsoTranslationCertificate translation_certificate =
+            GraphicsTranslationCertificate(vs_tr, ps_tr);
         // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
         // A state it already holds is not stored again, because a store of a state
         // the library just answered neither changes what it holds nor is the miss
@@ -34086,7 +34329,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         // owns those bytes for as long as the description reads them.
         std::vector<uint8_t> cached_blob;
         if (!entry->native) {
-            LoadPsoBlob(dev, native_dev, library_digest, cached_blob);
+            LoadPsoBlob(dev, native_dev, library_digest, cached_blob,
+                        &translation_certificate);
         }
         if (!cached_blob.empty()) {
             pso_desc.CachedPSO.pCachedBlob = cached_blob.data();
@@ -34202,7 +34446,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         // the digest names the signature blob, and a later run that loads the blob
         // under the plain signature builds no twin of its own to match it.
         if (!twin_built && !answered_by_library && cached_blob.empty()) {
-            PersistPsoBlob(dev, native_dev, library_digest, entry->native);
+            PersistPsoBlob(dev, native_dev, library_digest, entry->native,
+                           &translation_certificate);
         }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
@@ -34296,6 +34541,8 @@ static int32_t CreateComputePipelineStateHandleBody(
     // through either records the drawn hot set.
     const uint64_t library_digest =
         CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull), rs_it->second->blob_digest);
+    const blackwall::gpu::PsoTranslationCertificate translation_certificate =
+        ComputeTranslationCertificate(cs_tr);
     entry->state_digest = library_digest;
     entry->uses_spill_arena = cs_tr.uses_spill_arena;
     // Issue #575: the compute shape recorded beside a contained driver fault.
@@ -34354,7 +34601,8 @@ static int32_t CreateComputePipelineStateHandleBody(
         // evicted, so its blob is written but the state stays resident.
         std::vector<uint8_t> cached_blob;
         if (!entry->native) {
-            LoadPsoBlob(dev, native_dev, library_digest, cached_blob);
+            LoadPsoBlob(dev, native_dev, library_digest, cached_blob,
+                        &translation_certificate);
         }
         if (!cached_blob.empty()) {
             pso_desc.CachedPSO.pCachedBlob = cached_blob.data();
@@ -34428,7 +34676,8 @@ static int32_t CreateComputePipelineStateHandleBody(
                 }
             }
             if (!twin_built && cached_blob.empty()) {
-                PersistPsoBlob(dev, native_dev, library_digest, entry->native);
+                PersistPsoBlob(dev, native_dev, library_digest, entry->native,
+                               &translation_certificate);
             }
         }
         // Issue #746: the built state is recorded in the run's pipeline book,
@@ -35681,8 +35930,10 @@ int32_t D3D12XboxSetPipelineCacheDirectory(
         std::lock_guard<std::mutex> blob_lock(dev.pso_blob_mutex);
         dev.pipeline_cache_directory = cache_directory;
         dev.pso_blob_scope_set = false;
+        dev.pso_certificates.clear();
     }
     dev.pso_blobs.SetDirectory(cache_directory);
+    if (PsoPackfileArmed()) dev.pso_packfiles.SetDirectory(cache_directory);
     return 0;
 }
 

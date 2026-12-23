@@ -8,6 +8,8 @@
 #include <mutex>
 #include <sstream>
 
+#include "blackwall/gpu/live_frame_capture.h"
+
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -450,6 +452,71 @@ std::string FormatDredForensics(const DredForensics& forensics) {
         print_allocations("recently freed allocations", forensics.recently_freed_allocations);
     } else {
         out << "  page-fault allocations: not reported\n";
+    }
+    std::string text = out.str();
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    return text;
+}
+
+DeviceRemovedCrashEnrichment BuildDeviceRemovedCrashEnrichment() {
+    DeviceRemovedCrashEnrichment enrichment;
+    DeviceRemovalStateFixed removal;
+    ReadDeviceRemovalStateFixed(&removal);
+    if (removal.readable) {
+        enrichment.device_removed = removal.removed;
+        enrichment.hresult = static_cast<uint32_t>(removal.hresult);
+    }
+    enrichment.watchdog_armed = capture::GpuWatchdogArmed();
+    if (enrichment.watchdog_armed) {
+        const capture::GpuWatchdogStats stats = capture::GpuWatchdog::Process().Stats();
+        enrichment.watchdog_finding = capture::GpuWatchdogFindingName(stats.last_finding);
+        enrichment.watchdog_target_id = stats.last_target;
+        enrichment.watchdog_frame = stats.last_frame;
+        enrichment.watchdog_observations = stats.observations;
+        enrichment.watchdog_nan_values = stats.nan_values;
+        enrichment.watchdog_inf_values = stats.inf_values;
+        enrichment.watchdog_flicker_findings = stats.flicker_findings;
+    }
+    return enrichment;
+}
+
+std::string FormatDeviceRemovedCrashDump(const DredForensics& forensics,
+                                         const DeviceRemovedCrashEnrichment& enrichment) {
+    std::ostringstream out;
+    char hex[32] = {};
+    out << "device-removed crash enrichment\n";
+    out << "  device_removed=" << (enrichment.device_removed ? 1 : 0) << " hresult=";
+    std::snprintf(hex, sizeof(hex), "0x%08X", static_cast<unsigned>(enrichment.hresult));
+    out << hex << "\n";
+    out << "  watchdog_armed=" << (enrichment.watchdog_armed ? 1 : 0)
+        << " watchdog_finding=" << enrichment.watchdog_finding
+        << " watchdog_target=" << Hex64(enrichment.watchdog_target_id)
+        << " watchdog_frame=" << enrichment.watchdog_frame
+        << " watchdog_observations=" << enrichment.watchdog_observations
+        << " watchdog_nan_values=" << enrichment.watchdog_nan_values
+        << " watchdog_inf_values=" << enrichment.watchdog_inf_values
+        << " watchdog_flicker_findings=" << enrichment.watchdog_flicker_findings << "\n";
+    const DredBreadcrumbNode* stalled = forensics.StalledNode();
+    int64_t stalled_node = -1;
+    if (stalled != nullptr) {
+        stalled_node = static_cast<int64_t>(stalled - forensics.breadcrumbs.data());
+    }
+    uint32_t stalled_op = 0;
+    if (stalled != nullptr && stalled->last_completed >= 0 &&
+        static_cast<size_t>(stalled->last_completed) < stalled->command_history.size()) {
+        stalled_op = stalled->command_history[static_cast<size_t>(stalled->last_completed)];
+    }
+    const std::string stalled_op_name =
+        stalled != nullptr ? WithValue(DredBreadcrumbOpName(stalled_op), stalled_op)
+                           : std::string("none");
+    out << "  dred_breadcrumbs=" << forensics.breadcrumbs.size()
+        << " dred_stalled_node=" << stalled_node << " dred_stalled_op=" << stalled_op_name
+        << " dred_last_completed=" << forensics.LastCompletedCommand()
+        << " dred_device_state=" << WithValue(DredDeviceStateName(forensics.device_state),
+                                               forensics.device_state)
+        << " dred_page_fault_va=" << Hex64(forensics.page_fault_va) << "\n";
+    if (!forensics.Empty()) {
+        out << FormatDredForensics(forensics) << "\n";
     }
     std::string text = out.str();
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
