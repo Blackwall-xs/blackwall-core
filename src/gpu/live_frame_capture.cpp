@@ -10,6 +10,9 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <thread>
+
+#include "../runtime/diag_process_state.h"
 
 namespace blackwall::gpu::capture {
 namespace {
@@ -322,8 +325,7 @@ void LiveFrameCapture::FinishFrame() {
 namespace {
 
 std::atomic<GpuBurstFlightRecorder*>& GpuProcessRecorderSlot() noexcept {
-    static std::atomic<GpuBurstFlightRecorder*> slot{nullptr};
-    return slot;
+    return diag_process::SharedDiagState().gpu_flight_recorder;
 }
 
 std::mutex& GpuProcessRecorderMutex() {
@@ -347,6 +349,10 @@ struct GpuBurstFlightRecorder::State {
     std::atomic<uint64_t> bursts{0};
     SinkFn sink;
     std::mutex sink_mutex;
+    // Serializes every record mutation so the ring, the cursor and the frame
+    // counters cannot be torn by concurrent submission threads. Snapshots stay
+    // lock free and use the version word as a seqlock.
+    std::mutex write_mutex;
 
     bool switch_armed = false;
     bool anomaly_window = false;
@@ -378,6 +384,7 @@ struct GpuBurstFlightRecorder::State {
 
     void AppendNode(GpuFlightOpKind kind, uint32_t code, uint64_t resource, uint64_t arg0,
                     uint64_t arg1) noexcept {
+        std::lock_guard<std::mutex> lock(write_mutex);
         BeginWrite();
         StartFrameIfNeeded();
         GpuFlightFrame& frame = ring[cursor % kGpuFlightBurstFrames].frame;
@@ -411,17 +418,27 @@ struct GpuBurstFlightRecorder::State {
     }
 
     GpuBurstSnapshot CopySnapshot() const noexcept {
-        GpuBurstSnapshot out{};
-        out.sequence = bursts.load(std::memory_order_relaxed);
-        for (int attempt = 0; attempt < 64; ++attempt) {
+        for (int attempt = 0; attempt < 1024; ++attempt) {
             const uint64_t before = version.load(std::memory_order_acquire);
-            if ((before & 1u) != 0) continue;
-            CopyInto(&out);
+            if ((before & 1u) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            GpuBurstSnapshot candidate{};
+            CopyInto(&candidate);
+            std::atomic_thread_fence(std::memory_order_acquire);
             const uint64_t after = version.load(std::memory_order_acquire);
-            if (before == after) break;
+            if (before == after) {
+                candidate.sequence = bursts.load(std::memory_order_relaxed);
+                return candidate;
+            }
+            std::this_thread::yield();
         }
-        out.sequence = bursts.load(std::memory_order_relaxed);
-        return out;
+        // Continuous writers starved every retry: answer an empty snapshot
+        // rather than a torn one.
+        GpuBurstSnapshot empty{};
+        empty.sequence = bursts.load(std::memory_order_relaxed);
+        return empty;
     }
 
     void Deliver(const std::string& text) {
@@ -452,9 +469,20 @@ bool GpuFlightRecorderSwitchOn(const char* value) noexcept {
 }
 
 std::atomic<bool>& GpuFlightRecorderArmedFlag() noexcept {
-    static std::atomic<bool> armed{
-        GpuFlightRecorderSwitchOn(std::getenv(kGpuFlightRecorderSwitchName))};
-    return armed;
+    auto& shared = diag_process::SharedDiagState();
+    static const bool resolved = [] {
+        auto& state = diag_process::SharedDiagState();
+        bool expected = false;
+        if (state.gpu_flight_resolved.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            state.gpu_flight_armed.store(
+                GpuFlightRecorderSwitchOn(std::getenv(kGpuFlightRecorderSwitchName)),
+                std::memory_order_release);
+        }
+        return true;
+    }();
+    (void)resolved;
+    return shared.gpu_flight_armed;
 }
 
 std::string FormatGpuBurstSnapshot(const GpuBurstSnapshot& snapshot) {
@@ -500,10 +528,14 @@ GpuBurstFlightRecorder::~GpuBurstFlightRecorder() = default;
 void GpuBurstFlightRecorder::SetSwitchArmed(bool armed) noexcept {
     if (!state_) return;
     State& state = *state_;
-    state.BeginWrite();
-    state.switch_armed = armed;
-    const bool keep_active = state.anomaly_window;
-    state.EndWrite();
+    bool keep_active = false;
+    {
+        std::lock_guard<std::mutex> lock(state.write_mutex);
+        state.BeginWrite();
+        state.switch_armed = armed;
+        keep_active = state.anomaly_window;
+        state.EndWrite();
+    }
     if (armed || keep_active) {
         state.SetActive(true);
     } else {
@@ -532,6 +564,7 @@ void GpuBurstFlightRecorder::NoteBarrier(uint32_t flags, uint64_t resource, uint
 void GpuBurstFlightRecorder::NotePass(uint32_t code, uint64_t pass_id) noexcept {
     if (!state_ || !state_->active.load(std::memory_order_relaxed)) return;
     State& state = *state_;
+    std::lock_guard<std::mutex> lock(state.write_mutex);
     state.BeginWrite();
     state.StartFrameIfNeeded();
     GpuFlightFrame& frame = state.ring[state.cursor % kGpuFlightBurstFrames].frame;
@@ -555,33 +588,42 @@ void GpuBurstFlightRecorder::FinishFrame() noexcept {
     if (!state_ || !state_->active.load(std::memory_order_relaxed)) return;
     State& state = *state_;
     bool closed_burst = false;
-    state.BeginWrite();
-    state.StartFrameIfNeeded();
-    state.frame_open = false;
-    if (state.frame_count < kGpuFlightBurstFrames) ++state.frame_count;
-    state.cursor = (state.cursor + 1) % kGpuFlightBurstFrames;
-    if (state.anomaly_window) {
-        if (state.burst_remaining > 0) --state.burst_remaining;
-        if (state.burst_remaining == 0) {
-            state.anomaly_window = false;
-            closed_burst = true;
-            state.bursts.fetch_add(1, std::memory_order_relaxed);
+    bool switch_armed = false;
+    GpuBurstSnapshot snapshot{};
+    {
+        std::lock_guard<std::mutex> lock(state.write_mutex);
+        state.BeginWrite();
+        state.StartFrameIfNeeded();
+        state.frame_open = false;
+        if (state.frame_count < kGpuFlightBurstFrames) ++state.frame_count;
+        state.cursor = (state.cursor + 1) % kGpuFlightBurstFrames;
+        if (state.anomaly_window) {
+            if (state.burst_remaining > 0) --state.burst_remaining;
+            if (state.burst_remaining == 0) {
+                state.anomaly_window = false;
+                closed_burst = true;
+                state.bursts.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        state.EndWrite();
+        if (closed_burst) {
+            switch_armed = state.switch_armed;
+            snapshot = state.CopySnapshot();
+            // Return the hot path to idle when the switch is off. With the
+            // switch armed the recorder stays live; the burst is delivered
+            // either way.
+            if (!switch_armed) state.SetActive(false);
         }
     }
-    state.EndWrite();
     if (!closed_burst) return;
-    // The anomaly window closed: copy the burst once, hand it to the sink and
-    // return the hot path to idle when the switch is off.
-    const GpuBurstSnapshot snapshot = state.CopySnapshot();
-    if (!state.switch_armed) {
-        state.Deliver(FormatGpuBurstSnapshot(snapshot));
-        state.SetActive(false);
-    }
+    // The anomaly window closed: hand the copied burst to the sink.
+    state.Deliver(FormatGpuBurstSnapshot(snapshot));
 }
 
 void GpuBurstFlightRecorder::NoteAnomaly(uint64_t tag) noexcept {
     if (!state_) return;
     State& state = *state_;
+    std::lock_guard<std::mutex> lock(state.write_mutex);
     state.BeginWrite();
     for (State::RingFrame& slot : state.ring) slot.frame = GpuFlightFrame{};
     state.frame_count = 0;

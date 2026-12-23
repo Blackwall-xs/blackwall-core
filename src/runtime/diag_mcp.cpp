@@ -41,6 +41,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -978,6 +979,65 @@ bool g_control_ready = false;
 bool g_control_started_ok = false;
 std::thread g_control_thread;
 
+// Shutdown wakeup: an event on Windows and a self-pipe on POSIX. Stop signals
+// it from any thread so a server parked on connect or on an idle connected
+// client returns without a self-connect race.
+std::mutex g_control_wake_mutex;
+#if defined(_WIN32)
+HANDLE g_control_wake_event = nullptr;
+
+HANDLE ResetControlWakeEvent() {
+    std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+    if (g_control_wake_event == nullptr) {
+        g_control_wake_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    if (g_control_wake_event != nullptr) ResetEvent(g_control_wake_event);
+    return g_control_wake_event;
+}
+
+void SignalControlWake() {
+    HANDLE event = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+        event = g_control_wake_event;
+    }
+    if (event != nullptr) SetEvent(event);
+}
+#else
+int g_control_wake_read = -1;
+int g_control_wake_write = -1;
+
+bool ResetControlWakePipe(int* read_fd, int* write_fd) {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return false;
+    std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+    if (g_control_wake_read >= 0) close(g_control_wake_read);
+    if (g_control_wake_write >= 0) close(g_control_wake_write);
+    g_control_wake_read = fds[0];
+    g_control_wake_write = fds[1];
+    *read_fd = fds[0];
+    *write_fd = fds[1];
+    return true;
+}
+
+void CloseControlWakePipe(int read_fd, int write_fd) {
+    std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+    if (g_control_wake_read == read_fd) g_control_wake_read = -1;
+    if (g_control_wake_write == write_fd) g_control_wake_write = -1;
+    if (read_fd >= 0) close(read_fd);
+    if (write_fd >= 0) close(write_fd);
+}
+
+void SignalControlWake() {
+    std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+    if (g_control_wake_write >= 0) {
+        const char byte = 1;
+        const ssize_t ignored = write(g_control_wake_write, &byte, 1);
+        (void)ignored;
+    }
+}
+#endif
+
 bool ReadControlSwitchFromEnv() {
     const char* text = std::getenv("BLACKWALL_DIAG_IPC_CONTROL");
     return text != nullptr && std::strcmp(text, "1") == 0;
@@ -1323,12 +1383,42 @@ std::string PipePathFor(const std::string& endpoint) {
     return prefix + endpoint;
 }
 
+bool WaitOverlappedOrStop(HANDLE pipe, HANDLE io_event, OVERLAPPED* overlapped,
+                          DWORD* transferred) {
+    HANDLE shutdown = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_control_wake_mutex);
+        shutdown = g_control_wake_event;
+    }
+    if (shutdown == nullptr) return false;
+    HANDLE handles[2] = {io_event, shutdown};
+    const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0) {
+        return GetOverlappedResult(pipe, overlapped, transferred, FALSE) != FALSE;
+    }
+    CancelIoEx(pipe, overlapped);
+    DWORD ignored = 0;
+    GetOverlappedResult(pipe, overlapped, &ignored, TRUE);
+    return false;
+}
+
 bool ServeControlEndpoint() {
     const std::string pipe_path = PipePathFor(ControlEndpointName());
-    HANDLE pipe = CreateNamedPipeA(pipe_path.c_str(), PIPE_ACCESS_DUPLEX,
+    if (ResetControlWakeEvent() == nullptr) {
+        SignalServerReady(false);
+        return false;
+    }
+    HANDLE pipe = CreateNamedPipeA(pipe_path.c_str(),
+                                   PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536,
                                    65536, 0, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
+        SignalServerReady(false);
+        return false;
+    }
+    HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (io_event == nullptr) {
+        CloseHandle(pipe);
         SignalServerReady(false);
         return false;
     }
@@ -1336,16 +1426,41 @@ bool ServeControlEndpoint() {
     SignalServerReady(true);
     bool quit = false;
     while (!quit && !g_control_stop.load(std::memory_order_relaxed)) {
-        const BOOL connected = ConnectNamedPipe(pipe, nullptr)
-                                   ? TRUE
-                                   : (GetLastError() == ERROR_PIPE_CONNECTED);
+        OVERLAPPED connect_overlapped{};
+        connect_overlapped.hEvent = io_event;
+        ResetEvent(io_event);
+        BOOL connected = ConnectNamedPipe(pipe, &connect_overlapped);
+        if (!connected) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (error == ERROR_IO_PENDING) {
+                DWORD ignored = 0;
+                connected = WaitOverlappedOrStop(pipe, io_event, &connect_overlapped,
+                                                 &ignored)
+                                ? TRUE
+                                : FALSE;
+            }
+        }
         if (!connected) break;
         std::string pending;
         char buffer[4096];
         bool client_gone = false;
-        while (!quit && !client_gone) {
+        while (!quit && !client_gone && !g_control_stop.load(std::memory_order_relaxed)) {
+            OVERLAPPED read_overlapped{};
+            read_overlapped.hEvent = io_event;
+            ResetEvent(io_event);
             DWORD read = 0;
-            if (!ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) || read == 0) {
+            BOOL read_ok = ReadFile(pipe, buffer, sizeof(buffer), &read, &read_overlapped);
+            if (!read_ok) {
+                const DWORD error = GetLastError();
+                if (error == ERROR_IO_PENDING) {
+                    read_ok = WaitOverlappedOrStop(pipe, io_event, &read_overlapped, &read)
+                                  ? TRUE
+                                  : FALSE;
+                }
+            }
+            if (!read_ok || read == 0) {
                 client_gone = true;
                 break;
             }
@@ -1359,9 +1474,23 @@ bool ServeControlEndpoint() {
                 if (!answer.body.empty()) {
                     std::string out = answer.body;
                     out.push_back('\n');
+                    OVERLAPPED write_overlapped{};
+                    write_overlapped.hEvent = io_event;
+                    ResetEvent(io_event);
                     DWORD written = 0;
-                    if (!WriteFile(pipe, out.data(), static_cast<DWORD>(out.size()), &written,
-                                   nullptr)) {
+                    BOOL write_ok = WriteFile(pipe, out.data(),
+                                              static_cast<DWORD>(out.size()), &written,
+                                              &write_overlapped);
+                    if (!write_ok) {
+                        const DWORD error = GetLastError();
+                        if (error == ERROR_IO_PENDING) {
+                            write_ok = WaitOverlappedOrStop(pipe, io_event,
+                                                            &write_overlapped, &written)
+                                           ? TRUE
+                                           : FALSE;
+                        }
+                    }
+                    if (!write_ok || written != static_cast<DWORD>(out.size())) {
                         client_gone = true;
                         break;
                     }
@@ -1369,9 +1498,12 @@ bool ServeControlEndpoint() {
                 if (answer.quit) quit = true;
             }
         }
-        FlushFileBuffers(pipe);
+        if (!g_control_stop.load(std::memory_order_relaxed)) {
+            FlushFileBuffers(pipe);
+        }
         DisconnectNamedPipe(pipe);
     }
+    CloseHandle(io_event);
     CloseHandle(pipe);
     g_control_running.store(false, std::memory_order_relaxed);
     return true;
@@ -1435,9 +1567,16 @@ bool ServeControlEndpoint() {
         SignalServerReady(false);
         return false;
     }
+    int wake_read = -1;
+    int wake_write = -1;
+    if (!ResetControlWakePipe(&wake_read, &wake_write)) {
+        SignalServerReady(false);
+        return false;
+    }
     std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
     const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0) {
+        CloseControlWakePipe(wake_read, wake_write);
         SignalServerReady(false);
         return false;
     }
@@ -1445,6 +1584,7 @@ bool ServeControlEndpoint() {
     if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
         listen(listener, 4) != 0) {
         close(listener);
+        CloseControlWakePipe(wake_read, wake_write);
         SignalServerReady(false);
         return false;
     }
@@ -1452,6 +1592,15 @@ bool ServeControlEndpoint() {
     SignalServerReady(true);
     bool quit = false;
     while (!quit && !g_control_stop.load(std::memory_order_relaxed)) {
+        pollfd listeners[2] = {{listener, POLLIN, 0}, {wake_read, POLLIN, 0}};
+        const int ready = poll(listeners, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (g_control_stop.load(std::memory_order_relaxed)) break;
+        if (listeners[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        if ((listeners[0].revents & POLLIN) == 0) continue;
         const int client = accept(listener, nullptr, nullptr);
         if (client < 0) {
             if (errno == EINTR) continue;
@@ -1460,9 +1609,28 @@ bool ServeControlEndpoint() {
         std::string pending;
         char buffer[4096];
         bool client_gone = false;
-        while (!quit && !client_gone) {
+        while (!quit && !client_gone && !g_control_stop.load(std::memory_order_relaxed)) {
+            pollfd fds[2] = {{client, POLLIN, 0}, {wake_read, POLLIN, 0}};
+            const int polled = poll(fds, 2, -1);
+            if (polled < 0) {
+                if (errno == EINTR) continue;
+                client_gone = true;
+                break;
+            }
+            if (g_control_stop.load(std::memory_order_relaxed)) {
+                client_gone = true;
+                break;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                client_gone = true;
+                break;
+            }
+            if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
             const ssize_t received = recv(client, buffer, sizeof(buffer), 0);
-            if (received <= 0) break;
+            if (received <= 0) {
+                client_gone = true;
+                break;
+            }
             pending.append(buffer, static_cast<size_t>(received));
             size_t newline = 0;
             while (!quit && (newline = pending.find('\n')) != std::string::npos) {
@@ -1489,6 +1657,7 @@ bool ServeControlEndpoint() {
         close(client);
     }
     close(listener);
+    CloseControlWakePipe(wake_read, wake_write);
     unlink(path.c_str());
     g_control_running.store(false, std::memory_order_relaxed);
     return true;
@@ -1571,17 +1740,16 @@ bool StartDiagControlIpc() {
 }
 
 void StopDiagControlIpc() {
+    g_control_stop.store(true, std::memory_order_relaxed);
+    // Wake the server with the explicit shutdown event or self-pipe. No
+    // self-connect is involved, so an idle client already attached does not
+    // block the join.
+    SignalControlWake();
     if (!g_control_thread.joinable()) {
         g_control_running.store(false, std::memory_order_relaxed);
         return;
     }
-    g_control_stop.store(true, std::memory_order_relaxed);
-    // Wake a server blocked on its accept or connect with a quit request.
-    if (g_control_running.load(std::memory_order_relaxed)) {
-        std::string ignored;
-        RoundTripControlEndpoint(ControlEndpointName(), "{\"cmd\":\"quit\"}", &ignored);
-    }
-    if (g_control_thread.joinable()) g_control_thread.join();
+    g_control_thread.join();
     g_control_running.store(false, std::memory_order_relaxed);
 }
 

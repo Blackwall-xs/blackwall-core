@@ -55,7 +55,9 @@ size_t FormatThreadSample(char* out, size_t cap, unsigned* thread_count);
 //
 // The whole probe sits behind the class B switch BLACKWALL_WAIT_HOLDER_PROBE
 // (exact 1, off by default). With the switch off RecordWaitEdge is one
-// relaxed atomic load and a return: no region is mapped, no edge recorded.
+// relaxed atomic load and a return: no wait-holder ring region is mapped, no
+// edge recorded. The arming state is shared across the modules of the process
+// (blackwall.exe and every shim DLL), so arming in one arms all of them.
 
 /// The kind of synchronization wait one edge records.
 enum class WaitEdgeKind : uint32_t {

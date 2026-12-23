@@ -27,6 +27,8 @@
 
 #include "blackwall/bench/statistics.h"
 
+#include "diag_process_state.h"
+
 namespace blackwall {
 namespace {
 
@@ -1617,13 +1619,22 @@ struct CpuFlightMailboxSlot {
 };
 
 std::atomic<CpuFlightRecorder*>& CpuFlightProcessSlot() noexcept {
-    static std::atomic<CpuFlightRecorder*> slot{nullptr};
-    return slot;
+    return diag_process::SharedDiagState().cpu_flight_recorder;
 }
 
 std::mutex& CpuFlightProcessMutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+CpuFlightRecorder* g_process_flight_recorder = nullptr;
+
+// Registered by FromEnvironment so the background formatter thread is told to
+// stop and joined during an orderly process exit.
+void StopProcessCpuFlightRecorderAtExit() {
+    if (g_process_flight_recorder != nullptr) {
+        g_process_flight_recorder->Stop();
+    }
 }
 
 }  // namespace
@@ -1769,9 +1780,20 @@ bool CpuFlightRecorderSwitchOn(const char* value) noexcept {
 }
 
 std::atomic<bool>& CpuFlightRecorderArmedFlag() noexcept {
-    static std::atomic<bool> armed{
-        CpuFlightRecorderSwitchOn(std::getenv(kCpuFlightRecorderSwitchName))};
-    return armed;
+    auto& shared = diag_process::SharedDiagState();
+    static const bool resolved = [] {
+        auto& state = diag_process::SharedDiagState();
+        bool expected = false;
+        if (state.cpu_flight_resolved.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            state.cpu_flight_armed.store(
+                CpuFlightRecorderSwitchOn(std::getenv(kCpuFlightRecorderSwitchName)),
+                std::memory_order_release);
+        }
+        return true;
+    }();
+    (void)resolved;
+    return shared.cpu_flight_armed;
 }
 
 std::string FormatCpuFlightSnapshot(const CpuFlightSnapshot& snapshot) {
@@ -1833,7 +1855,11 @@ void CpuFlightRecorder::Stop() {
 }
 
 void CpuFlightRecorder::SetClock(ClockFn clock) {
-    if (state_) state_->clock = std::move(clock);
+    if (!state_) return;
+    State& state = *state_;
+    state.SpinLockCopy();
+    state.clock = std::move(clock);
+    state.SpinUnlockCopy();
 }
 
 void CpuFlightRecorder::SetSink(SinkFn sink) {
@@ -1846,6 +1872,9 @@ void CpuFlightRecorder::RecordFrame(uint64_t frame, uint64_t frame_gap_us,
                                     uint64_t pre_submit_gap_us) noexcept {
     if (!state_) return;
     State& state = *state_;
+    // The ring, write_count and clock all live under the copy lock now that
+    // TriggerSnapshot and other frame producers may run concurrently.
+    state.SpinLockCopy();
     const uint64_t timestamp = state.NowUs();
     CpuFlightRingSlot& slot = state.ring[state.write_count % kCpuFlightRecorderRingFrames];
     slot.frame.store(frame, std::memory_order_relaxed);
@@ -1856,28 +1885,23 @@ void CpuFlightRecorder::RecordFrame(uint64_t frame, uint64_t frame_gap_us,
 
     const bool frame_gap_hit = frame_gap_us > state.config.frame_gap_threshold_us;
     const bool pre_submit_hit = pre_submit_gap_us > state.config.pre_submit_gap_threshold_us;
-    if (!frame_gap_hit && !pre_submit_hit) return;
-    if (timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
-        state.suppressed.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (frame_gap_hit || pre_submit_hit) {
+        if (timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
+            state.suppressed.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            state.next_trigger_us.store(timestamp + state.config.cooldown_us,
+                                        std::memory_order_relaxed);
+            state.PublishSnapshot(false);
+        }
     }
-    state.SpinLockCopy();
-    if (timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
-        state.SpinUnlockCopy();
-        state.suppressed.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    state.next_trigger_us.store(timestamp + state.config.cooldown_us,
-                                std::memory_order_relaxed);
-    state.PublishSnapshot(false);
     state.SpinUnlockCopy();
 }
 
 void CpuFlightRecorder::TriggerSnapshot(bool ignore_cooldown) noexcept {
     if (!state_) return;
     State& state = *state_;
-    const uint64_t timestamp = state.NowUs();
     state.SpinLockCopy();
+    const uint64_t timestamp = state.NowUs();
     if (!ignore_cooldown &&
         timestamp < state.next_trigger_us.load(std::memory_order_relaxed)) {
         state.suppressed.fetch_add(1, std::memory_order_relaxed);
@@ -1909,6 +1933,8 @@ CpuFlightRecorder* CpuFlightRecorder::FromEnvironment() {
     if (existing != nullptr) return existing;
     auto* recorder = new CpuFlightRecorder();
     recorder->Start();
+    g_process_flight_recorder = recorder;
+    std::atexit(&StopProcessCpuFlightRecorderAtExit);
     slot.store(recorder, std::memory_order_release);
     return recorder;
 }

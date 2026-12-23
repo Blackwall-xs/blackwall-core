@@ -2849,6 +2849,64 @@ void TestCpuFlightRecorderMailboxDropsOldest() {
     recorder.Stop();
 }
 
+// Issue #1064: frame production, clock replacement and explicit snapshots race
+// from several threads. The copy lock serializes the ring, the clock and the
+// snapshot copy, so the formatter still emits well formed blocks and Stop joins
+// the formatter thread cleanly.
+void TestCpuFlightRecorderConcurrentProducers() {
+    using blackwall::CpuFlightRecorder;
+    auto clock_us = std::make_shared<std::atomic<uint64_t>>(1000000);
+    FlightSnapshotCapture capture;
+    CpuFlightRecorder recorder;
+    recorder.SetClock([clock_us]() { return clock_us->load(std::memory_order_relaxed); });
+    recorder.SetSink([&capture](const std::string& text) { capture.Add(text); });
+    recorder.Start();
+
+    std::atomic<bool> done{false};
+    std::atomic<uint64_t> recorded{0};
+    std::thread clock_thread([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            clock_us->fetch_add(16667, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    constexpr int kProducers = 4;
+    constexpr int kIterations = 500;
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p) {
+        producers.emplace_back([&, p] {
+            for (int i = 0; i < kIterations; ++i) {
+                const uint64_t frame = static_cast<uint64_t>(p) * 100000 + static_cast<uint64_t>(i);
+                const uint64_t gap = (i % 17 == 0) ? 40000 : 16667;
+                const uint64_t pre_submit = (i % 23 == 0) ? 25000 : 500;
+                recorder.RecordFrame(frame, gap, pre_submit);
+                if (i % 97 == 0) recorder.TriggerSnapshot(false);
+                if (i % 131 == 0) {
+                    recorder.SetClock(
+                        [clock_us]() { return clock_us->load(std::memory_order_relaxed); });
+                }
+                recorded.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& producer : producers) producer.join();
+    done.store(true, std::memory_order_release);
+    clock_thread.join();
+    recorder.TriggerSnapshot(true);
+    CHECK(recorded.load() == static_cast<uint64_t>(kProducers) * kIterations);
+    CHECK(capture.WaitFor(1, std::chrono::seconds(3)));
+    CHECK(recorder.snapshot_count() >= 1);
+    const std::size_t blocks = capture.Count();
+    for (std::size_t i = 0; i < blocks; ++i) {
+        const std::string block = capture.At(i);
+        CHECK(block.find("[Blackwall][cpu-flight] snapshot=") == 0);
+        CHECK(block.find("frames=") != std::string::npos);
+        CHECK(block.find("\nframe=") != std::string::npos);
+    }
+    recorder.Stop();
+    CHECK(recorder.snapshot_count() >= 1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3167,6 +3225,7 @@ int main(int argc, char** argv) {
     TestCpuFlightRecorderZeroAllocationSteadyState();
     TestCpuFlightRecorderGapTriggerAndCooldown();
     TestCpuFlightRecorderMailboxDropsOldest();
+    TestCpuFlightRecorderConcurrentProducers();
 
     // Arm the log before anything in this process asks for the writer: its
     // answer is cached on first use.

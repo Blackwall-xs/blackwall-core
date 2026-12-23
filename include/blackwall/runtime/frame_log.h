@@ -446,9 +446,10 @@ public:
     // The default sink writes one snapshot block to stderr.
     void SetSink(SinkFn sink);
 
-    // The frame hot path. Zero heap allocations and lock-free: one slot write in
-    // the fixed ring and, only when a gap threshold and the cooldown both allow
-    // it, a fixed-size copy into the two-slot mailbox.
+    // The frame hot path. Zero heap allocations: one slot write in the fixed
+    // ring and, only when a gap threshold and the cooldown both allow it, a
+    // fixed-size copy into the two-slot mailbox. A short copy spinlock
+    // serializes ring writes, SetClock and snapshots across producer threads.
     void RecordFrame(uint64_t frame, uint64_t frame_gap_us,
                      uint64_t pre_submit_gap_us) noexcept;
     // Takes an explicit snapshot now, bypassing the gap thresholds; the cooldown

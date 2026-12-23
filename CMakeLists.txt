@@ -252,6 +252,7 @@ add_library(blackwall_core STATIC
     src/runtime/settings_catalog.cpp
     src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
+    src/runtime/diag_process_state.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/crash_classification.cpp
     src/runtime/diagnose_command.cpp
