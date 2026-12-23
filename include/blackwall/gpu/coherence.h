@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1114,6 +1115,176 @@ struct IndirectClampDispatches {
 };
 
 IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records);
+
+// ---------------------------------------------------------------------------
+// Issue #1077: zeroing the unused indirect argument records at list close
+// ---------------------------------------------------------------------------
+//
+// A title records one ExecuteIndirect call over a record set that holds up to
+// `max_count` records, of which only the first `effective_count` run: the
+// count-buffer word bounded by `max_count`, or all of them when the call reads
+// no count buffer. The records past that count are unused, and a record set a
+// title allocates once and reuses can hold stale or never-written counts
+// there. A stale count-buffer word that opens past the records the title wrote
+// turns that garbage into a draw or a dispatch of an undefined size, which the
+// host reports as a GPU hang.
+//
+// Behind the class B switch `BLACKWALL_ZERO_INDIRECT_AT_CLOSE` (exact `1`, off
+// by default, read fresh at use) a command list remembers the shape of every
+// indirect call it records and, when it closes, zeroes the count words of the
+// unused records in the CPU-mappable argument buffer. The count words are the
+// ones the command signature names, walked exactly as `PlanIndirectClamp`
+// walks them: the vertex or index count and the instance count of a draw, the
+// three group counts of a dispatch. Nothing inside the used records is touched.
+
+inline constexpr const char* kZeroIndirectAtCloseEnvVar =
+    "BLACKWALL_ZERO_INDIRECT_AT_CLOSE";
+
+// Exact "1" arms the list-close zeroing; any other value or unset leaves it off.
+bool ZeroIndirectAtCloseEnabled() noexcept;
+
+// What the list-close zeroing pass writes for one indirect call.
+struct IndirectCloseZeroPlan {
+    bool ok = false;
+    // The count the call may run: the count-buffer word bounded by `commands`,
+    // or `commands` when the call reads no count buffer.
+    uint32_t effective_count = 0;
+    // The records the call holds (`max_count`), unused ones included.
+    uint32_t commands = 0;
+    // The bytes of one record.
+    uint32_t stride = 0;
+    // The unused records `[first_unused, first_unused + zeroed_records)`.
+    uint32_t first_unused = 0;
+    uint32_t zeroed_records = 0;
+    // The count words zeroed in each unused record, as dword offsets from the
+    // start of the record.
+    uint32_t word_count = 0;
+    uint32_t word_offsets_dwords[kIndirectClampSiteCount] = {};
+    // `zeroed_records * word_count`.
+    uint64_t zeroed_words = 0;
+};
+
+// Plans the zeroing of the unused records of one indirect call. `kind`,
+// `stride`, `commands` and the signature's arguments are the ones
+// `PlanIndirectClamp` reads, and the same rules apply: a record whose kinds
+// disagree with `kind` is refused, a signature naming no draw or dispatch is
+// refused, and a signature whose count words would not fit the site table is
+// refused. `effective_count` past `commands` is bounded to `commands`; a call
+// with no unused record plans an ok pass that zeroes nothing.
+Status PlanIndirectCloseZero(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t commands,
+    uint32_t effective_count,
+    const IndirectArgumentDesc* descs,
+    size_t desc_count,
+    IndirectCloseZeroPlan& out);
+
+// Zeroes the count words `plan` names in the argument buffer starting at the
+// call's argument offset. `records_bytes` is how many bytes of the buffer are
+// readable from `records` onward; a plan whose records do not fit is refused
+// rather than written past the buffer.
+Status ApplyIndirectCloseZero(const IndirectCloseZeroPlan& plan, uint8_t* records,
+                              uint64_t records_bytes);
+
+// ---------------------------------------------------------------------------
+// Issue #1077: bounded descriptor-write pre-copy ahead of use (bufahead)
+// ---------------------------------------------------------------------------
+//
+// A descriptor the title writes may be read by a submission later in the
+// frame, and the copy from its write slot into the read view the submission
+// names is done on the submission thread at execute time. Bufahead moves part
+// of that copy work off the submission path: every descriptor write offers a
+// pre-copy entry to a low-priority queue, and the queue drains a strict budget
+// per frame (and a smaller one when the frame is idle). Every entry is charged
+// against the queue's item and byte caps, so writes can never grow the queue
+// without bound: an oversized entry and one that would pass a cap are refused
+// and counted instead.
+
+inline constexpr const char* kBufaheadPrecopyEnvVar = "BLACKWALL_BUFAHEAD_PRECOPY";
+
+// Exact "1" arms the descriptor-write pre-copy queue; any other value or unset
+// leaves it off.
+bool BufaheadPrecopyEnabled() noexcept;
+
+// The caps one pre-copy queue enforces.
+struct BufaheadPrecopyBudget {
+    // Entries and bytes one frame's drain may spend.
+    uint32_t items_per_frame = 16;
+    uint64_t bytes_per_frame = 64ull * 1024ull;
+    // Entries and bytes the queue may hold at once.
+    uint32_t max_queue_items = 256;
+    uint64_t max_queue_bytes = 1024ull * 1024ull;
+    // The largest single entry the queue accepts.
+    uint32_t max_item_bytes = 4096;
+};
+
+// One pre-copy the queue holds: the slot that was written, its byte size and
+// the generation the write left on it.
+struct BufaheadPrecopyEntry {
+    uint32_t slot = 0;
+    uint32_t bytes = 0;
+    uint64_t generation = 0;
+};
+
+// The bounded per-frame pre-copy queue. All public methods are thread-safe.
+class BufaheadPrecopyQueue {
+public:
+    explicit BufaheadPrecopyQueue(BufaheadPrecopyBudget budget = BufaheadPrecopyBudget{});
+    BufaheadPrecopyQueue(const BufaheadPrecopyQueue&) = delete;
+    BufaheadPrecopyQueue& operator=(const BufaheadPrecopyQueue&) = delete;
+
+    // Offers a pre-copy entry. Zero bytes, more than `max_item_bytes`, and an
+    // entry that would pass the queue's item or byte cap are refused (counted,
+    // the queue unchanged); everything else is queued.
+    Status Enqueue(uint32_t slot, uint32_t bytes, uint64_t generation = 0);
+
+    // Starts a new frame: the drained item and byte budgets go back to zero and
+    // the frame counter moves.
+    void BeginFrame();
+
+    // Drains at most the per-frame item and byte budget, oldest entry first,
+    // into `out`. An entry larger than what is left of the frame's byte budget
+    // stays queued for the next frame rather than spending past the budget.
+    size_t DrainFrame(std::vector<BufaheadPrecopyEntry>& out);
+
+    // Drains at most `idle_items` entries (never more than the per-frame
+    // budget) while the frame has idle slack. Empty `out` and zero spent when
+    // there is nothing queued.
+    size_t DrainIdle(std::vector<BufaheadPrecopyEntry>& out, uint32_t idle_items);
+
+    const BufaheadPrecopyBudget& budget() const noexcept { return budget_; }
+    size_t pending_items() const;
+    uint64_t pending_bytes() const;
+    uint32_t frame_drained_items() const;
+    uint64_t frame_drained_bytes() const;
+
+    struct Stats {
+        uint64_t enqueued = 0;
+        uint64_t enqueued_bytes = 0;
+        uint64_t drained = 0;
+        uint64_t drained_bytes = 0;
+        uint64_t refused_full = 0;      // the queue was at its item or byte cap
+        uint64_t refused_invalid = 0;   // zero bytes or more than max_item_bytes
+        uint64_t frames = 0;
+        uint64_t peak_items = 0;
+        uint64_t peak_bytes = 0;
+    };
+    Stats GetStats() const;
+
+    // Drops every queued entry and resets the per-frame budget. The cumulative
+    // counters stay.
+    void Reset();
+
+private:
+    mutable std::mutex mutex_;
+    BufaheadPrecopyBudget budget_;
+    std::deque<BufaheadPrecopyEntry> queue_;
+    uint64_t queued_bytes_ = 0;
+    uint32_t frame_drained_items_ = 0;
+    uint64_t frame_drained_bytes_ = 0;
+    Stats stats_;
+};
 
 // The memory layer's changes, turned into the shadows the GPU reads from.
 //

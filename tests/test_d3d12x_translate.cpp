@@ -747,18 +747,43 @@ void TestRectListDraws() {
     RectListPlan plan = PlanRectListDraw(draw);
     SX_REQUIRE(plan.action == RectListAction::Forward);
     SX_REQUIRE(plan.host_topology == HostTopology::TriangleList);
+    SX_REQUIRE(plan.quad_count == 0u);
+    SX_REQUIRE(plan.index_count == 0u);
+    SX_REQUIRE(plan.expansion_draw_count == 0u);
 
-    // Sixteen vertices are four rectangles, and the host assembles them from the
-    // same vertices as strips.
+    // Four vertices are one rectangle: a single quad is the two triangles a
+    // four-vertex triangle strip builds, so the strip substitution serves it.
     draw.topology = ConsolePrimitiveTopology::RectangleList;
-    draw.vertex_count = 16;
+    draw.vertex_count = 4;
     plan = PlanRectListDraw(draw);
     SX_REQUIRE(plan.action == RectListAction::SubstituteStrip);
     SX_REQUIRE(plan.host_topology == HostTopology::TriangleStrip);
+    SX_REQUIRE(plan.quad_count == 1u);
+    SX_REQUIRE(plan.index_count == 6u);
+    SX_REQUIRE(plan.expansion_draw_count == 1u);
     SX_REQUIRE(plan.diagnostic.empty());
 
-    // A quad list is the same four vertices per primitive.
+    // Issue #1077: sixteen vertices are four rectangles. One strip over the
+    // whole list would connect quad i to quad i+1, so the draw is served by the
+    // per-quad expansion: six indices per quad, one four-vertex draw per quad.
+    draw.vertex_count = 16;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::ExpandQuads);
+    SX_REQUIRE(plan.host_topology == HostTopology::TriangleStrip);
+    SX_REQUIRE(plan.quad_count == 4u);
+    SX_REQUIRE(plan.index_count == 24u);
+    SX_REQUIRE(plan.expansion_draw_count == 4u);
+    SX_REQUIRE(plan.diagnostic.empty());
+
+    // A quad list is the same four vertices per primitive and takes the same
+    // expansion past one quad.
     draw.topology = ConsolePrimitiveTopology::QuadList;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::ExpandQuads);
+    SX_REQUIRE(plan.quad_count == 4u);
+
+    // A single quad of a quad list is still the strip substitution.
+    draw.vertex_count = 4;
     SX_REQUIRE(PlanRectListDraw(draw).action == RectListAction::SubstituteStrip);
 
     // Part of a rectangle is not a rectangle.
@@ -777,12 +802,71 @@ void TestRectListDraws() {
     plan = PlanRectListDraw(draw);
     SX_REQUIRE(plan.action == RectListAction::Forward);
 
-    // A state whose own geometry shader owns the primitive cannot take a strip.
+    // Issue #1077: a state whose own geometry shader owns the primitive is no
+    // longer dropped. The per-quad expansion hands it each quad's own two
+    // triangles, one four-vertex strip (or the six-index expansion) per quad.
     draw.instance_count = 1;
     draw.pipeline_has_geometry_shader = true;
     plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::ExpandQuads);
+    SX_REQUIRE(plan.quad_count == 2u);
+    SX_REQUIRE(plan.expansion_draw_count == 2u);
+    SX_REQUIRE(plan.diagnostic.empty());
+    // Even a single quad under that state takes the explicit expansion, so the
+    // geometry shader is handed triangles rather than a strip primitive.
+    draw.vertex_count = 4;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::ExpandQuads);
+    SX_REQUIRE(plan.quad_count == 1u);
+    SX_REQUIRE(plan.index_count == 6u);
+
+    // An expansion that would not fit 32-bit indices is refused rather than
+    // wrapped into indices that name the wrong vertices.
+    draw.pipeline_has_geometry_shader = false;
+    draw.vertex_count = (0xFFFFFFFFull / 6ull + 1ull) * 4ull;
+    plan = PlanRectListDraw(draw);
     SX_REQUIRE(plan.action == RectListAction::Refuse);
-    SX_REQUIRE(plan.diagnostic.find("geometry shader") != std::string::npos);
+    SX_REQUIRE(plan.diagnostic.find("too large") != std::string::npos);
+
+    // Every action has its own name.
+    SX_REQUIRE(RectListActionName(RectListAction::Forward) == "Forward");
+    SX_REQUIRE(RectListActionName(RectListAction::SubstituteStrip) == "SubstituteStrip");
+    SX_REQUIRE(RectListActionName(RectListAction::ExpandQuads) == "ExpandQuads");
+    SX_REQUIRE(RectListActionName(RectListAction::Refuse) == "Refuse");
+}
+
+void TestRectListIndexExpansion() {
+    // Issue #1077: three quads expand to exactly two triangles each, six
+    // indices per quad, in the 0,1,2 then 2,1,3 order, and quad i never names a
+    // vertex of quad i+1.
+    std::vector<std::uint32_t> indices;
+    BuildRectListIndices(3, 0, indices);
+    SX_REQUIRE(indices.size() == 18u);
+    const std::uint32_t expected[18] = {0u, 1u, 2u, 2u, 1u, 3u,
+                                        4u, 5u, 6u, 6u, 5u, 7u,
+                                        8u, 9u, 10u, 10u, 9u, 11u};
+    for (std::size_t i = 0; i < 18u; ++i) SX_REQUIRE(indices[i] == expected[i]);
+    // Every quad's six indices name only that quad's four vertices.
+    for (std::uint32_t quad = 0; quad < 3u; ++quad) {
+        const std::uint32_t base = quad * 4u;
+        for (std::uint32_t k = 0; k < 6u; ++k) {
+            const std::uint32_t index = indices[quad * 6u + k];
+            SX_REQUIRE(index >= base);
+            SX_REQUIRE(index < base + 4u);
+        }
+    }
+
+    // A base vertex shifts every index and nothing else changes.
+    BuildRectListIndices(2, 12, indices);
+    SX_REQUIRE(indices.size() == 12u);
+    SX_REQUIRE(indices[0] == 12u);
+    SX_REQUIRE(indices[5] == 15u);
+    SX_REQUIRE(indices[6] == 16u);
+    SX_REQUIRE(indices[11] == 19u);
+
+    // No quads expand to no indices, and a previous result is replaced.
+    BuildRectListIndices(0, 0, indices);
+    SX_REQUIRE(indices.empty());
 }
 
 void TestBottomOfPipeWritesAndWaits() {
@@ -1836,6 +1920,7 @@ int main() {
     TestDerivedPipelineState();
     TestUploadMemoryPlanning();
     TestRectListDraws();
+    TestRectListIndexExpansion();
     TestPresentComposition();
     TestBottomOfPipeWritesAndWaits();
     TestExtendedSlotNames();

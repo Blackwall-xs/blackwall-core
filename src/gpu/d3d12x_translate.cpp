@@ -1064,9 +1064,28 @@ std::string_view RectListActionName(RectListAction action) {
     switch (action) {
         case RectListAction::Forward: return "Forward";
         case RectListAction::SubstituteStrip: return "SubstituteStrip";
+        case RectListAction::ExpandQuads: return "ExpandQuads";
         case RectListAction::Refuse: return "Refuse";
     }
     return "Unknown";
+}
+
+void BuildRectListIndices(std::uint32_t quad_count, std::uint32_t first_vertex,
+                          std::vector<std::uint32_t>& out) {
+    out.clear();
+    if (quad_count == 0) return;
+    out.reserve(static_cast<std::size_t>(quad_count) * kRectListIndicesPerQuad);
+    for (std::uint32_t quad = 0; quad < quad_count; ++quad) {
+        const std::uint32_t base = first_vertex + quad * kRectListVerticesPerQuad;
+        // The two triangles of the quad's four vertices, in the same winding a
+        // four-vertex triangle strip builds: (0,1,2) and (2,1,3).
+        out.push_back(base + 0u);
+        out.push_back(base + 1u);
+        out.push_back(base + 2u);
+        out.push_back(base + 2u);
+        out.push_back(base + 1u);
+        out.push_back(base + 3u);
+    }
 }
 
 RectListPlan PlanRectListDraw(const RectListDraw& draw) {
@@ -1076,10 +1095,11 @@ RectListPlan PlanRectListDraw(const RectListDraw& draw) {
         return plan;
     }
     // A rectangle list and a quad list both name four vertices for one closed
-    // quad. The host assembles the same coverage from those four vertices as a
-    // triangle strip - the two triangles the strip builds are the two triangles
-    // of the quad - so the draw is issued with that topology and no vertex is
-    // read twice, no shader is added and no vertex is renumbered.
+    // quad. A single quad is still the two triangles a four-vertex triangle
+    // strip builds, so the draw is issued with that topology and no vertex is
+    // read twice, no shader is added and no vertex is renumbered. More than one
+    // quad cannot be served by one strip: without primitive restart the strip
+    // connects quad i to quad i+1 with a triangle neither quad names.
     plan.host_topology = HostTopology::TriangleStrip;
     if (draw.instance_count == 0) {
         // A draw of no instances assembles nothing, so there is nothing to
@@ -1093,23 +1113,39 @@ RectListPlan PlanRectListDraw(const RectListDraw& draw) {
         plan.diagnostic = "a rectangle list of no rectangles";
         return plan;
     }
-    if ((draw.vertex_count % 4) != 0) {
+    if ((draw.vertex_count % kRectListVerticesPerQuad) != 0) {
         plan.action = RectListAction::Refuse;
         plan.diagnostic = "a rectangle list of " + std::to_string(draw.vertex_count) +
                           " vertices names part of a rectangle";
         return plan;
     }
-    if (draw.pipeline_has_geometry_shader) {
-        // The shader the pipeline brings takes the primitive apart under its own
-        // rule, and a strip hands it a different primitive than the rectangle it
-        // was written for. Emitting something it does not expect is worse than
-        // dropping the draw, so the draw is refused and counted.
+    const std::uint64_t quad_count = draw.vertex_count / kRectListVerticesPerQuad;
+    // Issue #1077: the expansion names six indices per quad in 32-bit index
+    // arithmetic. A list whose expansion would not fit that range is refused
+    // rather than wrapped into indices that name the wrong vertices.
+    if (quad_count > 0xFFFFFFFFull / kRectListIndicesPerQuad) {
         plan.action = RectListAction::Refuse;
-        plan.diagnostic =
-            "the state's own geometry shader owns the primitive, so the rectangle list is dropped";
+        plan.diagnostic = "a rectangle list of " + std::to_string(draw.vertex_count) +
+                          " vertices is too large to expand into 32-bit indices";
         return plan;
     }
-    plan.action = RectListAction::SubstituteStrip;
+    plan.quad_count = static_cast<std::uint32_t>(quad_count);
+    plan.index_count = plan.quad_count * kRectListIndicesPerQuad;
+    plan.expansion_draw_count = plan.quad_count;
+    if (quad_count == 1u && !draw.pipeline_has_geometry_shader) {
+        plan.action = RectListAction::SubstituteStrip;
+        return plan;
+    }
+    // Issue #1077: more than one quad, or a pipeline that brings its own
+    // geometry shader. The explicit expansion names two triangles per quad over
+    // that quad's own four vertices, so quad i is never connected to quad i+1
+    // and a guest geometry shader sees the quad's own triangles rather than one
+    // long strip. The shim issues the expansion as one four-vertex strip draw
+    // per quad, which builds the same two triangles per quad without an index
+    // buffer, so the host assembler stays a triangle strip and the expansion
+    // draw count says how many of them are recorded.
+    plan.action = RectListAction::ExpandQuads;
+    plan.host_topology = HostTopology::TriangleStrip;
     return plan;
 }
 

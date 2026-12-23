@@ -779,6 +779,21 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t StandingCopySlabAcquires;
     uint64_t StandingCopySlabReleases;
     uint64_t StandingCopySlabFallbacks;
+    // Issue #1077: list-close indirect record zeroing and the bounded
+    // descriptor-write pre-copy queue. `IndirectCloseZeroedRecords` and
+    // `IndirectCloseZeroedWords` are the unused indirect records and count
+    // words zeroed when a command list closes, and `IndirectCloseCloses` the
+    // closes that zeroed at least one word. `BufaheadPrecopyEnqueued` and
+    // `BufaheadPrecopyDrained` are the descriptor write pre-copy entries the
+    // queue took and handed out, and `BufaheadPrecopyRefused` the entries its
+    // item, byte or per-item caps refused. All stay zero while their class B
+    // switches are off.
+    uint64_t IndirectCloseZeroedRecords;
+    uint64_t IndirectCloseZeroedWords;
+    uint64_t IndirectCloseCloses;
+    uint64_t BufaheadPrecopyEnqueued;
+    uint64_t BufaheadPrecopyDrained;
+    uint64_t BufaheadPrecopyRefused;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(

@@ -1136,6 +1136,257 @@ int TestListCloseTransientConstantFills() {
     return 0;
 }
 
+int TestIndirectCloseZeroing() {
+    using blackwall::gpu::ApplyIndirectCloseZero;
+    using blackwall::gpu::IndirectArgument;
+    using blackwall::gpu::IndirectArgumentDesc;
+    using blackwall::gpu::IndirectCloseZeroPlan;
+    using blackwall::gpu::PlanIndirectCloseZero;
+
+    // Issue #1077: the switch is off unless the value is exactly "1".
+    ScopedEnvVar env(blackwall::gpu::kZeroIndirectAtCloseEnvVar);
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::ZeroIndirectAtCloseEnabled());
+    env.Set("0");
+    SX_CHECK(!blackwall::gpu::ZeroIndirectAtCloseEnabled());
+    env.Set("true");
+    SX_CHECK(!blackwall::gpu::ZeroIndirectAtCloseEnabled());
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::ZeroIndirectAtCloseEnabled());
+
+    // A draw record: vertex count at dword 0, instance count at dword 1, and
+    // the start locations at dwords 2 and 3 are never touched.
+    const IndirectArgumentDesc draw_desc[1] = {{IndirectArgument::kDraw, 0}};
+    IndirectCloseZeroPlan plan{};
+    SX_CHECK(PlanIndirectCloseZero(0, 16, 4, 2, draw_desc, 1, plan).ok());
+    SX_CHECK(plan.ok);
+    SX_CHECK_EQ(plan.effective_count, uint32_t{2});
+    SX_CHECK_EQ(plan.commands, uint32_t{4});
+    SX_CHECK_EQ(plan.first_unused, uint32_t{2});
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{2});
+    SX_CHECK_EQ(plan.word_count, uint32_t{2});
+    SX_CHECK_EQ(plan.word_offsets_dwords[0], uint32_t{0});
+    SX_CHECK_EQ(plan.word_offsets_dwords[1], uint32_t{1});
+    SX_CHECK_EQ(plan.zeroed_words, uint64_t{4});
+
+    uint8_t records[4 * 16];
+    std::memset(records, 0xAA, sizeof(records));
+    SX_CHECK(ApplyIndirectCloseZero(plan, records, sizeof(records)).ok());
+    for (size_t i = 0; i < 2 * 16; ++i) SX_CHECK_EQ(records[i], uint8_t{0xAA});
+    for (uint32_t r = 2; r < 4; ++r) {
+        const uint8_t* record = records + r * 16;
+        for (size_t k = 0; k < 8; ++k) SX_CHECK_EQ(record[k], uint8_t{0});
+        for (size_t k = 8; k < 16; ++k) SX_CHECK_EQ(record[k], uint8_t{0xAA});
+    }
+
+    // Every record used: an ok plan that zeroes nothing, and a no-op apply.
+    SX_CHECK(PlanIndirectCloseZero(0, 16, 4, 4, draw_desc, 1, plan).ok());
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{0});
+    SX_CHECK_EQ(plan.zeroed_words, uint64_t{0});
+    uint8_t untouched[4 * 16];
+    std::memset(untouched, 0x55, sizeof(untouched));
+    SX_CHECK(ApplyIndirectCloseZero(plan, untouched, sizeof(untouched)).ok());
+    for (size_t i = 0; i < sizeof(untouched); ++i) SX_CHECK_EQ(untouched[i], uint8_t{0x55});
+
+    // A count past the call's own maximum is bounded to it.
+    SX_CHECK(PlanIndirectCloseZero(0, 16, 4, 9, draw_desc, 1, plan).ok());
+    SX_CHECK_EQ(plan.effective_count, uint32_t{4});
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{0});
+
+    // A buffer that does not hold every record the plan names is refused and
+    // left untouched.
+    SX_CHECK(PlanIndirectCloseZero(0, 16, 4, 1, draw_desc, 1, plan).ok());
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{3});
+    uint8_t short_records[3 * 16];
+    std::memset(short_records, 0x77, sizeof(short_records));
+    SX_CHECK(!ApplyIndirectCloseZero(plan, short_records, sizeof(short_records)).ok());
+    for (size_t i = 0; i < sizeof(short_records); ++i) SX_CHECK_EQ(short_records[i], uint8_t{0x77});
+
+    // An indexed draw behind two dwords of root constants: the constants of
+    // the unused record stay, only its count words at dwords 2 and 3 go.
+    const IndirectArgumentDesc indexed_desc[2] = {{IndirectArgument::kConstant, 2},
+                                                  {IndirectArgument::kDrawIndexed, 0}};
+    SX_CHECK(PlanIndirectCloseZero(0, 8 + 20, 2, 1, indexed_desc, 2, plan).ok());
+    SX_CHECK_EQ(plan.word_count, uint32_t{2});
+    SX_CHECK_EQ(plan.word_offsets_dwords[0], uint32_t{2});
+    SX_CHECK_EQ(plan.word_offsets_dwords[1], uint32_t{3});
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{1});
+    uint8_t indexed_records[2 * 28];
+    std::memset(indexed_records, 0xAB, sizeof(indexed_records));
+    SX_CHECK(ApplyIndirectCloseZero(plan, indexed_records, sizeof(indexed_records)).ok());
+    for (size_t i = 0; i < 28; ++i) SX_CHECK_EQ(indexed_records[i], uint8_t{0xAB});
+    const uint8_t* indexed_unused = indexed_records + 28;
+    for (size_t k = 0; k < 8; ++k) SX_CHECK_EQ(indexed_unused[k], uint8_t{0xAB});
+    for (size_t k = 8; k < 16; ++k) SX_CHECK_EQ(indexed_unused[k], uint8_t{0});
+    for (size_t k = 16; k < 28; ++k) SX_CHECK_EQ(indexed_unused[k], uint8_t{0xAB});
+
+    // A dispatch: the three group counts of the unused records are zeroed.
+    const IndirectArgumentDesc dispatch_desc[1] = {{IndirectArgument::kDispatch, 0}};
+    SX_CHECK(PlanIndirectCloseZero(1, 12, 3, 1, dispatch_desc, 1, plan).ok());
+    SX_CHECK_EQ(plan.word_count, uint32_t{3});
+    SX_CHECK_EQ(plan.zeroed_records, uint32_t{2});
+    SX_CHECK_EQ(plan.zeroed_words, uint64_t{6});
+    uint8_t dispatch_records[3 * 12];
+    std::memset(dispatch_records, 0x3C, sizeof(dispatch_records));
+    SX_CHECK(ApplyIndirectCloseZero(plan, dispatch_records, sizeof(dispatch_records)).ok());
+    // The used record is left exactly as it was; the two unused records have
+    // every group count zeroed.
+    for (size_t i = 0; i < 12; ++i) SX_CHECK_EQ(dispatch_records[i], uint8_t{0x3C});
+    for (size_t i = 12; i < 36; ++i) SX_CHECK_EQ(dispatch_records[i], uint8_t{0});
+
+    // A mesh dispatch is a dispatch of kind 2 and nothing else.
+    const IndirectArgumentDesc mesh_desc[1] = {{IndirectArgument::kDispatchMesh, 0}};
+    SX_CHECK(PlanIndirectCloseZero(2, 12, 2, 1, mesh_desc, 1, plan).ok());
+    SX_CHECK_EQ(plan.word_count, uint32_t{3});
+    SX_CHECK(!PlanIndirectCloseZero(1, 12, 2, 1, mesh_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(0, 12, 2, 1, dispatch_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(1, 16, 2, 1, draw_desc, 1, plan).ok());
+
+    // The malformed shapes are refused rather than zeroing the wrong words.
+    SX_CHECK(!PlanIndirectCloseZero(3, 16, 2, 1, draw_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(0, 0, 2, 1, draw_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(0, 14, 2, 1, draw_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(0, 16, 0, 0, draw_desc, 1, plan).ok());
+    SX_CHECK(!PlanIndirectCloseZero(0, 16, 2, 1, nullptr, 0, plan).ok());
+    const IndirectArgumentDesc constants_only[1] = {{IndirectArgument::kConstant, 4}};
+    SX_CHECK(!PlanIndirectCloseZero(0, 16, 2, 1, constants_only, 1, plan).ok());
+    const IndirectArgumentDesc empty_constant[1] = {{IndirectArgument::kConstant, 0}};
+    SX_CHECK(!PlanIndirectCloseZero(0, 16, 2, 1, empty_constant, 1, plan).ok());
+    // A draw argument that runs past the stated stride is refused.
+    SX_CHECK(!PlanIndirectCloseZero(0, 12, 2, 1, draw_desc, 1, plan).ok());
+    // More count words than the site table holds is refused.
+    const IndirectArgumentDesc three_draws[3] = {{IndirectArgument::kDraw, 0},
+                                                 {IndirectArgument::kDraw, 0},
+                                                 {IndirectArgument::kDraw, 0}};
+    SX_CHECK(!PlanIndirectCloseZero(0, 48, 2, 1, three_draws, 3, plan).ok());
+
+    // An unplanned pass writes nothing.
+    IndirectCloseZeroPlan unplanned{};
+    uint8_t guard[16];
+    std::memset(guard, 0x11, sizeof(guard));
+    SX_CHECK(!ApplyIndirectCloseZero(unplanned, guard, sizeof(guard)).ok());
+    SX_CHECK_EQ(guard[0], uint8_t{0x11});
+    return 0;
+}
+
+int TestBufaheadPrecopyQueue() {
+    using blackwall::gpu::BufaheadPrecopyBudget;
+    using blackwall::gpu::BufaheadPrecopyEntry;
+    using blackwall::gpu::BufaheadPrecopyQueue;
+
+    // Issue #1077: the switch is off unless the value is exactly "1".
+    ScopedEnvVar env(blackwall::gpu::kBufaheadPrecopyEnvVar);
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::BufaheadPrecopyEnabled());
+    env.Set("0");
+    SX_CHECK(!blackwall::gpu::BufaheadPrecopyEnabled());
+    env.Set("yes");
+    SX_CHECK(!blackwall::gpu::BufaheadPrecopyEnabled());
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::BufaheadPrecopyEnabled());
+
+    BufaheadPrecopyBudget budget;
+    budget.items_per_frame = 2;
+    budget.bytes_per_frame = 64;
+    budget.max_queue_items = 3;
+    budget.max_queue_bytes = 128;
+    budget.max_item_bytes = 32;
+    BufaheadPrecopyQueue queue(budget);
+    SX_CHECK_EQ(queue.budget().max_queue_items, uint32_t{3});
+    SX_CHECK_EQ(queue.pending_items(), size_t{0});
+    SX_CHECK_EQ(queue.pending_bytes(), uint64_t{0});
+
+    // An empty entry and one over the per-item cap are refused and counted.
+    SX_CHECK(!queue.Enqueue(1, 0).ok());
+    SX_CHECK(!queue.Enqueue(1, 33).ok());
+    SX_CHECK_EQ(queue.GetStats().refused_invalid, uint64_t{2});
+    SX_CHECK_EQ(queue.pending_items(), size_t{0});
+
+    // Three entries fill the item cap; the fourth is refused and counted.
+    SX_CHECK(queue.Enqueue(10, 16, 7).ok());
+    SX_CHECK(queue.Enqueue(11, 16, 8).ok());
+    SX_CHECK(queue.Enqueue(12, 16, 9).ok());
+    SX_CHECK_EQ(queue.pending_items(), size_t{3});
+    SX_CHECK_EQ(queue.pending_bytes(), uint64_t{48});
+    SX_CHECK(!queue.Enqueue(13, 16, 10).ok());
+    SX_CHECK_EQ(queue.GetStats().refused_full, uint64_t{1});
+    SX_CHECK_EQ(queue.pending_items(), size_t{3});
+
+    // One frame drains at most its item budget, oldest entry first.
+    std::vector<BufaheadPrecopyEntry> drained;
+    queue.BeginFrame();
+    SX_CHECK_EQ(queue.DrainFrame(drained), size_t{2});
+    SX_CHECK_EQ(drained.size(), size_t{2});
+    SX_CHECK_EQ(drained[0].slot, uint32_t{10});
+    SX_CHECK_EQ(drained[0].bytes, uint32_t{16});
+    SX_CHECK_EQ(drained[0].generation, uint64_t{7});
+    SX_CHECK_EQ(drained[1].slot, uint32_t{11});
+    SX_CHECK_EQ(queue.pending_items(), size_t{1});
+    SX_CHECK_EQ(queue.pending_bytes(), uint64_t{16});
+    SX_CHECK_EQ(queue.frame_drained_items(), uint32_t{2});
+    SX_CHECK_EQ(queue.frame_drained_bytes(), uint64_t{32});
+    // The frame's item budget is spent: a second drain in the same frame
+    // takes nothing more.
+    SX_CHECK_EQ(queue.DrainFrame(drained), size_t{0});
+    SX_CHECK(drained.empty());
+
+    // A new frame refills the budget. The byte budget stops the drain after
+    // the entries that fit, leaving the rest queued for the next frame.
+    queue.BeginFrame();
+    SX_CHECK(queue.Enqueue(13, 32, 11).ok());
+    SX_CHECK(queue.Enqueue(14, 32, 12).ok());
+    SX_CHECK_EQ(queue.pending_items(), size_t{3});
+    SX_CHECK_EQ(queue.pending_bytes(), uint64_t{80});
+    SX_CHECK_EQ(queue.DrainFrame(drained), size_t{2});
+    SX_CHECK_EQ(drained[0].slot, uint32_t{12});
+    SX_CHECK_EQ(queue.frame_drained_bytes(), uint64_t{48});
+    SX_CHECK_EQ(queue.pending_items(), size_t{1});
+    // The next entry needs 32 bytes and only 16 remain of the frame budget.
+    SX_CHECK_EQ(queue.DrainFrame(drained), size_t{0});
+    SX_CHECK_EQ(queue.pending_items(), size_t{1});
+
+    // The idle drain never spends past the per-frame budget and never takes
+    // more than the idle item count.
+    queue.BeginFrame();
+    SX_CHECK_EQ(queue.DrainIdle(drained, 0), size_t{0});
+    SX_CHECK_EQ(queue.DrainIdle(drained, 1), size_t{1});
+    SX_CHECK_EQ(drained[0].slot, uint32_t{14});
+    SX_CHECK_EQ(queue.pending_items(), size_t{0});
+    SX_CHECK_EQ(queue.DrainIdle(drained, 4), size_t{0});
+
+    // A byte cap refuses an entry that would pass it even with room in the
+    // item cap.
+    BufaheadPrecopyBudget byte_budget = budget;
+    byte_budget.max_queue_items = 100;
+    byte_budget.max_queue_bytes = 40;
+    BufaheadPrecopyQueue byte_queue(byte_budget);
+    SX_CHECK(byte_queue.Enqueue(1, 32).ok());
+    SX_CHECK(!byte_queue.Enqueue(2, 16).ok());
+    SX_CHECK_EQ(byte_queue.GetStats().refused_full, uint64_t{1});
+    SX_CHECK_EQ(byte_queue.pending_items(), size_t{1});
+    SX_CHECK_EQ(byte_queue.pending_bytes(), uint64_t{32});
+
+    // The counters are cumulative and the peaks never pass the caps.
+    const auto stats = queue.GetStats();
+    SX_CHECK_EQ(stats.enqueued, uint64_t{5});
+    SX_CHECK_EQ(stats.enqueued_bytes, uint64_t{16 + 16 + 16 + 32 + 32});
+    SX_CHECK_EQ(stats.drained, uint64_t{5});
+    SX_CHECK_EQ(stats.drained_bytes, uint64_t{16 + 16 + 16 + 32 + 32});
+    SX_CHECK_EQ(stats.frames, uint64_t{3});
+    SX_CHECK(stats.peak_items <= uint64_t{3});
+    SX_CHECK(stats.peak_bytes <= uint64_t{128});
+    SX_CHECK_EQ(stats.peak_items, uint64_t{3});
+    SX_CHECK_EQ(stats.peak_bytes, uint64_t{80});
+
+    // Reset drops what is queued and the cumulative counters stay.
+    SX_CHECK(queue.Enqueue(20, 8).ok());
+    queue.Reset();
+    SX_CHECK_EQ(queue.pending_items(), size_t{0});
+    SX_CHECK_EQ(queue.pending_bytes(), uint64_t{0});
+    SX_CHECK_EQ(queue.GetStats().enqueued, uint64_t{6});
+    return 0;
+}
+
 int TestLiveShadowSlabWiring() {
     // Every live case before this one ran with the switch off: the slab lanes
     // were never armed and none of their counters moved.
@@ -1411,6 +1662,10 @@ int main() {
     result = TestImmutableRangeTracker();
     if (result != 0) return result;
     result = TestListCloseTransientConstantFills();
+    if (result != 0) return result;
+    result = TestIndirectCloseZeroing();
+    if (result != 0) return result;
+    result = TestBufaheadPrecopyQueue();
     if (result != 0) return result;
 #if defined(_WIN32)
     // The live cases below start with the shadow slab and deferred release

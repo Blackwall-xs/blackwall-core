@@ -794,13 +794,29 @@ struct RectListDraw {
     bool pipeline_has_geometry_shader = false;
 };
 
+// Issue #1077: one quad of a rectangle or quad list expands to two triangles
+// over its own four vertices, named by six indices in the order 0,1,2 then
+// 2,1,3. That is the triangle pair a four-vertex triangle strip builds, written
+// out as explicit triangle-list indices so that no quad is connected to the
+// next one.
+inline constexpr std::uint32_t kRectListVerticesPerQuad = 4;
+inline constexpr std::uint32_t kRectListIndicesPerQuad = 6;
+
 enum class RectListAction : std::uint8_t {
     // The topology is already the host's: the draw is forwarded unchanged.
     Forward,
     // Four vertices per quad assemble the same coverage as a triangle strip, so
     // the draw is issued with that topology and nothing about the vertex stream
-    // changes. No shader is added.
+    // changes. No shader is added. A single quad is the only draw this serves:
+    // a strip of more than four vertices connects one quad to the next.
     SubstituteStrip,
+    // Issue #1077: the draw names more than one quad, or runs under a state
+    // whose own geometry shader owns the primitive. Each quad is expanded on
+    // its own into the two triangles of its four vertices (six indices per quad:
+    // 0,1,2 then 2,1,3 over that quad's base vertex), taken as a triangle list
+    // so quad i never connects to quad i+1 and a guest geometry shader is
+    // handed the quad's two triangles rather than one long strip.
+    ExpandQuads,
     // The draw cannot be expressed and is dropped with a diagnostic.
     Refuse,
 };
@@ -810,10 +826,24 @@ std::string_view RectListActionName(RectListAction action);
 struct RectListPlan {
     RectListAction action = RectListAction::Forward;
     HostTopology host_topology = HostTopology::TriangleList;
+    // Issue #1077: the quads the draw names (`vertex_count / 4`), the indices
+    // its explicit expansion writes (six per quad) and the per-quad draws that
+    // expansion is issued as. All zero unless the action is `ExpandQuads`.
+    std::uint32_t quad_count = 0;
+    std::uint32_t index_count = 0;
+    std::uint32_t expansion_draw_count = 0;
     std::string diagnostic;
 };
 
 RectListPlan PlanRectListDraw(const RectListDraw& draw);
+
+// Issue #1077: writes the explicit triangle-list expansion of `quad_count`
+// quads into `out`, six indices per quad: for quad i the indices
+// `base+0, base+1, base+2, base+2, base+1, base+3`, where `base` is
+// `first_vertex + 4*i`. The result is sized `quad_count * 6` and replaces any
+// previous contents of `out`.
+void BuildRectListIndices(std::uint32_t quad_count, std::uint32_t first_vertex,
+                          std::vector<std::uint32_t>& out);
 
 // `WriteValueImmediate` and `WaitOnAddress`: a GPU memory write and a wait for
 // one, at the bottom of the pipe. The host writes a value with a copy from a
