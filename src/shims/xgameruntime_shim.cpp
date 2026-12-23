@@ -4442,6 +4442,93 @@ bool g_xbl_presence_active = false;
 std::string g_xbl_presence_text;
 std::atomic<uint32_t> g_winrt_init_depth{0};
 
+// Offline achievement persistence. When BLACKWALL_SAVE_ROOT names the profile
+// storage, every achievement update is written to <root>/profile as one
+// versioned record file through the atomic writer, and XblInitialize reads it
+// back so achievement state survives XblCleanup and a later re-init. With no
+// root configured the store stays in memory only, which is the behaviour the
+// offline tests have always observed.
+constexpr char kAchievementsStoreMagic[8] = {'B', 'W', 'X', 'B', 'A', 'C', 'H', '1'};
+constexpr uint32_t kAchievementsRecordBytes = 72u;  // id[64] + percent u32 + state u32
+constexpr uint32_t kMaxPersistedAchievements = 65536u;
+
+fs::path AchievementsStorePath() {
+    const fs::path root = blackwall::EnvSaveRoot();
+    if (root.empty()) return fs::path();
+    return root / "profile" / "xbl_achievements.bin";
+}
+
+void AppendU32Le(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+uint32_t ReadU32Le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void PersistAchievementsLocked() {
+    const fs::path path = AchievementsStorePath();
+    if (path.empty()) return;
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) return;
+    std::vector<std::string> ids;
+    ids.reserve(g_xbl_achievements.size());
+    for (const auto& kv : g_xbl_achievements) ids.push_back(kv.first);
+    std::sort(ids.begin(), ids.end());
+    std::vector<uint8_t> bytes;
+    bytes.reserve(16u + ids.size() * kAchievementsRecordBytes);
+    bytes.insert(bytes.end(), kAchievementsStoreMagic, kAchievementsStoreMagic + 8);
+    AppendU32Le(bytes, static_cast<uint32_t>(ids.size()));
+    AppendU32Le(bytes, 0u);
+    for (const std::string& id : ids) {
+        const XblAchievement& ach = g_xbl_achievements[id];
+        uint8_t id_bytes[64] = {};
+        std::memcpy(id_bytes, ach.id, sizeof(ach.id));
+        id_bytes[63] = '\0';
+        bytes.insert(bytes.end(), id_bytes, id_bytes + 64);
+        AppendU32Le(bytes, ach.percentComplete);
+        AppendU32Le(bytes, ach.progressState);
+    }
+    const blackwall::AtomicWriteOutcome outcome =
+        blackwall::WriteFileAtomicWithRetry(path.string(), bytes.data(), bytes.size());
+    (void)outcome;
+}
+
+void LoadAchievementsLocked() {
+    const fs::path path = AchievementsStorePath();
+    if (path.empty()) return;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+    if (bytes.size() < 16u) return;
+    if (std::memcmp(bytes.data(), kAchievementsStoreMagic, 8) != 0) return;
+    const uint32_t count = ReadU32Le(bytes.data() + 8);
+    if (count > kMaxPersistedAchievements) return;
+    if (bytes.size() != 16u + static_cast<size_t>(count) * kAchievementsRecordBytes) return;
+    size_t offset = 16u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* record = bytes.data() + offset;
+        offset += kAchievementsRecordBytes;
+        char id[64] = {};
+        std::memcpy(id, record, 63u);
+        if (id[0] == '\0') continue;
+        const uint32_t percent = ReadU32Le(record + 64);
+        if (percent > 100u) continue;
+        XblAchievement ach{};
+        std::snprintf(ach.id, sizeof(ach.id), "%s", id);
+        std::snprintf(ach.name, sizeof(ach.name), "Achievement %s", ach.id);
+        ach.percentComplete = percent;
+        ach.progressState = (percent >= 100u) ? 1u : (percent > 0u ? 3u : 2u);
+        g_xbl_achievements[ach.id] = ach;
+    }
+}
+
 // The value an offline statistic reads as. It is a function of the statistic's
 // name only, so it is the same on every run and two different statistics do not
 // collide; nothing is stored or sent anywhere.
@@ -4462,6 +4549,8 @@ XGameResult XblInitialize(const XblInitArgs* args) {
     std::lock_guard<std::mutex> lock(g_xbl_mutex);
     g_xbl_initialized = true;
     g_xbl_scid = (args && args->scid) ? args->scid : "00000000-0000-0000-0000-000000000000";
+    g_xbl_achievements.clear();
+    LoadAchievementsLocked();
     return XGR_S_OK;
 }
 
@@ -4637,6 +4726,7 @@ XGameResult XblAchievementsUpdateAchievementAsync(
         std::snprintf(ach.name, sizeof(ach.name), "Achievement %s", ach_id.c_str());
         ach.percentComplete = std::min(percentComplete, 100u);
         ach.progressState = (ach.percentComplete >= 100u) ? 1u : (ach.percentComplete > 0u ? 3u : 2u);
+        PersistAchievementsLocked();
         CompleteHleAsync(st, XGR_S_OK, 0);
     });
 }

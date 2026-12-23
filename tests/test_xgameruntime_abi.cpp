@@ -92,6 +92,65 @@ bool BLACKWALL_GDK_CALLBACK EnumContainersCb(const XGameSaveContainerInfo *info,
   return true;
 }
 
+// XPackage enumeration callbacks and the state they collect (issue #1079).
+struct PackageEnumerationState {
+  uint32_t packages = 0;
+  std::string package_id;
+  std::string display_name;
+  uint32_t kind = 99;
+  bool installing = true;
+  uint32_t index = 99;
+  uint32_t count = 0;
+  std::string title_id;
+  uint32_t features = 0;
+  std::string feature_id;
+  bool hidden = true;
+  uint32_t chunks = 0;
+  uint32_t chunk_ids = 0;
+  std::vector<std::string> chunk_tags;
+  bool all_ready = true;
+};
+
+bool BLACKWALL_GDK_CALLBACK CollectPackageCb(void *ctx, const XPackageDetails *details) {
+  auto *state = static_cast<PackageEnumerationState *>(ctx);
+  if (state && details) {
+    ++state->packages;
+    state->package_id = details->packageIdentifier ? details->packageIdentifier : "";
+    state->display_name = details->displayName ? details->displayName : "";
+    state->title_id = details->titleID ? details->titleID : "";
+    state->kind = details->kind;
+    state->installing = details->installing;
+    state->index = details->index;
+    state->count = details->count;
+  }
+  return true;
+}
+
+bool BLACKWALL_GDK_CALLBACK CollectFeatureCb(void *ctx, const XPackageFeature *feature) {
+  auto *state = static_cast<PackageEnumerationState *>(ctx);
+  if (state && feature) {
+    ++state->features;
+    state->feature_id = feature->id ? feature->id : "";
+    state->hidden = feature->hidden;
+  }
+  return true;
+}
+
+bool BLACKWALL_GDK_CALLBACK CollectChunkCb(void *ctx, const XPackageChunkSelector *selector,
+                                          XPackageChunkAvailability availability) {
+  auto *state = static_cast<PackageEnumerationState *>(ctx);
+  if (state && selector) {
+    ++state->chunks;
+    if (selector->type == XPackageChunkSelectorType_ChunkId) {
+      ++state->chunk_ids;
+    } else if (selector->tag) {
+      state->chunk_tags.emplace_back(selector->tag);
+    }
+    if (availability != XPackageChunkAvailability_Ready) state->all_ready = false;
+  }
+  return true;
+}
+
 bool BLACKWALL_GDK_CALLBACK EnumBlobsCb(const XGameSaveBlobInfo *info,
                                         void *ctx) {
   auto *names = static_cast<std::vector<std::string> *>(ctx);
@@ -1425,15 +1484,33 @@ int main() {
 
     int dummy = 0;
     void *dummy_ptr = reinterpret_cast<void *>(&dummy);
-    CHECK(TableSlot<FnEnumFeatures>(earlier, 7)(earlier, package_id, dummy_ptr, dummy_ptr) ==
-          XGR_S_OK);
+    // Features (slot 7): the package metadata carries one feature, and a null
+    // callback is refused.
+    PackageEnumerationState feature_state;
+    CHECK(TableSlot<FnEnumFeatures>(earlier, 7)(
+              earlier, package_id, &feature_state,
+              reinterpret_cast<void *>(&CollectFeatureCb)) == XGR_S_OK);
+    CHECK(feature_state.features == 1u && feature_state.feature_id == "Game" &&
+          !feature_state.hidden);
     CHECK(TableSlot<FnEnumFeatures>(earlier, 7)(earlier, package_id, nullptr, nullptr) ==
           XGR_E_INVALIDARG);
 
     // Chunks (slots 8 to 11): the running package is installed and Ready, any
-    // other is Unavailable, and nothing is left to download.
-    CHECK(TableSlot<FnEnumChunks>(earlier, 8)(earlier, package_id, 0, nullptr, nullptr, dummy_ptr) ==
-          XGR_S_OK);
+    // other is Unavailable, and nothing is left to download. With no selectors
+    // the enumeration walks the metadata chunk list; with selectors it answers
+    // each one as Ready.
+    PackageEnumerationState chunk_state;
+    CHECK(TableSlot<FnEnumChunks>(earlier, 8)(
+              earlier, package_id, 0, nullptr, &chunk_state,
+              reinterpret_cast<void *>(&CollectChunkCb)) == XGR_S_OK);
+    CHECK(chunk_state.chunks == 4u && chunk_state.chunk_ids == 1u && chunk_state.all_ready);
+    CHECK(chunk_state.chunk_tags.size() == 3u && chunk_state.chunk_tags[0] == "en-US");
+    PackageEnumerationState selected_chunk_state;
+    const XPackageChunkSelector requested_tag{XPackageChunkSelectorType_Tag, 0u, "Game"};
+    CHECK(TableSlot<FnEnumChunks>(earlier, 8)(
+              earlier, package_id, 1u, &requested_tag, &selected_chunk_state,
+              reinterpret_cast<void *>(&CollectChunkCb)) == XGR_S_OK);
+    CHECK(selected_chunk_state.chunks == 1u && selected_chunk_state.all_ready);
     CHECK(TableSlot<FnEnumChunks>(earlier, 8)(earlier, package_id, 0, nullptr, nullptr, nullptr) ==
           XGR_E_INVALIDARG);
     uint32_t availability = 99u;
@@ -1490,15 +1567,26 @@ int main() {
     CHECK(!TableSlot<FnCloseMonitor>(earlier, 16)(earlier, monitor));
 
     // Package enumeration and install notifications (slots 21, 22, 23, 29, 30,
-    // 31, 37, 38, 39).
-    int enum_calls = 0;
+    // 31, 37, 38, 39). A Content enumeration has no packages here; a Game
+    // enumeration answers the running package from its metadata.
     for (int slot : {21, 29, 39}) {
-      CHECK(TableSlot<FnEnumerate>(earlier, slot)(earlier, 1u, 1u, &enum_calls, dummy_ptr) ==
-            XGR_S_OK);
-      CHECK(TableSlot<FnEnumerate>(earlier, slot)(earlier, 1u, 1u, &enum_calls, nullptr) ==
-            XGR_E_INVALIDARG);
+      PackageEnumerationState content_state;
+      CHECK(TableSlot<FnEnumerate>(earlier, slot)(
+                earlier, static_cast<uint32_t>(XPackageKind_Content), 1u, &content_state,
+                reinterpret_cast<void *>(&CollectPackageCb)) == XGR_S_OK);
+      CHECK(content_state.packages == 0u);
+      PackageEnumerationState game_state;
+      CHECK(TableSlot<FnEnumerate>(earlier, slot)(
+                earlier, static_cast<uint32_t>(XPackageKind_Game), 0u, &game_state,
+                reinterpret_cast<void *>(&CollectPackageCb)) == XGR_S_OK);
+      CHECK(game_state.packages == 1u && game_state.package_id == package_id &&
+            game_state.display_name == "Blackwall" &&
+            game_state.kind == static_cast<uint32_t>(XPackageKind_Game) &&
+            !game_state.installing && game_state.index == 0u && game_state.count == 1u &&
+            !game_state.title_id.empty());
+      CHECK(TableSlot<FnEnumerate>(earlier, slot)(earlier, 1u, 1u, &content_state,
+                                                  nullptr) == XGR_E_INVALIDARG);
     }
-    CHECK(enum_calls == 0);
     XTaskQueueRegistrationToken installed_token{};
     for (int slot : {22, 30, 37}) {
       installed_token = {};
@@ -1842,14 +1930,33 @@ int main() {
     CHECK(TableSlot<FnMount>(latest, 23)(latest, package_id, &after_mount) == XGR_S_OK &&
           after_mount != 0ull);
     CHECK(TableSlot<FnCloseMount>(latest, 26)(latest, after_mount));
-    int after_calls = 0;
-    CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 1u, 1u, &after_calls, dummy_ptr) == XGR_S_OK);
-    CHECK(after_calls == 0);
+    PackageEnumerationState after_content;
+    CHECK(TableSlot<FnEnumerate>(latest, 20)(
+              latest, static_cast<uint32_t>(XPackageKind_Content), 1u, &after_content,
+              reinterpret_cast<void *>(&CollectPackageCb)) == XGR_S_OK);
+    CHECK(after_content.packages == 0u);
 
     // The latest table's other answers are unchanged: identity, locale,
-    // enumeration and write stats.
+    // enumeration and write stats. Its feature, chunk and Game enumerations are
+    // backed by the same mounted package metadata as the earlier table.
     CHECK(TableSlot<FnIsPackaged>(latest, 3)(latest, &packaged) == XGR_S_OK && packaged);
-    CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 0u, 0u, nullptr, dummy_ptr) == XGR_S_OK);
+    PackageEnumerationState latest_packages;
+    CHECK(TableSlot<FnEnumerate>(latest, 20)(
+              latest, static_cast<uint32_t>(XPackageKind_Game),
+              static_cast<uint32_t>(XPackageEnumerationScope_ThisAndRelated), &latest_packages,
+              reinterpret_cast<void *>(&CollectPackageCb)) == XGR_S_OK);
+    CHECK(latest_packages.packages == 1u && latest_packages.package_id == package_id &&
+          latest_packages.count == 1u);
+    PackageEnumerationState latest_features;
+    CHECK(TableSlot<FnEnumFeatures>(latest, 6)(
+              latest, package_id, &latest_features,
+              reinterpret_cast<void *>(&CollectFeatureCb)) == XGR_S_OK);
+    CHECK(latest_features.features == 1u && latest_features.feature_id == "Game");
+    PackageEnumerationState latest_chunks;
+    CHECK(TableSlot<FnEnumChunks>(latest, 7)(
+              latest, package_id, 0u, nullptr, &latest_chunks,
+              reinterpret_cast<void *>(&CollectChunkCb)) == XGR_S_OK);
+    CHECK(latest_chunks.chunks == 4u && latest_chunks.all_ready);
     XPackageWriteStats latest_stats{};
     CHECK(TableSlot<FnWriteStats>(latest, 32)(latest, &latest_stats) == XGR_S_OK);
     CHECK(latest_stats.bytesWritten == 0ull && latest_stats.writeCount == 0u);

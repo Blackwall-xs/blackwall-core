@@ -704,6 +704,60 @@ struct XPackageWriteStats {
     uint32_t reserved;
 };
 
+// The package kind XPackageEnumeratePackages selects (public XPackageKind
+// order).
+enum XPackageKind : uint32_t {
+    XPackageKind_Game = 0,
+    XPackageKind_Content = 1,
+    XPackageKind_PublisherContent = 2,
+};
+
+// How far XPackageEnumeratePackages reaches from the running process (public
+// XPackageEnumerationScope order).
+enum XPackageEnumerationScope : uint32_t {
+    XPackageEnumerationScope_ThisOnly = 0,
+    XPackageEnumerationScope_ThisAndRelated = 1,
+    XPackageEnumerationScope_ThisPublisher = 2,
+};
+
+// One enumerated package. A callback sees this only for the duration of the
+// callback, as on the console.
+struct XPackageDetails {
+    const char* packageIdentifier;
+    XVersion version;
+    uint32_t kind;  // XPackageKind
+    const char* displayName;
+    const char* description;
+    const char* publisher;
+    const char* storeId;
+    bool installing;
+    uint32_t index;
+    uint32_t count;
+    bool ageRestricted;
+    const char* titleID;
+};
+
+// One feature declared in the package's layout.
+struct XPackageFeature {
+    const char* id;
+    const char* displayName;
+    const char* tags;
+    bool hidden;
+    uint32_t storeIdCount;
+    const char** storeIds;
+};
+
+typedef bool(BLACKWALL_GDK_CALLBACK* XPackageEnumerationCallback)(
+    void* context,
+    const XPackageDetails* details);
+typedef bool(BLACKWALL_GDK_CALLBACK* XPackageFeatureEnumerationCallback)(
+    void* context,
+    const XPackageFeature* feature);
+typedef bool(BLACKWALL_GDK_CALLBACK* XPackageChunkAvailabilityCallback)(
+    void* context,
+    const XPackageChunkSelector* selector,
+    XPackageChunkAvailability availability);
+
 // ---------------------------------------------------------------------------
 // XMem.h (GDK Memory & Unified Virtual Memory Hooks)
 // ---------------------------------------------------------------------------

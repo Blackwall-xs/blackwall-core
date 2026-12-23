@@ -16,6 +16,7 @@
 #include "bcpack_test_vectors.h"
 #include "bcpack_tables.h"
 #include "blackwall/io/bcpack.h"
+#include "blackwall/io/dstorage_codec.h"
 #include "sx_check.h"
 
 namespace {
@@ -251,6 +252,47 @@ void TestErrorParity() {
     blackwall::io::SetBcPackFastPathOverride(-1);
 }
 
+// Issue #1079: the BC number dispatch for BC2 (16-byte blocks, DXGI 74) and
+// BC6H_SF16 (BC number 8, the same BC6H record decoder, DXGI 96). BC2 has no
+// rANS record decoder here and says so; BC6H_SF16 decodes bit for bit through
+// the BC6H path.
+void TestFormatDispatch() {
+    uint32_t block_bytes = 0;
+    uint32_t dxgi = 0;
+    SX_REQUIRE(blackwall::io::DsBcPackBlockBytes(2u, &block_bytes) && block_bytes == 16u);
+    SX_REQUIRE(blackwall::io::DsBcPackDxgiFormat(2u, &dxgi) && dxgi == 74u);
+    SX_REQUIRE(blackwall::io::DsBcPackBlockBytes(8u, &block_bytes) && block_bytes == 16u);
+    SX_REQUIRE(blackwall::io::DsBcPackDxgiFormat(8u, &dxgi) && dxgi == 96u);
+    SX_REQUIRE(blackwall::io::DsBcPackDxgiFormat(6u, &dxgi) && dxgi == 95u);
+    uint32_t block_count = 0;
+    SX_REQUIRE(blackwall::io::DsBcPackBlockCount(2u, 32u, &block_count) && block_count == 2u);
+    SX_REQUIRE(blackwall::io::DsBcPackBlockCount(8u, 32u, &block_count) && block_count == 2u);
+    SX_REQUIRE(!blackwall::io::DsBcPackDxgiFormat(0u, &dxgi));
+    SX_REQUIRE(!blackwall::io::DsBcPackDxgiFormat(9u, &dxgi));
+
+    // BC2 has no record decoder, and the dispatch refuses it before touching
+    // the stream.
+    const uint8_t byte = 0;
+    std::vector<uint8_t> bc2_blocks;
+    const blackwall::Status bc2_status =
+        blackwall::io::DsDecodeBcPack(2u, &byte, 1u, 1u, bc2_blocks);
+    SX_REQUIRE(!bc2_status.ok());
+    SX_REQUIRE(bc2_status.code == blackwall::StatusCode::UnsupportedFormat);
+    SX_REQUIRE(bc2_blocks.empty());
+
+    // BC6H_SF16 decodes the BC6H records identically to BC6H_UF16.
+    VectorResult vector;
+    SX_REQUIRE(BuildVector(6u, 16u, 1u, 0x8002u, vector));
+    std::vector<uint8_t> uf16;
+    std::vector<uint8_t> sf16;
+    SX_REQUIRE(blackwall::io::DsDecodeBcPack(6u, vector.stream.data(), vector.stream.size(),
+                                             16u, uf16).ok());
+    SX_REQUIRE(blackwall::io::DsDecodeBcPack(8u, vector.stream.data(), vector.stream.size(),
+                                             16u, sf16).ok());
+    SX_REQUIRE(uf16.size() == 16u * 16u);
+    SX_REQUIRE(uf16 == sf16);
+}
+
 }  // namespace
 
 int main() {
@@ -259,6 +301,7 @@ int main() {
                 blackwall::io::BcPackCpuSupportsBmi2() ? 1 : 0);
     TestSwitchAndDispatch();
     TestErrorParity();
+    TestFormatDispatch();
 
     const uint32_t formats[] = {1, 3, 4, 5, 6, 7};
     for (uint32_t bc : formats) {

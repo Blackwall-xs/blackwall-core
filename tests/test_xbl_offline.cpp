@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -334,6 +335,85 @@ int Run(XTaskQueueHandle queue, XUserHandle user) {
   return 0;
 }
 
+// Persisted offline achievements (issue #1079): when BLACKWALL_SAVE_ROOT names
+// the profile storage, an achievement update is written through the atomic
+// writer under <root>/profile and a cleanup plus re-init reads it back. With
+// no root set the store stays in memory and the cleanup above clears it.
+int RunPersistence(XTaskQueueHandle queue, XUserHandle user) {
+  const char *saved_root = std::getenv("BLACKWALL_SAVE_ROOT");
+  const std::string previous_root = saved_root ? saved_root : "";
+  std::error_code ec;
+  const std::filesystem::path root = std::filesystem::temp_directory_path(ec) /
+                                     "blackwall_xbl_achievements_test";
+  CHECK(!ec);
+  std::filesystem::remove_all(root, ec);
+#if defined(_WIN32)
+  _putenv_s("BLACKWALL_SAVE_ROOT", root.string().c_str());
+#else
+  setenv("BLACKWALL_SAVE_ROOT", root.string().c_str(), 1);
+#endif
+
+  XblInitArgs args{};
+  args.queue = queue;
+  args.scid = kScid;
+  uint64_t xuid = 0;
+  CHECK(XUserGetId(user, &xuid) == XGR_S_OK && xuid != 0);
+
+  CHECK(XblInitialize(&args) == XGR_S_OK);
+  XblContextHandle context = nullptr;
+  CHECK(XblContextCreateHandle(user, &context) == XGR_S_OK && context != nullptr);
+  XAsyncBlock update{};
+  update.queue = queue;
+  CHECK(XblAchievementsUpdateAchievementAsync(context, xuid, "ACH_PERSIST", 100u, &update) ==
+        XGR_S_OK);
+  CHECK(XAsyncGetStatus(&update, true) == XGR_S_OK);
+  CHECK(std::filesystem::exists(root / "profile" / "xbl_achievements.bin"));
+  XblContextCloseHandle(context);
+  XblCleanup();
+
+  // A fresh init reads the persisted record back.
+  CHECK(XblInitialize(&args) == XGR_S_OK);
+  CHECK(XblContextCreateHandle(user, &context) == XGR_S_OK && context != nullptr);
+  XAsyncBlock loaded{};
+  loaded.queue = queue;
+  CHECK(XblAchievementsGetAchievementAsync(context, xuid, "ACH_PERSIST", &loaded) == XGR_S_OK);
+  XblAchievement ach{};
+  CHECK(XblAchievementsGetAchievementResult(&loaded, &ach) == XGR_S_OK);
+  CHECK(std::strcmp(ach.id, "ACH_PERSIST") == 0);
+  CHECK(ach.progressState == 1u && ach.percentComplete == 100u);
+
+  // A later update replaces the record, and the next init sees the new state.
+  XAsyncBlock partial{};
+  partial.queue = queue;
+  CHECK(XblAchievementsUpdateAchievementAsync(context, xuid, "ACH_PERSIST", 40u, &partial) ==
+        XGR_S_OK);
+  CHECK(XAsyncGetStatus(&partial, true) == XGR_S_OK);
+  XblContextCloseHandle(context);
+  XblCleanup();
+  CHECK(XblInitialize(&args) == XGR_S_OK);
+  CHECK(XblContextCreateHandle(user, &context) == XGR_S_OK && context != nullptr);
+  XAsyncBlock again{};
+  again.queue = queue;
+  CHECK(XblAchievementsGetAchievementAsync(context, xuid, "ACH_PERSIST", &again) == XGR_S_OK);
+  XblAchievement partial_ach{};
+  CHECK(XblAchievementsGetAchievementResult(&again, &partial_ach) == XGR_S_OK);
+  CHECK(partial_ach.progressState == 3u && partial_ach.percentComplete == 40u);
+  XblContextCloseHandle(context);
+  XblCleanup();
+
+#if defined(_WIN32)
+  _putenv_s("BLACKWALL_SAVE_ROOT", previous_root.c_str());
+#else
+  if (previous_root.empty()) {
+    unsetenv("BLACKWALL_SAVE_ROOT");
+  } else {
+    setenv("BLACKWALL_SAVE_ROOT", previous_root.c_str(), 1);
+  }
+#endif
+  std::filesystem::remove_all(root, ec);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -345,7 +425,10 @@ int main() {
   XUserHandle user = AddDefaultUser(queue);
   CHECK(user != nullptr);
 
-  const int rc = Run(queue, user);
+  int rc = Run(queue, user);
+  if (rc == 0) {
+    rc = RunPersistence(queue, user);
+  }
   if (rc != 0) {
     return rc;
   }

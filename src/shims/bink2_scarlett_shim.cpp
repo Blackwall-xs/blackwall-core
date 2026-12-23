@@ -5,13 +5,18 @@
 #include "blackwall/middleware/bink2_abi.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -201,9 +206,24 @@ BINKOSFILECLOSE g_file_close = nullptr;
 void* g_sound_system_open = nullptr;
 uint64_t g_sound_system_param = 0;
 
-// The process-wide async pool mask the title starts and stops.
+// The process-wide async pool mask the title starts and stops, with one real
+// worker thread per started slot and a queue of frame jobs between them.
+// BinkDoFrameAsyncMulti hands a job to the pool and returns; the worker decodes
+// the frames one at a time and clears the stream's in-flight count, which is
+// what BinkWait and BinkDoFrameAsyncWait observe.
 uint32_t g_async_threads_running = 0;
 uint32_t g_async_threads_stopping = 0;
+std::condition_variable g_async_cv;
+std::thread g_async_workers[kMaxAsyncThreads];
+
+struct AsyncBinkJob {
+    uint64_t stream_id = 0;
+    std::vector<uint32_t> frames;
+};
+std::deque<AsyncBinkJob> g_async_jobs;
+// Test-only count of the frames decoded on a pool worker, so the async test can
+// tell a real worker decode from an inline fallback.
+std::atomic<uint64_t> g_async_worker_decoded{0};
 
 uint32_t ReadLe32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
@@ -2460,6 +2480,67 @@ bool DecodeCurrentFrame(BinkStreamState& s) {
     return true;
 }
 
+// One pool worker: waits for a queued frame job, decodes its frames in the
+// order the caller gave them and updates the stream's completion counters.
+// The worker takes the shim's own lock while it touches the stream, so every
+// other entry point keeps its single-lock data contract.
+void AsyncWorkerLoop(uint32_t thread_num) {
+    const uint32_t bit = 1u << thread_num;
+    std::unique_lock<std::mutex> lock(g_mutex);
+    for (;;) {
+        g_async_cv.wait(lock, [bit] {
+            return !g_async_jobs.empty() || (g_async_threads_stopping & bit) != 0u;
+        });
+        if (g_async_jobs.empty()) {
+            if ((g_async_threads_stopping & bit) != 0u) break;
+            continue;
+        }
+        AsyncBinkJob job = std::move(g_async_jobs.front());
+        g_async_jobs.pop_front();
+        const auto it = g_streams.find(job.stream_id);
+        if (it != g_streams.end()) {
+            BinkStreamState& s = *it->second;
+            const uint32_t total = std::max(1u, s.pub.Frames);
+            for (uint32_t frame : job.frames) {
+                s.pub.FrameNum = std::clamp(frame, 1u, total);
+                if (DecodeCurrentFrame(s)) {
+                    ++s.async_frames_completed;
+                    g_async_worker_decoded.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (s.async_frames_in_flight > 0u) --s.async_frames_in_flight;
+            }
+            if (s.async_frames_in_flight == 0u) s.async_wait_expired = false;
+        }
+        g_async_cv.notify_all();
+    }
+}
+
+// Stops and joins the worker slots [first, first + count). The join happens
+// outside the shim lock because a worker takes that lock to leave its loop.
+void StopAndJoinAsyncWorkers(uint32_t first, uint32_t count) {
+    std::thread local[kMaxAsyncThreads];
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bit = 1u << (first + i);
+            if ((g_async_threads_running & bit) != 0u) g_async_threads_stopping |= bit;
+        }
+        g_async_cv.notify_all();
+        for (uint32_t i = 0; i < count; ++i) {
+            local[i] = std::move(g_async_workers[first + i]);
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (local[i].joinable()) local[i].join();
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t bit = 1u << (first + i);
+        g_async_threads_running &= ~bit;
+        g_async_threads_stopping &= ~bit;
+    }
+}
+
 // The newest keyframe at or before `frame`, read from the container's offset
 // table whose low bit marks a keyframe. Frame 1 is always a keyframe, which is
 // also the answer for a stream with no table.
@@ -2743,6 +2824,9 @@ void BinkNextFrame(BINK* bnk) {
 
 int32_t BinkWait(BINK* bnk) {
     if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_streams.find(bnk->InternalId);
+    if (it != g_streams.end() && it->second->async_frames_in_flight != 0u) return 1;
     return bnk->Paused ? 1 : 0;  // 0 = ready for next frame immediately
 }
 
@@ -3161,46 +3245,74 @@ int32_t BinkDoFrameAsyncMulti(BINK* bnk, const uint32_t* frames, uint32_t num_fr
     if (it == g_streams.end()) return -1;
     auto& s = *it->second;
 
-    // The decoder holds one picture at a time, so the frames are decoded in the
-    // order given and the last one is the picture the planes carry afterwards.
-    int32_t result = 0;
-    const uint32_t total = std::max(1u, s.pub.Frames);
-    for (uint32_t i = 0; i < num_frames; ++i) {
-        s.pub.FrameNum = std::clamp(frames[i], 1u, total);
-        if (!DecodeCurrentFrame(s)) {
-            result = -1;
-            continue;
+    if (g_async_threads_running == 0u) {
+        // No pool was started: decode inline so a title that never calls
+        // BinkStartAsyncThread still gets its frames, exactly as before.
+        int32_t result = 0;
+        const uint32_t total = std::max(1u, s.pub.Frames);
+        for (uint32_t i = 0; i < num_frames; ++i) {
+            s.pub.FrameNum = std::clamp(frames[i], 1u, total);
+            if (!DecodeCurrentFrame(s)) {
+                result = -1;
+                continue;
+            }
+            ++s.async_frames_completed;
         }
-        ++s.async_frames_completed;
+        s.async_frames_in_flight = 0;
+        s.async_wait_expired = false;
+        return result;
     }
-    // Whatever the answer, nothing the caller asked for is still in flight.
-    s.async_frames_in_flight = 0;
+
+    // Hand the job to the pool. The worker decodes the frames in the order
+    // given and the last one is the picture the planes carry afterwards.
+    AsyncBinkJob job;
+    job.stream_id = bnk->InternalId;
+    job.frames.assign(frames, frames + num_frames);
+    s.async_frames_in_flight += num_frames;
     s.async_wait_expired = false;
-    return result;
+    g_async_jobs.push_back(std::move(job));
+    g_async_cv.notify_one();
+    return 0;
 }
 
 int32_t BinkDoFrameAsyncWait(BINK* bnk, int32_t max_wait_micros) {
-    (void)max_wait_micros;
     if (!bnk) return 0;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_streams.find(bnk->InternalId);
     if (it == g_streams.end()) return 0;
-    auto& s = *it->second;
-    // BinkDoFrameAsyncMulti finishes every frame before it returns, so the wait
-    // answers 1 (ready) at once whatever budget it was given.
-    s.async_wait_expired = s.async_frames_in_flight != 0u;
+    auto ready = [bnk] {
+        const auto found = g_streams.find(bnk->InternalId);
+        return found == g_streams.end() || found->second->async_frames_in_flight == 0u;
+    };
+    bool done = false;
+    if (ready()) {
+        done = true;
+    } else if (max_wait_micros > 0) {
+        done = g_async_cv.wait_for(lock, std::chrono::microseconds(max_wait_micros), ready);
+    } else {
+        // A zero or negative budget waits for the frames to land.
+        g_async_cv.wait(lock, ready);
+        done = true;
+    }
+    it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    BinkStreamState& s = *it->second;
+    s.async_wait_expired = !done;
     return s.async_wait_expired ? 0 : 1;
 }
 
 void BinkStartAsyncThread(uint32_t thread_num, void* param) {
-    (void)param;  // a worker's private parameter; no worker is created here
+    (void)param;  // a worker's private parameter; the pool owns its slot
     std::lock_guard<std::mutex> lock(g_mutex);
     if (thread_num >= kMaxAsyncThreads) {
         g_last_error = "BinkStartAsyncThread: thread index is out of range";
         return;
     }
-    g_async_threads_running |= (1u << thread_num);
-    g_async_threads_stopping &= ~(1u << thread_num);
+    const uint32_t bit = 1u << thread_num;
+    if ((g_async_threads_running & bit) != 0u) return;
+    g_async_threads_running |= bit;
+    g_async_threads_stopping &= ~bit;
+    g_async_workers[thread_num] = std::thread(AsyncWorkerLoop, thread_num);
 }
 
 void BinkRequestStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count) {
@@ -3216,22 +3328,17 @@ void BinkRequestStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count
         // index the caller never started is not recorded as a running thread.
         if ((g_async_threads_running & bit) != 0u) g_async_threads_stopping |= bit;
     }
+    g_async_cv.notify_all();
 }
 
 void BinkWaitStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count) {
-    std::lock_guard<std::mutex> lock(g_mutex);
     if (thread_num >= kMaxAsyncThreads) {
+        std::lock_guard<std::mutex> lock(g_mutex);
         g_last_error = "BinkWaitStopAsyncThreadsMulti: thread index is out of range";
         return;
     }
     const uint32_t count = std::clamp(thread_count, 1u, kMaxAsyncThreads - thread_num);
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t bit = 1u << (thread_num + i);
-        // The decode the pool would drive already completed inside the call that
-        // asked for it, so the join is immediate: the mask is cleared here.
-        g_async_threads_running &= ~bit;
-        g_async_threads_stopping &= ~bit;
-    }
+    StopAndJoinAsyncWorkers(thread_num, count);
 }
 
 uint32_t BinkGetAudioTrackCount(BINK* bnk) {
@@ -3333,8 +3440,16 @@ int64_t BinkGetAudioTimestampMicros(BINK* bnk, uint32_t track) {
                                 static_cast<uint64_t>(state.sample_rate));
 }
 
+// Test-only diagnostic, not part of the guest ABI header: the number of frames
+// decoded on a pool worker thread since the process started.
+BLACKWALL_BINK2_API uint64_t BinkAsyncWorkerDecodedFramesForTest(void) {
+    return g_async_worker_decoded.load(std::memory_order_relaxed);
+}
+
 void BinkFreeGlobals(void) {
+    StopAndJoinAsyncWorkers(0u, kMaxAsyncThreads);
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_async_jobs.clear();
     for (auto& entry : g_streams) {
         FreeOwnedPlanes(*entry.second);
     }

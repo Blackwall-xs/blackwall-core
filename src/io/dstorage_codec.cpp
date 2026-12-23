@@ -75,6 +75,9 @@ bool BcPackFormatOf(uint8_t bc, BcPackFormat* out_format, uint32_t* out_block_by
             *out_block_bytes = 16u;
             return true;
         case 6:
+        case 8:
+            // 6 is BC6H_UF16, 8 is BC6H_SF16: both decode the same BC6H
+            // block record, and only the DXGI format they answer differs.
             *out_format = BcPackFormat::kBc6;
             *out_block_bytes = 16u;
             return true;
@@ -441,6 +444,12 @@ bool DecodeGDeflateTile(const uint8_t* tile_data, size_t tile_len, uint8_t* out,
 
 bool DsBcPackBlockBytes(uint8_t bc_format, uint32_t* out_block_bytes) {
     if (!out_block_bytes) return false;
+    // BC2 has 16-byte blocks but no BCPack record decoder here, so it is
+    // named for the container, block-count and swizzle paths only.
+    if (bc_format == 2u) {
+        *out_block_bytes = 16u;
+        return true;
+    }
     BcPackFormat format = BcPackFormat::kBc1;
     return BcPackFormatOf(bc_format, &format, out_block_bytes);
 }
@@ -449,11 +458,13 @@ bool DsBcPackDxgiFormat(uint8_t bc_format, uint32_t* out_dxgi_format) {
     if (!out_dxgi_format) return false;
     switch (bc_format) {
         case 1: *out_dxgi_format = 71; return true;   // DXGI_FORMAT_BC1_UNORM
+        case 2: *out_dxgi_format = 74; return true;   // DXGI_FORMAT_BC2_UNORM
         case 3: *out_dxgi_format = 77; return true;   // DXGI_FORMAT_BC3_UNORM
         case 4: *out_dxgi_format = 80; return true;   // DXGI_FORMAT_BC4_UNORM
         case 5: *out_dxgi_format = 83; return true;   // DXGI_FORMAT_BC5_UNORM
         case 6: *out_dxgi_format = 95; return true;   // DXGI_FORMAT_BC6H_UF16
         case 7: *out_dxgi_format = 98; return true;   // DXGI_FORMAT_BC7_UNORM
+        case 8: *out_dxgi_format = 96; return true;   // DXGI_FORMAT_BC6H_SF16
         default: return false;
     }
 }
@@ -477,6 +488,9 @@ Status DsDecodeBcPack(
     std::vector<uint8_t>& out) {
     out.clear();
     if (src_size > 0 && !src) return Status::Error(StatusCode::InvalidArgument, "BCPack: no source");
+    if (bc_format == 2u) {
+        return Status::Error(StatusCode::UnsupportedFormat, "BCPack: BC2 records have no decoder");
+    }
     BcPackFormat format = BcPackFormat::kBc1;
     uint32_t block_bytes = 0;
     if (!BcPackFormatOf(bc_format, &format, &block_bytes)) {
