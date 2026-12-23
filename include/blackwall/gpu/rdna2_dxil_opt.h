@@ -233,6 +233,33 @@ struct RayNodes {
     // table past kMaxNodes all answer zero nodes, which the lowered walk reads
     // as a miss without touching node memory.
     static uint32_t SanitizeNodeCount(uint64_t tlas_address, uint32_t declared_nodes) noexcept;
+
+    // The result the software walk reports: the hit status (1 hit, 0 miss),
+    // the best distance (the ray tmax on a miss), the barycentrics of the
+    // winning triangle, and the node word reads the walk performed.  A read
+    // past the supplied TLAS buffer is counted in `out_of_bounds_reads` instead
+    // of touching memory.
+    struct WalkResult {
+        uint32_t status = 0;
+        float best = 0.0f;
+        float bary_u = 0.0f;
+        float bary_v = 0.0f;
+        uint32_t node_dwords_read = 0;
+        uint32_t out_of_bounds_reads = 0;
+    };
+
+    // Host reference rule of the software-lowered walk, the rule the DXIL the
+    // lifter emits repeats over DXIL values (issue #1008, issue #1059).  A zero
+    // node count bypasses the walk with a miss and reads no node word; a node
+    // count of one or more tests each fixed 96-byte node in order (slab box,
+    // then Moller-Trumbore when the kind word is 1) and reports the values
+    // after the final iteration, so a hit on the last node is kept.  The TLAS
+    // buffer is `tlas` (`tlas_words` dwords from the header onward): the header
+    // dword 0 carries the node count, nodes start at kHeaderBytes and every
+    // word is read at its fixed byte offset.
+    static WalkResult SoftwareWalk(uint32_t node_count, const float* origin,
+                                   const float* dir, float tmax, const uint32_t* tlas,
+                                   uint32_t tlas_words) noexcept;
 };
 
 }  // namespace blackwall::gpu

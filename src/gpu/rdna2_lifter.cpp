@@ -8790,7 +8790,13 @@ Status LiftRdna2ToDxil(
                         const size_t pre = cur;
                         const size_t loop_b = mod.NewBlock();
                         const size_t exit_b = mod.NewBlock();
-                        mod.Terminate(pre, dxil::Term::Br(loop_b));
+                        // Issue #1059: an empty or null TLAS sanitizes to a zero
+                        // node count and bypasses the walk entirely, so
+                        // iteration 0 never reads node memory past the 32-byte
+                        // header.
+                        const dxil::V empty_tlas = mod.EmitCmp(
+                            pre, dxil::pred::kEq, node_count, mod.I32(0));
+                        mod.Terminate(pre, dxil::Term::CondBr(empty_tlas, exit_b, loop_b));
                         const dxil::V index_phi = mod.EmitPhi(loop_b, i32_t);
                         const dxil::V best_phi = mod.EmitPhi(loop_b, f32_t);
                         const dxil::V status_phi = mod.EmitPhi(loop_b, i32_t);
@@ -8948,11 +8954,26 @@ Status LiftRdna2ToDxil(
                         mod.SetPhi(bary_v_phi, {{zero_f, pre}, {next_v, loop_b}});
                         mod.Terminate(loop_b, dxil::Term::CondBr(done, exit_b, loop_b));
                         cur = exit_b;
+                        // Issue #1059: the exit block merges the empty-TLAS edge
+                        // (miss defaults) with the loop-exit edge.  The
+                        // loop-exit edge carries the post-iteration values
+                        // (`next_*`), not the pre-iteration header phis, so a
+                        // hit on the final node (and on a single-node TLAS) is
+                        // reported instead of being lost on the way out.
+                        const dxil::V exit_status = mod.EmitPhi(exit_b, i32_t);
+                        const dxil::V exit_best = mod.EmitPhi(exit_b, f32_t);
+                        const dxil::V exit_u = mod.EmitPhi(exit_b, f32_t);
+                        const dxil::V exit_v = mod.EmitPhi(exit_b, f32_t);
+                        mod.SetPhi(exit_status,
+                                   {{mod.I32(0), pre}, {next_status, loop_b}});
+                        mod.SetPhi(exit_best, {{tmax, pre}, {next_best, loop_b}});
+                        mod.SetPhi(exit_u, {{zero_f, pre}, {next_u, loop_b}});
+                        mod.SetPhi(exit_v, {{zero_f, pre}, {next_v, loop_b}});
                         const std::array<dxil::V, 4> results = {
-                            status_phi,
-                            mod.EmitCast(cur, dxil::Cast::Bitcast, best_phi, i32_t),
-                            mod.EmitCast(cur, dxil::Cast::Bitcast, bary_u_phi, i32_t),
-                            mod.EmitCast(cur, dxil::Cast::Bitcast, bary_v_phi, i32_t),
+                            exit_status,
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, exit_best, i32_t),
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, exit_u, i32_t),
+                            mod.EmitCast(cur, dxil::Cast::Bitcast, exit_v, i32_t),
                         };
                         for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                             val_map[inst.writes[d].second] = results[d];
