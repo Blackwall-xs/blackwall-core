@@ -30,6 +30,7 @@
 // never a null state handed back as a success.
 
 #include <d3d12.h>
+#include "skip_report.h"
 #include "sx_check.h"
 
 #include <cstdint>
@@ -1447,7 +1448,10 @@ int main() {
     const int part_b = TestRecordsLiveOnWarp();
     if (part_b != 0) return part_b;
 #else
-    std::cout << "[test_d3d12_xs_cache_decoder] no D3D12 on this host, the live half is skipped\n";
+    blackwall::test::ReportSkippedPart("test_d3d12_xs_cache_decoder", "live-half",
+                                       "no D3D12 on this host, the live half is skipped");
+    blackwall::test::ReportSkipSummary("test_d3d12_xs_cache_decoder", 1u, 1u);
+    std::cout << "[test_d3d12_xs_cache_decoder] device-free records decoded\n";
 #endif
     std::cout << "[test_d3d12_xs_cache_decoder] all checks passed\n";
     return 0;

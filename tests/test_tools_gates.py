@@ -682,19 +682,25 @@ class TestSkipContract(unittest.TestCase):
         "test_rdna2_gpu_conformance",
         "test_d3d12_pipeline_library",
         "test_d3d12_xs_linkage",
+        "test_vulkan_backend",
+        "test_f73_watchdog",
+        "test_dxr_gpu_sanitize",
+        "test_dstorage_guest",
+        "test_rdna2_ref_oracle",
     )
 
     def test_skip_return_code_registered_for_every_test_that_can_skip(self):
         with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
             text = handle.read()
-        match = re.search(
+        matches = re.findall(
             r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
             text,
             re.DOTALL,
         )
-        self.assertIsNotNone(match)
+        self.assertTrue(matches)
+        registered = {name for group in matches for name in group.split()}
         for name in self.SKIP_TESTS:
-            self.assertIn(name, match.group(1).split())
+            self.assertIn(name, registered)
 
     def test_every_skipping_test_uses_the_shared_helper(self):
         for name in self.SKIP_TESTS:
@@ -723,6 +729,24 @@ class TestCtestSkipBudget(unittest.TestCase):
             "[blackwall-skip] test=test_bcpack_gpu reason=software adapter (WARP): "
             "BC decode and untile parity need a real hardware adapter",
             4.0,
+        ),
+        (
+            "test_vulkan_backend",
+            "[blackwall-skip] test=test_vulkan_backend reason=vkCreateInstance failed",
+            1.0,
+        ),
+        (
+            "test_f73_watchdog",
+            "[blackwall-skip] test=test_f73_watchdog reason=WCT reported no cycle for the "
+            "critical-section pair in 10 scans, and the mutex probe found none either; this "
+            "host's WCT answers no cycles",
+            0.5,
+        ),
+        (
+            "test_rdna2_ref_oracle",
+            "[blackwall-skip] test=test_rdna2_ref_oracle reason=no adapter ran a dispatch on "
+            "this host; the software oracle self-check and the lift half above are the coverage",
+            0.5,
         ),
         (
             "test_d3d12_pipeline_library",
@@ -778,10 +802,11 @@ class TestCtestSkipBudget(unittest.TestCase):
         self.assertEqual(report["failures"], [])
         self.assertEqual(
             [entry["test"] for entry in report["skips"]],
-            ["test_bcpack_gpu"],
+            ["test_bcpack_gpu", "test_f73_watchdog", "test_rdna2_ref_oracle",
+             "test_vulkan_backend"],
         )
         self.assertEqual(len(report["summaries"]), 1)
-        self.assertEqual(summary["count"], 4)
+        self.assertEqual(summary["count"], 7)
         self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
         with tempfile.TemporaryDirectory() as directory:
             log = make_file(directory, "ctest.log", self._log(self.MATCHING))
@@ -796,7 +821,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             with open(report_path, "r", encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["verdict"], "pass")
-        self.assertEqual(len(written["skips"]), 1)
+        self.assertEqual(len(written["skips"]), 4)
 
     def test_unexpected_skip_fails_with_test_name_and_reason(self):
         blocks = self.MATCHING + (
@@ -870,7 +895,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             [("cpu.log", self._log(cpu_only))], partial=True
         )
         self.assertEqual(partial["verdict"], "pass")
-        self.assertEqual(len(partial["missing"]), 1)
+        self.assertEqual(len(partial["missing"]), len(check_ctest_skips.EXPECTED_SKIPS))
         unexpected = cpu_only + (
             ("test_extra",
              "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
@@ -1017,12 +1042,12 @@ class TestCtestSkipBudget(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r",
                   encoding="utf-8") as handle:
             cmake = handle.read()
-        match = re.search(
+        matches = re.findall(
             r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
             cmake, re.DOTALL,
         )
-        self.assertIsNotNone(match)
-        registered = match.group(1).split()
+        self.assertTrue(matches)
+        registered = {name for group in matches for name in group.split()}
         for name in check_ctest_skips.EXPECTED_SKIPS:
             self.assertIn(name, registered)
         block = self._workflow_block("build-and-test")

@@ -9,6 +9,7 @@
 //    tier of stage F66 is the fifth), the probe names the
 //    D3D12Core.dll that is loaded and its file version, and the last probe the
 //    process made is the one the backend recorded when it created its device.
+#include "skip_report.h"
 #include "sx_check.h"
 
 #include <algorithm>
@@ -30,6 +31,10 @@
 namespace {
 
 using namespace blackwall;
+
+// Set when the host offers no GPU upload heap, so the device half is recorded
+// as a skipped part through the CTest skip contract.
+bool g_gpu_upload_skipped = false;
 
 bool Contains(const std::string& haystack, const std::string& needle) {
     return haystack.find(needle) != std::string::npos;
@@ -311,7 +316,9 @@ void TestGpuUploadAllocation() {
     D3D12CoreCapabilities caps;
     SX_REQUIRE(ProbeD3D12Capabilities(backend.NativeDevice(), caps).ok());
     if (!caps.gpu_upload_heap_probed || !caps.gpu_upload_heap_supported) {
-        std::printf("test_d3d12_core_probe: gpu upload heap unsupported on this host, skipped\n");
+        blackwall::test::ReportSkippedPart("test_d3d12_core_probe", "gpu-upload-heap",
+                                           "gpu upload heap unsupported on this host");
+        g_gpu_upload_skipped = true;
         return;
     }
 
@@ -385,6 +392,9 @@ int main() {
 #if defined(_WIN32)
     TestGpuUploadAllocation();
 #endif
+    if (g_gpu_upload_skipped) {
+        blackwall::test::ReportSkipSummary("test_d3d12_core_probe", 6u, 1u);
+    }
     std::printf("test_d3d12_core_probe: ok\n");
     return 0;
 }

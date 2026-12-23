@@ -39,20 +39,25 @@ import sys
 
 sys.dont_write_bytecode = True
 
-# The shared Windows runner runs the default BLACKWALL_PREFER_WARP=1 suite: the
-# live-GPU target below skips there, and no other target may skip. The value is
-# the reason fragment the skip line must carry. Issue #565: WARP now compiles
-# the wave-free lifted containers, so test_rdna2_gpu_conformance runs its live
-# half on the shared runner (three passes, the trig_preop_f64 finding and the
-# wave-range skips, recorded as a partial-skip summary) instead of whole-test
-# skipping with "no adapter ran a live dispatch"; that whole-test skip is still
-# what a host with no adapter that runs a dispatch reports. Issue #1023:
-# test_d3d12_pipeline_library now inspects the lifted module's declared wave
-# range, so its wave-free COM compute module runs on WARP and it no longer
-# whole-test skips there. docs/TESTING.md states the same list and the rule for
-# changing it.
+# The shared Windows runner runs the default BLACKWALL_PREFER_WARP=1 suite:
+# these whole-test skips are expected there, and no other target may skip. The
+# value is the reason fragment the skip line must carry. Issue #565: WARP now
+# compiles the wave-free lifted containers, so test_rdna2_gpu_conformance runs
+# its live half on the shared runner (three passes, the trig_preop_f64 finding
+# and the wave-range skips, recorded as a partial-skip summary) instead of
+# whole-test skipping with "no adapter ran a live dispatch"; that whole-test
+# skip is still what a host with no adapter that runs a dispatch reports.
+# Issue #1023: test_d3d12_pipeline_library now inspects the lifted module's
+# declared wave range, so its wave-free COM compute module runs on WARP and it
+# no longer whole-test skips there. Issue #1071: the informal return-0 skips
+# now return the CTest skip code 77 through tests/skip_report.h, so the shared
+# runner's no-device and no-WCT-cycle skips are expected entries here.
+# docs/TESTING.md states the same list and the rule for changing it.
 EXPECTED_SKIPS = {
     "test_bcpack_gpu": "software adapter (WARP)",
+    "test_vulkan_backend": "vkCreateInstance failed",
+    "test_f73_watchdog": "this host's WCT answers no cycles",
+    "test_rdna2_ref_oracle": "no adapter ran a dispatch on this host",
 }
 
 SKIP_REPORT_SCHEMA = "blackwall.ctest-skip-report/1"

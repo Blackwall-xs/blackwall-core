@@ -61,12 +61,26 @@
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/run_evidence.h"
+#include "skip_report.h"
 #include "sx_check.h"
 #include "synthetic_games/gen9_bringup/bringup_assets.h"
 
 namespace {
 
 int g_failures = 0;
+
+// The full-stack run always executes its core legs. Host-dependent observations
+// (pacing misses, a missing debug layer, a missing Vulkan device) are recorded
+// as skipped parts of the run through the CTest skip contract and counted for
+// the closing summary.
+constexpr const char* kTestName = "test_gen9_bringup_e2e";
+constexpr unsigned kTrackedParts = 10;
+unsigned g_skipped_parts = 0;
+
+void SkipPart(const char* part, const std::string& reason) {
+    blackwall::test::ReportSkippedPart(kTestName, part, reason);
+    ++g_skipped_parts;
+}
 
 #define CHECK(cond)                                                             \
     do {                                                                        \
@@ -418,9 +432,10 @@ void JudgeInProcessRun(const RunReport& report) {
     CHECK(report.U64("pacing_held_by") == 1);
     const uint64_t missed = report.U64("pacing_missed");
     if (missed > 2) {
-        std::printf("[gen9] [SKIP] this host let %llu slot(s) slip past their interval: a frame "
-                    "that ran long re-bases the schedule, and the counter states it\n",
-                    static_cast<unsigned long long>(missed));
+        SkipPart("in-process-pacing-missed",
+                 "this host let " + std::to_string(missed) +
+                     " slot(s) slip past their interval: a frame that ran long re-bases the "
+                     "schedule, and the counter states it");
     }
     // Every frame takes one slot, and a frame whose own work outlasted its slot
     // takes the next one without waiting, so the waits are at most one per frame.
@@ -428,8 +443,9 @@ void JudgeInProcessRun(const RunReport& report) {
     // absence is the misses above rather than a failed run.
     const uint64_t waits = report.U64("pacing_timer_waits") + report.U64("pacing_vblank_waits");
     if (waits == 0) {
-        std::printf("[gen9] [SKIP] this leg counted no pacing wait: every frame arrived at or "
-                    "after its own slot and re-based the schedule\n");
+        SkipPart("pacing-waits",
+                 "this leg counted no pacing wait: every frame arrived at or after its own slot "
+                 "and re-based the schedule");
     }
     CHECK(waits <= report.U64("frames"));
     // The debug layer and the device: a run that left an error or removed the
@@ -464,8 +480,9 @@ void JudgeVulkanRun(const RunReport& report) {
     if (!report.loaded) return;
     if (report.U64("backend") != static_cast<uint64_t>(D3D12XBOX_GPU_BACKEND_VULKAN) &&
         report.U64("backend") != static_cast<uint64_t>(D3D12XBOX_GPU_BACKEND_VKD3D_PROTON)) {
-        std::printf("[gen9] [SKIP] no Vulkan backend on this host (the run reports backend %s)\n",
-                    report.Text("backend").c_str());
+        SkipPart("vulkan-backend",
+                 "no Vulkan backend on this host (the run reports backend " +
+                     report.Text("backend") + ")");
         return;
     }
     std::printf("[gen9] Vulkan run: backend=%s frames=%s chain=%s vulkan_round_trip=%s\n",
@@ -479,9 +496,10 @@ void JudgeVulkanRun(const RunReport& report) {
     // frame the host let slip is stated and tolerated rather than failing the run.
     const uint64_t missed = report.U64("pacing_missed");
     if (missed > 2) {
-        std::printf("[gen9] [SKIP] the Vulkan leg let %llu slot(s) slip past their interval: a "
-                    "frame that ran long re-bases the schedule\n",
-                    static_cast<unsigned long long>(missed));
+        SkipPart("vulkan-pacing-missed",
+                 "the Vulkan leg let " + std::to_string(missed) +
+                     " slot(s) slip past their interval: a frame that ran long re-bases the "
+                     "schedule");
     }
     CHECK(report.U64("debug_errors") == 0);
 }
@@ -690,7 +708,7 @@ void LegConsoleTexture(const Package& package) {
             CHECK(corruptions == 0);
             std::printf("[gen9] console texture: the debug layer stored no error\n");
         } else {
-            std::printf("[gen9] [SKIP] this host has no debug layer to drain\n");
+            SkipPart("console-texture-debug-layer", "this host has no debug layer to drain");
         }
     }
     Call(device, slots::kRelease);
@@ -713,8 +731,11 @@ bool VulkanIsAvailable() {
         std::printf("[gen9] this host answers a Vulkan buffer round trip\n");
         return true;
     }
-    std::printf("[gen9] [SKIP] no Vulkan device on this host (the round trip answered 0x%X)\n",
-                static_cast<unsigned>(round_trip));
+    char round_trip_text[32] = {};
+    std::snprintf(round_trip_text, sizeof(round_trip_text), "0x%X",
+                  static_cast<unsigned>(round_trip));
+    SkipPart("vulkan-device", std::string("no Vulkan device on this host (the round trip answered ") +
+                                  round_trip_text + ")");
     return false;
 }
 
@@ -738,12 +759,13 @@ void JudgePacingTelemetry() {
     // against the stack. The hold itself is the title's own verdict, which fails
     // its run when the schedule did not carry every frame it presented.
     if (stats.MissedFrames != 0) {
-        std::printf("[gen9] [SKIP] this host let %llu slot(s) slip past their interval\n",
-                    static_cast<unsigned long long>(stats.MissedFrames));
+        SkipPart("pacing-missed", "this host let " + std::to_string(stats.MissedFrames) +
+                                      " slot(s) slip past their interval");
     }
     if (stats.SoftwareWaits + stats.VblankWaits == 0) {
-        std::printf("[gen9] [SKIP] this leg counted no pacing wait: every frame arrived at or "
-                    "after its own slot and re-based the schedule\n");
+        SkipPart("pacing-waits",
+                 "this leg counted no pacing wait: every frame arrived at or after its own slot "
+                 "and re-based the schedule");
     }
     CHECK(stats.MaxPresentLatencyUs >= stats.LastPresentLatencyUs);
 }
@@ -1030,14 +1052,19 @@ int main() {
         const RunReport vulkan = BootTitle(package_dir, xvd_path, vulkan_report,
                                            package.bundle.size(), false, "vulkan");
         if (vulkan.loaded) JudgeVulkanRun(vulkan);
-        else std::printf("[gen9] [SKIP] the Vulkan leg did not produce a report\n");
+        else SkipPart("vulkan-leg", "the Vulkan leg did not produce a report");
     } else {
-        std::printf("[gen9] [SKIP] the Vulkan leg is not booted: this host has no Vulkan device\n");
+        SkipPart("vulkan-leg", "the Vulkan leg is not booted: this host has no Vulkan device");
     }
 
     // 6. The console-layout texture of the package's own blocks.
     LegConsoleTexture(package);
 
+    if (g_skipped_parts != 0) {
+        const unsigned ran_parts =
+            g_skipped_parts < kTrackedParts ? kTrackedParts - g_skipped_parts : 0u;
+        blackwall::test::ReportSkipSummary(kTestName, ran_parts, g_skipped_parts);
+    }
     if (g_failures == 0) {
         std::printf("[gen9] OK: the full-stack Gen9 title ran 24 frames with the same hashes in "
                     "two processes, no debug-layer error and no device removal\n");

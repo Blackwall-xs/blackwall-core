@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "blackwall/gpu/dxil_validator.h"
+#include "skip_report.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -31,6 +32,23 @@
     } while (0)
 
 namespace {
+
+constexpr const char* kTestName = "test_rdna2_waterfall";
+
+// The recognition and lowering checks are device-free and always run. The
+// optional dxil.dll validation and the live D3D12 dispatch are recorded as
+// skipped parts through the CTest skip contract, once each, and the run closes
+// with the summary line.
+unsigned g_skipped_parts = 0;
+bool g_dxil_part_reported = false;
+bool g_dispatch_part_reported = false;
+
+void NoteSkippedPart(const char* part, const std::string& reason, bool& reported) {
+    if (reported) return;
+    reported = true;
+    blackwall::test::ReportSkippedPart(kTestName, part, reason);
+    ++g_skipped_parts;
+}
 
 using namespace blackwall;
 using namespace blackwall::rdna2;
@@ -229,7 +247,8 @@ bool Sfi0Mask(const std::vector<uint8_t>& dxbc, uint64_t& mask) {
 bool Validates(const std::vector<uint8_t>& dxbc, const char* what) {
     const dxil::DxilValidationResult vr = dxil::ValidateDxbcContainer(dxbc);
     if (!vr.available) {
-        std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+        NoteSkippedPart("dxil-validation", "dxil.dll not found (" + vr.error + ")",
+                        g_dxil_part_reported);
         return true;
     }
     if (!vr.passed) {
@@ -691,14 +710,16 @@ int main() {
         D3D12Backend backend;
         const Status initialized = backend.Initialize(true, false);
         if (!initialized.ok()) {
-            std::cout << "[SKIP] no D3D12 device (" << initialized.message << ")\n";
+            NoteSkippedPart("live-waterfall-dispatch",
+                            "no D3D12 device (" + initialized.message + ")",
+                            g_dispatch_part_reported);
         } else {
             std::vector<uint32_t> readback;
             std::string why;
             auto* device = static_cast<ID3D12Device*>(backend.NativeDevice());
             const DispatchStatus status = DispatchWaterfallShader(device, dxbc, readback, why);
             if (status == DispatchStatus::Unavailable) {
-                std::cout << "[SKIP] " << why << "\n";
+                NoteSkippedPart("live-waterfall-dispatch", why, g_dispatch_part_reported);
             } else {
                 if (status == DispatchStatus::Failed) {
                     std::cerr << "[FAIL] the lifted waterfall loop did not run: " << why << "\n";
@@ -719,6 +740,9 @@ int main() {
     }
 #endif  // _WIN32
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(kTestName, 5u - g_skipped_parts, g_skipped_parts);
+    }
     std::cout << "[test_rdna2_waterfall] recognition, lowering and DXIL "
                  "validation passed\n";
     return 0;

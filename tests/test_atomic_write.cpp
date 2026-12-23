@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "blackwall/core/atomic_write.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 #if defined(_WIN32)
@@ -164,7 +165,9 @@ int main() {
     // and the obstructed `.tmp0` and `.tmp1` names are the ones the writer picks.
     TestTransientOpenRetryAccounting();
 #else
-    std::printf("[atomic-write] Windows open-retry checks skipped on this host\n");
+    blackwall::test::ReportSkippedPart("test_atomic_write", "windows-open-retry",
+                                       "Windows open-retry checks skipped on this host");
+    blackwall::test::ReportSkipSummary("test_atomic_write", 1u, 1u);
 #endif
     TestAtomicWriteSuccess();
     std::printf("[atomic-write] all checks passed\n");

@@ -6,6 +6,7 @@
 // the Xbox-facing COM proxies, as a guest would call them.
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/xg_layout.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -145,6 +146,7 @@ void ReadBackAndCompare(Context& c, const std::vector<Mip>& mips, bool first_pas
 }  // namespace
 
 int main() {
+    unsigned g_skipped_parts = 0;
     // Select the guest-facing proxies (also set by CTest for this test).
     _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
@@ -287,7 +289,9 @@ int main() {
         planar) {
         SX_REQUIRE(Call(planar, kResGetGPUVirtualAddress) == 0);
     } else {
-        std::printf("test_d3d12_guest_texture: NV12 texture not available, planar check skipped\n");
+        blackwall::test::ReportSkippedPart("test_d3d12_guest_texture", "planar-nv12",
+                                           "NV12 texture not available, planar check skipped");
+        g_skipped_parts = 1;
     }
 
     // Heaps: the title creates texture-only heaps and places its scene
@@ -334,6 +338,9 @@ int main() {
         SX_REQUIRE(Call(placed, 2) == 0);
     }
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary("test_d3d12_guest_texture", 4u, g_skipped_parts);
+    }
     std::printf("test_d3d12_guest_texture: OK\n");
     return 0;
 }

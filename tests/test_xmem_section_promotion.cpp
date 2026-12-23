@@ -12,6 +12,7 @@
 // section is opened as a real D3D12 heap through
 // `OpenExistingHeapFromFileMapping`.
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <atomic>
 #include <cstdint>
@@ -33,6 +34,17 @@
 using namespace blackwall;
 
 namespace {
+
+constexpr const char* kTestName = "test_xmem_section_promotion";
+
+// True when the device case (opening a promoted section as a D3D12 heap) was
+// skipped on this host; the pure promotion cases still ran.
+bool g_device_case_skipped = false;
+
+void SkipDeviceCase(const std::string& reason) {
+    blackwall::test::ReportSkippedPart(kTestName, "promoted-section-as-heap", reason);
+    g_device_case_skipped = true;
+}
 
 // Reserved-but-unused identity addresses, well outside the host arena.
 constexpr uintptr_t kHint = 0x0000017000000000ull;
@@ -364,14 +376,14 @@ void TestPromotedSectionOpensAsHeap() {
     D3D12Backend backend;
     Status st = backend.Initialize(true, false);
     if (!st.ok()) {
-        std::printf("[test_xmem_section_promotion] no D3D12 backend here; device case skipped\n");
+        SkipDeviceCase("no D3D12 backend here; device case skipped");
         return;
     }
     ID3D12Device* device = static_cast<ID3D12Device*>(backend.NativeDevice());
     SX_REQUIRE(device != nullptr);
     ID3D12Device3* device3 = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
-        std::printf("[test_xmem_section_promotion] no ID3D12Device3; device case skipped\n");
+        SkipDeviceCase("no ID3D12Device3; device case skipped");
         return;
     }
     D3D12_FEATURE_DATA_EXISTING_HEAPS feature = {};
@@ -379,7 +391,7 @@ void TestPromotedSectionOpensAsHeap() {
         device->CheckFeatureSupport(D3D12_FEATURE_EXISTING_HEAPS, &feature, sizeof(feature));
     device3->Release();
     if (FAILED(feature_hr) || feature.Supported == FALSE) {
-        std::printf("[test_xmem_section_promotion] existing heaps unsupported; skipped\n");
+        SkipDeviceCase("existing heaps unsupported; skipped");
         return;
     }
 
@@ -424,6 +436,9 @@ int main() {
     TestI1014SharedPromoterStatsFreshView();
     TestPromotedSectionOpensAsHeap();
 #endif
+    if (g_device_case_skipped) {
+        blackwall::test::ReportSkipSummary(kTestName, 6u, 1u);
+    }
     std::printf("[test_xmem_section_promotion] ok\n");
     return 0;
 }

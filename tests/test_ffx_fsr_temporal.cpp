@@ -20,6 +20,7 @@
 // commercial asset.
 
 #include "blackwall/middleware/ffx_abi.h"
+#include "skip_report.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,17 @@
 #endif
 
 namespace {
+
+constexpr const char* kTestName = "test_ffx_fsr_temporal";
+
+// The CPU temporal checks always run. A host without an upscaler context or a
+// D3D12 device skips only the DX12 dispatch parts; each skipped part goes
+// through the CTest skip contract and the run closes with the summary line.
+unsigned g_skipped_parts = 0;
+void SkipPart(const char* part, const std::string& reason) {
+    blackwall::test::ReportSkippedPart(kTestName, part, reason);
+    ++g_skipped_parts;
+}
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -1051,7 +1063,7 @@ int TestDx12DispatchAbi() {
     create.maxUpscaleHeight = 128;
     create.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
     if (ffxUpscalerCreateContext(&context, &create.header) != FFX_API_RETURN_OK) {
-        std::cout << "  dx12 dispatch: [SKIP] no upscaler context could be created\n";
+        SkipPart("dx12-dispatch", "no upscaler context could be created");
         return 0;
     }
 
@@ -1082,7 +1094,7 @@ int TestDx12DispatchAbi() {
     ID3D12Device* device = nullptr;
     bool debug_layer = false;
     if (!CreateWarpDevice(&device, &debug_layer) || !device) {
-        std::cout << "  dx12 dispatch: [SKIP] this host has no D3D12 device\n";
+        SkipPart("dx12-dispatch", "this host has no D3D12 device");
         ffxUpscalerDestroyContext(&context);
         return 0;
     }
@@ -1339,13 +1351,13 @@ int TestDx12TextureDispatch() {
     create.maxUpscaleHeight = 128;
     create.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
     if (ffxUpscalerCreateContext(&context, &create.header) != FFX_API_RETURN_OK) {
-        std::cout << "  dx12 texture dispatch: [SKIP] no upscaler context could be created\n";
+        SkipPart("dx12-texture-dispatch", "no upscaler context could be created");
         return 0;
     }
 
     ID3D12Device* device = nullptr;
     if (!CreateWarpDevice(&device, nullptr) || !device) {
-        std::cout << "  dx12 texture dispatch: [SKIP] this host has no D3D12 device\n";
+        SkipPart("dx12-texture-dispatch", "this host has no D3D12 device");
         ffxUpscalerDestroyContext(&context);
         return 0;
     }
@@ -1680,6 +1692,9 @@ int main() {
     if (TestDx12DispatchAbi() != 0) return 1;
     if (TestDx12TextureDispatch() != 0) return 1;
 #endif
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(kTestName, 10u - g_skipped_parts, g_skipped_parts);
+    }
     std::cout << "[test_ffx_fsr_temporal] PASSED\n";
     return 0;
 }

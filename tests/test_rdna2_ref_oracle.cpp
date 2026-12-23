@@ -21,6 +21,7 @@
 // conformance runner does); `BLACKWALL_REF_ORACLE_STRICT=1` makes it fail.
 
 #include "rdna2_soft_oracle.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 #include <array>
@@ -43,6 +44,19 @@
 #endif
 
 namespace {
+
+constexpr const char* kTestName = "test_rdna2_ref_oracle";
+
+// The software oracle, refusal and lift halves run everywhere. The optional
+// dxil.dll validation, the per-adapter differential setup and the per-case
+// dispatches record their skips through the CTest skip contract; a host where
+// no adapter ran a dispatch reports the whole test as skipped (77).
+unsigned g_skipped_parts = 0;
+
+void SkipPart(const std::string& part, const std::string& reason) {
+    blackwall::test::ReportSkippedPart(kTestName, part, reason);
+    ++g_skipped_parts;
+}
 
 using blackwall::rdna2::HwStage;
 using blackwall::rdna2::LiftOptions;
@@ -820,14 +834,14 @@ struct D3dHost {
     bool Create(bool prefer_warp) {
         IDXGIFactory4* factory = nullptr;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-            std::cout << "[skip] differential: CreateDXGIFactory1 failed\n";
+            SkipPart("differential-host", "CreateDXGIFactory1 failed");
             return false;
         }
         IDXGIAdapter1* adapter = nullptr;
         if (prefer_warp) {
             if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) || adapter == nullptr) {
                 factory->Release();
-                std::cout << "[skip] differential: no WARP adapter\n";
+                SkipPart("differential-host", "no WARP adapter");
                 return false;
             }
         } else {
@@ -844,7 +858,7 @@ struct D3dHost {
             }
             if (adapter == nullptr) {
                 factory->Release();
-                std::cout << "[skip] differential: no hardware adapter\n";
+                SkipPart("differential-host", "no hardware adapter");
                 return false;
             }
         }
@@ -859,9 +873,8 @@ struct D3dHost {
         adapter->Release();
         factory->Release();
         if (FAILED(created) || device == nullptr) {
-            std::cout << "[skip] differential adapter=\"" << description
-                      << "\": D3D12CreateDevice failed (0x" << std::hex
-                      << static_cast<uint32_t>(created) << std::dec << ")\n";
+            SkipPart("differential-host adapter=\"" + description + "\"",
+                     "D3D12CreateDevice failed (0x" + Hex(created) + ")");
             return false;
         }
         D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -872,24 +885,23 @@ struct D3dHost {
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator,
                                              nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-            std::cout << "[skip] differential adapter=\"" << description
-                      << "\": the command objects failed\n";
+            SkipPart("differential-host adapter=\"" + description + "\"",
+                     "the command objects failed");
             return false;
         }
         wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (wait_event == nullptr) {
-            std::cout << "[skip] differential adapter=\"" << description
-                      << "\": CreateEvent failed\n";
+            SkipPart("differential-host adapter=\"" + description + "\"", "CreateEvent failed");
             return false;
         }
         if (!MakeResources()) {
-            std::cout << "[skip] differential adapter=\"" << description
-                      << "\": the shared buffers failed\n";
+            SkipPart("differential-host adapter=\"" + description + "\"",
+                     "the shared buffers failed");
             return false;
         }
         if (!MakeRootSignature()) {
-            std::cout << "[skip] differential adapter=\"" << description
-                      << "\": the root signature failed\n";
+            SkipPart("differential-host adapter=\"" + description + "\"",
+                     "the root signature failed");
             return false;
         }
         return true;
@@ -1103,10 +1115,9 @@ D3dOutcome DispatchOnAdapter(D3dHost& host, const KernelDef& kernel,
     const HRESULT created =
         host.device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso));
     if (FAILED(created) || pso == nullptr) {
-        std::cout << "[skip] differential adapter=\"" << host.description << "\" case="
-                  << kernel.name
-                  << ": CreateComputePipelineState refused the lifted module (0x" << std::hex
-                  << static_cast<uint32_t>(created) << std::dec << ")\n";
+        SkipPart("adapter=\"" + host.description + "\" case=" + kernel.name,
+                 "CreateComputePipelineState refused the lifted module (0x" +
+                     D3dHost::Hex(created) + ")");
         return D3dOutcome::kSkip;
     }
     if (!host.Upload(host.cbv_buffer, kernel.constants.data(), kernel.constants.size()) ||
@@ -1359,8 +1370,8 @@ int main() {
             blackwall::dxil::ValidateDxbcContainer(modules[i]);
         if (!validation.available) {
             if (!validator_warned) {
-                std::cout << "[skip] dxil.dll not found (" << validation.error
-                          << "): the lifted modules are not validated\n";
+                SkipPart("dxil-validation", "dxil.dll not found (" + validation.error +
+                                                "): the lifted modules are not validated");
                 validator_warned = true;
             }
             continue;
@@ -1456,9 +1467,8 @@ int main() {
         total_findings += findings;
         total_failed += failed;
     }
-    if (total_ran == 0u && total_findings == 0u) {
-        std::cout << "[skip] differential: no adapter ran a dispatch on this host; the software "
-                     "oracle self-check and the lift half above are the coverage\n";
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(kTestName, 3u + total_ran, g_skipped_parts);
     }
     if (total_findings != 0u) {
         std::cout << "[test_rdna2_ref_oracle] differential: " << total_ran << " matched, "
@@ -1467,8 +1477,14 @@ int main() {
                      "conformance runner (set BLACKWALL_REF_ORACLE_STRICT=1 to fail on them)\n";
     }
     if (total_failed != 0u || (strict && total_findings != 0u)) return 1;
+    if (total_ran == 0u && total_findings == 0u) {
+        return blackwall::test::ReportSkip(
+            kTestName,
+            "no adapter ran a dispatch on this host; the software oracle self-check and the lift "
+            "half above are the coverage");
+    }
 #else
-    std::cout << "[skip] differential: not a Windows host\n";
+    return blackwall::test::ReportSkip(kTestName, "not a Windows host");
 #endif
     return 0;
 }

@@ -1,5 +1,6 @@
 // N4 - D3D12 existing-heap probe test. Synthetic memory only; no game data.
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -168,7 +169,10 @@ int main() {
         // The adapter does not offer the mechanism: every device row must say
         // so instead of pretending it ran.
         SX_REQUIRE(FindRow(report, "open-address-64mib")->outcome == XMemProbeOutcome::Skipped);
-        std::cout << "[test_xmem_existing_heaps] existing heaps unsupported here; rows skipped\n";
+        blackwall::test::ReportSkippedPart("test_xmem_existing_heaps", "existing-heaps-rows",
+                                           "existing heaps unsupported on this host; the four "
+                                           "device rows were skipped");
+        blackwall::test::ReportSkipSummary("test_xmem_existing_heaps", 1u, 4u);
     } else {
         const auto* open = FindRow(report, "open-address-64mib");
         SX_REQUIRE(open->outcome == XMemProbeOutcome::Ok);
@@ -189,10 +193,20 @@ int main() {
         SX_REQUIRE(!reserve->from_win32_error);
         SX_REQUIRE(reserve->error == static_cast<long>(0x80070057L));  // E_INVALIDARG
 
+        const std::size_t skipped_rows = report.Count(XMemProbeOutcome::Skipped);
         std::cout << "[test_xmem_existing_heaps] ok rows=" << report.rows.size()
                   << " ok=" << report.Count(XMemProbeOutcome::Ok)
                   << " refused=" << report.Count(XMemProbeOutcome::Refused)
-                  << " skipped=" << report.Count(XMemProbeOutcome::Skipped) << "\n";
+                  << " skipped=" << skipped_rows << "\n";
+        if (skipped_rows != 0) {
+            blackwall::test::ReportSkippedPart(
+                "test_xmem_existing_heaps", "optional-probe-rows",
+                std::to_string(skipped_rows) + " probe row(s) skipped on this host");
+            blackwall::test::ReportSkipSummary(
+                "test_xmem_existing_heaps",
+                static_cast<unsigned>(report.rows.size() - skipped_rows),
+                static_cast<unsigned>(skipped_rows));
+        }
     }
 
 #if defined(_WIN32)

@@ -21,6 +21,7 @@
 // over the whole clip area, and the fragment stage writes a constant green.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +45,16 @@
 #endif
 
 namespace {
+
+constexpr const char* kTestName = "test_vulkan_backend";
+
+// Skipped stages of a run that still did its other stages. Each one is recorded
+// with the CTest skip contract's part line and counted for the closing summary.
+unsigned g_skipped_parts = 0;
+void SkipPart(const char* part, const std::string& reason) {
+    blackwall::test::ReportSkippedPart(kTestName, part, reason);
+    ++g_skipped_parts;
+}
 
 // --- The shader binaries -----------------------------------------------------
 
@@ -467,7 +478,7 @@ void DestroyHiddenWindow(HWND window) {
 
 void RunSwapchainStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsPresentation()) {
-        std::cout << "[SKIP] Win32 swap chain (no VK_KHR_win32_surface or VK_KHR_swapchain)\n";
+        SkipPart("swapchain", "no VK_KHR_win32_surface or VK_KHR_swapchain");
         return;
     }
     HWND window = CreateHiddenWindow(GetModuleHandleW(nullptr));
@@ -758,11 +769,11 @@ void RunPresentedTexelStage(blackwall::VulkanBackend& vk, uint32_t width, uint32
 // texel stage above says what that hash is of.
 void RunLivePresentStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsPresentation()) {
-        std::cout << "[SKIP] live present (no VK_KHR_win32_surface or VK_KHR_swapchain)\n";
+        SkipPart("live-present", "no VK_KHR_win32_surface or VK_KHR_swapchain");
         return;
     }
     if (!vk.SupportsRenderPasses()) {
-        std::cout << "[SKIP] live present (the device has no dynamic rendering)\n";
+        SkipPart("live-present", "the device has no dynamic rendering");
         return;
     }
     HiddenWindow window;
@@ -810,10 +821,10 @@ void RunLivePresentStage(blackwall::VulkanBackend& vk) {
 
 void RunSwapchainStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsPresentation()) {
-        std::cout << "[SKIP] swap chain (the host has no surface extension)\n";
+        SkipPart("swapchain", "the host has no surface extension");
         return;
     }
-    std::cout << "[SKIP] swap chain (there is no window on this platform)\n";
+    SkipPart("swapchain", "there is no window on this platform");
 }
 
 #endif
@@ -944,7 +955,7 @@ constexpr uint32_t kImageUsageTransferDst = 0x00000002u;
 // path; the copy still reads back exactly, so either route is functional.
 void RunSynchronization2Stage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsSynchronization2()) {
-        std::cout << "[SKIP] synchronization2 barriers (the device does not enable the feature)\n";
+        SkipPart("synchronization2", "the device does not enable the feature");
         return;
     }
     constexpr uint64_t kByteSize = 1024;
@@ -1030,7 +1041,7 @@ void RunSynchronization2Stage(blackwall::VulkanBackend& vk) {
 // one) with a copy between each submit.
 void RunTimelineStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsTimelineSemaphores()) {
-        std::cout << "[SKIP] timeline semaphore queue (the device does not enable it)\n";
+        SkipPart("timeline-semaphore", "the device does not enable it");
         return;
     }
     uint64_t value = 0;
@@ -1107,7 +1118,7 @@ void RunTimelineStage(blackwall::VulkanBackend& vk) {
 // the same 3*x+7 values the legacy descriptor-set stage checks.
 void RunDescriptorBufferStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsDescriptorBuffers()) {
-        std::cout << "[SKIP] descriptor buffer binding (not enabled on this device or switch)\n";
+        SkipPart("descriptor-buffer", "not enabled on this device or switch");
         return;
     }
     constexpr uint32_t kElementCount = 256;
@@ -1228,7 +1239,7 @@ void RunDescriptorBufferStage(blackwall::VulkanBackend& vk) {
 // created with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR.
 void RunPushDescriptorStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsPushDescriptors()) {
-        std::cout << "[SKIP] push descriptors (not enabled on this device or switch)\n";
+        SkipPart("push-descriptor", "not enabled on this device or switch");
         return;
     }
     constexpr uint32_t kElementCount = 256;
@@ -1427,7 +1438,7 @@ void RunMemoryAllocatorStage(blackwall::VulkanBackend& vk) {
 
 void RunSparseArenaStage(blackwall::VulkanBackend& vk) {
     if (!vk.SupportsSparseBinding()) {
-        std::cout << "[SKIP] sparse virtual arena (the device does not enable sparse binding)\n";
+        SkipPart("sparse-arena", "the device does not enable sparse binding");
         return;
     }
     const uint64_t page64k = blackwall::gpu::vk::kVulkanSparsePage64K;
@@ -1476,8 +1487,7 @@ int main() {
     blackwall::VulkanBackend vk;
     const auto st = vk.Initialize();
     if (!st.ok()) {
-        std::cout << "[SKIP] test_vulkan_backend (" << st.message << ")\n";
-        return 0;
+        return blackwall::test::ReportSkip(kTestName, st.message);
     }
 
     SX_REQUIRE(vk.IsInitialized());
@@ -1486,32 +1496,39 @@ int main() {
     SX_REQUIRE(info.api_version_major >= 1);
     SX_REQUIRE(vk.VerifyCommandSubmission().ok());
     SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
-    RunMemoryAllocatorStage(vk);
-    RunSparseArenaStage(vk);
-    RunSynchronization2Stage(vk);
-    RunTimelineStage(vk);
-    RunDescriptorBufferStage(vk);
-    RunPushDescriptorStage(vk);
+    unsigned ran_parts = 0;
+    const auto run_stage = [&ran_parts](void (*stage)(blackwall::VulkanBackend&),
+                                        blackwall::VulkanBackend& backend) {
+        const unsigned skipped_before = g_skipped_parts;
+        stage(backend);
+        if (g_skipped_parts == skipped_before) ++ran_parts;
+    };
+    run_stage(RunMemoryAllocatorStage, vk);
+    run_stage(RunSparseArenaStage, vk);
+    run_stage(RunSynchronization2Stage, vk);
+    run_stage(RunTimelineStage, vk);
+    run_stage(RunDescriptorBufferStage, vk);
+    run_stage(RunPushDescriptorStage, vk);
 
     // The live pipelines and the swap chain need the same device, so every
     // stage runs before it is shut down.
     // The swap chain stage runs first: it is the one a driver's window system
     // can leave in a state the pipeline stages do not care about, and it is the
     // stage that has to work on a machine with no shader compiler.
-    RunSwapchainStage(vk);
+    run_stage(RunSwapchainStage, vk);
     if (vk.SupportsRenderPasses()) {
-        RunComputeStage(vk);
-        RunGraphicsStage(vk);
+        run_stage(RunComputeStage, vk);
+        run_stage(RunGraphicsStage, vk);
         // Stage F60: the same draw through two linked pipeline libraries.
         if (vk.SupportsGraphicsPipelineLibrary()) {
-            RunPipelineLibraryStage(vk);
+            run_stage(RunPipelineLibraryStage, vk);
         } else {
-            std::cout << "[SKIP] split pipeline (no usable graphics pipeline library)\n";
+            SkipPart("split-pipeline", "no usable graphics pipeline library");
         }
         // Stage F53: a D3D12.X frame presented on the same device.
-        RunLivePresentStage(vk);
+        run_stage(RunLivePresentStage, vk);
     } else {
-        std::cout << "[SKIP] live pipelines (the device has no dynamic rendering)\n";
+        SkipPart("live-pipelines", "the device has no dynamic rendering");
     }
 
     vk.Shutdown();
@@ -1572,15 +1589,19 @@ int main() {
             std::cout << "[PASS] d3d12_xs live present through the ABI: " << translated
                       << " translated commands, hash " << std::hex << pixel_hash << std::dec
                       << ", two frames presented\n";
+            ++ran_parts;
         } else {
-            std::cout << "[SKIP] d3d12_xs live present through the ABI (no surface)\n";
+            SkipPart("abi-live-present", "the host has no surface");
         }
         SX_REQUIRE(D3D12XboxDestroyDevice(vk_dev) == 0);
     }
 #else
-    std::cout << "[SKIP] d3d12_xs live present through the ABI (no window system)\n";
+    SkipPart("abi-live-present", "there is no window system on this platform");
 #endif
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(kTestName, ran_parts, g_skipped_parts);
+    }
     std::cout << "[PASS] test_vulkan_backend (adapter=" << info.description
               << ", vk=" << info.api_version_major << "." << info.api_version_minor
               << "." << info.api_version_patch

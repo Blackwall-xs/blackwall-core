@@ -96,7 +96,9 @@ skip sets `SKIP_RETURN_CODE 77` in `CMakeLists.txt` (`test_bcpack_gpu`,
 `test_f70_validation_matrix`, `test_f70_torture_harness`,
 `test_rdna2_gpu_conformance`, `test_warp_shader_compile`,
 `test_d3d12_pipeline_library`, `test_d3d12_xs_linkage`,
-`test_golden_frame_corpus`), so `ctest` lists it as
+`test_golden_frame_corpus`, `test_vulkan_backend`, `test_f73_watchdog`,
+`test_dxr_gpu_sanitize`, `test_dstorage_guest`, `test_rdna2_ref_oracle`), so
+`ctest` lists it as
 Skipped, not Passed, and the suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
@@ -130,13 +132,20 @@ to reason for the shared Windows runner:
 | Test | Expected reason fragment |
 | :--- | :--- |
 | `test_bcpack_gpu` | `software adapter (WARP)` |
+| `test_vulkan_backend` | `vkCreateInstance failed` |
+| `test_f73_watchdog` | `this host's WCT answers no cycles` |
+| `test_rdna2_ref_oracle` | `no adapter ran a dispatch on this host` |
 
 An expected reason matches when its normalised text is a substring of the
 reported reason. The tool exits non-zero on an unexpected skip (naming the
 test and reason), a missing known skip, a changed skip reason, or a malformed
 or empty log, and `--report` writes a small JSON skip report. Changing the
 expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
-same pull request. The shared runner skips this target. Issue #1023 removed the
+same pull request. The shared runner skips these targets. Issue #1071 moved the
+informal return-0 skips onto the contract: `test_vulkan_backend` exits 77 when
+no Vulkan instance can be created, `test_f73_watchdog` exits 77 on a host whose
+WCT reports no cycles, and `test_rdna2_ref_oracle` exits 77 when no adapter ran
+a dispatch (its device-free oracle and lift halves still run). Issue #1023 removed the
 `test_d3d12_pipeline_library` entry: its wave-free COM compute module now runs
 on WARP, so it only skips when the host has no D3D12 device or lacks the shader
 model or wave range the lifted module declares. Issue #565: WARP
@@ -271,9 +280,10 @@ helpers, the Vulkan slab/sparse arena bookkeeping, the HDR10 swapchain and
 present wait/timing planning helpers
 and the bridge translation half pass with no
 Vulkan device; the live half of `test_vulkan_bridge_host`
-prints `[SKIP] translated frame on the device (<reason>)` in the log when the
-host has no loadable Vulkan device, and `--verbose` keeps that line visible on
-a passing run.
+records `[blackwall-skip-part] test=test_vulkan_bridge part=live-translated-frame
+reason=<reason>` and closes with `[blackwall-skip-summary] test=test_vulkan_bridge
+ran=10 skipped=1` in the log when the host has no loadable Vulkan device, and
+`--verbose` keeps those lines visible on a passing run.
 
 ## 3. CI lanes
 

@@ -170,21 +170,26 @@ void TestAtomicWriteRetriesOnTransientLock() {
     SX_REQUIRE(!HasStaleTemporaryFile(root, "atomic_retry.bin"));
 
     // A lock that clears while the writer still has budget ends in a successful
-    // replace. The hold is far shorter than the retry budget, so the call
+    // replace. The release thread waits on an event the writer sets as it enters
+    // the call, so no wall-clock delay decides when the hold clears: the call
     // succeeds whether the lock clears before the first attempt or between two
-    // retries; the attempt count is already proven by the locked runs above.
+    // retries, and the attempt count is already proven by the locked runs above.
     const blackwall::AtomicWriteOptions patient_options{12, 50};
     {
         WriteAll(target, "old3");
         WriteAll(temp, "new3");
         ExclusiveFileHold hold(target);
-        std::thread release([&hold] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        HANDLE call_started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        SX_REQUIRE(call_started != nullptr);
+        std::thread release([&hold, call_started] {
+            WaitForSingleObject(call_started, 5000);
             hold.Release();
         });
+        SetEvent(call_started);
         const blackwall::AtomicWriteOutcome outcome =
             blackwall::ReplaceFileWithRetry(temp, target, patient_options);
         release.join();
+        CloseHandle(call_started);
         SX_REQUIRE(outcome.ok);
         SX_REQUIRE(ReadAll(target) == "new3");
     }
@@ -193,13 +198,17 @@ void TestAtomicWriteRetriesOnTransientLock() {
     {
         WriteAll(target, "old4");
         ExclusiveFileHold hold(target);
-        std::thread release([&hold] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        HANDLE call_started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        SX_REQUIRE(call_started != nullptr);
+        std::thread release([&hold, call_started] {
+            WaitForSingleObject(call_started, 5000);
             hold.Release();
         });
+        SetEvent(call_started);
         const blackwall::AtomicWriteOutcome written =
             blackwall::WriteFileAtomicWithRetry(target, "new4", 4, patient_options);
         release.join();
+        CloseHandle(call_started);
         SX_REQUIRE(written.ok);
         SX_REQUIRE(ReadAll(target) == "new4");
     }
