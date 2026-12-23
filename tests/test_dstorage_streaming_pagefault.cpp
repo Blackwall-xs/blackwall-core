@@ -8,12 +8,17 @@
 // "deterministic" is what the test asserts rather than what it assumes.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/io/dstorage_abi.h"
@@ -445,6 +450,135 @@ int main() {
                     static_cast<int32_t>(0x80070057u));
         SX_CHECK_EQ(DStorageGetStats(0, &stats), static_cast<int32_t>(0x80070006u));
         SX_CHECK_EQ(DStorageGetStats(1, nullptr), static_cast<int32_t>(0x80070057u));
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. A slow reader callback does not hold the tracker lock
+    // -------------------------------------------------------------------------
+    {
+        const std::vector<uint8_t> data = MakeStream(8);
+        blackwall::io::StreamingPageFaultTracker tracker;
+        tracker.Configure(8, 0);
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_reader = false;
+        bool release = false;
+        const auto slow_reader = [&](uint64_t offset, uint64_t size, std::vector<uint8_t>& out) {
+            if (offset == 0) {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                in_reader = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release; });
+            }
+            out.assign(data.begin() + static_cast<std::ptrdiff_t>(offset),
+                       data.begin() + static_cast<std::ptrdiff_t>(offset + size));
+            return blackwall::Status::Ok();
+        };
+
+        std::vector<uint8_t> slow_bytes;
+        std::thread slow_read([&] {
+            (void)tracker.Read(slow_reader, 0, kPage, &slow_bytes, nullptr);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_reader; });
+        }
+
+        // While one read sits inside its reader callback for page 0, a read of
+        // another page, a resident-page probe and Stats() all answer without
+        // waiting for that callback to return.
+        std::atomic<bool> quick_done{false};
+        std::vector<uint8_t> other_bytes;
+        bool other_ok = false;
+        bool probe_ok = false;
+        uint64_t stats_requests = 0;
+        std::thread quick([&] {
+            other_ok = tracker.Read(slow_reader, 3 * kPage, kPage, &other_bytes, nullptr).ok();
+            probe_ok = tracker.ReadResidentPage(3 * kPage, nullptr);
+            stats_requests = tracker.Stats().requests;
+            quick_done.store(true);
+        });
+        for (int i = 0; i < 2000 && !quick_done.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool quick_finished = quick_done.load();
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release = true;
+        }
+        gate_cv.notify_all();
+        quick.join();
+        slow_read.join();
+
+        SX_CHECK(quick_finished);
+        SX_CHECK(other_ok);
+        SX_CHECK(probe_ok);
+        SX_CHECK_EQ(stats_requests, 2u);
+        SX_CHECK_EQ(slow_bytes.size(), static_cast<size_t>(kPage));
+        SX_CHECK(std::memcmp(slow_bytes.data(), data.data(), kPage) == 0);
+        SX_CHECK_EQ(other_bytes.size(), static_cast<size_t>(kPage));
+        SX_CHECK(std::memcmp(other_bytes.data(), data.data() + 3 * kPage, kPage) == 0);
+        const blackwall::io::StreamingPageFaultStats stats = tracker.Stats();
+        SX_CHECK_EQ(stats.requests, 2u);
+        SX_CHECK_EQ(stats.page_faults, 2u);
+        SX_CHECK_EQ(stats.resident_pages, 2u);
+    }
+
+    // Two concurrent reads of the same missing page both reach the reader while
+    // it is in flight, yet the page is faulted and charged once: the second
+    // read keeps the resident copy and counts as a resident hit.
+    {
+        const std::vector<uint8_t> data = MakeStream(8);
+        blackwall::io::StreamingPageFaultTracker tracker;
+        tracker.Configure(8, 0);
+
+        std::mutex dup_mu;
+        std::condition_variable dup_cv;
+        std::atomic<int> inside{0};
+        std::atomic<int> seen{0};
+        const auto dup_reader = [&](uint64_t offset, uint64_t size, std::vector<uint8_t>& out) {
+            ++seen;
+            if (++inside == 2) {
+                std::lock_guard<std::mutex> lk(dup_mu);
+                dup_cv.notify_all();
+            } else {
+                std::unique_lock<std::mutex> lk(dup_mu);
+                dup_cv.wait_for(lk, std::chrono::milliseconds(2000),
+                                [&] { return inside.load() >= 2; });
+            }
+            out.assign(data.begin() + static_cast<std::ptrdiff_t>(offset),
+                       data.begin() + static_cast<std::ptrdiff_t>(offset + size));
+            return blackwall::Status::Ok();
+        };
+
+        std::vector<uint8_t> first_bytes;
+        std::vector<uint8_t> second_bytes;
+        bool first_ok = false;
+        bool second_ok = false;
+        std::thread first([&] {
+            first_ok = tracker.Read(dup_reader, 5 * kPage, kPage, &first_bytes, nullptr).ok();
+        });
+        std::thread second([&] {
+            second_ok = tracker.Read(dup_reader, 5 * kPage, kPage, &second_bytes, nullptr).ok();
+        });
+        first.join();
+        second.join();
+
+        SX_CHECK(first_ok);
+        SX_CHECK(second_ok);
+        SX_CHECK_EQ(seen.load(), 2);
+        SX_CHECK(first_bytes.size() == kPage &&
+                 std::memcmp(first_bytes.data(), data.data() + 5 * kPage, kPage) == 0);
+        SX_CHECK(second_bytes.size() == kPage &&
+                 std::memcmp(second_bytes.data(), data.data() + 5 * kPage, kPage) == 0);
+        const blackwall::io::StreamingPageFaultStats stats = tracker.Stats();
+        SX_CHECK_EQ(stats.requests, 2u);
+        SX_CHECK_EQ(stats.pages_requested, 2u);
+        SX_CHECK_EQ(stats.page_faults, 1u);
+        SX_CHECK_EQ(stats.resident_hits, 1u);
+        SX_CHECK_EQ(stats.bytes_faulted, static_cast<uint64_t>(kPage));
+        SX_CHECK_EQ(stats.resident_pages, 1u);
     }
 
     std::cout << "[test_dstorage_streaming_pagefault] All streaming page-fault checks passed.\n";

@@ -452,6 +452,10 @@ enum class EntryKind { kRequest, kStatus, kSignal, kEvent };
 struct Entry {
     EntryKind kind = EntryKind::kRequest;
     Request request{};
+    // The request's debug name, copied out of DSTORAGE_REQUEST::Name at enqueue:
+    // the title owns the string behind that pointer and may free or reuse it
+    // before the request runs or fails.
+    std::string name;
     File* file = nullptr;           // held until the request has run
     StatusArray* status = nullptr;  // held until the status is written
     uint32_t index = 0;
@@ -764,6 +768,32 @@ bool ReadFileAt(HANDLE handle, void* destination, uint32_t size, uint64_t offset
     return true;
 }
 
+// Reads a request's source out of a file object without holding the file's
+// mutex across the blocking I/O. The handle is duplicated under the mutex and
+// the read runs on the duplicate with the mutex released, so a slow read never
+// stalls FileClose, FileGetHandle or another request on the same file, and the
+// handle it reads stays valid even when the title closes its own.
+bool ReadFileFromObject(File* file, void* destination, uint32_t size, uint64_t offset,
+                        uint32_t* out_read) {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    {
+        std::lock_guard<std::mutex> lock(file->mu);
+        if (file->handle == INVALID_HANDLE_VALUE) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        if (!DuplicateHandle(GetCurrentProcess(), file->handle, GetCurrentProcess(), &handle, 0,
+                             FALSE, DUPLICATE_SAME_ACCESS)) {
+            return false;
+        }
+    }
+    const bool ok = ReadFileAt(handle, destination, size, offset, out_read);
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
 int32_t RunRequest(const Queue* queue, const Entry& entry) {
     const Request& r = entry.request;
     const bool source_memory = (r.options & kOptSourceMemory) != 0;
@@ -799,10 +829,8 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
             std::memcpy(destination, r.source, r.source_size);
             return kOk;
         }
-        std::lock_guard<std::mutex> lock(entry.file->mu);
-        if (entry.file->handle == INVALID_HANDLE_VALUE) return HresultFromWin32(ERROR_INVALID_HANDLE);
         uint32_t read = 0;
-        if (!ReadFileAt(entry.file->handle, destination, r.source_size, r.file_offset, &read)) {
+        if (!ReadFileFromObject(entry.file, destination, r.source_size, r.file_offset, &read)) {
             return HresultFromWin32(GetLastError());
         }
         return read == r.source_size ? kOk : HresultFromWin32(ERROR_HANDLE_EOF);
@@ -812,11 +840,9 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
     if (source_memory || source_physical) {
         std::memcpy(source_bytes.data(), r.source, r.source_size);
     } else {
-        std::lock_guard<std::mutex> lock(entry.file->mu);
-        if (entry.file->handle == INVALID_HANDLE_VALUE) return HresultFromWin32(ERROR_INVALID_HANDLE);
         uint32_t read = 0;
-        if (!ReadFileAt(entry.file->handle, source_bytes.data(), r.source_size, r.file_offset,
-                        &read)) {
+        if (!ReadFileFromObject(entry.file, source_bytes.data(), r.source_size, r.file_offset,
+                                &read)) {
             return HresultFromWin32(GetLastError());
         }
         if (read != r.source_size) return HresultFromWin32(ERROR_HANDLE_EOF);
@@ -909,8 +935,8 @@ void RunEntry(Queue* queue, const Entry& entry) {
                     queue->record.reserved = 0;
                     std::memset(queue->record.failed_request_name, 0,
                                 sizeof(queue->record.failed_request_name));
-                    if (entry.request.name) {
-                        std::strncpy(queue->record.failed_request_name, entry.request.name,
+                    if (!entry.name.empty()) {
+                        std::strncpy(queue->record.failed_request_name, entry.name.c_str(),
                                      sizeof(queue->record.failed_request_name) - 1);
                     }
                 }
@@ -1048,6 +1074,11 @@ void WINAPI QueueEnqueueRequest(Object* self, const Request* request) {
     if (RefuseClosedLocked(queue, "EnqueueRequest")) return;
     Entry entry;
     entry.request = *request;
+    // The title owns the string DSTORAGE_REQUEST::Name points at and may free or
+    // overwrite it as soon as EnqueueRequest returns, so the entry keeps its own
+    // copy and drops the raw pointer.
+    if (request->name) entry.name = request->name;
+    entry.request.name = nullptr;
     if (!(request->options & kOptSourceMemory) && !(request->options & kOptSourcePhysical) &&
         request->source) {
         entry.file = static_cast<File*>(static_cast<Object*>(request->source));

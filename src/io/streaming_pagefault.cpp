@@ -34,12 +34,17 @@ void StreamingPageFaultTracker::Reset() {
 }
 
 Status StreamingPageFaultTracker::FaultPage(
+    std::unique_lock<std::mutex>& lk,
     const PageReader& reader,
     uint64_t page,
     bool readahead,
     std::vector<StreamingPageRange>* out_faults) {
     std::vector<uint8_t> bytes;
+    // The disk read runs with the tracker lock released: Stats(),
+    // ReadResidentPage() and reads of other pages proceed while it is in flight.
+    lk.unlock();
     const Status status = reader(page * kPageSize, kPageSize, bytes);
+    lk.lock();
     if (!status.ok() || bytes.empty()) {
         // A page past the end of the region is not a fault: the read-ahead
         // simply stops there, and a demanded page past the end is an error.
@@ -50,6 +55,16 @@ Status StreamingPageFaultTracker::FaultPage(
                    ? Status::Error(StatusCode::InvalidArgument,
                                    "the demand-paged stream ended before the requested page")
                    : status;
+    }
+
+    // A concurrent read may have faulted the same page in while the reader ran:
+    // the resident page wins and this fault counts as a resident hit, so the
+    // page is read and charged once.
+    auto resident = pages_.find(page);
+    if (resident != pages_.end()) {
+        ++stats_.resident_hits;
+        resident->second.tick = ++tick_;
+        return Status::Ok();
     }
 
     const uint32_t length = static_cast<uint32_t>(bytes.size());
@@ -121,7 +136,7 @@ Status StreamingPageFaultTracker::Read(
                              "the demand-paged range wraps past the address space");
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ++stats_.requests;
     if (out_bytes) {
         out_bytes->assign(static_cast<size_t>(size), 0);
@@ -140,7 +155,7 @@ Status StreamingPageFaultTracker::Read(
             ++stats_.resident_hits;
             it->second.tick = ++tick_;
         } else {
-            const Status status = FaultPage(reader, page, false, out_faults);
+            const Status status = FaultPage(lk, reader, page, false, out_faults);
             if (!status.ok()) {
                 stats_.resident_pages = pages_.size();
                 return status;
@@ -168,7 +183,7 @@ Status StreamingPageFaultTracker::Read(
         }
         // Read-ahead never fails a request: the resident set is what the
         // request needed, and the pages past the end of the stream are absent.
-        (void)FaultPage(reader, next, true, out_faults);
+        (void)FaultPage(lk, reader, next, true, out_faults);
     }
     stats_.resident_pages = pages_.size();
     return Status::Ok();

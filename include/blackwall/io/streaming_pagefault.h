@@ -120,9 +120,11 @@ private:
         uint64_t tick = 0;
     };
 
-    // Reads one page through the reader and makes it resident.
-    Status FaultPage(const PageReader& reader, uint64_t page, bool readahead,
-                     std::vector<StreamingPageRange>* out_faults);
+    // Reads one page through the reader and makes it resident. Called with the
+    // tracker lock held on entry and held again on return; the lock is released
+    // around the reader callback so a slow disk read does not stall the tracker.
+    Status FaultPage(std::unique_lock<std::mutex>& lk, const PageReader& reader, uint64_t page,
+                     bool readahead, std::vector<StreamingPageRange>* out_faults);
     // Copies [offset, offset + size) of a resident page into `out_bytes` at `at`.
     bool CopyResident(uint64_t page, uint64_t offset, uint64_t size, size_t at,
                       std::vector<uint8_t>* out_bytes) const;
