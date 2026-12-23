@@ -3492,6 +3492,605 @@ PsoBlobCacheStats PsoBlobCache::Stats() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1078: sharded PSO packfiles and translation certificates
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint8_t kPsoPackfileMagic[8] = {'B', 'W', 'P', 'S', 'O', 'P', 'K', '1'};
+constexpr uint8_t kPsoPackfileEntryMagic[8] = {'B', 'W', 'P', 'K', 'E', 'N', 'T', '1'};
+constexpr uint32_t kPsoPackfileFormatVersion = 1;
+
+struct PsoPackfileFileHeader {
+    uint8_t magic[8];
+    uint32_t format_version;
+    uint32_t header_bytes;
+    uint32_t shard_index;
+    uint32_t shard_count;
+    uint64_t header_checksum;
+};
+static_assert(sizeof(PsoPackfileFileHeader) == 32, "packfile shard header is 32 bytes");
+
+struct PsoPackfileEntryHeader {
+    uint8_t magic[8];
+    uint32_t format_version;
+    uint32_t header_bytes;
+    uint64_t key;
+    uint64_t state_digest;
+    uint64_t adapter_luid;
+    uint64_t driver_version;
+    uint64_t lift_options_digest;
+    uint64_t shader_ir_digest;
+    uint64_t blob_bytes;
+    uint64_t blob_checksum;
+    uint64_t header_checksum;
+};
+static_assert(sizeof(PsoPackfileEntryHeader) == 88, "packfile entry header is 88 bytes");
+
+uint64_t PackfileFileHeaderChecksum(PsoPackfileFileHeader header) {
+    header.header_checksum = 0;
+    return DigestOfBytes(&header, sizeof(header));
+}
+
+uint64_t PackfileEntryHeaderChecksum(PsoPackfileEntryHeader header) {
+    header.header_checksum = 0;
+    return DigestOfBytes(&header, sizeof(header));
+}
+
+PsoPackfileFileHeader MakePackfileFileHeader(uint32_t shard_index, uint32_t shard_count) {
+    PsoPackfileFileHeader header{};
+    std::memcpy(header.magic, kPsoPackfileMagic, sizeof(kPsoPackfileMagic));
+    header.format_version = kPsoPackfileFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(PsoPackfileFileHeader));
+    header.shard_index = shard_index;
+    header.shard_count = shard_count;
+    header.header_checksum = PackfileFileHeaderChecksum(header);
+    return header;
+}
+
+bool PsoPackfileFileHeaderValid(const PsoPackfileFileHeader& header, uint32_t shard_index,
+                                uint32_t shard_count) {
+    return std::memcmp(header.magic, kPsoPackfileMagic, sizeof(kPsoPackfileMagic)) == 0 &&
+           header.format_version == kPsoPackfileFormatVersion &&
+           header.header_bytes == sizeof(PsoPackfileFileHeader) &&
+           header.shard_index == shard_index && header.shard_count == shard_count &&
+           header.header_checksum == PackfileFileHeaderChecksum(header);
+}
+
+}  // namespace
+
+bool PsoPackfileShardedFromValue(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+struct ShardedPsoPackfile::Impl {
+    struct Entry {
+        uint64_t key = 0;
+        uint64_t state_digest = 0;
+        PsoBlobScope scope{};
+        PsoTranslationCertificate certificate{};
+        uint32_t shard = 0;
+        uint64_t payload_offset = 0;
+        uint64_t payload_bytes = 0;
+        uint64_t payload_checksum = 0;
+        uint64_t sequence = 0;
+        bool live = true;
+    };
+
+    struct Shard {
+        std::fstream file;
+        bool open = false;
+        bool exists = false;
+        bool valid = true;
+        bool corrupt_tail = false;
+        uint64_t valid_end = 0;
+    };
+
+    mutable std::mutex mutex;
+    std::string directory;
+    PsoBlobScope scope{};
+    uint32_t shard_count = kPsoPackfileShardCount;
+    std::vector<Shard> shards;
+    std::vector<Entry> entries;
+    std::unordered_map<uint64_t, size_t> by_key;
+    uint64_t next_sequence = 0;
+    PsoPackfileStats stats{};
+
+    std::string PathOf(uint32_t shard_index) const {
+        return (std::filesystem::path(directory) /
+                ShardedPsoPackfile::ShardFileName(shard_index))
+            .string();
+    }
+
+    bool OpenReadWriteAt(Shard& shard, uint32_t shard_index) {
+        if (shard.file.is_open()) shard.file.close();
+        shard.file.clear();
+        shard.file.open(PathOf(shard_index), std::ios::in | std::ios::out | std::ios::binary);
+        shard.open = shard.file.is_open();
+        return shard.open;
+    }
+
+    bool CreateFresh(uint32_t shard_index) {
+        Shard& shard = shards[shard_index];
+        if (shard.file.is_open()) shard.file.close();
+        shard.open = false;
+        const std::string path = PathOf(shard_index);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        const PsoPackfileFileHeader header = MakePackfileFileHeader(shard_index, shard_count);
+        out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        out.flush();
+        const bool ok = static_cast<bool>(out);
+        out.close();
+        if (!ok) return false;
+        shard.exists = true;
+        shard.valid = true;
+        shard.corrupt_tail = false;
+        shard.valid_end = sizeof(PsoPackfileFileHeader);
+        return OpenReadWriteAt(shard, shard_index);
+    }
+
+    bool PrepareAppend(uint32_t shard_index) {
+        Shard& shard = shards[shard_index];
+        if (!shard.exists || !shard.valid) return CreateFresh(shard_index);
+        if (shard.corrupt_tail) {
+            if (shard.file.is_open()) shard.file.close();
+            shard.open = false;
+            std::error_code ec;
+            std::filesystem::resize_file(PathOf(shard_index),
+                                         static_cast<std::uintmax_t>(shard.valid_end), ec);
+            if (ec) return false;
+            shard.corrupt_tail = false;
+            if (!OpenReadWriteAt(shard, shard_index)) return false;
+        } else if (!shard.open) {
+            if (!OpenReadWriteAt(shard, shard_index)) return false;
+        }
+        return true;
+    }
+
+    void ScanShard(uint32_t shard_index) {
+        Shard& shard = shards[shard_index];
+        const std::string path = PathOf(shard_index);
+        std::error_code ec;
+        shard.exists = std::filesystem::is_regular_file(path, ec);
+        shard.open = false;
+        shard.valid = true;
+        shard.corrupt_tail = false;
+        shard.valid_end = 0;
+        if (!shard.exists) return;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            shard.valid = false;
+            shard.corrupt_tail = true;
+            ++stats.corrupt_entries;
+            return;
+        }
+        PsoPackfileFileHeader file_header{};
+        in.read(reinterpret_cast<char*>(&file_header), sizeof(file_header));
+        if (in.gcount() != static_cast<std::streamsize>(sizeof(file_header)) ||
+            !PsoPackfileFileHeaderValid(file_header, shard_index, shard_count)) {
+            shard.valid = false;
+            shard.corrupt_tail = true;
+            shard.valid_end = 0;
+            ++stats.corrupt_entries;
+            return;
+        }
+        uint64_t offset = sizeof(PsoPackfileFileHeader);
+        shard.valid_end = offset;
+        for (;;) {
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(offset));
+            PsoPackfileEntryHeader entry_header{};
+            in.read(reinterpret_cast<char*>(&entry_header), sizeof(entry_header));
+            if (in.gcount() == 0) break;
+            const bool header_ok =
+                in.gcount() == static_cast<std::streamsize>(sizeof(entry_header)) &&
+                std::memcmp(entry_header.magic, kPsoPackfileEntryMagic,
+                            sizeof(kPsoPackfileEntryMagic)) == 0 &&
+                entry_header.format_version == kPsoPackfileFormatVersion &&
+                entry_header.header_bytes == sizeof(PsoPackfileEntryHeader) &&
+                entry_header.header_checksum == PackfileEntryHeaderChecksum(entry_header) &&
+                entry_header.blob_bytes != 0 &&
+                entry_header.blob_bytes <= kPsoPackfileMaxEntryBytes;
+            PsoBlobScope entry_scope{};
+            entry_scope.adapter_luid = entry_header.adapter_luid;
+            entry_scope.driver_version = entry_header.driver_version;
+            if (!header_ok || PsoBlobKey(entry_header.state_digest, entry_scope) !=
+                                  entry_header.key) {
+                shard.corrupt_tail = true;
+                ++stats.corrupt_entries;
+                break;
+            }
+            std::vector<uint8_t> payload(static_cast<size_t>(entry_header.blob_bytes));
+            in.read(reinterpret_cast<char*>(payload.data()),
+                    static_cast<std::streamsize>(payload.size()));
+            if (in.gcount() != static_cast<std::streamsize>(payload.size()) ||
+                DigestOfBytes(payload.data(), payload.size()) != entry_header.blob_checksum) {
+                shard.corrupt_tail = true;
+                ++stats.corrupt_entries;
+                break;
+            }
+            Entry entry;
+            entry.key = entry_header.key;
+            entry.state_digest = entry_header.state_digest;
+            entry.scope = entry_scope;
+            entry.certificate.lift_options_digest = entry_header.lift_options_digest;
+            entry.certificate.shader_ir_digest = entry_header.shader_ir_digest;
+            entry.shard = shard_index;
+            entry.payload_offset = offset + sizeof(PsoPackfileEntryHeader);
+            entry.payload_bytes = entry_header.blob_bytes;
+            entry.payload_checksum = entry_header.blob_checksum;
+            entry.sequence = next_sequence++;
+            entry.live = true;
+            const auto previous = by_key.find(entry.key);
+            if (previous != by_key.end()) entries[previous->second].live = false;
+            by_key[entry.key] = entries.size();
+            entries.push_back(entry);
+            ++stats.entries_indexed;
+            offset += sizeof(PsoPackfileEntryHeader) + entry_header.blob_bytes;
+            shard.valid_end = offset;
+        }
+        in.close();
+        const auto file_size = std::filesystem::file_size(path, ec);
+        if (!ec && shard.valid_end < file_size) shard.corrupt_tail = true;
+        OpenReadWriteAt(shard, shard_index);
+    }
+
+    void SetDirectoryLocked(std::string next_directory, uint32_t next_shard_count) {
+        for (Shard& shard : shards) {
+            if (shard.file.is_open()) shard.file.close();
+        }
+        shards.clear();
+        entries.clear();
+        by_key.clear();
+        next_sequence = 0;
+        stats = PsoPackfileStats{};
+        directory = std::move(next_directory);
+        shard_count = next_shard_count == 0 ? kPsoPackfileShardCount : next_shard_count;
+        if (directory.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(directory, ec);
+        if (!std::filesystem::is_directory(directory, ec)) {
+            directory.clear();
+            return;
+        }
+        shards.resize(shard_count);
+        stats.shards = shard_count;
+        for (uint32_t i = 0; i < shard_count; ++i) ScanShard(i);
+    }
+
+    bool AppendLocked(uint64_t state_digest, const PsoTranslationCertificate& certificate,
+                      const void* blob, size_t size) {
+        if (directory.empty()) return false;
+        if (blob == nullptr || size == 0 || size > kPsoPackfileMaxEntryBytes) {
+            ++stats.append_failures;
+            return false;
+        }
+        const uint64_t key = PsoBlobKey(state_digest, scope);
+        const uint32_t shard_index = static_cast<uint32_t>(key % shard_count);
+        if (!PrepareAppend(shard_index)) {
+            ++stats.append_failures;
+            return false;
+        }
+        Shard& shard = shards[shard_index];
+        PsoPackfileEntryHeader entry_header{};
+        std::memcpy(entry_header.magic, kPsoPackfileEntryMagic,
+                    sizeof(kPsoPackfileEntryMagic));
+        entry_header.format_version = kPsoPackfileFormatVersion;
+        entry_header.header_bytes = static_cast<uint32_t>(sizeof(PsoPackfileEntryHeader));
+        entry_header.key = key;
+        entry_header.state_digest = state_digest;
+        entry_header.adapter_luid = scope.adapter_luid;
+        entry_header.driver_version = scope.driver_version;
+        entry_header.lift_options_digest = certificate.lift_options_digest;
+        entry_header.shader_ir_digest = certificate.shader_ir_digest;
+        entry_header.blob_bytes = size;
+        entry_header.blob_checksum = DigestOfBytes(blob, size);
+        entry_header.header_checksum = PackfileEntryHeaderChecksum(entry_header);
+        const uint64_t offset = shard.valid_end;
+        shard.file.clear();
+        shard.file.seekp(static_cast<std::streamoff>(offset));
+        shard.file.write(reinterpret_cast<const char*>(&entry_header),
+                         sizeof(entry_header));
+        shard.file.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
+        shard.file.flush();
+        if (!shard.file.good()) {
+            shard.file.close();
+            shard.open = false;
+            std::error_code ec;
+            std::filesystem::resize_file(PathOf(shard_index),
+                                         static_cast<std::uintmax_t>(offset), ec);
+            OpenReadWriteAt(shard, shard_index);
+            ++stats.append_failures;
+            return false;
+        }
+        shard.valid_end = offset + sizeof(PsoPackfileEntryHeader) + size;
+        Entry entry;
+        entry.key = key;
+        entry.state_digest = state_digest;
+        entry.scope = scope;
+        entry.certificate = certificate;
+        entry.shard = shard_index;
+        entry.payload_offset = offset + sizeof(PsoPackfileEntryHeader);
+        entry.payload_bytes = size;
+        entry.payload_checksum = entry_header.blob_checksum;
+        entry.sequence = next_sequence++;
+        entry.live = true;
+        const auto previous = by_key.find(key);
+        if (previous != by_key.end()) entries[previous->second].live = false;
+        by_key[key] = entries.size();
+        entries.push_back(entry);
+        ++stats.appends;
+        stats.bytes_appended += sizeof(PsoPackfileEntryHeader) + size;
+        return true;
+    }
+
+    bool LookupLocked(uint64_t state_digest, const PsoTranslationCertificate& certificate,
+                      std::vector<uint8_t>& out) {
+        out.clear();
+        if (directory.empty()) return false;
+        ++stats.lookups;
+        const uint64_t key = PsoBlobKey(state_digest, scope);
+        const auto found = by_key.find(key);
+        if (found == by_key.end() || !entries[found->second].live) {
+            ++stats.misses;
+            return false;
+        }
+        Entry& entry = entries[found->second];
+        if (!entry.certificate.Matches(certificate)) {
+            ++stats.certificate_mismatches;
+            ++stats.stale_rejected;
+            ++stats.misses;
+            entry.live = false;
+            by_key.erase(found);
+            return false;
+        }
+        if (!(entry.scope == scope)) {
+            ++stats.stale_rejected;
+            ++stats.misses;
+            entry.live = false;
+            by_key.erase(found);
+            return false;
+        }
+        Shard& shard = shards[entry.shard];
+        if (!shard.open && !OpenReadWriteAt(shard, entry.shard)) {
+            ++stats.misses;
+            return false;
+        }
+        std::vector<uint8_t> payload(static_cast<size_t>(entry.payload_bytes));
+        shard.file.clear();
+        shard.file.seekg(static_cast<std::streamoff>(entry.payload_offset));
+        shard.file.read(reinterpret_cast<char*>(payload.data()),
+                        static_cast<std::streamsize>(payload.size()));
+        if (shard.file.gcount() != static_cast<std::streamsize>(payload.size()) ||
+            DigestOfBytes(payload.data(), payload.size()) != entry.payload_checksum) {
+            ++stats.stale_rejected;
+            ++stats.corrupt_entries;
+            ++stats.misses;
+            entry.live = false;
+            by_key.erase(found);
+            return false;
+        }
+        ++stats.hits;
+        out = std::move(payload);
+        return true;
+    }
+
+    uint64_t CompactLocked() {
+        if (directory.empty()) return 0;
+        uint64_t removed_total = 0;
+        uint64_t reclaimed_total = 0;
+        for (uint32_t shard_index = 0; shard_index < shard_count; ++shard_index) {
+            Shard& shard = shards[shard_index];
+            if (!shard.exists) continue;
+            uint64_t dead_count = 0;
+            for (const Entry& entry : entries) {
+                if (entry.shard == shard_index && !entry.live) ++dead_count;
+            }
+            if (shard.valid && !shard.corrupt_tail && dead_count == 0) continue;
+            std::error_code ec;
+            const auto old_size = std::filesystem::file_size(PathOf(shard_index), ec);
+            const uint64_t old_size_value = ec ? 0ull : static_cast<uint64_t>(old_size);
+            std::vector<size_t> live_indices;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (entries[i].shard == shard_index && entries[i].live) live_indices.push_back(i);
+            }
+            std::sort(live_indices.begin(), live_indices.end(), [this](size_t lhs, size_t rhs) {
+                return entries[lhs].sequence < entries[rhs].sequence;
+            });
+            if (shard.file.is_open()) shard.file.close();
+            shard.open = false;
+            const std::string path = PathOf(shard_index);
+            const std::string temp_path =
+                path + ".compact" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
+            std::ifstream old_in(path, std::ios::binary);
+            std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                if (!shard.valid) CreateFresh(shard_index);
+                else OpenReadWriteAt(shard, shard_index);
+                continue;
+            }
+            uint64_t cursor = sizeof(PsoPackfileFileHeader);
+            const PsoPackfileFileHeader file_header =
+                MakePackfileFileHeader(shard_index, shard_count);
+            out.write(reinterpret_cast<const char*>(&file_header), sizeof(file_header));
+            std::vector<std::pair<size_t, uint64_t>> offsets;
+            uint64_t removed_here = 0;
+            for (size_t index : live_indices) {
+                Entry& entry = entries[index];
+                std::vector<uint8_t> payload(static_cast<size_t>(entry.payload_bytes));
+                bool ok = old_in && static_cast<bool>(old_in);
+                if (ok) {
+                    old_in.clear();
+                    old_in.seekg(static_cast<std::streamoff>(entry.payload_offset));
+                    old_in.read(reinterpret_cast<char*>(payload.data()),
+                                static_cast<std::streamsize>(payload.size()));
+                    ok = old_in.gcount() == static_cast<std::streamsize>(payload.size()) &&
+                         DigestOfBytes(payload.data(), payload.size()) == entry.payload_checksum;
+                }
+                if (!ok) {
+                    entry.live = false;
+                    ++removed_here;
+                    continue;
+                }
+                PsoPackfileEntryHeader entry_header{};
+                std::memcpy(entry_header.magic, kPsoPackfileEntryMagic,
+                            sizeof(kPsoPackfileEntryMagic));
+                entry_header.format_version = kPsoPackfileFormatVersion;
+                entry_header.header_bytes =
+                    static_cast<uint32_t>(sizeof(PsoPackfileEntryHeader));
+                entry_header.key = entry.key;
+                entry_header.state_digest = entry.state_digest;
+                entry_header.adapter_luid = entry.scope.adapter_luid;
+                entry_header.driver_version = entry.scope.driver_version;
+                entry_header.lift_options_digest = entry.certificate.lift_options_digest;
+                entry_header.shader_ir_digest = entry.certificate.shader_ir_digest;
+                entry_header.blob_bytes = entry.payload_bytes;
+                entry_header.blob_checksum = entry.payload_checksum;
+                entry_header.header_checksum = PackfileEntryHeaderChecksum(entry_header);
+                out.write(reinterpret_cast<const char*>(&entry_header), sizeof(entry_header));
+                out.write(reinterpret_cast<const char*>(payload.data()),
+                          static_cast<std::streamsize>(payload.size()));
+                offsets.emplace_back(index, cursor + sizeof(PsoPackfileEntryHeader));
+                cursor += sizeof(PsoPackfileEntryHeader) + payload.size();
+            }
+            if (old_in.is_open()) old_in.close();
+            out.flush();
+            const bool write_ok = static_cast<bool>(out);
+            out.close();
+            if (!write_ok || !ReplaceFileAtomically(temp_path, path)) {
+                std::error_code remove_ec;
+                std::filesystem::remove(temp_path, remove_ec);
+                OpenReadWriteAt(shard, shard_index);
+                continue;
+            }
+            for (const auto& update : offsets) entries[update.first].payload_offset = update.second;
+            shard.exists = true;
+            shard.valid = true;
+            shard.corrupt_tail = false;
+            shard.valid_end = cursor;
+            const auto new_size = std::filesystem::file_size(path, ec);
+            const uint64_t new_size_value = ec ? cursor : static_cast<uint64_t>(new_size);
+            if (old_size_value > new_size_value) reclaimed_total += old_size_value - new_size_value;
+            removed_total += dead_count + removed_here;
+            if (shard.valid_end != cursor) shard.valid_end = cursor;
+            ++stats.compaction_runs;
+            OpenReadWriteAt(shard, shard_index);
+        }
+        by_key.clear();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            Entry& entry = entries[i];
+            if (!entry.live) continue;
+            const auto found = by_key.find(entry.key);
+            if (found == by_key.end()) {
+                by_key[entry.key] = i;
+                continue;
+            }
+            Entry& previous = entries[found->second];
+            if (previous.sequence < entry.sequence) {
+                previous.live = false;
+                by_key[entry.key] = i;
+            } else {
+                entry.live = false;
+            }
+        }
+        stats.compacted_entries += removed_total;
+        stats.reclaimed_bytes += reclaimed_total;
+        return removed_total;
+    }
+};
+
+ShardedPsoPackfile::ShardedPsoPackfile() = default;
+
+ShardedPsoPackfile::ShardedPsoPackfile(std::string directory, uint32_t shard_count)
+    : impl_(std::make_unique<Impl>()) {
+    SetDirectory(std::move(directory), shard_count);
+}
+
+ShardedPsoPackfile::~ShardedPsoPackfile() = default;
+
+void ShardedPsoPackfile::SetDirectory(std::string directory, uint32_t shard_count) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->SetDirectoryLocked(std::move(directory), shard_count);
+}
+
+const std::string& ShardedPsoPackfile::directory() const noexcept {
+    static const std::string kEmpty;
+    return impl_ ? impl_->directory : kEmpty;
+}
+
+uint32_t ShardedPsoPackfile::shard_count() const noexcept {
+    return impl_ ? impl_->shard_count : 0u;
+}
+
+std::string ShardedPsoPackfile::ShardFileName(uint32_t shard_index) {
+    return std::string(kPsoPackfilePrefix) + HexDigits(static_cast<uint64_t>(shard_index)) + ".bin";
+}
+
+void ShardedPsoPackfile::SetScope(const PsoBlobScope& scope) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->scope = scope;
+}
+
+const PsoBlobScope& ShardedPsoPackfile::scope() const noexcept {
+    static const PsoBlobScope kEmpty;
+    return impl_ ? impl_->scope : kEmpty;
+}
+
+bool ShardedPsoPackfile::Append(uint64_t state_digest,
+                                const PsoTranslationCertificate& certificate, const void* blob,
+                                size_t size) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->AppendLocked(state_digest, certificate, blob, size);
+}
+
+bool ShardedPsoPackfile::Lookup(uint64_t state_digest,
+                                const PsoTranslationCertificate& certificate,
+                                std::vector<uint8_t>& out) {
+    out.clear();
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->LookupLocked(state_digest, certificate, out);
+}
+
+uint64_t ShardedPsoPackfile::Compact() {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->CompactLocked();
+}
+
+size_t ShardedPsoPackfile::EntryCount() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    size_t count = 0;
+    for (const Impl::Entry& entry : impl_->entries) {
+        if (entry.live) ++count;
+    }
+    return count;
+}
+
+std::vector<uint64_t> ShardedPsoPackfile::Keys() const {
+    std::vector<uint64_t> keys;
+    if (!impl_) return keys;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    keys.reserve(impl_->by_key.size());
+    for (const Impl::Entry& entry : impl_->entries) {
+        if (entry.live) keys.push_back(entry.key);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+PsoPackfileStats ShardedPsoPackfile::Stats() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->stats;
+}
+
+// ---------------------------------------------------------------------------
 // F29: pipeline state residency
 // ---------------------------------------------------------------------------
 

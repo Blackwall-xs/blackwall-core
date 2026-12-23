@@ -1788,6 +1788,129 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Issue #1078: sharded PSO packfiles and translation certificates (class B)
+// ---------------------------------------------------------------------------
+//
+// A run that streams builds tens of thousands of PSOs, and one file per state
+// means one open/stat per state on both the store and the load paths. The
+// sharded packfile keeps the driver blobs in a fixed set of append-only shard
+// files instead: one sequential scan builds an in-memory index at open time,
+// a store appends one record to its shard, and a load seeks to the indexed
+// record and reads only its payload.
+//
+// Every record carries a translation certificate that binds the lift options
+// digest (LiftOptionsDigest) and the shader IR identity the blob was built
+// from. A record whose certificate does not match the one the caller expects is
+// stale: it is refused, counted and marked dead for the next compaction, never
+// handed to a driver as a hit.
+//
+// The switch is exact "1" and off by default; with it unset no shard file is
+// created or read and the per-state file cache path is the one it was.
+
+inline constexpr std::string_view kPsoPackfileShardedEnvVar =
+    "BLACKWALL_PSO_PACKFILE_SHARDED";
+// The default number of shard files one packfile directory owns.
+inline constexpr uint32_t kPsoPackfileShardCount = 16;
+// The file name prefix of one shard, followed by its sixteen hex digits and
+// ".bin".
+inline constexpr std::string_view kPsoPackfilePrefix = "psopack-";
+// The largest single PSO payload a packfile record may carry.
+inline constexpr uint64_t kPsoPackfileMaxEntryBytes = kPsoBlobMaxBytes;
+
+// True only for the exact spelling "1"; anything else leaves the packfile
+// path off.
+bool PsoPackfileShardedFromValue(const char* value);
+
+// What a packfile record was translated under. Both fields come from the
+// translation that produced the blob: the options digest is the lifter's
+// LiftOptionsDigest and the shader IR digest is the program identity the lift
+// read. Two certificates match only when both fields agree.
+struct PsoTranslationCertificate {
+    uint64_t lift_options_digest = 0;
+    uint64_t shader_ir_digest = 0;
+
+    friend bool operator==(const PsoTranslationCertificate&,
+                           const PsoTranslationCertificate&) = default;
+    bool Matches(const PsoTranslationCertificate& other) const noexcept {
+        return lift_options_digest == other.lift_options_digest &&
+               shader_ir_digest == other.shader_ir_digest;
+    }
+};
+
+struct PsoPackfileStats {
+    uint64_t shards = 0;               // shard files scanned or opened
+    uint64_t entries_indexed = 0;      // valid records found at open
+    uint64_t appends = 0;              // records appended
+    uint64_t append_failures = 0;      // appends that could not be written
+    uint64_t lookups = 0;              // lookups asked
+    uint64_t hits = 0;                 // lookups answered from a live record
+    uint64_t misses = 0;               // lookups with no live record
+    uint64_t certificate_mismatches = 0;  // records refused by their certificate
+    uint64_t stale_rejected = 0;       // records refused by certificate, scope or payload
+    uint64_t corrupt_entries = 0;      // malformed records or tails found at open or read
+    uint64_t compaction_runs = 0;      // compactions that rewrote a shard
+    uint64_t compacted_entries = 0;    // dead or corrupt records dropped by compaction
+    uint64_t reclaimed_bytes = 0;      // shard bytes compaction gave back
+    uint64_t bytes_appended = 0;       // header and payload bytes appended
+};
+
+// One directory of sharded append-only PSO packfiles. Thread-safe: every entry
+// point serialises on the store's own lock. A directory is scanned once when
+// SetDirectory is called; later appends and lookups use the in-memory index and
+// the shard's open stream, so no per-PSO stat or open is made.
+class ShardedPsoPackfile {
+public:
+    ShardedPsoPackfile();
+    explicit ShardedPsoPackfile(std::string directory,
+                               uint32_t shard_count = kPsoPackfileShardCount);
+    ~ShardedPsoPackfile();
+    ShardedPsoPackfile(const ShardedPsoPackfile&) = delete;
+    ShardedPsoPackfile& operator=(const ShardedPsoPackfile&) = delete;
+
+    // Points the store at `directory` with `shard_count` shards (zero keeps the
+    // default), scanning every existing shard once into the index. A missing
+    // directory is created. Setting a new directory drops the previous index.
+    void SetDirectory(std::string directory,
+                      uint32_t shard_count = kPsoPackfileShardCount);
+    const std::string& directory() const noexcept;
+    uint32_t shard_count() const noexcept;
+    static std::string ShardFileName(uint32_t shard_index);
+
+    // The adapter and driver scope records are appended and looked up under.
+    void SetScope(const PsoBlobScope& scope);
+    const PsoBlobScope& scope() const noexcept;
+
+    // Appends one record for `state_digest` under the current scope and
+    // certificate. A previous live record of the same key stays in the shard
+    // until the next compaction and is no longer indexed. False when there is
+    // no directory, the payload is empty or past kPsoPackfileMaxEntryBytes, or
+    // the append could not be written.
+    bool Append(uint64_t state_digest, const PsoTranslationCertificate& certificate,
+                const void* blob, size_t size);
+
+    // Looks up one record. A record whose certificate differs is refused and
+    // counted as a mismatch, and marked dead for compaction; a record whose
+    // payload checksum fails is refused and counted as stale. On a hit `out`
+    // carries exactly the stored payload bytes.
+    bool Lookup(uint64_t state_digest, const PsoTranslationCertificate& certificate,
+                std::vector<uint8_t>& out);
+
+    // Rewrites every shard that holds a dead, superseded or corrupt record with
+    // only its live records, preserving append order, and answers how many
+    // records were dropped. Shards with nothing to drop are left untouched.
+    uint64_t Compact();
+
+    // Live records currently indexed.
+    size_t EntryCount() const;
+    std::vector<uint64_t> Keys() const;
+    PsoPackfileStats Stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------------------
 // F29: which pipeline states are resident in host memory
 // ---------------------------------------------------------------------------
 //

@@ -306,4 +306,88 @@ inline void GpuBurstNoteFrameBoundary() noexcept {
 // is rare, so it resolves the process recorder with no hot-path constraint.
 void GpuBurstNoteAnomaly(uint64_t tag) noexcept;
 
+// ---------------------------------------------------------------------------
+// Issue #1078: opt-in compute NaN/Inf and render-target flicker watchdog
+// ---------------------------------------------------------------------------
+//
+// The watchdog is dormant until armed: with BLACKWALL_GPU_WATCHDOG unset or any
+// value other than exact "1", every Observe call returns kNone, allocates
+// nothing and moves no counter. Armed, a caller hands it the float values of a
+// compute output or a render target: a NaN or infinity is finding kNaN or kInf,
+// and a target whose values change by more than the flicker delta across a
+// threshold fraction of samples between two observations is finding kFlicker.
+// The per-target sample history is bounded, so a long run cannot grow the
+// watchdog without limit.
+
+inline constexpr char kGpuWatchdogSwitchName[] = "BLACKWALL_GPU_WATCHDOG";
+inline constexpr uint32_t kGpuWatchdogDefaultFlickerPermille = 500;
+inline constexpr float kGpuWatchdogDefaultFlickerDelta = 0.5f;
+inline constexpr size_t kGpuWatchdogDefaultSamples = 256;
+inline constexpr size_t kGpuWatchdogDefaultTargets = 64;
+
+// Exact "1" only; anything else leaves the watchdog unarmed.
+bool GpuWatchdogSwitchOn(const char* value) noexcept;
+bool GpuWatchdogArmed();
+
+enum class GpuWatchdogFinding : uint8_t {
+    kNone = 0,
+    kNaN = 1,
+    kInf = 2,
+    kFlicker = 3,
+};
+
+// "none", "nan", "inf" or "flicker".
+const char* GpuWatchdogFindingName(GpuWatchdogFinding finding) noexcept;
+
+struct GpuWatchdogConfig {
+    uint32_t flicker_permille = kGpuWatchdogDefaultFlickerPermille;
+    float flicker_delta = kGpuWatchdogDefaultFlickerDelta;
+    size_t max_samples = kGpuWatchdogDefaultSamples;
+    size_t max_targets = kGpuWatchdogDefaultTargets;
+};
+
+struct GpuWatchdogStats {
+    uint64_t observations = 0;
+    uint64_t nan_findings = 0;
+    uint64_t inf_findings = 0;
+    uint64_t flicker_findings = 0;
+    uint64_t nan_values = 0;
+    uint64_t inf_values = 0;
+    uint64_t watched_targets = 0;
+    uint64_t dropped_targets = 0;
+    GpuWatchdogFinding last_finding = GpuWatchdogFinding::kNone;
+    uint64_t last_target = 0;
+    uint64_t last_frame = 0;
+};
+
+class GpuWatchdog {
+public:
+    GpuWatchdog();
+    explicit GpuWatchdog(GpuWatchdogConfig config, bool armed = false);
+    ~GpuWatchdog();
+    GpuWatchdog(const GpuWatchdog&) = delete;
+    GpuWatchdog& operator=(const GpuWatchdog&) = delete;
+
+    void SetArmed(bool armed);
+    bool armed() const;
+    void BeginFrame(uint64_t frame);
+
+    // A compute dispatch output and a render target input are watched apart,
+    // even when both carry the same id.
+    GpuWatchdogFinding ObserveComputeOutput(uint64_t pass_id, const float* values,
+                                            size_t count);
+    GpuWatchdogFinding ObserveRenderTarget(uint64_t target_id, const float* pixels,
+                                           size_t count);
+
+    void Reset();
+    GpuWatchdogStats Stats() const;
+
+    // The process-wide watchdog, armed from BLACKWALL_GPU_WATCHDOG.
+    static GpuWatchdog& Process();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 }  // namespace blackwall::gpu::capture

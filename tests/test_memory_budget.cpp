@@ -655,6 +655,149 @@ void TestFromEnvironmentDedicatedVramSelectsBand() {
 
 // The publish helper is a no-op while the evidence writer is off and writes
 // the byte count into the process environment when it is armed.
+// Issue #1078: the dynamic 4-class VRAM budgeter derived from the band policy,
+// its frame-cached query, and the Cache -> Placeable -> TitleDemand eviction
+// order that never evicts Required.
+void TestDynamicVramBudgeterEvictionOrdering() {
+    using blackwall::VramBudgetClass;
+    using blackwall::VramBudgetInfo;
+    using blackwall::VramBudgetPlan;
+    using blackwall::gpu::DynamicVramBudgeter;
+    using blackwall::gpu::VramClassBudgetPolicy;
+    using blackwall::gpu::VramClassBudgetPolicyForBand;
+    using blackwall::gpu::VramClassBudgetPolicyForDevice;
+    using blackwall::gpu::VramDynamicBudgetFromValue;
+
+    SX_REQUIRE(VramDynamicBudgetFromValue("1"));
+    SX_REQUIRE(!VramDynamicBudgetFromValue("0"));
+    SX_REQUIRE(!VramDynamicBudgetFromValue("true"));
+    SX_REQUIRE(!VramDynamicBudgetFromValue(nullptr));
+
+    // The band policy extends the static tracked-GPU ceiling into four caps
+    // whose sum is the band's whole GPU budget.
+    const VramClassBudgetPolicy six = VramClassBudgetPolicyForBand(VramBand::k6To10GiB);
+    SX_REQUIRE(six.band == VramBand::k6To10GiB);
+    SX_REQUIRE(six.total_bytes == 4 * kGiB);
+    uint64_t cap_sum = 0;
+    for (size_t i = 0; i < blackwall::gpu::kVramBudgetClassCount; ++i) {
+        cap_sum += six.class_cap_bytes[i];
+    }
+    SX_REQUIRE(cap_sum == six.total_bytes);
+    SX_REQUIRE(six.class_cap_bytes[static_cast<size_t>(VramBudgetClass::kCache)] ==
+               six.total_bytes / 8u);
+    SX_REQUIRE(six.class_cap_bytes[static_cast<size_t>(VramBudgetClass::kPlaceable)] ==
+               six.total_bytes / 4u);
+    SX_REQUIRE(six.class_cap_bytes[static_cast<size_t>(VramBudgetClass::kTitleDemand)] ==
+               (six.total_bytes / 8u) * 3u);
+    SX_REQUIRE(six.class_cap_bytes[static_cast<size_t>(VramBudgetClass::kRequired)] ==
+               six.total_bytes / 4u);
+    SX_REQUIRE(VramClassBudgetPolicyForDevice(8 * kGiB).band == VramBand::k6To10GiB);
+
+    VramClassBudgetPolicy policy;
+    policy.band = VramBand::kUnder4GiB;
+    policy.total_bytes = 1000;
+    policy.margin_permille = 1000;
+    DynamicVramBudgeter budgeter(policy);
+    VramBudgetInfo info;
+    info.budget_bytes = 1000;
+    const auto first = budgeter.BeginFrame(7, info);
+    SX_REQUIRE(first.valid);
+    SX_REQUIRE(first.frame == 7u);
+    SX_REQUIRE(first.limit_bytes == 1000u);
+    uint64_t snapshot_caps = 0;
+    for (size_t i = 0; i < blackwall::gpu::kVramBudgetClassCount; ++i) {
+        snapshot_caps += first.cap_by_class[i];
+    }
+    SX_REQUIRE(snapshot_caps == first.limit_bytes);
+
+    SX_REQUIRE(budgeter.Reserve(VramBudgetClass::kCache, 11, 400).admit);
+    SX_REQUIRE(budgeter.Reserve(VramBudgetClass::kPlaceable, 12, 300).admit);
+    SX_REQUIRE(budgeter.Reserve(VramBudgetClass::kTitleDemand, 13, 200).admit);
+    SX_REQUIRE(budgeter.Reserve(VramBudgetClass::kRequired, 14, 100).admit);
+    SX_REQUIRE(budgeter.UsedBytes() == 1000u);
+
+    // The budget shrinks on the next frame: the snapshot is recomputed once
+    // and repeated queries in the same frame answer the cached snapshot.
+    info.budget_bytes = 300;
+    const auto second = budgeter.BeginFrame(8, info);
+    SX_REQUIRE(second.valid);
+    SX_REQUIRE(second.frame == 8u);
+    SX_REQUIRE(second.limit_bytes == 300u);
+    SX_REQUIRE(second.used_bytes == 1000u);
+    SX_REQUIRE(second.over_budget_bytes == 700u);
+    SX_REQUIRE(second.required_bytes == 100u);
+    SX_REQUIRE(second.evictable_bytes == 900u);
+    SX_REQUIRE(second.used_by_class[static_cast<size_t>(VramBudgetClass::kCache)] == 400u);
+    const auto cached_first = budgeter.Query();
+    const auto cached_second = budgeter.Query();
+    SX_REQUIRE(cached_first.frame == 8u && cached_second.frame == 8u);
+    SX_REQUIRE(cached_first.over_budget_bytes == 700u);
+    SX_REQUIRE(budgeter.QueryCount() >= 2u);
+
+    // The plan evicts Cache first, then Placeable, and never names Required.
+    const VramBudgetPlan planned = budgeter.PlanReclaim(VramBudgetClass::kRequired);
+    SX_REQUIRE(planned.admit);
+    SX_REQUIRE(planned.evicted.size() == 2u);
+    SX_REQUIRE(planned.evicted[0].id == 11u);
+    SX_REQUIRE(planned.evicted[0].cls == VramBudgetClass::kCache);
+    SX_REQUIRE(planned.evicted[0].bytes == 400u);
+    SX_REQUIRE(planned.evicted[1].id == 12u);
+    SX_REQUIRE(planned.evicted[1].cls == VramBudgetClass::kPlaceable);
+    SX_REQUIRE(planned.evicted[1].bytes == 300u);
+    SX_REQUIRE(planned.evicted_by_class[static_cast<size_t>(VramBudgetClass::kCache)] == 400u);
+    SX_REQUIRE(planned.evicted_by_class[static_cast<size_t>(VramBudgetClass::kPlaceable)] == 300u);
+    SX_REQUIRE(planned.evicted_by_class[static_cast<size_t>(VramBudgetClass::kTitleDemand)] == 0u);
+    SX_REQUIRE(planned.evicted_by_class[static_cast<size_t>(VramBudgetClass::kRequired)] == 0u);
+    SX_REQUIRE(planned.shortfall_bytes == 0u);
+
+    const VramBudgetPlan applied = budgeter.Reclaim(VramBudgetClass::kRequired);
+    SX_REQUIRE(applied.evicted.size() == 2u);
+    SX_REQUIRE(budgeter.UsedBytes(VramBudgetClass::kCache) == 0u);
+    SX_REQUIRE(budgeter.UsedBytes(VramBudgetClass::kPlaceable) == 0u);
+    SX_REQUIRE(budgeter.UsedBytes(VramBudgetClass::kTitleDemand) == 200u);
+    SX_REQUIRE(budgeter.UsedBytes(VramBudgetClass::kRequired) == 100u);
+    SX_REQUIRE(budgeter.UsedBytes() == 300u);
+
+    // A reservation of one class evicts only lower classes: a TitleDemand
+    // request may take Cache and Placeable but never TitleDemand or Required.
+    DynamicVramBudgeter order(policy);
+    info.budget_bytes = 1000;
+    (void)order.BeginFrame(1, info);
+    SX_REQUIRE(order.Reserve(VramBudgetClass::kCache, 21, 200).admit);
+    SX_REQUIRE(order.Reserve(VramBudgetClass::kPlaceable, 22, 200).admit);
+    SX_REQUIRE(order.Reserve(VramBudgetClass::kTitleDemand, 23, 300).admit);
+    SX_REQUIRE(order.Reserve(VramBudgetClass::kRequired, 24, 100).admit);
+    const VramBudgetPlan request = order.Reserve(VramBudgetClass::kTitleDemand, 25, 400);
+    SX_REQUIRE(request.admit);
+    SX_REQUIRE(request.evicted.size() == 1u);
+    SX_REQUIRE(request.evicted[0].id == 21u);
+    SX_REQUIRE(request.evicted[0].cls == VramBudgetClass::kCache);
+    SX_REQUIRE(order.UsedBytes(VramBudgetClass::kPlaceable) == 200u);
+    SX_REQUIRE(order.UsedBytes(VramBudgetClass::kTitleDemand) == 700u);
+    SX_REQUIRE(order.UsedBytes(VramBudgetClass::kRequired) == 100u);
+
+    // Required is never evicted: when the evictable classes cannot cover the
+    // gap, the reclaim reports the shortfall and leaves Required in place.
+    DynamicVramBudgeter required_only(policy);
+    (void)required_only.BeginFrame(1, info);
+    SX_REQUIRE(required_only.Reserve(VramBudgetClass::kRequired, 31, 400).admit);
+    SX_REQUIRE(required_only.Reserve(VramBudgetClass::kCache, 32, 400).admit);
+    SX_REQUIRE(required_only.Reserve(VramBudgetClass::kPlaceable, 33, 200).admit);
+    info.budget_bytes = 100;
+    const auto tight = required_only.BeginFrame(2, info);
+    SX_REQUIRE(tight.over_budget_bytes == 900u);
+    const VramBudgetPlan pinned = required_only.Reclaim(VramBudgetClass::kRequired);
+    SX_REQUIRE(pinned.admit);
+    SX_REQUIRE(pinned.evicted.size() == 2u);
+    SX_REQUIRE(pinned.shortfall_bytes == 300u);
+    SX_REQUIRE(required_only.UsedBytes(VramBudgetClass::kRequired) == 400u);
+    SX_REQUIRE(required_only.UsedBytes(VramBudgetClass::kCache) == 0u);
+    SX_REQUIRE(required_only.UsedBytes(VramBudgetClass::kPlaceable) == 0u);
+    const VramBudgetPlan refused = required_only.Reserve(VramBudgetClass::kTitleDemand, 34, 50);
+    SX_REQUIRE(!refused.admit);
+    SX_REQUIRE(required_only.UsedBytes(VramBudgetClass::kRequired) == 400u);
+}
+
 void TestPublishDedicatedVramEnv() {
     SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
     SetEnvText("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", "");
@@ -686,6 +829,7 @@ int main() {
     TestDirectoryBuilderPre582MemoryJsonOmitsAbsentStatuses();
     TestDirectoryBuilderOptionalFieldsPresentCarryStatuses();
     TestFromEnvironmentDedicatedVramSelectsBand();
+    TestDynamicVramBudgeterEvictionOrdering();
     TestPublishDedicatedVramEnv();
     std::printf("test_memory_budget: all checks passed\n");
     return 0;

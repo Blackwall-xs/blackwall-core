@@ -1362,6 +1362,9 @@ Status TranslateXboxShaderToPc(
     if (!st.ok()) {
         return st;
     }
+    // Issue #1078: the pass-through identity is the source container's content
+    // hash; a lifted program replaces it with its own IR digest below.
+    out_result.shader_ir_digest = out_result.source_info.content_hash;
 
     // Issue #622: the structural validators run where the bytes enter the
     // translation path, once per state and never on a draw. A console DXBC
@@ -1594,6 +1597,10 @@ Status TranslateXboxShaderToPc(
         out_result.learned_quad_fallback =
             learned_options.quad_helper_lanes != options.quad_helper_lanes;
         options = learned_options;
+        // Issue #1078: the translation certificate this lift is produced under.
+        out_result.lift_options_digest =
+            rdna2::LiftOptionsDigest(*chosen, options, rdna2::kLiftPassAbiVersion);
+        out_result.shader_ir_digest = ProgramCodeDigest(*chosen);
         bool hit = false;
         if (lift_cache != nullptr) {
             // A cache hit answers the module an earlier lift emitted, so a title

@@ -849,6 +849,95 @@ void TheWarmBlobPlanIsBoundedAndOrdered() {
     SX_REQUIRE(plan.selected == 0u);
 }
 
+void TheShardedPackfileAppendsLooksUpAndCompacts() {
+    TempDirectory temp("i1078-packfile");
+    const PsoBlobScope scope{0x1122334455667788ull, 0x99AABBCCDDEEFF00ull};
+    const PsoTranslationCertificate cert_a{0xAAAA1111ull, 0xBBBB2222ull};
+    const PsoTranslationCertificate cert_b{0xCCCC3333ull, 0xDDDD4444ull};
+    const std::string alpha = "alpha-payload";
+    const std::string bravo = "bravo-payload";
+    const std::string alpha2 = "alpha2-payload";
+    const std::string charlie = "charlie-payload";
+
+    SX_REQUIRE(PsoPackfileShardedFromValue("1"));
+    SX_REQUIRE(!PsoPackfileShardedFromValue(nullptr));
+    SX_REQUIRE(!PsoPackfileShardedFromValue(""));
+    SX_REQUIRE(!PsoPackfileShardedFromValue("0"));
+    SX_REQUIRE(!PsoPackfileShardedFromValue("on"));
+    SX_REQUIRE(IsBlackwallWarmArtifactName(ShardedPsoPackfile::ShardFileName(0)));
+    SX_REQUIRE(IsBlackwallWarmArtifactName(ShardedPsoPackfile::ShardFileName(15)));
+
+    {
+        ShardedPsoPackfile pack;
+        pack.SetDirectory(temp.path(), 4);
+        pack.SetScope(scope);
+        SX_REQUIRE(pack.shard_count() == 4u);
+        SX_REQUIRE(pack.EntryCount() == 0u);
+
+        SX_REQUIRE(pack.Append(0xD1ull, cert_a, alpha.data(), alpha.size()));
+        SX_REQUIRE(pack.Append(0xD2ull, cert_a, bravo.data(), bravo.size()));
+        std::vector<uint8_t> out;
+        SX_REQUIRE(pack.Lookup(0xD1ull, cert_a, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == alpha);
+        SX_REQUIRE(pack.Lookup(0xD2ull, cert_a, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == bravo);
+
+        // A mismatched translation certificate is refused and counted as stale.
+        SX_REQUIRE(!pack.Lookup(0xD1ull, cert_b, out));
+        SX_REQUIRE(pack.Stats().certificate_mismatches == 1u);
+        SX_REQUIRE(pack.Stats().stale_rejected == 1u);
+
+        // Appending the same state replaces the indexed record; the old record
+        // stays in the shard until compaction.
+        SX_REQUIRE(pack.Append(0xD1ull, cert_a, alpha2.data(), alpha2.size()));
+        SX_REQUIRE(pack.Append(0xD3ull, cert_b, charlie.data(), charlie.size()));
+        SX_REQUIRE(pack.EntryCount() == 3u);
+        SX_REQUIRE(pack.Lookup(0xD1ull, cert_a, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == alpha2);
+        SX_REQUIRE(pack.Lookup(0xD3ull, cert_b, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == charlie);
+        SX_REQUIRE(!pack.Lookup(0xD3ull, cert_a, out));
+        SX_REQUIRE(pack.Stats().certificate_mismatches == 2u);
+
+        // Compaction drops the superseded and certificate-stale records.
+        const uint64_t removed = pack.Compact();
+        SX_REQUIRE(removed == 2u);
+        SX_REQUIRE(pack.Stats().compaction_runs >= 1u);
+        SX_REQUIRE(pack.Stats().compacted_entries == 2u);
+        SX_REQUIRE(pack.Stats().reclaimed_bytes > 0u);
+        SX_REQUIRE(pack.EntryCount() == 2u);
+    }
+
+    // Reopening scans the shards once and serves the live records through the
+    // in-memory index; a stale certificate is still refused.
+    {
+        ShardedPsoPackfile reopened(temp.path(), 4);
+        reopened.SetScope(scope);
+        SX_REQUIRE(reopened.EntryCount() == 2u);
+        std::vector<uint8_t> out;
+        SX_REQUIRE(reopened.Lookup(0xD1ull, cert_a, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == alpha2);
+        SX_REQUIRE(reopened.Lookup(0xD2ull, cert_a, out));
+        SX_REQUIRE(std::string(out.begin(), out.end()) == bravo);
+        SX_REQUIRE(!reopened.Lookup(0xD2ull, cert_b, out));
+        SX_REQUIRE(reopened.Stats().certificate_mismatches == 1u);
+        const uint64_t removed = reopened.Compact();
+        SX_REQUIRE(removed == 1u);
+        SX_REQUIRE(reopened.EntryCount() == 1u);
+        SX_REQUIRE(!reopened.Lookup(0xD2ull, cert_a, out));
+    }
+
+    // The warm manifest owns the packfile shard names and hashes them as
+    // artifacts beside the per-state blobs.
+    {
+        const WarmManifestBuildResult built = BuildWarmManifest(temp.path());
+        SX_REQUIRE(built.ok);
+        const std::string manifest = ReadText(built.path);
+        SX_REQUIRE(manifest.find("b psopack ") != std::string::npos);
+        SX_REQUIRE(manifest.find("psopack-") != std::string::npos);
+    }
+}
+
 std::vector<std::string> ReadRunnerSwitchNames() {
     const std::filesystem::path path =
         std::filesystem::path(BLACKWALL_SOURCE_DIR) / "docs" / "ENV_SWITCHES.md";
@@ -924,6 +1013,7 @@ int main() {
     TheWarmStartSummaryLineCarriesTheFourCounters();
     TheManifestKeyInTheHotSetResolvesTheRecordedPipeline();
     TheEnvClassificationStaysInSyncWithTheSwitchList();
+    TheShardedPackfileAppendsLooksUpAndCompacts();
     TheBlobSwitchesRequireTheExactOneSpelling();
     TheBlobWriterQueuesOrdersAndFlushes();
     TheBlobStoreAnswersAnImmediateLoad();

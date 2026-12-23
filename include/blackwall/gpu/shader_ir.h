@@ -81,6 +81,13 @@ struct ShaderTranslationResult {
     ShaderModuleInfo source_info;
     std::vector<uint8_t> pc_bytecode;
     uint64_t translated_hash = 0;
+    // Issue #1078: the translation certificate the lifted shader was produced
+    // under. `lift_options_digest` is the lifter's LiftOptionsDigest over the
+    // program's options and pass ABI versions; `shader_ir_digest` is the
+    // identity of the program whose IR was lowered (the console container's
+    // content hash for a pass-through module). Zero for a module no lift ran on.
+    uint64_t lift_options_digest = 0;
+    uint64_t shader_ir_digest = 0;
     uint32_t stripped_xbox_chunks = 0;
     // A module the RDNA2 lifter produced from a console program, whose
     // `scratch_*` spills name the per-draw spill arena at UAV register 1: the

@@ -3,14 +3,17 @@
 
 #include "blackwall/gpu/live_frame_capture.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "../runtime/diag_process_state.h"
 
@@ -708,6 +711,176 @@ void GpuBurstNoteAnomaly(uint64_t tag) noexcept {
     if (GpuBurstFlightRecorder* recorder = GpuBurstFlightRecorder::EnsureProcess()) {
         recorder->NoteAnomaly(tag);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1078: opt-in compute NaN/Inf and render-target flicker watchdog
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint64_t kGpuWatchdogComputeTargetBit = 1ull << 63;
+
+uint64_t GpuWatchdogTargetKey(bool compute, uint64_t id) noexcept {
+    return compute ? (id | kGpuWatchdogComputeTargetBit) : (id & ~kGpuWatchdogComputeTargetBit);
+}
+
+}  // namespace
+
+bool GpuWatchdogSwitchOn(const char* value) noexcept {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool GpuWatchdogArmed() {
+    static const bool armed = [] {
+        return GpuWatchdogSwitchOn(std::getenv(kGpuWatchdogSwitchName));
+    }();
+    return armed;
+}
+
+const char* GpuWatchdogFindingName(GpuWatchdogFinding finding) noexcept {
+    switch (finding) {
+        case GpuWatchdogFinding::kNone: return "none";
+        case GpuWatchdogFinding::kNaN: return "nan";
+        case GpuWatchdogFinding::kInf: return "inf";
+        case GpuWatchdogFinding::kFlicker: return "flicker";
+    }
+    return "none";
+}
+
+struct GpuWatchdog::State {
+    struct Target {
+        std::vector<float> previous;
+    };
+
+    mutable std::mutex mutex;
+    GpuWatchdogConfig config{};
+    bool armed = false;
+    uint64_t frame = 0;
+    std::unordered_map<uint64_t, Target> targets;
+    GpuWatchdogStats stats{};
+
+    GpuWatchdogFinding Observe(bool compute, uint64_t target_id, const float* values,
+                               size_t count) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!armed || values == nullptr || count == 0) return GpuWatchdogFinding::kNone;
+        ++stats.observations;
+        uint64_t nan_count = 0;
+        uint64_t inf_count = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const float value = values[i];
+            if (std::isnan(value)) {
+                ++nan_count;
+            } else if (std::isinf(value)) {
+                ++inf_count;
+            }
+        }
+        stats.nan_values += nan_count;
+        stats.inf_values += inf_count;
+        GpuWatchdogFinding finding = GpuWatchdogFinding::kNone;
+        if (nan_count != 0) {
+            finding = GpuWatchdogFinding::kNaN;
+        } else if (inf_count != 0) {
+            finding = GpuWatchdogFinding::kInf;
+        }
+
+        const uint64_t key = GpuWatchdogTargetKey(compute, target_id);
+        const size_t sample_count = std::min(count, config.max_samples);
+        auto existing = targets.find(key);
+        if (existing == targets.end() && targets.size() >= config.max_targets) {
+            ++stats.dropped_targets;
+        } else {
+            if (existing == targets.end()) {
+                existing = targets.emplace(key, Target{}).first;
+                ++stats.watched_targets;
+            }
+            Target& target = existing->second;
+            if (finding == GpuWatchdogFinding::kNone && !target.previous.empty()) {
+                const size_t compare_count = std::min(sample_count, target.previous.size());
+                if (compare_count != 0) {
+                    size_t changed = 0;
+                    for (size_t i = 0; i < compare_count; ++i) {
+                        const float delta = std::fabs(values[i] - target.previous[i]);
+                        if (!(delta <= config.flicker_delta)) ++changed;
+                    }
+                    if (changed != 0 &&
+                        changed * 1000ull >=
+                            compare_count * static_cast<uint64_t>(config.flicker_permille)) {
+                        finding = GpuWatchdogFinding::kFlicker;
+                    }
+                }
+            }
+            target.previous.assign(values, values + sample_count);
+        }
+
+        if (finding != GpuWatchdogFinding::kNone) {
+            switch (finding) {
+                case GpuWatchdogFinding::kNaN: ++stats.nan_findings; break;
+                case GpuWatchdogFinding::kInf: ++stats.inf_findings; break;
+                case GpuWatchdogFinding::kFlicker: ++stats.flicker_findings; break;
+                case GpuWatchdogFinding::kNone: break;
+            }
+            stats.last_finding = finding;
+            stats.last_target = target_id;
+            stats.last_frame = frame;
+        }
+        return finding;
+    }
+};
+
+GpuWatchdog::GpuWatchdog() : GpuWatchdog(GpuWatchdogConfig{}, GpuWatchdogArmed()) {}
+
+GpuWatchdog::GpuWatchdog(GpuWatchdogConfig config, bool armed) : state_(std::make_unique<State>()) {
+    if (config.max_samples == 0) config.max_samples = kGpuWatchdogDefaultSamples;
+    if (config.max_targets == 0) config.max_targets = kGpuWatchdogDefaultTargets;
+    if (config.flicker_permille > 1000) config.flicker_permille = 1000;
+    if (!(config.flicker_delta >= 0.0f)) config.flicker_delta = kGpuWatchdogDefaultFlickerDelta;
+    state_->config = config;
+    state_->armed = armed;
+}
+
+GpuWatchdog::~GpuWatchdog() = default;
+
+void GpuWatchdog::SetArmed(bool armed) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->armed = armed;
+    if (!armed) state_->targets.clear();
+}
+
+bool GpuWatchdog::armed() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->armed;
+}
+
+void GpuWatchdog::BeginFrame(uint64_t frame) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->frame = frame;
+}
+
+GpuWatchdogFinding GpuWatchdog::ObserveComputeOutput(uint64_t pass_id, const float* values,
+                                                    size_t count) {
+    return state_->Observe(true, pass_id, values, count);
+}
+
+GpuWatchdogFinding GpuWatchdog::ObserveRenderTarget(uint64_t target_id, const float* pixels,
+                                                   size_t count) {
+    return state_->Observe(false, target_id, pixels, count);
+}
+
+void GpuWatchdog::Reset() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->targets.clear();
+    state_->frame = 0;
+    state_->stats = GpuWatchdogStats{};
+}
+
+GpuWatchdogStats GpuWatchdog::Stats() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->stats;
+}
+
+GpuWatchdog& GpuWatchdog::Process() {
+    static GpuWatchdog process;
+    return process;
 }
 
 }  // namespace blackwall::gpu::capture
