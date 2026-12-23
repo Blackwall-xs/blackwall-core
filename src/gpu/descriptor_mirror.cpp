@@ -15,6 +15,21 @@
 #endif
 
 namespace blackwall::gpu {
+
+namespace {
+
+// Issue #1063: a slot's fence token only ever moves forward. A preempted
+// marker holding an older token must not overwrite a newer token another
+// thread already published for the same slot.
+void StoreSlotFenceMax(std::atomic<uint64_t>& target, uint64_t token) noexcept {
+    uint64_t current = target.load(std::memory_order_acquire);
+    while (current < token &&
+           !target.compare_exchange_weak(current, token, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+    }
+}
+
+}  // namespace
 namespace {
 
 constexpr uint32_t kBitsPerWord = 64u;
@@ -410,6 +425,10 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         std::make_unique<std::atomic<uint8_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_fence_ =
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    // Issue #1063: the allocation sequence each host slot currently carries,
+    // compared with a MarkAllInFlight batch's sequence limit when recycling.
+    slot_alloc_seq_ =
+        std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     // Issue #647: the pair side arrays exist only with twins on, indexed by the
     // read slot of a pair (0 .. twin_offset_ - 1). With twins off no slot is
     // ever synced, so the three arrays are not allocated at all and an unarmed
@@ -432,6 +451,7 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
                             std::memory_order_relaxed);
         slot_second_chance_[i].store(0, std::memory_order_relaxed);
         slot_fence_[i].store(0, std::memory_order_relaxed);
+        slot_alloc_seq_[i].store(0, std::memory_order_relaxed);
     }
 
     dirty_.Resize(console_slots_);
@@ -504,7 +524,11 @@ DescriptorMirror::Shard* DescriptorMirror::ShardForHostSlot(uint32_t host_slot) 
 
 void DescriptorMirror::NoteSlotTaken(const Shard& shard, uint32_t host_slot) {
     (void)shard;
-    (void)host_slot;
+    if (host_slot < host_slots_) {
+        const uint64_t alloc_seq =
+            next_alloc_seq_.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        slot_alloc_seq_[host_slot].store(alloc_seq, std::memory_order_release);
+    }
     const uint64_t now = in_use_.fetch_add(1, std::memory_order_relaxed) + 1u;
     uint64_t peak = peak_in_use_.load(std::memory_order_relaxed);
     while (now > peak &&
@@ -1258,7 +1282,13 @@ void DescriptorMirror::MarkAllInFlight(uint64_t fence_value, uint64_t queue_id) 
         token = ++next_fence_token_;
         const auto completed = queue_completed_.find(queue_id);
         if (completed == queue_completed_.end() || fence_value > completed->second) {
-            pending_fences_[token] = PendingFence{queue_id, fence_value};
+            PendingFence pending;
+            pending.queue_id = queue_id;
+            pending.fence_value = fence_value;
+            pending.covers_all_used = true;
+            pending.alloc_seq_limit = next_alloc_seq_.load(std::memory_order_acquire);
+            pending.host_slot = kInvalidDescriptorSlot;
+            pending_fences_[token] = pending;
         }
     }
     // Each shard is locked in turn and released before the next one is taken, so
@@ -1268,7 +1298,7 @@ void DescriptorMirror::MarkAllInFlight(uint64_t fence_value, uint64_t queue_id) 
         std::lock_guard<std::mutex> lock(shard->mutex);
         for (uint32_t i = 0; i < shard->count; ++i) {
             if (!IsUsed(*shard, i)) continue;
-            slot_fence_[shard->first + i].store(token, std::memory_order_release);
+            StoreSlotFenceMax(slot_fence_[shard->first + i], token);
         }
     }
 }
@@ -1278,16 +1308,23 @@ void DescriptorMirror::MarkSlotInFlight(uint32_t console_slot, uint64_t fence_va
     if (console_slot >= console_slots_ || fence_value == 0) return;
     const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
     if (mapped == 0) return;
-    uint64_t token = 0;
-    {
-        std::lock_guard<std::mutex> lock(fence_mutex_);
-        token = ++next_fence_token_;
-        const auto completed = queue_completed_.find(queue_id);
-        if (completed == queue_completed_.end() || fence_value > completed->second) {
-            pending_fences_[token] = PendingFence{queue_id, fence_value};
-        }
+    const uint32_t host_slot = mapped - 1u;
+    if (host_slot >= host_slots_) return;
+    std::lock_guard<std::mutex> lock(fence_mutex_);
+    const uint64_t token = ++next_fence_token_;
+    const auto completed = queue_completed_.find(queue_id);
+    if (completed == queue_completed_.end() || fence_value > completed->second) {
+        PendingFence pending;
+        pending.queue_id = queue_id;
+        pending.fence_value = fence_value;
+        pending.covers_all_used = false;
+        pending.alloc_seq_limit = 0;
+        pending.host_slot = host_slot;
+        pending_fences_[token] = pending;
     }
-    slot_fence_[mapped - 1u].store(token, std::memory_order_release);
+    // Issue #1063: update the slot under fence_mutex_ so a thread preempted
+    // before this store cannot publish an older token over a newer one.
+    StoreSlotFenceMax(slot_fence_[host_slot], token);
 }
 
 void DescriptorMirror::AdvanceFence(uint64_t completed_value, uint64_t queue_id) {
@@ -1313,17 +1350,28 @@ void DescriptorMirror::AdvanceFence(uint64_t completed_value, uint64_t queue_id)
     }
 }
 
-uint32_t DescriptorMirror::pending_retirements() const noexcept {
-    uint64_t min_pending = 0;
-    {
-        std::lock_guard<std::mutex> lock(fence_mutex_);
-        if (pending_fences_.empty()) return 0;
-        min_pending = pending_fences_.begin()->first;
+bool DescriptorMirror::SlotBlockedByPendingLocked(uint32_t host_slot) const noexcept {
+    if (host_slot >= host_slots_) return false;
+    const uint64_t alloc_seq = slot_alloc_seq_[host_slot].load(std::memory_order_acquire);
+    for (const auto& entry : pending_fences_) {
+        const PendingFence& pending = entry.second;
+        if (pending.covers_all_used) {
+            // The batch named every host slot resident when it was issued.
+            if (alloc_seq <= pending.alloc_seq_limit) return true;
+        } else if (pending.host_slot == host_slot) {
+            return true;
+        }
     }
+    return false;
+}
+
+uint32_t DescriptorMirror::pending_retirements() const noexcept {
+    std::lock_guard<std::mutex> lock(fence_mutex_);
+    if (pending_fences_.empty()) return 0;
     uint32_t pending = 0;
     for (uint32_t i = 0; i < host_slots_; ++i) {
         const uint64_t token = slot_fence_[i].load(std::memory_order_acquire);
-        if (token != 0 && token >= min_pending) ++pending;
+        if (token != 0 && SlotBlockedByPendingLocked(i)) ++pending;
     }
     return pending;
 }
@@ -1334,9 +1382,11 @@ bool DescriptorMirror::IsSlotSafeToRecycle(uint32_t host_slot) const noexcept {
     if (token == 0) return true;
     std::lock_guard<std::mutex> lock(fence_mutex_);
     if (pending_fences_.empty()) return true;
-    // A pending fence token at or below this slot's token was issued before
-    // (or with) the submission that named the slot and has not completed yet.
-    return pending_fences_.begin()->first > token;
+    // Issue #1063: only the pending fences that actually named this host slot
+    // block it. Another queue's older pending batch covers only slots whose
+    // allocation sequence it saw, so a newer slot on a fast queue recycles
+    // without waiting behind a slow copy or compute queue.
+    return !SlotBlockedByPendingLocked(host_slot);
 }
 
 void DescriptorMirror::NoteResourceReleased(uint32_t host_slot) {

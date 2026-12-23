@@ -459,6 +459,48 @@ void TestWorkerReadsSpareLive() {
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
 }
 
+// Issue #1063: Tick snapshots the probe callbacks under the trimmer's mutex and
+// releases it before invoking either callback, so a probe that reads the
+// trimmer back cannot deadlock the tick.
+void TestCallbacksRunOutsideTrimmerLock() {
+    SpareHeapTrimmer trimmer(ArmedConfig(1000));
+    std::vector<std::string> lines;
+    trimmer.SetLogSink([&lines](const std::string& line) { lines.push_back(line); });
+    uint64_t spare_calls = 0;
+    uint64_t trim_calls = 0;
+    uint64_t observed_ticks = 0;
+    SpareHeapPoolProbe probe;
+    probe.pool = SpareHeapPool::kShadowSlabs;
+    probe.spare_reading = [&]() {
+        ++spare_calls;
+        observed_ticks = trimmer.GetStats().ticks;
+        trimmer.NotePoolTouched(SpareHeapPool::kTextureBlocks, 20000);
+        return uint64_t{4096};
+    };
+    probe.trim = [&]() {
+        ++trim_calls;
+        (void)trimmer.GetConfig();
+        (void)trimmer.GetStats();
+        return uint64_t{2048};
+    };
+    std::vector<SpareHeapPoolProbe> probes{probe};
+    const SpareHeapTrimResult result = trimmer.Tick(20000, 1000, probes);
+    SX_REQUIRE(result.gate == SpareHeapTrimGate::kRan);
+    SX_REQUIRE(result.ran);
+    SX_REQUIRE(spare_calls == 1u);
+    SX_REQUIRE(trim_calls == 1u);
+    SX_REQUIRE(observed_ticks == 1u);
+    SX_REQUIRE(result.bytes_returned[At(SpareHeapPool::kShadowSlabs)] == 2048u);
+    SX_REQUIRE(result.bytes_total == 2048u);
+    SX_REQUIRE(result.pools_trimmed == 1u);
+    const SpareHeapTrimStats stats = trimmer.GetStats();
+    SX_REQUIRE(stats.ticks == 1u);
+    SX_REQUIRE(stats.passes == 1u);
+    SX_REQUIRE(stats.bytes_total == 2048u);
+    SX_REQUIRE(stats.pools_trimmed == 1u);
+    SX_REQUIRE(lines.size() == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -472,5 +514,6 @@ int main() {
     TestFormatLine();
     TestWorkerStartStop();
     TestWorkerReadsSpareLive();
+    TestCallbacksRunOutsideTrimmerLock();
     return 0;
 }

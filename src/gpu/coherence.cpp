@@ -4562,6 +4562,15 @@ SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes
     SpareHeapTrimResult result;
     std::string line;
     LogSink sink;
+    // Issue #1063: snapshot the probes under the trimmer's mutex and call
+    // their callbacks after the lock is released. A probe that reads back
+    // into the trimmer (or blocks on another pool lock) must not deadlock
+    // against Tick, and the mutex only guards the trimmer's own state.
+    struct SelectedProbe {
+        size_t index = 0;
+        SpareHeapPoolProbe probe;
+    };
+    std::vector<SelectedProbe> selected;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.ticks += 1;
@@ -4593,16 +4602,7 @@ SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes
                         stats_.pools_skipped_active += 1;
                         continue;
                     }
-                    const uint64_t spare =
-                        probe.spare_reading ? probe.spare_reading() : probe.spare_bytes;
-                    if (spare == 0 || !probe.trim) continue;
-                    const uint64_t returned = probe.trim();
-                    result.bytes_returned[index] += returned;
-                    result.bytes_total += returned;
-                    result.pools_trimmed += 1;
-                    stats_.bytes_returned[index] += returned;
-                    stats_.bytes_total += returned;
-                    stats_.pools_trimmed += 1;
+                    selected.push_back(SelectedProbe{index, probe});
                 }
             }
         }
@@ -4622,6 +4622,24 @@ SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes
             case SpareHeapTrimGate::kRan:
                 break;
         }
+    }
+    for (SelectedProbe& entry : selected) {
+        const SpareHeapPoolProbe& probe = entry.probe;
+        const uint64_t spare =
+            probe.spare_reading ? probe.spare_reading() : probe.spare_bytes;
+        if (spare == 0 || !probe.trim) continue;
+        const uint64_t returned = probe.trim();
+        result.bytes_returned[entry.index] += returned;
+        result.bytes_total += returned;
+        result.pools_trimmed += 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t index = 0; index < kSpareHeapPoolCount; ++index) {
+            stats_.bytes_returned[index] += result.bytes_returned[index];
+        }
+        stats_.bytes_total += result.bytes_total;
+        stats_.pools_trimmed += result.pools_trimmed;
         if (result.gate == SpareHeapTrimGate::kRan &&
             (result.bytes_total != 0 || result.pools_skipped_active != 0)) {
             line = FormatSpareHeapTrimLine(result, stats_, usage_bytes,
