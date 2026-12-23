@@ -2446,7 +2446,7 @@ Status VulkanBackend::Initialize() {
         return Status::Error(StatusCode::DeviceError, "vulkan-1.dll not found");
     }
     impl_->get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-        GetProcAddress(impl_->loader, "vkGetInstanceProcAddr"));
+        reinterpret_cast<void*>(GetProcAddress(impl_->loader, "vkGetInstanceProcAddr")));
     impl_->vkd3d = LoadLibraryW(L"libvkd3d-1.dll");
     adapter_info_.vkd3d_proton_available = (impl_->vkd3d != nullptr);
 #else
@@ -2504,9 +2504,12 @@ Status VulkanBackend::Initialize() {
         impl_->get_instance_proc(nullptr, "vkEnumerateInstanceExtensionProperties"));
     std::vector<const char*> enabled_inst_exts;
     bool has_surface_ext = false;
+#if defined(_WIN32)
     bool has_platform_surface_ext = false;
+#else
     bool has_xlib_surface_ext = false;
     bool has_wayland_surface_ext = false;
+#endif
     bool has_properties2_ext = false;
     // Issue #1006: the instance extensions HDR10 colorspaces and extensible
     // surface capabilities need.
@@ -2691,7 +2694,7 @@ Status VulkanBackend::Initialize() {
     bool has_graphics_pipeline_library_ext = false;
     bool has_descriptor_heap_ext = false;
     bool has_extended_dynamic_state3_ext = false;
-    bool has_dma_buf_ext = false;
+    [[maybe_unused]] bool has_dma_buf_ext = false;
     bool has_sync2_ext = false;
     bool has_timeline_ext = false;
     bool has_descriptor_buffer_ext = false;
