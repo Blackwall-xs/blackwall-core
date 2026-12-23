@@ -1,6 +1,6 @@
 # Lilith - Cross-Platform Dear ImGui Launcher Plan
 
-Status: proposed (Class A planning specification, Refs #1045, ADR 0006).
+Status: accepted (Class A planning specification, Refs #1045, ADR 0006).
 
 Lilith is the planned cross-platform (Windows x64 and Linux x86_64) Dear ImGui desktop launcher for **Blackwall**, a native x64 title runner. It provides a minimal, single-screen user experience backed by the runner-published contracts in [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) and styled with the Blackwall Design System v1.3.0 from `Blackwall-xs/Blackwall-xs.github.io`.
 
@@ -50,8 +50,8 @@ Lilith must render crisply across `100%` to `250%` display scaling and `720p` to
 
 ## 4. Single-Source SemVer and GitHub Releases Workflow
 
-- **Single-Source SemVer**: A root `VERSION` file (read by CMake `project(lilith VERSION ...)`) drives:
-  - C++ compile-time version macros (`LILITH_VERSION_STRING`, `LILITH_VERSION_MAJOR/MINOR/PATCH`),
+- **Single-Source SemVer**: A root `VERSION` file (read by CMake `project(Blackwall VERSION ...)` in the root `CMakeLists.txt` and shared by `apps/lilith/CMakeLists.txt`) drives:
+  - `blackwall` and `lilith` compile-time version macros (`BLACKWALL_VERSION_*` and `LILITH_VERSION_STRING`, `LILITH_VERSION_MAJOR/MINOR/PATCH`),
   - Windows `VERSIONINFO` `.rc` resource metadata,
   - CLI `--version` output,
   - Linux `.desktop` file metadata.
@@ -75,10 +75,10 @@ Lilith must render crisply across `100%` to `250%` display scaling and `720p` to
 
 ---
 
-## 6. Open Maintainer Questions (Issue #1045)
+## 6. Maintainer Decisions and Open Questions (Issue #1045)
 
-Before implementation begins, `@hexcess` approval is needed on three questions:
+Decisions recorded under [ADR 0006](plan/adr/0006-lilith-imgui-launcher-and-releases.md):
 
-1. **Repository placement**: Should Lilith live in a dedicated `Blackwall-xs/lilith` repository or under `apps/lilith/` in `Blackwall-xs/blackwall-core`?
-2. **Release bundling scope**: Should Lilith GitHub Releases ship the standalone launcher only initially (requiring a local runner build per ADR 0003), or bundle the runner binary once a title reaches Stage 4 playability?
-3. **Offline package pre-lift and Linux scope**: Should `blackwall` expose a dedicated offline package shader pre-lift CLI verb for the Recompile button, and what is the target Linux Vulkan / precompile scope for the initial Lilith release?
+1. **Repository placement (Resolved)**: Lilith lives under `apps/lilith/` in `Blackwall-xs/blackwall-core`.
+2. **Release scope (Resolved)**: Lilith ships as the release of `Blackwall-xs/blackwall-core`, superseding the distribution restriction of [ADR 0003](plan/adr/0003-native-runner-no-published-build.md).
+3. **Offline package pre-lift and Linux scope (Open / L3-L4)**: Should `blackwall` expose a dedicated offline package shader pre-lift CLI verb for the Recompile button, and what is the target Linux Vulkan / precompile scope for the initial Lilith release?

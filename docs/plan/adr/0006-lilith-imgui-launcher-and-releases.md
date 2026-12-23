@@ -1,7 +1,7 @@
 # 0006 - Lilith Dear ImGui launcher and cross-platform releases
 
 Date: 2026-12-22
-Status: proposed
+Status: accepted (2026-12-23)
 
 ## Context
 
@@ -11,14 +11,14 @@ ADR 0003 establishes that Blackwall is a native x64 title runner and forbids pub
 
 Introduce **Lilith**, a cross-platform (Windows x64 and Linux x86_64) Dear ImGui desktop launcher application built with the Blackwall Design System v1.3.0, single-source SemVer versioning, High-DPI and fractional display scaling, and tag-triggered GitHub Releases with Windows x64 and Linux x86_64 artifact uploads plus `SHA256SUMS.txt`. Lilith provides a minimal single-screen workflow (Browse Game Folder, Recompile, Pill Progress Bar, Play, and a collapsible log drawer) backed by the contracts in `docs/LAUNCHER_REQUIREMENTS.md`.
 
-Because this introduces a dedicated desktop application and release artifacts, the following open maintainer questions are recorded for `@hexcess` before implementation begins:
+Maintainer decisions recorded on 2026-12-23 (Refs #1045):
 
-1. **Repository placement**: Should Lilith live in a dedicated `Blackwall-xs/lilith` repository or under `apps/lilith/` in `Blackwall-xs/blackwall-core`?
-2. **Release bundling scope**: Should Lilith GitHub Releases ship the standalone launcher only initially (requiring a local runner build per ADR 0003), or bundle the runner binary once a title reaches Stage 4 playability?
-3. **Offline package pre-lift and Linux scope**: Should `blackwall` expose a dedicated offline package shader pre-lift CLI verb for the Recompile button, and what is the target Linux Vulkan / precompile scope for the initial Lilith release?
+1. **Repository placement**: Lilith lives under `apps/lilith/` in `Blackwall-xs/blackwall-core`.
+2. **Release scope (superseding ADR 0003 distribution restriction)**: Lilith ships as the release of `Blackwall-xs/blackwall-core`, superseding the distribution restriction ("no published build, no release, no installer, no download") in [ADR 0003](0003-native-runner-no-published-build.md). Tag-triggered `vX.Y.Z` GitHub Releases publish Windows x64 and Linux x86_64 artifacts plus `SHA256SUMS.txt`.
+3. **Offline package pre-lift and Linux scope**: Deferred to Milestone L3/L4 implementation (whether `blackwall` exposes a dedicated offline package shader pre-lift CLI verb and the target Linux Vulkan / precompile scope for the first full release).
 
 ## Consequences
 
-- Keeps ADR 0003 intact for the `blackwall` runner itself until `@hexcess` approves distribution scope.
-- Gives launcher contributors a concrete, contract-aligned UX (`Browse Game Folder -> Recompile -> Progress Bar -> Play`) and visual specification (`docs/LILITH_PLAN.md`) without blocking runner bring-up.
-- Establishes single-source SemVer, High-DPI/fractional scaling, and reproducible release packaging as first-class requirements from day one.
+- Supersedes ADR 0003's distribution restriction so `Blackwall-xs/blackwall-core` can publish Lilith release artifacts, while preserving ADR 0003's positioning (native x64 title runner) and public repository access.
+- Establishes `apps/lilith/` as the in-tree home for the launcher, sharing the root `VERSION` SemVer source of truth with `blackwall`.
+- Gives launcher contributors a concrete, contract-aligned UX (`Browse Game Folder -> Recompile -> Progress Bar -> Play`) and visual specification ([`docs/LILITH_PLAN.md`](../../LILITH_PLAN.md)) alongside reproducible High-DPI/fractional scaling and release packaging requirements from day one.

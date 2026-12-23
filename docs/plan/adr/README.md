@@ -28,7 +28,7 @@ What this makes easier, harder or impossible.
 |---|---|---|
 | 0001 | C++ as core language (Blackwall core) | accepted |
 | 0002 | Reading third-party material as reference | accepted |
-| 0003 | A native runner, no published build, access by invitation | accepted |
+| 0003 | A native runner, no published build, access by invitation | accepted (distribution superseded by 0006) |
 | 0004 | XMem per-range memory policy | accepted |
 | 0005 | Two shadow slab allocators, both unwired | accepted |
-| 0006 | Lilith Dear ImGui launcher and cross-platform releases | proposed |
+| 0006 | Lilith Dear ImGui launcher and cross-platform releases | accepted |
