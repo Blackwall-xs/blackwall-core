@@ -7,6 +7,7 @@
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/av_trace.h"
+#include "blackwall/runtime/console_alloc.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/save_roots.h"
 #include "blackwall/runtime/save_evidence.h"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2660,6 +2662,12 @@ void* XMemVirtualAlloc(
     // graphics) that the host rejects with ERROR_NOT_SUPPORTED. Keep only the
     // bits Win32 VirtualAlloc understands.
     constexpr DWORD kHostProtectMask = 0xFFu | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD;
+    const bool console_2m_pages = (flAllocationType & 0x20000000u) != 0;
+    // Issue #1074: the opt-in large-page support is read once per process. With
+    // the switch off it reports armed false and no token probe or large-page
+    // allocation is attempted.
+    const blackwall::hle::LargePageSupport& large_page_support =
+        blackwall::hle::HostLargePageSupport();
     // A placeholder reservation the title will split later: taken as a plain
     // reservation and recorded, see the registry above.
     const bool console_placeholder_split =
@@ -2738,8 +2746,17 @@ void* XMemVirtualAlloc(
     size_t page = 0x1000;
     if ((flAllocationType & kPageSizeBits) == kPageSizeBits) {
         page = 0x10000;
-    } else if (flAllocationType & 0x20000000u) {
+    } else if (console_2m_pages) {
         page = 0x200000;
+    }
+    // Issue #1074: an aligned 2 MB request takes the host's own large-page
+    // minimum as its alignment when large pages are available, which is the
+    // 2 MiB minimum on Windows today and may be larger on another host.
+    if (console_2m_pages && large_page_support.available &&
+        large_page_support.large_page_minimum > page &&
+        large_page_support.large_page_minimum <=
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        page = static_cast<size_t>(large_page_support.large_page_minimum);
     }
     DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~(kPageSizeBits | kMemGraphicsBit);
     if (console_placeholder_split) {
@@ -2761,7 +2778,19 @@ void* XMemVirtualAlloc(
         std::fflush(stderr);
     }
     if (lpAddress || page <= 0x10000) {
-        void* result = VirtualAlloc(lpAddress, size, flAlloc, protect);
+        void* result = nullptr;
+        uint32_t host_error = 0;
+        if (console_2m_pages) {
+            const blackwall::hle::ConsoleLargePageAllocation allocated =
+                blackwall::hle::AllocateHostConsoleLargePage(
+                    lpAddress, size, flAlloc, protect, true, large_page_support);
+            result = allocated.address;
+            host_error = allocated.fallback_error != 0 ? allocated.fallback_error
+                                                       : allocated.first_error;
+        } else {
+            result = VirtualAlloc(lpAddress, size, flAlloc, protect);
+            if (result == nullptr) host_error = static_cast<uint32_t>(GetLastError());
+        }
         if (result != nullptr && console_placeholder_split) {
             RecordConsoleReservation(result, size);
         }
@@ -2771,7 +2800,7 @@ void* XMemVirtualAlloc(
             blackwall::console_insn::InvalidatePermissionCache();
         }
         if (!result) {
-            const DWORD err = GetLastError();
+            const DWORD err = static_cast<DWORD>(host_error != 0 ? host_error : GetLastError());
             char line[256];
             _snprintf_s(line, sizeof(line), _TRUNCATE,
                         "XMemVirtualAlloc FAIL addr=%p size=0x%llx type=0x%08x hostType=0x%08x "
@@ -2796,6 +2825,21 @@ void* XMemVirtualAlloc(
         }
         VirtualFree(probe, 0, MEM_RELEASE);
         const uintptr_t aligned = (reinterpret_cast<uintptr_t>(probe) + page - 1) & ~(page - 1);
+        if (console_2m_pages) {
+            const blackwall::hle::ConsoleLargePageAllocation allocated =
+                blackwall::hle::AllocateHostConsoleLargePage(
+                    reinterpret_cast<void*>(aligned), size, flAlloc, protect, true,
+                    large_page_support);
+            if (allocated.address != nullptr) {
+                blackwall::console_insn::InvalidatePermissionCache();
+                return allocated.address;
+            }
+            last_err = static_cast<DWORD>(
+                allocated.fallback_error != 0
+                    ? allocated.fallback_error
+                    : (allocated.first_error != 0 ? allocated.first_error : GetLastError()));
+            continue;
+        }
         if (void* p = VirtualAlloc(reinterpret_cast<void*>(aligned), size, flAlloc, protect)) {
             blackwall::console_insn::InvalidatePermissionCache();
             return p;

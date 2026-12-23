@@ -171,6 +171,9 @@ private:
     void* mapping_ = nullptr;  // HANDLE on Windows
     void* view_ = nullptr;     // mapped page, nullptr when not created
     std::string name_;
+#if !defined(_WIN32)
+    int descriptor_ = -1;      // POSIX shared-memory descriptor
+#endif
 };
 
 }  // namespace blackwall::runtime

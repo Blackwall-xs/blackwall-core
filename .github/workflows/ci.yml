@@ -804,7 +804,8 @@ jobs:
             test_vulkan_descriptor_buffer_host \
             test_vulkan_memory_host \
             test_vulkan_present_ext_host \
-            test_placed_shadow_slab_allocator_host
+            test_placed_shadow_slab_allocator_host \
+            test_runtime_parity_host
 
       - name: Run the portable host targets under ASan and UBSan
         if: steps.changes.outputs.docs_only != 'true'

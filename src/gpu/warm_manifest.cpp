@@ -686,6 +686,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS_MB", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_LARGE_PAGES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LDS_WAVE_FENCES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LEARNED_FALLBACK", WarmEnvCacheClass::kCacheAffecting},
         // Issue #930: the in-memory byte cap of the lift cache drops resident

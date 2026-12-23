@@ -1641,6 +1641,25 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_vulkan_present_ext_host)
     add_test(NAME test_vulkan_present_ext_host COMMAND test_vulkan_present_ext_host)
     set_tests_properties(test_vulkan_present_ext_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
+    # Issue #1074: portable host checks for the Linux runtime parity paths:
+    # POSIX shm_open/mmap ChildRunState round-trip and teardown, sched_getaffinity
+    # and sched_setaffinity SoftCpuSet save/restore, and the SYS_futex_waitv
+    # multi-wait helper with its ENOSYS fallback.
+    add_executable(test_runtime_parity_host EXCLUDE_FROM_ALL
+        tests/test_runtime_parity_host.cpp
+        src/runtime/child_run_state.cpp
+        src/core/thread_placement.cpp
+        src/kernel/xruntime.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_runtime_parity_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_runtime_parity_host PRIVATE Threads::Threads rt)
+    blackwall_enable_warnings(test_runtime_parity_host)
+    add_test(NAME test_runtime_parity_host COMMAND test_runtime_parity_host)
+    set_tests_properties(test_runtime_parity_host PROPERTIES LABELS "linux-safe;cpu")
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)

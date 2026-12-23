@@ -1001,6 +1001,42 @@ void TestHostSoftCpuSetLive() {
     CHECK(state.restored);
 }
 
+#if defined(__linux__)
+void TestHostSoftCpuSetLinuxSaveRestore() {
+    const blackwall::SoftCpuSetOps ops = blackwall::HostSoftCpuSetOps();
+    CHECK(ops.query_thread_cpu_sets != nullptr);
+    CHECK(ops.select_thread_cpu_sets != nullptr);
+    CHECK(ops.resolve_processor_cpu_set != nullptr);
+    std::vector<uint32_t> prior;
+    CHECK(ops.query_thread_cpu_sets(ops.context, nullptr, &prior));
+    CHECK(!prior.empty());
+    if (prior.size() >= 2u) {
+        const std::vector<uint32_t> narrowed = {prior[0]};
+        CHECK(ops.select_thread_cpu_sets(ops.context, nullptr, narrowed));
+        std::vector<uint32_t> readback;
+        CHECK(ops.query_thread_cpu_sets(ops.context, nullptr, &readback));
+        CHECK(readback == narrowed);
+        CHECK(ops.select_thread_cpu_sets(ops.context, nullptr, prior));
+        CHECK(ops.query_thread_cpu_sets(ops.context, nullptr, &readback));
+        CHECK(readback == prior);
+    }
+    const blackwall::SoftCpuSetPartition partition =
+        blackwall::PlanSoftCpuSetPartition(blackwall::QueryHostTopology());
+    if (!partition.complete()) return;
+    blackwall::SoftCpuSetState state;
+    const blackwall::SoftCpuSetApplyResult applied = blackwall::ApplyHostSoftCpuSetPartition(
+        partition, blackwall::SoftCpuSetGroup::Frame, nullptr, &state);
+    if (!applied.applied) return;
+    CHECK(state.saved);
+    CHECK(state.applied);
+    CHECK(blackwall::RestoreHostSoftCpuSetSelection(&state, nullptr));
+    CHECK(state.restored);
+    std::vector<uint32_t> after;
+    CHECK(ops.query_thread_cpu_sets(ops.context, nullptr, &after));
+    CHECK(after == prior);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1024,6 +1060,9 @@ int main() {
 #if defined(_WIN32)
     TestI1014SharedPlacementFreshView();
     TestHostSoftCpuSetLive();
+#endif
+#if defined(__linux__)
+    TestHostSoftCpuSetLinuxSaveRestore();
 #endif
 
     if (g_failures == 0) {

@@ -112,6 +112,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_XMEM_HUGE_CODE_PAGES", "memory mapping policy, armed through its environment switch"},
     {"BLACKWALL_IMMUTABLE_RANGE_TRACKING", "memory coherence policy, armed through its environment switch"},
     {"BLACKWALL_IMPACT_STATS", "per-call impact statistics, not a title behaviour"},
+    {"BLACKWALL_LARGE_PAGES", "memory allocation policy, armed through its environment switch"},
     {"BLACKWALL_LIST_CLOSE_TRANSIENT_CONST", "memory coherence policy, armed through its environment switch"},
     {"BLACKWALL_LOOP_PHI_WIRING", "shader translation option, armed through its environment switch"},
     {"BLACKWALL_LOOP_REPORT", "shader translation report, not a title behaviour"},

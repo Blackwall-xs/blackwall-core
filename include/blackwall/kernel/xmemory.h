@@ -88,6 +88,9 @@ struct UnifiedMemoryBlock {
     size_t phys_offset = 0;
     // The memory is watched: the pages the title wrote are known.
     bool write_watched = false;
+    // Issue #1074: the host pointer came from VirtualAlloc with MEM_LARGE_PAGES
+    // and is released with VirtualFree rather than the aligned allocator.
+    bool host_virtual_alloc = false;
 };
 
 // Emulates Scarlett's unified CPU/GPU virtual address space (64KB/2MB/4MB title memory pools

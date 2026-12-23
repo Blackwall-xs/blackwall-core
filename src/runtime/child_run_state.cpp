@@ -21,6 +21,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace blackwall::runtime {
@@ -96,6 +102,37 @@ void EndSeqlockWrite(SharedChildRunState* page) noexcept {
 constexpr uint64_t kChildRunStateServedPollsOne = 1ull;
 constexpr uint64_t kChildRunStateServedReadingsOne = 1ull << 32;
 
+void InitializeSharedPage(SharedChildRunState* page) noexcept {
+    page->ready.store(0u, std::memory_order_relaxed);
+    page->frames_presented.store(0, std::memory_order_relaxed);
+    page->frames_refused.store(0, std::memory_order_relaxed);
+    page->max_frames_stops.store(0, std::memory_order_relaxed);
+    page->last_present_tick_ms.store(0, std::memory_order_relaxed);
+    page->input_presented_frames.store(0, std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kChildRunStateInputKindCount; ++k) {
+        page->input_devices_connected[k].store(0, std::memory_order_relaxed);
+        page->input_disconnects[k].store(0, std::memory_order_relaxed);
+        page->input_served[k].store(0, std::memory_order_relaxed);
+        page->input_changes[k].store(0, std::memory_order_relaxed);
+    }
+    page->input_change_total.store(0, std::memory_order_relaxed);
+    page->save_present.store(0, std::memory_order_relaxed);
+    page->save_write_count.store(0, std::memory_order_relaxed);
+    page->save_readback_count.store(0, std::memory_order_relaxed);
+    page->save_bytes_written.store(0, std::memory_order_relaxed);
+    page->save_sequence.store(0, std::memory_order_relaxed);
+    page->save_readback_ok.store(0, std::memory_order_relaxed);
+    page->save_restart_ok.store(0, std::memory_order_relaxed);
+    page->save_restart_cross_process.store(0, std::memory_order_relaxed);
+    page->save_ledger_ignored.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < kChildRunStateSaveKeyCapacity; ++i) {
+        page->save_key[i].store(0u, std::memory_order_relaxed);
+    }
+    page->seqlock.store(0u, std::memory_order_relaxed);
+    page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
+    page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
+}
+
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "the child run-state page needs lock-free 64-bit atomics");
 static_assert(std::atomic<int64_t>::is_always_lock_free,
@@ -104,7 +141,11 @@ static_assert(std::atomic<int64_t>::is_always_lock_free,
 // The page name prefix the parent builds: Local\ namespace, the build name and
 // the parent process id plus a per-process counter, so two pages of one parent
 // never collide and no other process can guess a name accidentally.
+#if defined(_WIN32)
 constexpr const char kPageNamePrefix[] = "Local\\BlackwallChildRunState-";
+#else
+constexpr const char kPageNamePrefix[] = "/BlackwallChildRunState-";
+#endif
 
 // The child module's cached answer: -1 undecided, 0 off, 1 mapped. The page
 // pointer and the mapping handle stay for the life of the module so the page
@@ -129,9 +170,9 @@ SharedChildRunState* OpenChildPage() {
     if (again == 1) return g_child_page.load(std::memory_order_relaxed);
 
     SharedChildRunState* page = nullptr;
-#if defined(_WIN32)
     const char* name = std::getenv(kChildRunStateSwitchName);
     if (name != nullptr && name[0] != '\0') {
+#if defined(_WIN32)
         wchar_t wide[128] = {};
         size_t length = 0;
         for (; name[length] != '\0' && length + 1 < sizeof(wide) / sizeof(wide[0]); ++length) {
@@ -163,8 +204,37 @@ SharedChildRunState* OpenChildPage() {
                 CloseHandle(mapping);
             }
         }
-    }
+#else
+        // POSIX parity: open the parent's named shared-memory object, check its
+        // length and layout, map it MAP_SHARED and close the descriptor because
+        // the mapping keeps the object alive.
+        const int fd = shm_open(name, O_RDWR, 0600);
+        if (fd >= 0) {
+            struct stat info {};
+            const bool sized = fstat(fd, &info) == 0 &&
+                               info.st_size >= static_cast<off_t>(sizeof(SharedChildRunState));
+            if (sized) {
+                void* view = mmap(nullptr, sizeof(SharedChildRunState), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, 0);
+                if (view != MAP_FAILED) {
+                    SharedChildRunState* candidate = static_cast<SharedChildRunState*>(view);
+                    const bool valid =
+                        candidate->magic.load(std::memory_order_acquire) ==
+                            kChildRunStateMagicValue &&
+                        candidate->version.load(std::memory_order_relaxed) ==
+                            kChildRunStateVersionValue;
+                    if (valid) {
+                        page = candidate;
+                        candidate->ready.store(1u, std::memory_order_release);
+                    } else {
+                        munmap(view, sizeof(SharedChildRunState));
+                    }
+                }
+            }
+            close(fd);
+        }
 #endif
+    }
     g_child_page.store(page, std::memory_order_release);
     g_child_state.store(page != nullptr ? 1 : 0, std::memory_order_release);
     return page;
@@ -297,6 +367,10 @@ void ChildRunStateResetForTest() {
         CloseHandle(static_cast<HANDLE>(g_child_mapping));
         g_child_mapping = nullptr;
     }
+#else
+    if (g_child_page.load(std::memory_order_relaxed) != nullptr) {
+        munmap(g_child_page.load(std::memory_order_relaxed), sizeof(SharedChildRunState));
+    }
 #endif
     g_child_page.store(nullptr, std::memory_order_relaxed);
     g_child_state.store(-1, std::memory_order_relaxed);
@@ -314,6 +388,19 @@ ChildRunStatePage::~ChildRunStatePage() {
         CloseHandle(static_cast<HANDLE>(mapping_));
         mapping_ = nullptr;
     }
+#else
+    if (view_ != nullptr) {
+        munmap(view_, sizeof(SharedChildRunState));
+        view_ = nullptr;
+    }
+    if (descriptor_ >= 0) {
+        close(descriptor_);
+        descriptor_ = -1;
+    }
+    if (!name_.empty()) {
+        shm_unlink(name_.c_str());
+        name_.clear();
+    }
 #endif
 }
 
@@ -326,13 +413,13 @@ bool ChildRunStatePage::Create() {
     std::snprintf(ascii, sizeof(ascii), "%s%lu-%lu", kPageNamePrefix,
                   static_cast<unsigned long>(GetCurrentProcessId()),
                   static_cast<unsigned long>(serial));
-    if (ascii[0] == '\0') return false;
+    if (ascii[0] == 0) return false;
     wchar_t wide[128] = {};
     size_t length = 0;
-    for (; ascii[length] != '\0' && length + 1 < sizeof(wide) / sizeof(wide[0]); ++length) {
+    for (; ascii[length] != 0 && length + 1 < sizeof(wide) / sizeof(wide[0]); ++length) {
         wide[length] = static_cast<wchar_t>(static_cast<unsigned char>(ascii[length]));
     }
-    wide[length] = L'\0';
+    wide[length] = 0;
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                         sizeof(SharedChildRunState), wide);
     if (mapping == nullptr || mapping == INVALID_HANDLE_VALUE) return false;
@@ -341,40 +428,44 @@ bool ChildRunStatePage::Create() {
         CloseHandle(mapping);
         return false;
     }
-    SharedChildRunState* page = static_cast<SharedChildRunState*>(view);
-    page->ready.store(0u, std::memory_order_relaxed);
-    page->frames_presented.store(0, std::memory_order_relaxed);
-    page->frames_refused.store(0, std::memory_order_relaxed);
-    page->max_frames_stops.store(0, std::memory_order_relaxed);
-    page->last_present_tick_ms.store(0, std::memory_order_relaxed);
-    page->input_presented_frames.store(0, std::memory_order_relaxed);
-    for (uint32_t k = 0; k < kChildRunStateInputKindCount; ++k) {
-        page->input_devices_connected[k].store(0, std::memory_order_relaxed);
-        page->input_disconnects[k].store(0, std::memory_order_relaxed);
-        page->input_served[k].store(0, std::memory_order_relaxed);
-        page->input_changes[k].store(0, std::memory_order_relaxed);
-    }
-    page->input_change_total.store(0, std::memory_order_relaxed);
-    page->save_present.store(0, std::memory_order_relaxed);
-    page->save_write_count.store(0, std::memory_order_relaxed);
-    page->save_readback_count.store(0, std::memory_order_relaxed);
-    page->save_bytes_written.store(0, std::memory_order_relaxed);
-    page->save_sequence.store(0, std::memory_order_relaxed);
-    page->save_readback_ok.store(0, std::memory_order_relaxed);
-    page->save_restart_ok.store(0, std::memory_order_relaxed);
-    page->save_restart_cross_process.store(0, std::memory_order_relaxed);
-    page->save_ledger_ignored.store(0, std::memory_order_relaxed);
-    for (size_t i = 0; i < kChildRunStateSaveKeyCapacity; ++i) {
-        page->save_key[i].store(0u, std::memory_order_relaxed);
-    }
-    page->seqlock.store(0u, std::memory_order_relaxed);
-    page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
-    page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
+    InitializeSharedPage(static_cast<SharedChildRunState*>(view));
     mapping_ = mapping;
     view_ = view;
     name_ = ascii;
     return true;
 #else
+    if (view_ != nullptr) return true;
+    static std::atomic<uint32_t> page_counter{0};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint32_t serial = page_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+        char ascii[128] = {};
+        const int written = std::snprintf(ascii, sizeof(ascii), "%s%ld-%u", kPageNamePrefix,
+                                          static_cast<long>(getpid()),
+                                          static_cast<unsigned>(serial));
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(ascii)) return false;
+        const int fd = shm_open(ascii, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        if (ftruncate(fd, static_cast<off_t>(sizeof(SharedChildRunState))) != 0) {
+            close(fd);
+            shm_unlink(ascii);
+            return false;
+        }
+        void* view = mmap(nullptr, sizeof(SharedChildRunState), PROT_READ | PROT_WRITE, MAP_SHARED,
+                          fd, 0);
+        if (view == MAP_FAILED) {
+            close(fd);
+            shm_unlink(ascii);
+            return false;
+        }
+        InitializeSharedPage(static_cast<SharedChildRunState*>(view));
+        descriptor_ = fd;
+        view_ = view;
+        name_ = ascii;
+        return true;
+    }
     return false;
 #endif
 }
