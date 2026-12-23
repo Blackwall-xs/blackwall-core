@@ -168,11 +168,14 @@ constexpr uint32_t kDualSenseBluetoothReportBytes = 78;
 // USB (DualSense, report 0x02, 48 bytes)
 //   [0] report id, [1] flags 0x03 (rumble and trigger feedback enabled),
 //   [2] flags 0x00, [3] high-frequency motor, [4] low-frequency motor,
-//   [5] right-trigger motor, [6] left-trigger motor, the rest zero.
+//   [11..21] right adaptive trigger payload, [22..32] left adaptive trigger
+//   payload, the rest zero.
 // Bluetooth (DualSense, report 0x31, 78 bytes)
-//   [0] report id, [1] sequence tag 0x10, then the USB report from [1] on
-//   (47 bytes: its flags and motor bytes end up at [2] through [7]), the rest
-//   zero.
+//   [0] report id, [1] sequence tag 0x10, then the USB common block from [1] on
+//   shifted by one byte ([2] flags, [3] flags 0x00, [4] high motor, [5] low
+//   motor, [12..22] right trigger payload, [23..33] left trigger payload), the
+//   rest zero, and a 4-byte little-endian CRC-32 trailer at [74..77] over the
+//   0xA2 HID output header byte and bytes [0..73].
 //
 // A pad without a motor leaves that byte at zero rather than dropping the
 // report: a title that sets only the trigger motors still reaches the pad.

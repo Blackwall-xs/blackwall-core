@@ -1567,8 +1567,14 @@ constexpr uint16_t kPreferredLocalUdpMultiplayerPort = 3074;
 // first byte, the cost policy in the second, and the network-initialized flag a
 // title polls at +0x0c.
 constexpr size_t kConnectivityHintBytes = 16;
+constexpr uint8_t kConnectivityLevelLocalOnly = 1;
 constexpr uint8_t kConnectivityLevelInternetAccess = 2;
 constexpr uint8_t kConnectivityCostUnrestricted = 0;
+
+// The transport only reaches the internet when the host socket path is enabled
+// with BLACKWALL_NET_HOST_SOCKETS=1, the same exact value the HTTP shims read.
+// Without it the shim answers from its offline fallback.
+bool HostSocketsEnabled() { return EnvironmentValue("BLACKWALL_NET_HOST_SOCKETS") == "1"; }
 
 // XNetworkingSecurityInformation: the shim reports no restriction of its own, so
 // every field is zero and a title that reads it sees "the host decides".
@@ -1596,11 +1602,12 @@ XGameResult BLACKWALL_GDK_CALLBACK NetworkQueryPreferredLocalUdpMultiplayerPort(
     return XGR_S_OK;
 }
 
-// Slots 8 and 15: the level on its own and the whole hint. The transport is a
-// host socket that answers, so every read reports internet access.
+// Slots 8 and 15: the level on its own and the whole hint. Internet access is
+// reported only when host sockets are enabled; otherwise the shim is on its
+// offline fallback and reports local-only connectivity.
 XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityLevel(void* /*self*/, uint32_t* level) {
     if (!level) return XGR_E_POINTER;
-    *level = kConnectivityLevelInternetAccess;
+    *level = HostSocketsEnabled() ? kConnectivityLevelInternetAccess : kConnectivityLevelLocalOnly;
     return XGR_S_OK;
 }
 
@@ -1608,7 +1615,7 @@ XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityHint(void* /*self*/, vo
     if (!hint) return XGR_E_POINTER;
     auto* bytes = static_cast<uint8_t*>(hint);
     std::memset(bytes, 0, kConnectivityHintBytes);
-    bytes[0] = kConnectivityLevelInternetAccess;
+    bytes[0] = HostSocketsEnabled() ? kConnectivityLevelInternetAccess : kConnectivityLevelLocalOnly;
     bytes[1] = kConnectivityCostUnrestricted;
     bytes[0x0c] = 1;  // networkInitialized
     return XGR_S_OK;
@@ -1628,11 +1635,12 @@ XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityCostPolicy(void* /*self
     return XGR_S_OK;
 }
 
-// Slots 20: the shim never terminates TLS itself, so there is no certificate
-// for it to verify and the answer is that the check passed.
+// Slot 20: the shim never terminates TLS itself and has no certificate chain to
+// check, so a title that asks is told the operation is not implemented instead
+// of being told its certificate was verified.
 XGameResult BLACKWALL_GDK_CALLBACK NetworkVerifyServerCertificate(void* /*self*/, const char* /*host*/,
                                                                 const void* /*certificate*/) {
-    return XGR_S_OK;
+    return XGR_E_NOTIMPL;
 }
 
 // Slot 23.
@@ -2157,14 +2165,17 @@ int32_t BLACKWALL_GDK_CALLBACK DisplayTryEnableHdr(void*, uint32_t* out_result, 
     (void)out_meta;
     return XGR_S_OK;
 }
-XGameResult BLACKWALL_GDK_CALLBACK DisplayLaunchUri(void*, XUserHandle, const char*) { return XGR_S_OK; }
+// The shim has no shell to hand a URI to, so launching one is refused as
+// unimplemented rather than reported as done.
+XGameResult BLACKWALL_GDK_CALLBACK DisplayLaunchUri(void*, XUserHandle, const char*) { return XGR_E_NOTIMPL; }
 XGameResult BLACKWALL_GDK_CALLBACK DisplayAcquireDeferral(void*, void** out_def) {
     if (!out_def) return XGR_E_INVALIDARG;
     *out_def = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
     return XGR_S_OK;
 }
 void BLACKWALL_GDK_CALLBACK DisplayCloseDeferral(void*, void*) {}
-XGameResult BLACKWALL_GDK_CALLBACK DisplayTakeScreenshot(void*, const char*) { return XGR_S_OK; }
+// No capture path exists, so a screenshot request is refused as unimplemented.
+XGameResult BLACKWALL_GDK_CALLBACK DisplayTakeScreenshot(void*, const char*) { return XGR_E_NOTIMPL; }
 
 const Slot kHdrVtbl[5] = {
     reinterpret_cast<Slot>(&TableQueryInterface),

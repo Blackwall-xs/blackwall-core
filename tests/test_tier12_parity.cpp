@@ -13,6 +13,7 @@
 #include "blackwall/loader/console_insn.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -47,6 +48,18 @@ Fn Slot(void* obj, int index) {
 }
 
 void BLACKWALL_GDK_CALLBACK DummyAppStateCb(uint8_t, void*) {}
+
+void SetEnvVar(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
 
 }  // namespace
 
@@ -149,11 +162,17 @@ int main() {
         constexpr Guid kApiShell = {0x1B339674u, 0x328Du, 0x4283u, {0xA2, 0x00, 0x31, 0x71, 0xF1, 0x8D, 0x36, 0x39}};
         void* shell = nullptr;
         CHECK(QueryApiImpl(&kApiShell, &kApiShell, &shell) == XGR_S_OK && shell != nullptr);
+        // There is no shell to launch a URI in: the slot reports E_NOTIMPL
+        // instead of claiming the launch succeeded.
+        using FnLaunchUri = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XUserHandle, const char*);
+        CHECK(Slot<FnLaunchUri>(shell, 3)(shell, nullptr, "https://example.invalid") == XGR_E_NOTIMPL);
         CHECK(Slot<FnRelease>(shell, 2)(shell) == 0u);
 
         constexpr Guid kApiCapture = {0xA4F1AEE2u, 0x4BF1u, 0x4485u, {0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27}};
         void* cap = nullptr;
         CHECK(QueryApiImpl(&kApiCapture, &kApiCapture, &cap) == XGR_S_OK && cap != nullptr);
+        using FnScreenshot = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*);
+        CHECK(Slot<FnScreenshot>(cap, 3)(cap, "shot.png") == XGR_E_NOTIMPL);
         CHECK(Slot<FnRelease>(cap, 2)(cap) == 0u);
 
         // XSpeechSynthesizer
@@ -330,17 +349,39 @@ int main() {
         uint16_t port = 0;
         CHECK(Slot<FnPort>(network, 5)(network, nullptr, &port) == XGR_S_OK && port == 3074u);
         CHECK(Slot<FnPort>(network, 5)(network, nullptr, nullptr) == XGR_E_POINTER);
+        // Connectivity is gated on BLACKWALL_NET_HOST_SOCKETS: with host sockets
+        // off (the default) the shim is on its offline fallback and reports
+        // local-only connectivity, and only an exact "1" reports internet access.
+        auto* get_level = Slot<FnLevel>(network, 8);
+        auto* get_hint = Slot<FnHint>(network, 15);
+        SetEnvVar("BLACKWALL_NET_HOST_SOCKETS", "");
         uint32_t level = 0;
-        CHECK(Slot<FnLevel>(network, 8)(network, &level) == XGR_S_OK);
-        CHECK(level == 2u);  // XNetworkingConnectivityLevelHint_InternetAccess
+        CHECK(get_level(network, &level) == XGR_S_OK && level == 1u);  // local-only
+        uint8_t offline_hint[16] = {};
+        CHECK(get_hint(network, offline_hint) == XGR_S_OK);
+        CHECK(offline_hint[0] == 1u && offline_hint[1] == 0u && offline_hint[0x0c] == 1u);
+        CHECK(get_level(network, nullptr) == XGR_E_POINTER);
+
+        SetEnvVar("BLACKWALL_NET_HOST_SOCKETS", "1");
+        CHECK(get_level(network, &level) == XGR_S_OK && level == 2u);
+        uint8_t hint[16] = {};
+        CHECK(get_hint(network, hint) == XGR_S_OK);
+        CHECK(hint[0] == 2u && hint[1] == 0u && hint[0x0c] == 1u);
         uint32_t cost = 99u;
         CHECK(Slot<FnLevel>(network, 13)(network, &cost) == XGR_S_OK && cost == 0u);
         bool initialized = false;
         CHECK(Slot<FnBoolOut>(network, 9)(network, &initialized) == XGR_S_OK && initialized);
-        uint8_t hint[16] = {};
-        CHECK(Slot<FnHint>(network, 15)(network, hint) == XGR_S_OK);
-        CHECK(hint[0] == 2u && hint[1] == 0u && hint[0x0c] == 1u);
-        CHECK(Slot<FnHint>(network, 15)(network, nullptr) == XGR_E_POINTER);
+        CHECK(get_hint(network, nullptr) == XGR_E_POINTER);
+
+        // Any value other than exact "1" (such as "0" or "true") stays offline.
+        SetEnvVar("BLACKWALL_NET_HOST_SOCKETS", "true");
+        CHECK(get_level(network, &level) == XGR_S_OK && level == 1u);
+        SetEnvVar("BLACKWALL_NET_HOST_SOCKETS", "");
+
+        // Certificate verification has no TLS stack behind it, so the slot
+        // refuses as unimplemented instead of claiming a verified chain.
+        using FnVerifyCert = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, const void*);
+        CHECK(Slot<FnVerifyCert>(network, 20)(network, "example.invalid", nullptr) == XGR_E_NOTIMPL);
 
         // The three change notifications hand out tokens and accept them back.
         XTaskQueueRegistrationToken level_token{};
