@@ -1662,6 +1662,11 @@ target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
 target_link_libraries(test_xtaskqueue_xasync PRIVATE xgameruntime)
 blackwall_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
+if(WIN32)
+    # Issue #1070: the regression half drives a synthetic shim device and
+    # BlackwallShutdownD3D12Shim through the d3d12_xs shim.
+    target_link_libraries(test_d3d12_warp PRIVATE d3d12_xs)
+endif()
 blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
 target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_d3d12_core_probe)

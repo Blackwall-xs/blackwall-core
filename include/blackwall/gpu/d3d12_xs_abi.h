@@ -267,6 +267,13 @@ BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeat
 // reference is counted; the caller releases it.
 BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 
+// Issue #1070: releases every device the run left open and the COM-held shim
+// state that hangs off it, while d3d12_xs.dll and the host graphics stack are
+// still loaded and the Windows loader lock is not held. The runner calls this
+// before a boot returns so nothing left is released from DLL_PROCESS_DETACH.
+// A second call is a no-op.
+BLACKWALL_D3D12_API void BLACKWALL_GDK_CALLBACK BlackwallShutdownD3D12Shim(void);
+
 // ---------------------------------------------------------------------------
 // Blackwall synthetic handle-based test harness APIs (NOT retail Xbox ABI)
 // ---------------------------------------------------------------------------

@@ -117,6 +117,16 @@
 #include <dxgi1_6.h>
 #endif
 
+// Issue #1070: set in DllMain at DLL_PROCESS_DETACH. Releasing a D3D12 COM
+// object then runs under the Windows loader lock beside the host WARP driver's
+// own teardown, where the release can fault. Teardown paths consult this flag
+// and leak what is left instead; BlackwallShutdownD3D12Shim releases devices
+// earlier, while the module and its host graphics stack are still alive.
+std::atomic<bool> g_d3d12_shim_process_detach{false};
+bool D3D12ShimDetaching() {
+    return g_d3d12_shim_process_detach.load(std::memory_order_acquire);
+}
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define BLACKWALL_RETURN_ADDRESS() _ReturnAddress()
@@ -363,18 +373,12 @@ namespace {
 static thread_local blackwall::gpu::DescriptorStagingRing* g_thread_rtv_ring = nullptr;
 static thread_local blackwall::gpu::DescriptorStagingRing* g_thread_dsv_ring = nullptr;
 // A COM interface pointer is not the allocation the object lives in, and its
-// lifetime belongs to the reference count, so the staging heaps are released
-// through the vtable rather than deleted. Deleting one through the interface
-// pointer freed an address inside the host object's allocation when a thread
-// exited, which corrupted the heap and faulted later during process teardown.
-struct ComReleaseDeleter {
-    template <typename T>
-    void operator()(T* object) const noexcept {
-        if (object != nullptr) object->Release();
-    }
-};
-static thread_local std::unique_ptr<ID3D12DescriptorHeap, ComReleaseDeleter> g_thread_rtv_heap;
-static thread_local std::unique_ptr<ID3D12DescriptorHeap, ComReleaseDeleter> g_thread_dsv_heap;
+// lifetime belongs to the reference count. Issue #1070: these staging heaps are
+// process-lifetime and intentionally never released. A thread_local owner
+// released them at thread exit, which for the main thread is process teardown
+// under the Windows loader lock and can fault in the host WARP driver.
+static thread_local ID3D12DescriptorHeap* g_thread_rtv_heap = nullptr;
+static thread_local ID3D12DescriptorHeap* g_thread_dsv_heap = nullptr;
 static thread_local D3D12_CPU_DESCRIPTOR_HANDLE g_thread_rtv_start = {};
 static thread_local D3D12_CPU_DESCRIPTOR_HANDLE g_thread_dsv_start = {};
 
@@ -389,7 +393,7 @@ static blackwall::gpu::DescriptorStagingRing& GetThreadRTVRing(uint32_t capacity
         desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ID3D12DescriptorHeap* heap = nullptr;
         if (SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)))) {
-            g_thread_rtv_heap.reset(heap);
+            g_thread_rtv_heap = heap;
             g_thread_rtv_start = heap->GetCPUDescriptorHandleForHeapStart();
         }
     }
@@ -407,7 +411,7 @@ static blackwall::gpu::DescriptorStagingRing& GetThreadDSVRing(uint32_t capacity
         desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ID3D12DescriptorHeap* heap = nullptr;
         if (SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)))) {
-            g_thread_dsv_heap.reset(heap);
+            g_thread_dsv_heap = heap;
             g_thread_dsv_start = heap->GetCPUDescriptorHandleForHeapStart();
         }
     }
@@ -502,6 +506,7 @@ struct AccelerationStructureEntry {
     ID3D12Resource* dxr_scratch_buffer = nullptr;
     ID3D12Resource* dxr_input_buffer = nullptr;
     ~AccelerationStructureEntry() {
+        if (D3D12ShimDetaching()) return;
         if (dxr_as_buffer) dxr_as_buffer->Release();
         if (dxr_scratch_buffer) dxr_scratch_buffer->Release();
         if (dxr_input_buffer) dxr_input_buffer->Release();
@@ -589,6 +594,7 @@ struct RootSignatureEntry {
     // built the first time a state under the plain signature is refused.
     std::vector<uint8_t> serialized;
     ~RootSignatureEntry() {
+        if (D3D12ShimDetaching()) return;
         for (RootParameterBinding& b : bindings) {
             if (b.metadata_buffer) {
                 b.metadata_buffer->Release();
@@ -619,6 +625,7 @@ struct DescriptorHeapEntry {
 #if defined(_WIN32)
     ID3D12DescriptorHeap* native = nullptr;
     ~DescriptorHeapEntry() {
+        if (D3D12ShimDetaching()) return;
         if (native) native->Release();
     }
 #endif
@@ -644,6 +651,7 @@ struct PipelineStateEntry {
     ID3D12PipelineState* native = nullptr;
     ID3D12StateObject* native_state_object = nullptr;
     ~PipelineStateEntry() {
+        if (D3D12ShimDetaching()) return;
         if (native_state_object) native_state_object->Release();
         if (native) native->Release();
     }
@@ -1398,7 +1406,16 @@ uint64_t g_next_handle = 0x12000001ull;
 // Issue #1016: a device state is held by reference count, so a caller that
 // looks the state up can drop `g_mutex` before doing disk I/O on its blob cache
 // while the state stays alive. The map's own lock guards the lookup only.
-std::unordered_map<uint64_t, std::shared_ptr<D3D12XsDeviceState>> g_devices;
+// Issue #1070: the table is an intentionally leaked process-lifetime singleton.
+// Destroying it from DLL_PROCESS_DETACH released D3D12Backend, ID3D12Fence and
+// ID3D12PipelineState COM references under the Windows loader lock, which
+// faulted in the host WARP driver's own teardown. The runner drains it first
+// through BlackwallShutdownD3D12Shim; anything left at detach is leaked.
+std::unordered_map<uint64_t, std::shared_ptr<D3D12XsDeviceState>>& DeviceTable() {
+    static auto* devices =
+        new std::unordered_map<uint64_t, std::shared_ptr<D3D12XsDeviceState>>();
+    return *devices;
+}
 std::atomic<uint32_t> g_process_debug_flags{0};
 
 // Issue #1016: one reference on the device state behind a handle, or an empty
@@ -1408,8 +1425,8 @@ std::atomic<uint32_t> g_process_debug_flags{0};
 std::shared_ptr<D3D12XsDeviceState> DeviceStateRef(uint64_t device_handle) {
     if (device_handle == 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return nullptr;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return nullptr;
     return it->second;
 }
 
@@ -1462,8 +1479,8 @@ std::shared_ptr<const blackwall::gpu::LearnedShaderFallback> LearnedFallbackTabl
 // this, because the mutex is not recursive.
 TdrTracker* TdrOfDeviceHandle(uint64_t device_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return nullptr;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return nullptr;
     return &it->second->tdr;
 }
 
@@ -1894,8 +1911,8 @@ void ArmLiveFrameGpuTicksForHandleDevice(uint64_t device_handle, void* frame_que
     ID3D12Device* native = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(device_handle);
-        if (it != g_devices.end() && it->second->backend) {
+        auto it = DeviceTable().find(device_handle);
+        if (it != DeviceTable().end() && it->second->backend) {
             native = static_cast<ID3D12Device*>(it->second->backend->NativeDevice());
         }
     }
@@ -2377,8 +2394,8 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
             std::vector<uint64_t> handles;
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
-                handles.reserve(g_devices.size());
-                for (const auto& entry : g_devices) handles.push_back(entry.first);
+                handles.reserve(DeviceTable().size());
+                for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
             }
             for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
             RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
@@ -3440,6 +3457,7 @@ struct XboxDXGIOutputProxy {
     std::mutex private_data_mutex;
     std::vector<std::pair<PrivateDataKey, PrivateDataValue>> private_data;
     ~XboxDXGIOutputProxy() {
+        if (D3D12ShimDetaching()) return;
         if (pc_output) pc_output->Release();
         for (auto& entry : private_data) {
             if (entry.second.interface_ptr) entry.second.interface_ptr->Release();
@@ -4869,6 +4887,7 @@ struct KeptTwinGraphicsState {
     ID3D12RootSignature* root_sig = nullptr;
 
     ~KeptTwinGraphicsState() {
+        if (D3D12ShimDetaching()) return;
         if (root_sig) root_sig->Release();
     }
 
@@ -4888,6 +4907,7 @@ struct KeptTwinComputeState {
     ID3D12RootSignature* root_sig = nullptr;
 
     ~KeptTwinComputeState() {
+        if (D3D12ShimDetaching()) return;
         if (root_sig) root_sig->Release();
     }
 
@@ -5181,6 +5201,7 @@ struct XboxD3D12PipelineLibraryProxy {
     // The host device the library was made on, which is what GetDevice answers.
     ID3D12Device* device = nullptr;
     ~XboxD3D12PipelineLibraryProxy() {
+        if (D3D12ShimDetaching()) return;
         if (native) native->Release();
         if (device) device->Release();
     }
@@ -5218,6 +5239,19 @@ blackwall::gpu::PipelineStallStats ShimPipelineStallStats();
 // above and holds the host device reference that object carries.
 #if defined(_WIN32)
 D3D12XsDeviceState::~D3D12XsDeviceState() {
+    if (D3D12ShimDetaching()) {
+        // Issue #1070: module detach runs under the Windows loader lock. Leak
+        // every COM owner instead of releasing it here.
+        backend.release();
+        vk_backend.release();
+        vulkan_presenter.release();
+        preload_run.reset();
+        active_library = nullptr;
+        spill_arena = nullptr;
+        present_sync.clear();
+        pso_cache.clear();
+        return;
+    }
     // i378: armed workers drain before the device goes away. A compile still
     // running or still queued holds the host device pointer this teardown is
     // about to release, and a queued one would run against a dead device.
@@ -5491,14 +5525,18 @@ blackwall::gpu::PipelineCompileGrace& ShimPipelineCompileGrace() {
 }
 
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
-    static blackwall::gpu::PipelineWorkerPool pool(
+    // Issue #1070: intentionally leaked process-lifetime singleton. Its jobs
+    // capture D3D12 root signature and device references, and destroying the
+    // pool inside DLL_PROCESS_DETACH would release them under the Windows
+    // loader lock.
+    static auto* pool = new blackwall::gpu::PipelineWorkerPool(
         ShimPipelineWorkers(), ShimPipelineWaitMs(),
         blackwall::gpu::kDefaultSlowPipelineMicros, blackwall::gpu::kDefaultBadPipelineStrikes);
     static const bool family_armed =
-        (pool.SetFamilyPrefetchArmed(ShimPipelineFamilyPrefetchArmed()), true);
+        (pool->SetFamilyPrefetchArmed(ShimPipelineFamilyPrefetchArmed()), true);
     (void)family_armed;
     static const bool cull_chain_armed =
-        (pool.SetCullChainProtectionArmed(ShimCullChainProtectArmed()), true);
+        (pool->SetCullChainProtectionArmed(ShimCullChainProtectArmed()), true);
     (void)cull_chain_armed;
     // i378: the arming decision is logged once, at the pool's first use.
     static const bool logged = []() {
@@ -5521,7 +5559,7 @@ blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
         return true;
     }();
     (void)logged;
-    return pool;
+    return *pool;
 }
 
 // ---------------------------------------------------------------------------
@@ -5608,10 +5646,13 @@ void LogPipelineCompileStalled(uint64_t state, uint32_t wait_ms, uint32_t slot,
 }
 
 blackwall::gpu::PipelineCompileDispatcher& ShimPipelineStallDispatcher() {
-    static blackwall::gpu::PipelineCompileDispatcher dispatcher(
+    // Issue #1070: intentionally leaked process-lifetime singleton, like the
+    // worker pool beside it: its parked jobs retain D3D12 device references and
+    // must not be released inside DLL_PROCESS_DETACH under the loader lock.
+    static auto* dispatcher = new blackwall::gpu::PipelineCompileDispatcher(
         DriverCompileGate(),
         blackwall::gpu::PipelineCompileDispatcher::Hooks{&LogPipelineCompileStalled});
-    return dispatcher;
+    return *dispatcher;
 }
 
 // The dispatcher's counters, read without constructing it while the bound is
@@ -6679,6 +6720,10 @@ struct DeferredGraphicsPipeline {
     ID3D12PipelineState* result = nullptr;
     HRESULT hr = E_FAIL;
     ~DeferredGraphicsPipeline() {
+        if (D3D12ShimDetaching()) {
+            result = nullptr;
+            return;
+        }
         if (result) {
             result->Release();
             result = nullptr;
@@ -6695,8 +6740,12 @@ struct DeferredGraphicsPipeline {
 // is dropped and a later retry falls back to the compile-inline path it had
 // before. One per process.
 blackwall::gpu::PipelineDeferredBuilds& ShimDeferredGraphicsBuilds() {
-    static blackwall::gpu::PipelineDeferredBuilds builds;
-    return builds;
+    // Issue #1070: intentionally leaked process-lifetime singleton. Its
+    // deferred holders can own pipeline states and root signatures, and a
+    // static destructor would release them inside DLL_PROCESS_DETACH under the
+    // Windows loader lock.
+    static auto* builds = new blackwall::gpu::PipelineDeferredBuilds();
+    return *builds;
 }
 
 // Issue #997: the culling role a graphics description names. A depth-only state
@@ -7501,8 +7550,8 @@ void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return;
     it->second->pso_residency.MarkDrawn(key);
 }
 #endif
@@ -14760,8 +14809,8 @@ void PublishConstantTwinCounters(uint64_t device_handle,
                                  const blackwall::gpu::ConstantTwinStats& after) {
     if (device_handle == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return;
     D3D12XsDeviceState& dev = *it->second;
     dev.pso_const_twin_twins += after.twins - before.twins;
     dev.pso_const_twin_compiles += after.compiles - before.compiles;
@@ -14776,8 +14825,8 @@ void NoteConstantTwinOutcome(uint64_t device_handle,
         return;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return;
     D3D12XsDeviceState& dev = *it->second;
     if (outcome == blackwall::gpu::ConstantTwinSelection::kTwinHit) {
         dev.pso_const_twin_hits += 1;
@@ -19862,6 +19911,10 @@ struct UploadSlabSet {
     std::mutex mutex;
 
     ~UploadSlabSet() {
+        if (D3D12ShimDetaching()) {
+            slabs.clear();
+            return;
+        }
         for (auto& slab : slabs) {
             if (slab.resource) {
                 if (slab.mapped) slab.resource->Unmap(0, nullptr);
@@ -21632,8 +21685,8 @@ void DropLibraryReference(XboxD3D12PipelineLibraryProxy* library) {
 XboxD3D12PipelineLibraryProxy* ActivePipelineLibraryOf(XboxD3D12DeviceProxy* proxy) {
     if (proxy == nullptr || proxy->owner_device_handle == 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(proxy->owner_device_handle);
-    if (it == g_devices.end()) return nullptr;
+    auto it = DeviceTable().find(proxy->owner_device_handle);
+    if (it == DeviceTable().end()) return nullptr;
     XboxD3D12PipelineLibraryProxy* library = it->second->active_library;
     if (library != nullptr) library->ref_count.fetch_add(1, std::memory_order_relaxed);
     return library;
@@ -22746,8 +22799,8 @@ intptr_t CreateComputePipelineStateBody(
     std::vector<uint8_t> cached_blob;
     if (pc_pso == nullptr && obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(obj->owner_device_handle);
-        if (it != g_devices.end()) {
+        auto it = DeviceTable().find(obj->owner_device_handle);
+        if (it != DeviceTable().end()) {
             LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob);
         }
     }
@@ -22811,8 +22864,8 @@ intptr_t CreateComputePipelineStateBody(
     if (pc_pso != nullptr && !twin_built && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(obj->owner_device_handle);
-        if (it != g_devices.end()) {
+        auto it = DeviceTable().find(obj->owner_device_handle);
+        if (it != DeviceTable().end()) {
             PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
         }
     }
@@ -28017,8 +28070,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     std::vector<ID3D12Resource*> range_resources;
     if (obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(obj->owner_device_handle);
-        if (it != g_devices.end()) {
+        auto it = DeviceTable().find(obj->owner_device_handle);
+        if (it != DeviceTable().end()) {
             for (const auto& range : it->second->resource_ranges) {
                 if (!range.resource || range.gpu_address == 0 || range.size == 0) continue;
                 auto* res = static_cast<ID3D12Resource*>(range.resource);
@@ -29180,22 +29233,22 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     AcquireVramSlabSpareHeapProbe();
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t handle = g_next_handle++;
-    g_devices[handle] = std::move(state);
+    DeviceTable()[handle] = std::move(state);
     *out_device_handle = handle;
     return 0;
 }
 
 int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
 #if defined(_WIN32)
     // Issue #581: with the last device going no fence will pass again, so the
     // retirements the deferred release wiring still holds are destroyed now,
     // in retirement order, before the device state they were made on goes.
-    if (g_devices.size() == 1) {
+    if (DeviceTable().size() == 1) {
         DrainDeferredRelease();
     }
 #endif
@@ -29242,8 +29295,32 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
         ReleaseLiveFrameGpuTicks(it->second->backend->NativeDevice());
     }
 #endif
-    g_devices.erase(it);
+    DeviceTable().erase(it);
     return 0;
+}
+
+// Issue #1070: tear down every device the run left open, and the process-wide
+// COM state that hangs off it, while d3d12_xs.dll and the host graphics stack
+// are still loaded and the Windows loader lock is not held. The runner calls
+// this before a boot returns so nothing is left for DLL_PROCESS_DETACH to
+// release. A second call is a no-op.
+extern "C" BLACKWALL_D3D12_API void BLACKWALL_GDK_CALLBACK BlackwallShutdownD3D12Shim(void) {
+    std::vector<uint64_t> handles;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        handles.reserve(DeviceTable().size());
+        for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
+    }
+    for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+#if defined(_WIN32)
+    // The streamed mip residency host allocator keeps a process-lifetime
+    // reference on the host device. Drop it here, while the device stack is
+    // still alive, rather than leaving the last reference to static teardown.
+    if (ID3D12Device* residency_device =
+            g_mip_residency_device.exchange(nullptr, std::memory_order_acq_rel)) {
+        residency_device->Release();
+    }
+#endif
 }
 
 int32_t D3D12XboxGetNativeDevice(uint64_t device_handle, void** out_id3d12_device) {
@@ -29252,8 +29329,8 @@ int32_t D3D12XboxGetNativeDevice(uint64_t device_handle, void** out_id3d12_devic
     }
     *out_id3d12_device = nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     if (!it->second->backend) {
@@ -29275,8 +29352,8 @@ int32_t D3D12XboxQueryCapabilities(uint64_t device_handle, D3D12XBOX_CAPABILITIE
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const auto& info = it->second->backend->AdapterInfo();
@@ -29295,8 +29372,8 @@ int32_t D3D12XboxQueryRaytracingCapabilities(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     std::memset(out_rt_caps, 0, sizeof(*out_rt_caps));
@@ -29328,8 +29405,8 @@ int32_t D3D12XboxQueryBackendInfo(uint64_t device_handle, D3D12XBOX_BACKEND_INFO
     }
     std::memset(out_info, 0, sizeof(*out_info));
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -29369,8 +29446,8 @@ int32_t D3D12XboxExecuteVulkanBufferCopy(uint64_t device_handle, uint32_t byte_s
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -29403,8 +29480,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
         return -1;
     }
     std::unique_lock<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -29467,8 +29544,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
 
 int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, uint32_t flags) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     it->second->frame_interval = interval;
@@ -29486,8 +29563,8 @@ int32_t D3D12XboxScheduleFrameEventX(uint64_t device_handle,
                                      void* event_handle) {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(device_handle);
-        if (it == g_devices.end()) {
+        auto it = DeviceTable().find(device_handle);
+        if (it == DeviceTable().end()) {
             return -2;
         }
     }
@@ -29524,8 +29601,8 @@ int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
     }
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(device_handle);
-        if (it == g_devices.end()) {
+        auto it = DeviceTable().find(device_handle);
+        if (it == DeviceTable().end()) {
             return -2;
         }
     }
@@ -29543,8 +29620,8 @@ int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
         }
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const uint64_t tok = it->second->next_frame_token++;
@@ -29559,8 +29636,8 @@ int32_t D3D12XboxRenderTestTriangle(uint64_t device_handle,
                                     const char* optional_ppm_path,
                                     uint64_t* out_pixel_hash) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     blackwall::FrameBufferRgba8 fb;
@@ -29606,8 +29683,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // title that waited for the frame origin already took it.
     PresentPacingPresentBegin();
     std::unique_lock<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         PresentPacingEndFrame(false);
         return -2;
     }
@@ -29821,8 +29898,8 @@ int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const auto& dev = *it->second;
@@ -29838,8 +29915,8 @@ int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
 int32_t D3D12XboxSuspendX(uint64_t device_handle, uint32_t flags) {
     (void)flags;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     it->second->suspended = true;
@@ -29848,8 +29925,8 @@ int32_t D3D12XboxSuspendX(uint64_t device_handle, uint32_t flags) {
 
 int32_t D3D12XboxResumeX(uint64_t device_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     it->second->suspended = false;
@@ -29866,8 +29943,8 @@ int32_t D3D12XboxGetResourceAllocationInfo(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
 #if defined(_WIN32)
@@ -29906,8 +29983,8 @@ int32_t D3D12XboxGetRaytracingAccelerationStructurePrebuildInfo(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
 
@@ -29970,8 +30047,8 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -30208,8 +30285,8 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
 
 int32_t D3D12XboxDestroyRaytracingAccelerationStructure(uint64_t device_handle, uint64_t as_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const bool erased = it->second->accel_structs.erase(as_handle) > 0;
@@ -30799,7 +30876,7 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     // Issue #578: and it consults the residency priority policy too.
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        for (auto& entry : g_devices) {
+        for (auto& entry : DeviceTable()) {
             if (!entry.second || !entry.second->backend) continue;
             if (auto* present_device =
                     static_cast<ID3D12Device*>(entry.second->backend->NativeDevice())) {
@@ -31073,7 +31150,7 @@ int32_t D3D12XboxGetSpillArenaStats(D3D12XBOX_SPILL_ARENA_STATS* out_stats) {
     uint64_t bytes = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        for (const auto& kv : g_devices) {
+        for (const auto& kv : DeviceTable()) {
             if (kv.second && kv.second->spill_arena_bytes != 0) {
                 bytes = kv.second->spill_arena_bytes;
                 break;
@@ -31190,8 +31267,8 @@ int32_t D3D12XboxCreateRootSignature(
     }
     *out_root_sig_handle = 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -31313,8 +31390,8 @@ int32_t D3D12XboxCreateRootSignature(
 
 int32_t D3D12XboxDestroyRootSignature(uint64_t device_handle, uint64_t root_sig_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     return it->second->root_signatures.erase(root_sig_handle) > 0 ? 0 : -2;
@@ -31644,8 +31721,8 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -31845,8 +31922,8 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
                               uint32_t base_descriptor,
                               uint32_t num_descriptors) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -31971,8 +32048,8 @@ int32_t D3D12XboxSetRootConstants(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -32011,8 +32088,8 @@ int32_t D3D12XboxSetRootDescriptor(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -32205,8 +32282,8 @@ int32_t D3D12XboxGetRootBindingInfo(uint64_t device_handle,
     }
     std::memset(out_info, 0, sizeof(*out_info));
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto rs_it = dev_it->second->root_signatures.find(root_sig_handle);
@@ -32238,8 +32315,8 @@ int32_t D3D12XboxGetRootBindingStats(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     *out_stats = it->second->root_binding_stats;
@@ -32260,8 +32337,8 @@ int32_t D3D12XboxGetBindlessRootSignatureObject(uint64_t device_handle,
     }
     *out_root_signature = nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto rs_it = dev_it->second->root_signatures.find(root_sig_handle);
@@ -32299,8 +32376,8 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     }
     *out_guest_device = nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
 #if defined(_WIN32)
@@ -32465,8 +32542,8 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
     }
     *out_heap_handle = 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -32547,8 +32624,8 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
 
 int32_t D3D12XboxDestroyDescriptorHeap(uint64_t device_handle, uint64_t heap_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     return it->second->descriptor_heaps.erase(heap_handle) > 0 ? 0 : -2;
@@ -32556,8 +32633,8 @@ int32_t D3D12XboxDestroyDescriptorHeap(uint64_t device_handle, uint64_t heap_han
 
 uint32_t D3D12XboxGetDescriptorHandleIncrementSize(uint64_t device_handle, uint32_t heap_type) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return 0;
     }
 #if defined(_WIN32)
@@ -32969,8 +33046,8 @@ int32_t D3D12XboxWriteConsoleDescriptor(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -33005,8 +33082,8 @@ int32_t D3D12XboxRegisterResourceRange(uint64_t device_handle,
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& ranges = it->second->resource_ranges;
@@ -33026,8 +33103,8 @@ int32_t D3D12XboxUnregisterResourceRange(uint64_t device_handle, void* resource)
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& ranges = it->second->resource_ranges;
@@ -33072,8 +33149,8 @@ int32_t D3D12XboxStageConsoleDescriptorTable(
     const uint32_t count = static_cast<uint32_t>(count64);
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -33156,8 +33233,8 @@ int32_t D3D12XboxWriteConsoleSampler(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -33231,8 +33308,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
     }
     *out_pso_handle = 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -33581,8 +33658,8 @@ static int32_t CreateComputePipelineStateHandleBody(
     }
     *out_pso_handle = 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -33789,8 +33866,8 @@ int32_t D3D12XboxCreateComputePipelineState(
 
 int32_t D3D12XboxDestroyPipelineState(uint64_t device_handle, uint64_t pso_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     return it->second->psos.erase(pso_handle) > 0 ? 0 : -2;
@@ -33810,8 +33887,8 @@ int32_t D3D12XboxDispatchCompute(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -34031,8 +34108,8 @@ int32_t D3D12XboxRenderWithPipelineState(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -34273,8 +34350,8 @@ int32_t D3D12XboxCreateRaytracingPipelineState(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -34366,8 +34443,8 @@ int32_t D3D12XboxGetShaderIdentifier(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     const auto& dev = *dev_it->second;
@@ -34450,8 +34527,8 @@ int32_t D3D12XboxDispatchRays(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *dev_it->second;
@@ -34611,8 +34688,8 @@ int32_t D3D12XboxTraceRayInline(
     (void)ray_flags;
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return -2;
     }
     // i751: with the policy armed, an inline trace naming a structure with no
@@ -34656,8 +34733,8 @@ int32_t D3D12XboxGetPipelineCacheStats(
     }
     std::memset(out_stats, 0, sizeof(*out_stats));
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const auto& dev = *it->second;
@@ -34844,8 +34921,8 @@ int32_t D3D12XboxCreatePipelineLibrary(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -34891,8 +34968,8 @@ int32_t D3D12XboxSetActivePipelineLibrary(
     uint64_t device_handle,
     void* library) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -34918,8 +34995,8 @@ int32_t D3D12XboxGetActivePipelineLibrary(
     }
     *out_library = nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto* library = it->second->active_library;
@@ -34935,8 +35012,8 @@ int32_t D3D12XboxDestroyPipelineLibrary(
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto* proxy = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
@@ -34954,8 +35031,8 @@ int32_t D3D12XboxSerializePipelineLibrary(
     uint64_t buffer_size,
     uint64_t* out_size) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto* proxy = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
@@ -34991,8 +35068,8 @@ int32_t D3D12XboxSetPipelineCacheDirectory(
     uint64_t device_handle,
     const char* directory) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -35014,8 +35091,8 @@ int32_t D3D12XboxGetPipelineCacheDirectory(
     char* out_directory,
     uint32_t buffer_size) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     const std::string& directory = it->second->pipeline_cache_directory;
@@ -35033,8 +35110,8 @@ int32_t D3D12XboxSavePipelineCache(
     uint64_t* out_bytes_written) {
     if (out_bytes_written) *out_bytes_written = 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -35098,8 +35175,8 @@ int32_t D3D12XboxLoadPipelineCache(
     *out_library = nullptr;
     if (out_info) std::memset(out_info, 0, sizeof(*out_info));
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) {
         return -2;
     }
     auto& dev = *it->second;
@@ -35457,8 +35534,8 @@ int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
     if (!out_diagnostics) return -1;
     *out_diagnostics = D3D12XBOX_TDR_DIAGNOSTICS{};
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return -2;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return -2;
     TdrTracker& tdr = it->second->tdr;
 #if defined(_WIN32)
     ID3D12Device* native_device = nullptr;
@@ -35494,8 +35571,8 @@ int32_t D3D12XboxGetCommandBreadcrumbs(uint64_t device_handle,
                                        D3D12XBOX_COMMAND_BREADCRUMB* out_breadcrumbs,
                                        uint32_t capacity, uint32_t* out_count) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return -2;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return -2;
     TdrTracker& tdr = it->second->tdr;
     std::array<CommandBreadcrumbRecord, D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY> records{};
     const uint32_t count = tdr.Snapshot(records.data(), static_cast<uint32_t>(records.size()));
@@ -35530,8 +35607,8 @@ int32_t D3D12XboxFormatTdrDiagnostics(uint64_t device_handle, char* out_text,
     blackwall::gpu::DredForensics forensics;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_devices.find(device_handle);
-        if (it != g_devices.end()) {
+        auto it = DeviceTable().find(device_handle);
+        if (it != DeviceTable().end()) {
             std::lock_guard<std::mutex> tracker_lock(it->second->tdr.mutex);
             forensics = it->second->tdr.dred;
         }
@@ -35551,8 +35628,8 @@ int32_t D3D12XboxFormatTdrDiagnostics(uint64_t device_handle, char* out_text,
 
 int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) return -2;
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return -2;
     it->second->tdr.ResetCounters();
     return 0;
 }
@@ -35579,8 +35656,8 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
         return 0;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
+    auto dev_it = DeviceTable().find(device_handle);
+    if (dev_it == DeviceTable().end()) {
         return 0;
     }
     auto& dev = *dev_it->second;
@@ -35599,3 +35676,19 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
 }
 #endif
 }  // namespace
+
+#if defined(_WIN32)
+// Issue #1070: once the module is detaching, the Windows loader lock is held
+// and the host graphics stack is tearing itself down. The flag this sets makes
+// every remaining shim teardown path leak its COM references instead of
+// releasing them here. The normal run releases devices earlier, outside the
+// loader lock, through BlackwallShutdownD3D12Shim.
+extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)instance;
+    (void)reserved;
+    if (reason == DLL_PROCESS_DETACH) {
+        g_d3d12_shim_process_detach.store(true, std::memory_order_release);
+    }
+    return TRUE;
+}
+#endif

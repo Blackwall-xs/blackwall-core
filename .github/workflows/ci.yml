@@ -630,7 +630,7 @@ jobs:
 
       - name: Configure CMake
         if: steps.changes.outputs.docs_only != 'true'
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
       - name: Build the mapping engine tests
         if: steps.changes.outputs.docs_only != 'true'
