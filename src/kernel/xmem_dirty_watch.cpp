@@ -32,6 +32,7 @@
 #  include <cstdio>
 #  include <fcntl.h>
 #  include <poll.h>
+#  include <pthread.h>
 #  include <sys/ioctl.h>
 #  include <sys/mman.h>
 #  include <sys/syscall.h>
@@ -128,19 +129,16 @@ struct WatchShard {
     PageBits dirty;
 };
 
-std::array<WatchShard, kWatchShardCount>& WatchShards() {
-    static std::array<WatchShard, kWatchShardCount> shards;
-    return shards;
-}
-
 uint32_t ShardIndexOf(uintptr_t page) {
     return static_cast<uint32_t>((page / kWatchShardBytes) % kWatchShardCount);
 }
 
 // Issue #1014: the watch is linked into every module of the process, so its
 // registered ranges and its telemetry counters live in one named mapping keyed
-// by the process id. The watched page tables stay near their own module's
-// exception handler; the control and counters are what every module reads.
+// by the process id. Issue #1065: the watched page tables are bridged too, so
+// a page watched by one module (xmem.dll, d3d12_xs.dll) is the same entry a
+// take or a fault in another module sees; the PID mapping holds a pointer slot
+// to the one shard table, published atomically by the first module that asks.
 constexpr uint32_t kSharedWatchMaxRanges = 4096;
 
 struct SharedWatchRange {
@@ -162,6 +160,7 @@ struct SharedWatchBlock {
     volatile LONG64 watched_bytes;
     volatile LONG64 watched_pages;
     uint32_t shard_pages[kWatchShardCount];
+    PVOID shards;
 };
 
 SharedWatchBlock* SharedWatchBlockForProcess() {
@@ -190,6 +189,28 @@ void LockSharedWatch(SharedWatchBlock& block) {
 }
 
 void UnlockSharedWatch(SharedWatchBlock& block) { InterlockedExchange(&block.lock, 0); }
+
+std::array<WatchShard, kWatchShardCount>& WatchShards() {
+    static std::array<WatchShard, kWatchShardCount>* cached = nullptr;
+    if (cached != nullptr) {
+        return *cached;
+    }
+    SharedWatchBlock& block = *SharedWatchBlockForProcess();
+    PVOID published = InterlockedCompareExchangePointer(&block.shards, nullptr, nullptr);
+    if (published == nullptr) {
+        auto* created = new std::array<WatchShard, kWatchShardCount>();
+        PVOID prior =
+            InterlockedCompareExchangePointer(&block.shards, created, nullptr);
+        if (prior != nullptr) {
+            delete created;
+            published = prior;
+        } else {
+            published = created;
+        }
+    }
+    cached = static_cast<std::array<WatchShard, kWatchShardCount>*>(published);
+    return *cached;
+}
 
 void AddWatchCounter(volatile LONG64* field, uint64_t delta) {
     InterlockedExchangeAdd64(field, static_cast<LONG64>(delta));
@@ -408,14 +429,73 @@ struct WatchedPage {
     uint32_t watch_count = 1;
 };
 
+// Issue #1065: the SIGSEGV handler answers a fault with no std::mutex
+// acquisition. Each shard is guarded by a spin lock whose only operations are
+// lock-free atomics, and normal code blocks SIGSEGV around every critical
+// section, so the handler can never interrupt the same thread while it holds a
+// shard lock and spin until another thread finishes its short bookkeeping.
+class WatchShardLock {
+public:
+    void Lock() noexcept {
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+            while (flag_.test(std::memory_order_relaxed)) {
+            }
+        }
+    }
+    void Unlock() noexcept { flag_.clear(std::memory_order_release); }
+
+private:
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+};
+
+class ShardSegvBlocker {
+public:
+    ShardSegvBlocker() noexcept {
+        sigemptyset(&set_);
+        sigaddset(&set_, SIGSEGV);
+        blocked_ = pthread_sigmask(SIG_BLOCK, &set_, &old_) == 0;
+    }
+    ~ShardSegvBlocker() {
+        if (blocked_) {
+            (void)pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+        }
+    }
+    ShardSegvBlocker(const ShardSegvBlocker&) = delete;
+    ShardSegvBlocker& operator=(const ShardSegvBlocker&) = delete;
+
+private:
+    sigset_t set_{};
+    sigset_t old_{};
+    bool blocked_ = false;
+};
+
 struct WatchShard {
-    std::mutex mutex;
+    WatchShardLock mutex;
     std::map<uintptr_t, WatchedPage> pages;
     PageBits dirty;
 };
 
+class ShardLockGuard {
+public:
+    explicit ShardLockGuard(WatchShard& shard) : shard_(shard) { shard_.mutex.Lock(); }
+    ~ShardLockGuard() { shard_.mutex.Unlock(); }
+    ShardLockGuard(const ShardLockGuard&) = delete;
+    ShardLockGuard& operator=(const ShardLockGuard&) = delete;
+
+private:
+    ShardSegvBlocker blocker_;
+    WatchShard& shard_;
+};
+
 std::array<WatchShard, kWatchShardCount>& WatchShards() {
     static std::array<WatchShard, kWatchShardCount> shards;
+    static const bool prepared = [](std::array<WatchShard, kWatchShardCount>& table) {
+        for (WatchShard& shard : table) {
+            shard.dirty.RetainLeaves(true);
+        }
+        return true;
+    }(shards);
+    (void)prepared;
     return shards;
 }
 
@@ -553,7 +633,7 @@ bool ProbePagemapScanRaw() {
 // the kernel actually offers.
 bool ProbeUserfaultfdAsyncWpRaw() {
 #if defined(BLACKWALL_XMEM_HAVE_UFFD_UAPI) && defined(BLACKWALL_XMEM_NR_USERFAULTFD)
-    int fd = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC);
+    int fd = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         fd = static_cast<int>(syscall(BLACKWALL_XMEM_NR_USERFAULTFD, O_CLOEXEC | O_NONBLOCK));
     }
@@ -731,29 +811,86 @@ void ChainToPreviousSegv(int sig, siginfo_t* info, void* ucontext) {
     (void)sigaction(SIGSEGV, &fallback, nullptr);
 }
 
+// Issue #1065: an alternate signal stack per thread, so the handler runs on a
+// stack the faulting guest stack cannot have exhausted when SA_ONSTACK is set.
+constexpr size_t kAltSignalStackBytes = 64u * 1024u;
+
+class ThreadAltSignalStack {
+public:
+    ThreadAltSignalStack() {
+        memory_ = static_cast<unsigned char*>(std::malloc(kAltSignalStackBytes));
+        if (memory_ == nullptr) {
+            return;
+        }
+        stack_t stack{};
+        stack.ss_sp = memory_;
+        stack.ss_size = kAltSignalStackBytes;
+        stack.ss_flags = 0;
+        if (sigaltstack(&stack, nullptr) == 0) {
+            installed_ = true;
+        } else {
+            std::free(memory_);
+            memory_ = nullptr;
+        }
+    }
+    ~ThreadAltSignalStack() {
+        if (installed_) {
+            stack_t disable{};
+            disable.ss_flags = SS_DISABLE;
+            (void)sigaltstack(&disable, nullptr);
+        }
+        std::free(memory_);
+    }
+    ThreadAltSignalStack(const ThreadAltSignalStack&) = delete;
+    ThreadAltSignalStack& operator=(const ThreadAltSignalStack&) = delete;
+
+private:
+    unsigned char* memory_ = nullptr;
+    bool installed_ = false;
+};
+
+void EnsureSignalAltStack() {
+    thread_local ThreadAltSignalStack alt_stack;
+    (void)alt_stack;
+}
+
 void LinuxSegvHandler(int sig, siginfo_t* info, void* ucontext) {
+    // Issue #1065: no std::mutex and no allocation in the handler. The shard
+    // lock is a spin lock that normal code only holds with SIGSEGV blocked, so
+    // this thread can never interrupt itself while holding it; the dirty bit
+    // goes into a leaf reserved when the page was watched.
     if (info != nullptr && info->si_code == SEGV_ACCERR) {
         const uintptr_t fault = reinterpret_cast<uintptr_t>(info->si_addr);
         const uintptr_t page = PageBase(fault);
         WatchShard& shard = WatchShards()[ShardIndexOf(page)];
         bool handled = false;
-        {
-            std::lock_guard<std::mutex> lock(shard.mutex);
-            auto it = shard.pages.find(page);
-            if (it != shard.pages.end()) {
-                const int writable = it->second.original_protection | PROT_WRITE;
-                if (mprotect(reinterpret_cast<void*>(page), kWatchPageBytes, writable) == 0) {
-                    it->second.dirty = true;
-                    shard.dirty.Set(static_cast<uint64_t>(page));
-                    AddFaultCount();
-                    handled = true;
-                } else {
-                    AddRejectedFaultCount();
-                }
+        bool rejected = false;
+        shard.mutex.Lock();
+        auto it = shard.pages.find(page);
+        if (it != shard.pages.end()) {
+            const int writable = it->second.original_protection | PROT_WRITE;
+#if defined(SYS_mprotect)
+            const long prot_result =
+                syscall(SYS_mprotect, reinterpret_cast<void*>(page), kWatchPageBytes, writable);
+#else
+            const long prot_result =
+                mprotect(reinterpret_cast<void*>(page), kWatchPageBytes, writable);
+#endif
+            if (prot_result == 0) {
+                it->second.dirty = true;
+                shard.dirty.SetReserved(static_cast<uint64_t>(page));
+                handled = true;
+            } else {
+                rejected = true;
             }
         }
+        shard.mutex.Unlock();
         if (handled) {
+            AddFaultCount();
             return;
+        }
+        if (rejected) {
+            AddRejectedFaultCount();
         }
     }
     ChainToPreviousSegv(sig, info, ucontext);
@@ -763,9 +900,13 @@ bool InstallSignalHandlerLocked() {
     if (SignalHandlerInstalled().load(std::memory_order_acquire)) {
         return true;
     }
+    // Warm the function-local statics the handler uses so its first call never
+    // runs a guard or constructor.
+    (void)Counters();
+    (void)WatchShards();
     struct sigaction action {};
     action.sa_sigaction = &LinuxSegvHandler;
-    action.sa_flags = SA_SIGINFO;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     struct sigaction previous {};
     if (sigaction(SIGSEGV, &action, &previous) != 0) {
@@ -792,7 +933,7 @@ void SignalRollbackPages(const std::vector<DonePage>& done) {
     while (index < done.size()) {
         const uint32_t shard_index = done[index].shard_index;
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         while (index < done.size() && done[index].shard_index == shard_index) {
             const DonePage& done_page = done[index];
             if (mprotect(reinterpret_cast<void*>(done_page.page), kWatchPageBytes,
@@ -829,6 +970,7 @@ Status SignalWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_
                                  "A page of the watched range could not be protected");
         }
     }
+    EnsureSignalAltStack();
     {
         std::lock_guard<std::mutex> lock(SignalInstallMutex());
         if (!InstallSignalHandlerLocked()) {
@@ -848,7 +990,7 @@ Status SignalWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_
             continue;
         }
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (uintptr_t page : per_shard[shard_index]) {
             auto existing = shard.pages.find(page);
             int previous = 0;
@@ -872,6 +1014,7 @@ Status SignalWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_
                 entry.original_protection = previous;
                 entry.dirty = false;
                 entry.watch_count = 1;
+                shard.dirty.Reserve(static_cast<uint64_t>(page));
                 shard.pages.emplace(page, entry);
                 shard.dirty.Clear(static_cast<uint64_t>(page));
                 NoteWatchedPageAdded(shard_index);
@@ -904,7 +1047,7 @@ void SignalUnwatchRange(uintptr_t first, uintptr_t last) {
             continue;
         }
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (uintptr_t page : per_shard[shard_index]) {
             auto it = shard.pages.find(page);
             if (it == shard.pages.end()) {
@@ -926,7 +1069,7 @@ void SignalUnwatchRange(uintptr_t first, uintptr_t last) {
 void SignalForgetToken(uint64_t token) {
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (auto it = shard.pages.begin(); it != shard.pages.end();) {
             if (it->second.token == token) {
                 (void)mprotect(reinterpret_cast<void*>(it->first), kWatchPageBytes,
@@ -947,7 +1090,7 @@ Status SignalTakeDirty(uint64_t token, std::vector<uint32_t>& out_indices) {
     std::vector<uint64_t> dirty_page_bases;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         shard.dirty.CollectSetPages(dirty_page_bases);
         for (uint64_t page_base : dirty_page_bases) {
             shard.dirty.Clear(page_base);
@@ -1025,7 +1168,7 @@ UffdWatchState& UffdState() {
 
 void MarkUffdPageDirty(uintptr_t page) {
     WatchShard& shard = WatchShards()[ShardIndexOf(page)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
+    ShardLockGuard lock(shard);
     auto it = shard.pages.find(page);
     if (it == shard.pages.end()) {
         return;
@@ -1077,7 +1220,7 @@ void UffdReaderLoop(int fd) {
 bool UffdEnsureOpen() {
     UffdWatchState& state = UffdState();
     std::call_once(state.once, [&state] {
-        int fd = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC);
+        int fd = open("/dev/userfaultfd", O_RDWR | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) {
             fd = static_cast<int>(syscall(BLACKWALL_XMEM_NR_USERFAULTFD, O_CLOEXEC | O_NONBLOCK));
         }
@@ -1198,7 +1341,7 @@ struct UffdPageRecord {
 void UffdRollbackRecords(const std::vector<UffdPageRecord>& records) {
     for (const UffdPageRecord& record : records) {
         WatchShard& shard = WatchShards()[record.shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         if (record.inserted) {
             shard.pages.erase(record.page);
             shard.dirty.Clear(static_cast<uint64_t>(record.page));
@@ -1218,6 +1361,22 @@ Status UffdWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_t 
         AddPageFailureCount();
         return Status::Error(StatusCode::DeviceError, "The userfaultfd watch could not be opened");
     }
+    // Issue #1065: record the host's own protection for each page from
+    // /proc/self/maps, the same way the signal backend does, instead of
+    // assuming every watched range was mapped read-write.
+    std::vector<HostMapping> mappings;
+    if (!ReadHostMappings(mappings)) {
+        AddPageFailureCount();
+        return Status::Error(StatusCode::DeviceError, "The host memory map could not be read");
+    }
+    for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
+        const int prot = HostProtectionForPage(mappings, page);
+        if (prot < 0 || (prot & PROT_READ) == 0) {
+            AddPageFailureCount();
+            return Status::Error(StatusCode::DeviceError,
+                                 "A page of the watched range could not be protected");
+        }
+    }
     std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
     for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
         per_shard[ShardIndexOf(page)].push_back(page);
@@ -1229,7 +1388,7 @@ Status UffdWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_t 
             continue;
         }
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (uintptr_t page : per_shard[shard_index]) {
             auto existing = shard.pages.find(page);
             if (existing != shard.pages.end()) {
@@ -1240,9 +1399,10 @@ Status UffdWatchRange(uintptr_t first, uintptr_t last, uint64_t token, uint32_t 
             WatchedPage entry;
             entry.token = token;
             entry.index = index;
-            entry.original_protection = PROT_READ | PROT_WRITE;
+            entry.original_protection = HostProtectionForPage(mappings, page);
             entry.dirty = false;
             entry.watch_count = 1;
+            shard.dirty.Reserve(static_cast<uint64_t>(page));
             shard.pages.emplace(page, entry);
             shard.dirty.Clear(static_cast<uint64_t>(page));
             NoteWatchedPageAdded(shard_index);
@@ -1291,7 +1451,7 @@ void UffdUnwatchRange(uintptr_t first, uintptr_t last) {
             continue;
         }
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (uintptr_t page : per_shard[shard_index]) {
             auto it = shard.pages.find(page);
             if (it == shard.pages.end()) {
@@ -1317,7 +1477,7 @@ void UffdForgetToken(uint64_t token) {
     std::vector<uintptr_t> removed_pages;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (auto it = shard.pages.begin(); it != shard.pages.end();) {
             if (it->second.token == token) {
                 shard.dirty.Clear(static_cast<uint64_t>(it->first));
@@ -1342,7 +1502,7 @@ Status UffdTakeDirty(uint64_t token, std::vector<uint32_t>& out_indices) {
     std::vector<uintptr_t> run_pages;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         run_pages.clear();
         auto flush_run = [&]() {
             if (run_pages.empty()) {
@@ -1357,6 +1517,26 @@ Status UffdTakeDirty(uint64_t token, std::vector<uint32_t>& out_indices) {
                 if (!scanned) {
                     AddPageFailureCount();
                     continue;
+                }
+                // Issue #1065: the pagemap scan is the authoritative answer for
+                // this backend and re-armed the run in the same ioctl. The
+                // reader thread may have recorded a queued page-fault event for
+                // a page the scan just re-armed (the event can arrive after the
+                // scan). Clear the recorder's dirty state for every page of the
+                // scanned run before reporting only the pages the scan found
+                // written, so a late event never leaves a stale dirty bit that
+                // a later scan, seeing the page clean, would never clear. The
+                // shard lock is held across the ioctl, so the reader cannot set
+                // one during it; a write after the ioctl re-arms the page and is
+                // reported by the next take.
+                for (uintptr_t page = run.start; page < run.start + run.bytes;
+                     page += kWatchPageBytes) {
+                    auto it = shard.pages.find(page);
+                    if (it == shard.pages.end() || it->second.token != token) {
+                        continue;
+                    }
+                    it->second.dirty = false;
+                    shard.dirty.Clear(static_cast<uint64_t>(page));
                 }
                 for (uintptr_t page : written) {
                     auto it = shard.pages.find(page);
@@ -1845,6 +2025,125 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
 #endif
 }
 
+void XMemDirtyPageWatch::SuspendWatchUnderToken(
+    void* address, size_t bytes, uint64_t token,
+    std::vector<XMemDirtyWatchSavedPage>& out_saved) noexcept {
+#if defined(_WIN32)
+    if (!address || bytes == 0) {
+        return;
+    }
+    const uintptr_t address_value = reinterpret_cast<uintptr_t>(address);
+    if (bytes - 1 > UINTPTR_MAX - address_value) {
+        return;
+    }
+    const uintptr_t first = PageBase(address_value);
+    const uintptr_t last = PageBase(address_value + bytes - 1) + kWatchPageBytes;
+    if (last <= first) {
+        return;
+    }
+    std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
+    for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
+        per_shard[ShardIndexOf(page)].push_back(page);
+    }
+    bool changed = false;
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        if (per_shard[shard_index].empty()) {
+            continue;
+        }
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (uintptr_t page : per_shard[shard_index]) {
+            auto it = shard.pages.find(page);
+            if (it == shard.pages.end() || it->second.token != token) {
+                continue;
+            }
+            if (it->second.watch_count > 1) {
+                --it->second.watch_count;
+                continue;
+            }
+            DWORD ignored = 0;
+            VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes,
+                           it->second.original_protection, &ignored);
+            XMemDirtyWatchSavedPage saved;
+            saved.page = static_cast<uint64_t>(page);
+            saved.index = it->second.index;
+            saved.dirty = it->second.dirty ? 1u : 0u;
+            out_saved.push_back(saved);
+            shard.dirty.Clear(static_cast<uint64_t>(page));
+            shard.pages.erase(it);
+            NoteWatchedPageRemoved(shard_index);
+            changed = true;
+        }
+    }
+    if (changed) {
+        InvalidatePermissionCacheNow();
+    }
+#else
+    (void)address;
+    (void)bytes;
+    (void)token;
+    (void)out_saved;
+#endif
+}
+
+void XMemDirtyPageWatch::RestoreWatch(const std::vector<XMemDirtyWatchSavedPage>& saved,
+                                     uint64_t token) noexcept {
+#if defined(_WIN32)
+    if (saved.empty()) {
+        return;
+    }
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    for (const XMemDirtyWatchSavedPage& page : saved) {
+        if (!watch.Watch(reinterpret_cast<void*>(static_cast<uintptr_t>(page.page)),
+                         kWatchPageBytes, token, page.index)
+                 .ok()) {
+            continue;
+        }
+        if (page.dirty == 0) {
+            continue;
+        }
+        const uintptr_t page_base = static_cast<uintptr_t>(page.page);
+        WatchShard& shard = WatchShards()[ShardIndexOf(page_base)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.pages.find(page_base);
+        if (it != shard.pages.end() && it->second.token == token) {
+            it->second.dirty = true;
+            shard.dirty.Set(static_cast<uint64_t>(page_base));
+        }
+    }
+#else
+    (void)saved;
+    (void)token;
+#endif
+}
+
+void XMemDirtyPageWatch::RestoreDirtyBits(const std::vector<XMemDirtyWatchSavedPage>& saved,
+                                         uint64_t token) noexcept {
+#if defined(_WIN32)
+    bool changed = false;
+    for (const XMemDirtyWatchSavedPage& page : saved) {
+        if (page.dirty == 0) {
+            continue;
+        }
+        const uintptr_t page_base = static_cast<uintptr_t>(page.page);
+        WatchShard& shard = WatchShards()[ShardIndexOf(page_base)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.pages.find(page_base);
+        if (it != shard.pages.end() && it->second.token == token) {
+            it->second.dirty = true;
+            shard.dirty.Set(static_cast<uint64_t>(page_base));
+            changed = true;
+        }
+    }
+    if (changed) {
+        InvalidatePermissionCacheNow();
+    }
+#else
+    (void)saved;
+    (void)token;
+#endif
+}
+
 Status XMemDirtyPageWatch::RegisterRange(uint64_t base, uint64_t size) {
     if (base == 0 || size == 0) {
         return Status::Error(StatusCode::InvalidArgument,
@@ -1974,7 +2273,7 @@ size_t XMemDirtyPageWatch::WatchedPageCountFor(uint64_t token) const {
     size_t count = 0;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        ShardLockGuard lock(shard);
         for (const auto& entry : shard.pages) {
             if (entry.second.token == token) {
                 ++count;
@@ -2138,6 +2437,32 @@ uint64_t XMemDirtyPageWatch::CollapsedByteCount() const {
     return Counters().collapsed_bytes.load(std::memory_order_relaxed);
 #else
     return 0;
+#endif
+}
+
+const void* ReadXMemDirtyWatchShardsPointerForTest() {
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallXMemDirtyWatch-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedWatchBlock), name.c_str());
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+    void* mapped = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWatchBlock));
+    if (mapped == nullptr) {
+        CloseHandle(mapping);
+        return nullptr;
+    }
+    SharedWatchBlock& block = *static_cast<SharedWatchBlock*>(mapped);
+    const void* pointer = InterlockedCompareExchangePointer(&block.shards, nullptr, nullptr);
+    UnmapViewOfFile(mapped);
+    CloseHandle(mapping);
+    return pointer;
+#elif defined(__linux__)
+    return static_cast<const void*>(&WatchShards());
+#else
+    return nullptr;
 #endif
 }
 

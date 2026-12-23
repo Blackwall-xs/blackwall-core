@@ -63,6 +63,65 @@ public:
         return (address >> kAddressBits) == 0;
     }
 
+    // Issue #1065: allocates the leaf that holds `address` without setting its
+    // bit, so a signal handler can later set the bit without allocating. Once
+    // RetainLeaves is on, Clear keeps the allocated branches so that set stays
+    // valid for the lifetime of the watch.
+    bool Reserve(uint64_t address) {
+        uint64_t page_index = 0;
+        if (!PageIndex(address, page_index)) {
+            return false;
+        }
+        const uint32_t root_index = RootIndexOf(page_index);
+        const uint32_t mid_index = MidIndexOf(page_index);
+        if (!root_) {
+            root_ = std::make_unique<RootLevel>();
+        }
+        std::unique_ptr<MidLevel>& mid = (*root_)[root_index];
+        if (!mid) {
+            mid = std::make_unique<MidLevel>();
+        }
+        std::unique_ptr<LeafLevel>& leaf = mid->leaves[mid_index];
+        if (!leaf) {
+            leaf = std::make_unique<LeafLevel>();
+            ++leaf_count_;
+            ++mid->leaf_count;
+        }
+        return true;
+    }
+
+    // Keeps the allocated branches after their last bit clears. Used with
+    // Reserve by the Linux signal backend, whose handler cannot allocate.
+    void RetainLeaves(bool retain) noexcept { retain_leaves_ = retain; }
+
+    // Sets the bit of a page whose leaf was reserved. Never allocates, so it is
+    // async-signal-safe; answers false when the branch is missing or the bit
+    // was already set.
+    bool SetReserved(uint64_t address) noexcept {
+        uint64_t page_index = 0;
+        if (!PageIndex(address, page_index) || !root_) {
+            return false;
+        }
+        const std::unique_ptr<MidLevel>& mid = (*root_)[RootIndexOf(page_index)];
+        if (!mid) {
+            return false;
+        }
+        const std::unique_ptr<LeafLevel>& leaf = mid->leaves[MidIndexOf(page_index)];
+        if (!leaf) {
+            return false;
+        }
+        const uint64_t leaf_index = LeafIndexOf(page_index);
+        const size_t word_index = static_cast<size_t>(leaf_index >> 6);
+        const uint64_t mask = 1ull << (leaf_index & 63u);
+        if ((leaf->words[word_index] & mask) != 0) {
+            return false;
+        }
+        leaf->words[word_index] |= mask;
+        ++leaf->set_count;
+        ++set_count_;
+        return true;
+    }
+
     // Sets the bit of the page holding `address`. Answers true when the bit was
     // clear and is set now, false when it was already set or the address is out
     // of range.
@@ -124,12 +183,12 @@ public:
         leaf->words[word_index] &= ~mask;
         --leaf->set_count;
         --set_count_;
-        if (leaf->set_count == 0) {
+        if (!retain_leaves_ && leaf->set_count == 0) {
             leaf.reset();
             --leaf_count_;
             --mid->leaf_count;
         }
-        if (mid->leaf_count == 0) {
+        if (!retain_leaves_ && mid->leaf_count == 0) {
             mid.reset();
         }
         return true;
@@ -241,6 +300,7 @@ private:
     std::unique_ptr<RootLevel> root_;
     size_t set_count_ = 0;
     size_t leaf_count_ = 0;
+    bool retain_leaves_ = false;
 };
 
 }  // namespace blackwall

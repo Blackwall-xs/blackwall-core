@@ -13,6 +13,8 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <csignal>
+#include <signal.h>
 #include <sys/mman.h>
 // Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
 #if !defined(MAP_FIXED_NOREPLACE)
@@ -21,8 +23,10 @@
 #endif
 
 #include "blackwall/core/config.h"
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/kernel/xmem_release_queue.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -3175,6 +3179,180 @@ void TestD3D12HeapPlanOnAdapter() {
 }
 #endif
 
+#if defined(_WIN32)
+void TestI1065DemoteClusterViewRollbackPreservesDirtyWatch() {
+    // Issue #1065: a failed partial demote rolls the 2 MiB cluster view back;
+    // the dirty watches suspended for the demote come back exactly as they
+    // were, including the dirty pages that were pending before it.
+    if (!XMemVirtualAllocator::TwoMiBViewSupported()) {
+        return;
+    }
+    XMemSectionOptions options;
+    options.dirty_page_tracking = true;
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes, options);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator
+                   .Reserve(reinterpret_cast<void*>(kHint2MB), kXMemClusterBytes,
+                            XMemPageSize::Page2MB, &base)
+                   .ok());
+    SX_REQUIRE(allocator.Commit(base, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+    const size_t watched_before = store.WatchedPageCount();
+    SX_REQUIRE(watched_before == kXMemClusterPages * (kXMemPageBytes / 4096));
+
+    auto* bytes = static_cast<uint8_t*>(base);
+    bytes[0] = 0x5A;
+    bytes[kXMemPageBytes * 5 + 3] = 0x77;
+
+    store.SetRefuseMapPageAtIdentityAfterForTest(3);
+    const Status refused = allocator.Unmap(bytes + kXMemPageBytes, kXMemPageBytes);
+    SX_REQUIRE(!refused.ok());
+
+    const XMemMetricsSnapshot snapshot =
+        metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.views_2mb == 1);
+    SX_REQUIRE(store.WatchedPageCount() == watched_before);
+
+    std::vector<XMemPfn> dirty;
+    SX_REQUIRE(store.TakeDirtyPages(dirty).ok());
+    SX_REQUIRE(dirty.size() == 2);
+
+    // A write after the rollback still faults into the restored watch and is
+    // reported by the next take.
+    bytes[kXMemPageBytes * 2] = 0x11;
+    SX_REQUIRE(store.TakeDirtyPages(dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+
+    SX_REQUIRE(allocator.Release(base, kXMemClusterBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+void TestI1065SharedSingletonsAcrossModules() {
+    // Issue #1065: the profiler, the release queue and the dirty-page watch
+    // shards are one instance per process, not one per module. A fresh
+    // attachment to each PID mapping sees the local instance, and a second
+    // module loaded at runtime sees and mutates the same watch shards.
+    MemoryHotspotProfiler& profiler = MemoryHotspotProfiler::Instance();
+    XMemReleaseQueue& queue = XMemReleaseQueue::Instance();
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    SX_REQUIRE(ReadMemoryHotspotProfilerSharedPointerForTest() == &profiler);
+    SX_REQUIRE(ReadXMemReleaseQueueSharedPointerForTest() == &queue);
+
+    void* block = VirtualAlloc(nullptr, kXMemPageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(block != nullptr);
+    const uint64_t local_token = 0x0000010650000001ull;
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, local_token, 1).ok());
+    SX_REQUIRE(ReadXMemDirtyWatchShardsPointerForTest() != nullptr);
+    watch.Unwatch(block, kXMemPageBytes);
+
+    std::string probe_path = std::string(BLACKWALL_BINARY_DIR) +
+                             "\\xmem_shared_singleton_probe.dll";
+    HMODULE probe = LoadLibraryA(probe_path.c_str());
+    SX_REQUIRE(probe != nullptr);
+    using PointerFn = const void* (*)();
+    using WatchFn = int (*)(void*, size_t, uint64_t);
+    using UnwatchFn = void (*)(void*, size_t);
+    auto probe_profiler =
+        reinterpret_cast<PointerFn>(GetProcAddress(probe, "ProbeSharedMemoryHotspotProfiler"));
+    auto probe_queue =
+        reinterpret_cast<PointerFn>(GetProcAddress(probe, "ProbeSharedXMemReleaseQueue"));
+    auto probe_watch =
+        reinterpret_cast<WatchFn>(GetProcAddress(probe, "ProbeSharedWatchPage"));
+    auto probe_unwatch =
+        reinterpret_cast<UnwatchFn>(GetProcAddress(probe, "ProbeSharedUnwatchPage"));
+    SX_REQUIRE(probe_profiler != nullptr);
+    SX_REQUIRE(probe_queue != nullptr);
+    SX_REQUIRE(probe_watch != nullptr);
+    SX_REQUIRE(probe_unwatch != nullptr);
+    SX_REQUIRE(probe_profiler() == &profiler);
+    SX_REQUIRE(probe_queue() == &queue);
+
+    const uint64_t token = 0x0000010650000002ull;
+    SX_REQUIRE(probe_watch(block, kXMemPageBytes, token) == 1);
+    SX_REQUIRE(watch.WatchedPageCountFor(token) >= 1);
+    auto* view = static_cast<volatile uint8_t*>(block);
+    view[0] = 0x5A;
+    SX_REQUIRE(view[0] == 0x5A);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 4242);
+    probe_unwatch(block, kXMemPageBytes);
+    SX_REQUIRE(watch.WatchedPageCountFor(token) == 0);
+    VirtualFree(block, 0, MEM_RELEASE);
+    // The probe DLL stays loaded: its vectored exception handler is registered
+    // for the life of the process.
+}
+#endif
+
+#if defined(__linux__)
+void TestI1065LinuxSignalHandlerSafety() {
+    // Issue #1065: the signal fallback installs with SA_ONSTACK and runs on an
+    // alternate stack, still answers a write fault and re-arms on take.
+    ForceXMemDirtyWatchSignalBackendForTest(true);
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    void* block = mmap(nullptr, kXMemPageBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SX_REQUIRE(block != MAP_FAILED);
+    const uint64_t token = 0x0000010650000003ull;
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, token, 9).ok());
+
+    struct sigaction action {};
+    SX_REQUIRE(sigaction(SIGSEGV, nullptr, &action) == 0);
+    SX_REQUIRE((action.sa_flags & SA_SIGINFO) != 0);
+    SX_REQUIRE((action.sa_flags & SA_ONSTACK) != 0);
+    stack_t alt_stack {};
+    SX_REQUIRE(sigaltstack(nullptr, &alt_stack) == 0);
+    SX_REQUIRE((alt_stack.ss_flags & SS_DISABLE) == 0);
+
+    auto* view = static_cast<volatile uint8_t*>(block);
+    view[0] = 0x5A;
+    SX_REQUIRE(view[0] == 0x5A);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 9);
+    watch.Unwatch(block, kXMemPageBytes);
+    munmap(block, kXMemPageBytes);
+}
+
+void TestI1065UffdPagemapScanNoStaleDirty() {
+    // Issue #1065: with the userfaultfd backend a queued page-fault event can
+    // arrive after PAGEMAP_SCAN re-armed the page; the next take must not leave
+    // a stale dirty bit behind or report a write twice.
+    ForceXMemDirtyWatchSignalBackendForTest(false);
+    const XMemDirtyWatchProbe probe = XMemDirtyPageWatch::Probe();
+    if (!probe.userfaultfd_async_wp || !probe.pagemap_scan) {
+        return;
+    }
+    SX_REQUIRE(XMemDirtyPageWatch::Backend() == XMemDirtyWatchBackend::UserfaultfdAsyncWriteProtect);
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    void* block = mmap(nullptr, 2 * kXMemPageBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SX_REQUIRE(block != MAP_FAILED);
+    const uint64_t token = 0x0000010650000004ull;
+    SX_REQUIRE(watch.Watch(block, kXMemPageBytes, token, 11).ok());
+    auto* view = static_cast<volatile uint8_t*>(block);
+    view[0] = 0x5A;
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 11);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    dirty.clear();
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+    view[0] = 0xA5;
+    SX_REQUIRE(watch.TakeDirty(token, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty.front() == 11);
+    watch.Unwatch(block, kXMemPageBytes);
+    munmap(block, 2 * kXMemPageBytes);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3238,6 +3416,12 @@ int main(int argc, char** argv) {
         {"runtime-selftest", TestRuntimeSelfTest},
 #if defined(_WIN32)
         {"i1014-shared-registry-and-watch", TestI1014SharedRegistryAndWatchFreshView},
+        {"i1065-demote-rollback-dirty-watch", TestI1065DemoteClusterViewRollbackPreservesDirtyWatch},
+        {"i1065-shared-singletons-across-modules", TestI1065SharedSingletonsAcrossModules},
+#endif
+#if defined(__linux__)
+        {"i1065-linux-signal-handler-safety", TestI1065LinuxSignalHandlerSafety},
+        {"i1065-uffd-pagemap-scan-no-stale-dirty", TestI1065UffdPagemapScanNoStaleDirty},
 #endif
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)

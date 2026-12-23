@@ -79,4 +79,8 @@ private:
     Impl* impl_;
 };
 
+// Issue #1065: the process-scoped shared queue pointer as a fresh attachment
+// to the PID mapping reads it. Test seam only.
+const XMemReleaseQueue* ReadXMemReleaseQueueSharedPointerForTest();
+
 }  // namespace blackwall

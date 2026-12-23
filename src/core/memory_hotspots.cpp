@@ -7,6 +7,16 @@
 #include <chrono>
 #include <cstdio>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 namespace blackwall {
 
 namespace {
@@ -25,6 +35,36 @@ void AppendStall(std::string& out, const char* key, const MemoryStallSample& sam
                   static_cast<unsigned long long>(sample.AverageNs()));
     out += buffer;
 }
+
+#if defined(_WIN32)
+// Issue #1065: blackwall_core is linked into several modules of one process
+// (blackwall.exe, xmem.dll, d3d12_xs.dll), each with its own copy of this
+// translation unit. The profiler pointer lives in one PID-scoped named mapping
+// so every module records into and reads from the same instance.
+struct SharedProfilerSlot {
+    PVOID instance;
+};
+
+SharedProfilerSlot* SharedProfilerSlotForProcess() {
+    static SharedProfilerSlot* slot = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallMemoryHotspotProfiler-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedProfilerSlot), name.c_str());
+        if (mapping != nullptr) {
+            void* view =
+                MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedProfilerSlot));
+            if (view != nullptr) {
+                slot = static_cast<SharedProfilerSlot*>(view);
+            }
+        }
+    });
+    static SharedProfilerSlot local{};
+    return slot != nullptr ? slot : &local;
+}
+#endif
 
 }  // namespace
 
@@ -58,8 +98,23 @@ MemoryHotspotProfiler::MemoryHotspotProfiler() {
 }
 
 MemoryHotspotProfiler& MemoryHotspotProfiler::Instance() {
+#if defined(_WIN32)
+    SharedProfilerSlot& slot = *SharedProfilerSlotForProcess();
+    PVOID existing = InterlockedCompareExchangePointer(&slot.instance, nullptr, nullptr);
+    if (existing != nullptr) {
+        return *static_cast<MemoryHotspotProfiler*>(existing);
+    }
+    MemoryHotspotProfiler* created = new MemoryHotspotProfiler();
+    PVOID prior = InterlockedCompareExchangePointer(&slot.instance, created, nullptr);
+    if (prior != nullptr) {
+        delete created;
+        return *static_cast<MemoryHotspotProfiler*>(prior);
+    }
+    return *created;
+#else
     static MemoryHotspotProfiler profiler;
     return profiler;
+#endif
 }
 
 void MemoryHotspotProfiler::Reset(uint64_t now_ns) {
@@ -233,6 +288,32 @@ std::string FormatMemoryHotspotsSummary(const MemoryHotspotSnapshot& snapshot) {
         stall_ms(MemoryStallKind::Map), stall_ms(MemoryStallKind::Protect),
         stall_ms(MemoryStallKind::WriteWatch));
     return buffer;
+}
+
+const MemoryHotspotProfiler* ReadMemoryHotspotProfilerSharedPointerForTest() {
+#if defined(_WIN32)
+    const std::wstring name = std::wstring(L"Local\\BlackwallMemoryHotspotProfiler-") +
+                              std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedProfilerSlot), name.c_str());
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedProfilerSlot));
+    if (view == nullptr) {
+        CloseHandle(mapping);
+        return nullptr;
+    }
+    SharedProfilerSlot& slot = *static_cast<SharedProfilerSlot*>(view);
+    const MemoryHotspotProfiler* pointer =
+        static_cast<const MemoryHotspotProfiler*>(InterlockedCompareExchangePointer(&slot.instance,
+                                                                                    nullptr, nullptr));
+    UnmapViewOfFile(view);
+    CloseHandle(mapping);
+    return pointer;
+#else
+    return &MemoryHotspotProfiler::Instance();
+#endif
 }
 
 std::string MemoryHotspotsJson(const MemoryHotspotSnapshot& snapshot) {
