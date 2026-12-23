@@ -27,6 +27,11 @@ enum class SpirvStage : uint8_t {
     kCompute = 0,
     kVertex = 1,
     kFragment = 2,
+    kHull = 3,
+    kDomain = 4,
+    kGeometry = 5,
+    kMesh = 6,
+    kTask = 7,
 };
 
 struct SpirvTarget {
@@ -74,13 +79,33 @@ struct SpirvStorageIo {
     uint32_t descriptor_set = 0;
 };
 
+// Descriptor bindings and sizes for the LDS, buffer, image and ray-query
+// resources the emitter declares on demand. A resource is only emitted when
+// the program contains an instruction that uses it.
+struct SpirvResourceIo {
+    uint32_t descriptor_set = 0;
+    uint32_t buffer_binding = 2;
+    uint32_t image_binding = 3;
+    uint32_t sampled_image_binding = 4;
+    uint32_t sampler_binding = 5;
+    uint32_t acceleration_structure_binding = 6;
+    // Number of 32-bit words in the workgroup LDS array.
+    uint32_t lds_dwords = 1024;
+};
+
 struct SpirvEmitOptions {
     SpirvStage stage = SpirvStage::kCompute;
     SpirvTarget target = SpirvTarget::Generic();
     uint32_t local_size_x = 64;
     uint32_t local_size_y = 1;
     uint32_t local_size_z = 1;
+    uint32_t mesh_output_vertices = 32;
+    uint32_t mesh_output_primitives = 1;
     SpirvStorageIo storage_io{};
+    SpirvResourceIo resources{};
+    // Emit SPV_KHR_ray_query lowering for inline BVH traversal nodes. Only
+    // valid on ray-query-capable Vulkan devices.
+    bool ray_query = false;
 };
 
 // Emits a SPIR-V 1.5 module for `program` into `out_words`. Returns a
