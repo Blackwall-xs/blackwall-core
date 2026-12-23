@@ -570,6 +570,45 @@ thread_local GuestTlsArray g_thread_tls_array;
 
 constexpr uint32_t kGuestTlsSlots = 64;  // TEB::TlsSlots
 
+// Copies the host TLS array into the thread's guest array, given how many
+// entries the host array actually has committed. Returns false when a used
+// guest slot lies past the committed part: the array still answers null for
+// it, but the caller must not mark the thread's generation current, so the
+// next call fills again once the host array has grown to cover that slot.
+bool FillGuestTlsArray(GuestTlsArray& mine, void** host_array, size_t host_slots) {
+    for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
+        mine.slots[i] = i < host_slots ? host_array[i] : nullptr;
+    }
+    void* primary_block = nullptr;
+    bool host_array_complete = true;
+    for (const auto& slot : g_tls_slots) {
+        if (!slot.used || slot.index >= kGuestTlsSlots) {
+            continue;
+        }
+        if (slot.index >= host_slots) {
+            // Issue #1066: the host array (TEB+0x58) has not been sized to
+            // this slot yet, so the guest array keeps nullptr for it and the
+            // generation stays stale to retry on the next call.
+            host_array_complete = false;
+            continue;
+        }
+        void* block = host_array[slot.index];
+        if (block == nullptr) {
+            continue;
+        }
+        mine.slots[slot.index] = block;
+        // The slot-0 image is the title's executable when there is one:
+        // its own `_tls_index` is 0 on the console.
+        if (primary_block == nullptr || slot.takes_slot0) {
+            primary_block = block;
+        }
+    }
+    if (primary_block != nullptr) {
+        mine.slots[0] = primary_block;
+    }
+    return host_array_complete;
+}
+
 }  // namespace
 
 void* GuestTlsArrayForCurrentThread() {
@@ -610,30 +649,34 @@ void* GuestTlsArrayForCurrentThread() {
                     (region_end - reinterpret_cast<uintptr_t>(host_array)) / sizeof(void*);
                 host_slots = available < kGuestTlsSlots ? available : kGuestTlsSlots;
             }
-            for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
-                mine.slots[i] = i < host_slots ? host_array[i] : nullptr;
+            if (FillGuestTlsArray(mine, host_array, host_slots)) {
+                mine.generation = g_tls_generation.load(std::memory_order_relaxed);
             }
-            void* primary_block = nullptr;
-            for (const auto& slot : g_tls_slots) {
-                if (!slot.used || slot.index >= kGuestTlsSlots) {
-                    continue;
-                }
-                void* block = slot.index < host_slots ? host_array[slot.index] : nullptr;
-                if (block == nullptr) {
-                    continue;
-                }
-                mine.slots[slot.index] = block;
-                // The slot-0 image is the title's executable when there is one:
-                // its own `_tls_index` is 0 on the console.
-                if (primary_block == nullptr || slot.takes_slot0) {
-                    primary_block = block;
-                }
-            }
-            if (primary_block != nullptr) {
-                mine.slots[0] = primary_block;
-            }
-            mine.generation = g_tls_generation.load(std::memory_order_relaxed);
         }
+    }
+    return mine.slots;
+}
+
+// Issue #1066 test seam: fills the calling thread's guest TLS array as if the
+// host TLS array had `committed_slots` committed entries, without querying
+// the TEB. Lets a test drive the short host-array path and then confirm the
+// real lookup resolves the slot once the array has grown.
+void* GuestTlsArrayFromHostArrayForTest(void** host_array, size_t committed_slots) {
+    if (host_array == nullptr) {
+        return nullptr;
+    }
+    GuestTlsArray& mine = g_thread_tls_array;
+    if (mine.slots == nullptr) {
+        mine.slots = static_cast<void**>(std::calloc(kGuestTlsSlots, sizeof(void*)));
+        if (mine.slots == nullptr) {
+            return nullptr;
+        }
+        mine.capacity = kGuestTlsSlots;
+        mine.generation = 0;
+    }
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
+    if (FillGuestTlsArray(mine, host_array, committed_slots)) {
+        mine.generation = g_tls_generation.load(std::memory_order_relaxed);
     }
     return mine.slots;
 }
@@ -1550,6 +1593,7 @@ bool DescribeModule(const void*, ModuleDescription*) { return false; }
 bool DescribeModuleFixed(const void*, FixedModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
 void* GuestTlsArrayForCurrentThread() { return nullptr; }
+void* GuestTlsArrayFromHostArrayForTest(void**, size_t) { return nullptr; }
 void* FindExportInImage(const uint8_t*, size_t, const char*, uint16_t, bool) { return nullptr; }
 void* GuestGetProcAddress(void*, const char*) { return nullptr; }
 void PatchHostModuleForGuests(void*) {}

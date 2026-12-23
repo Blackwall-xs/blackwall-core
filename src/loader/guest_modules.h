@@ -121,6 +121,10 @@ int GuestVirtualFreeShape(void* lpAddress, size_t dwSize, uint32_t dwFreeType);
 // TLS array at all; the array is built once per thread and thread and remains
 // valid until the thread exits.
 void* GuestTlsArrayForCurrentThread();
+// Issue #1066 test seam: fills the calling thread's guest TLS array from
+// `host_array` as if `committed_slots` entries of it were committed, without
+// querying the TEB. Used to drive the late-growing host TLS array path.
+void* GuestTlsArrayFromHostArrayForTest(void** host_array, size_t committed_slots);
 
 // Looks an export up in a PE32+ image held in memory: name or ordinal, with the
 // export directory, its three tables and every name bounded inside

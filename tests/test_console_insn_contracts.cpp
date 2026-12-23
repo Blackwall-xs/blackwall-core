@@ -253,6 +253,73 @@ void TestWatchedReadOnlyPage() {
 }
 
 // ---------------------------------------------------------------------------
+// CLZERO over a read-only page nobody watches
+// ---------------------------------------------------------------------------
+
+struct FaultInfo {
+    DWORD code = 0;
+    uintptr_t address = 0;
+};
+
+LONG CaptureFault(EXCEPTION_POINTERS* info, FaultInfo* out) {
+    out->code = info->ExceptionRecord->ExceptionCode;
+    out->address = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// Kept free of C++ objects so MSVC allows the __try block (C2712).
+bool CallCatchingFault(void (*fn)(), FaultInfo* out) {
+    __try {
+        fn();
+        return false;
+    } __except (CaptureFault(GetExceptionInformation(), out)) {
+        return true;
+    }
+}
+
+// Issue #1066: CLZERO on a genuinely read-only page nobody watches must not be
+// turned into a RaiseException(EXCEPTION_ACCESS_VIOLATION) from inside the
+// VEH, which reports kernelbase!RaiseException as the fault origin. The fault
+// continues search so the exception the guest handler sees originates at the
+// CLZERO instruction itself.
+void TestClzeroReadOnlyUnwatchedFaultOrigin() {
+    using blackwall::XMemDirtyPageWatch;
+    uint8_t* page = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    SX_REQUIRE(page != nullptr);
+    std::memset(page, 0xA7, 0x1000);
+    DWORD old = 0;
+    SX_REQUIRE(VirtualProtect(page, 0x1000, PAGE_READONLY, &old) != FALSE);
+    SX_REQUIRE(!XMemDirtyPageWatch::Instance().IsWatched(page));
+
+    const std::vector<uint8_t> bytes = MakeClzeroAt(reinterpret_cast<uintptr_t>(page + 0x80));
+    uint8_t* code = PlaceCode(bytes);
+    const uintptr_t clzero_rip = reinterpret_cast<uintptr_t>(code) + 10u;
+    using Fn = void (*)();
+
+    FaultInfo info{};
+    SX_REQUIRE(CallCatchingFault(reinterpret_cast<Fn>(code), &info));
+    if (info.address != clzero_rip) {
+        std::fprintf(stderr,
+                     "[test_console_insn_contracts] read-only CLZERO faulted at 0x%llx (code 0x%lx), expected CLZERO RIP 0x%llx\n",
+                     static_cast<unsigned long long>(info.address),
+                     static_cast<unsigned long>(info.code),
+                     static_cast<unsigned long long>(clzero_rip));
+    }
+    SX_REQUIRE(info.address == clzero_rip);
+    SX_REQUIRE(info.code == STATUS_ILLEGAL_INSTRUCTION ||
+               info.code == STATUS_ACCESS_VIOLATION);
+    // The read-only page was not written.
+    for (size_t i = 0; i < 64; ++i) {
+        if (page[0x80 + i] != 0xA7u) {
+            SX_REQUIRE(false);
+        }
+    }
+    VirtualFree(code, 0, MEM_RELEASE);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
+// ---------------------------------------------------------------------------
 // CLZERO loop alignment
 // ---------------------------------------------------------------------------
 
@@ -344,6 +411,7 @@ int main() {
     SX_REQUIRE(ci::InstallVectoredHandler());
     TestWriteCopyViewsAreWritable();
     TestWatchedReadOnlyPage();
+    TestClzeroReadOnlyUnwatchedFaultOrigin();
     TestClzeroLoopUnalignedStart();
     ci::RemoveVectoredHandler();
 

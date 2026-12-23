@@ -546,6 +546,13 @@ size_t X64InstructionLength(const uint8_t* p, size_t available) {
         if (op == 0x77) {
             return finish(false, 0);
         }
+        if (op == 0x78) {
+            // SSE4a EXTRQ/INSERTQ immediate form: 0F 78 /r ib ib. Both
+            // immediates belong to the instruction; a scan that stopped after
+            // the ModRM would read them as opcodes and could mistake their
+            // bytes for a gs:[0x58] load.
+            return finish(true, 2);
+        }
         if (op >= 0x80 && op <= 0x8F) {
             return finish(false, 4);
         }
@@ -690,6 +697,7 @@ void TlsSlot0Redirect::Remove() {
         }
         std::memcpy(it->address, it->original, kLoadBytes);
         RestoreProtection(it->address, kLoadBytes, saved);
+        FlushInstructionCache(GetCurrentProcess(), it->address, kLoadBytes);
     }
     if (thunks_ != nullptr) {
         VirtualFree(thunks_, 0, MEM_RELEASE);
