@@ -101,6 +101,7 @@ Status ResolveBootPlan(const std::string& package_dir, const EmulatorConfig& con
     }
     *out = BootPlan{};
     out->runner_version = kVersionString;
+    out->build = CurrentBuildIdentity();
     out->stage = "play";
     out->package_root = std::filesystem::absolute(package_dir).string();
 
@@ -176,6 +177,16 @@ std::string FormatBootPlanJson(const BootPlan& plan,
     out += "{\n";
     out += "  \"schema\": " + JsonEscape(kBootPlanSchema) + ",\n";
     out += "  \"runner_version\": " + JsonEscape(plan.runner_version) + ",\n";
+    // Issue #1105: additive build identity object, written when present.
+    if (plan.build.present) {
+        out += "  \"build\": {\n";
+        out += "    \"commit\": " + JsonEscape(plan.build.commit) + ",\n";
+        out += "    \"dirty\": " + JsonBool(plan.build.dirty) + ",\n";
+        out += "    \"build_type\": " + JsonEscape(plan.build.build_type) + ",\n";
+        out += "    \"compiler\": " + JsonEscape(plan.build.compiler) + ",\n";
+        out += "    \"date\": " + JsonEscape(plan.build.date) + "\n";
+        out += "  },\n";
+    }
     out += "  \"stage\": " + JsonEscape(plan.stage) + ",\n";
     out += "  \"package_root\": " + JsonEscape(plan.package_root) + ",\n";
     out += "  \"title_id\": " + JsonEscape(plan.title_id) + ",\n";
