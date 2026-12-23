@@ -706,6 +706,16 @@ IrInst MakeSopInst(const char* name, Reg dst, std::vector<Operand> src,
     return inst;
 }
 
+IrInst MakeBranchInst(const char* name, Value condition) {
+    IrInst inst;
+    inst.machine.name = name;
+    SopFields fields;
+    fields.dst = Operand::Scalar(0);
+    inst.fields = std::move(fields);
+    inst.reads.emplace_back(Reg::Scc(), condition);
+    return inst;
+}
+
 void TestWordEmissionAndComputeModule() {
     const IrProgram program = BuildIr(ComputeScaledAddProgram());
     SpirvEmitOptions options;
@@ -824,6 +834,315 @@ void TestCfgModules() {
     SX_REQUIRE(ModuleHasOpcode(loop_words, OpLoopMerge));
     SX_REQUIRE(ModuleHasOpcode(loop_words, OpPhi));
     SX_REQUIRE(ModuleHasOpcode(loop_words, OpBranchConditional));
+}
+
+// Issue #1060: phi type inference and OpBitcast placement.  The module is
+// split into emitted function blocks so a test can check where each OpPhi and
+// each conversion actually landed.
+struct FunctionBlockView {
+    uint32_t label = 0;
+    std::vector<ParsedOp> ops;
+};
+
+std::vector<FunctionBlockView> FunctionBlocks(const std::vector<uint32_t>& words) {
+    std::vector<FunctionBlockView> blocks;
+    bool in_function = false;
+    for (const ParsedOp& op : ParseOps(words)) {
+        if (op.opcode == OpFunction) {
+            in_function = true;
+            continue;
+        }
+        if (!in_function) continue;
+        if (op.opcode == OpFunctionEnd) {
+            in_function = false;
+            continue;
+        }
+        if (op.opcode == OpLabel) {
+            SX_REQUIRE(op.args.size() == 1u);
+            FunctionBlockView block;
+            block.label = op.args[0];
+            blocks.push_back(std::move(block));
+            continue;
+        }
+        SX_REQUIRE(!blocks.empty());
+        blocks.back().ops.push_back(op);
+    }
+    return blocks;
+}
+
+uint32_t DefinedTypeId(const std::vector<uint32_t>& words,
+                       uint32_t type_opcode) {
+    for (const ParsedOp& op : ParseOps(words)) {
+        if (op.opcode == type_opcode && !op.args.empty()) return op.args[0];
+    }
+    SX_REQUIRE(false);
+    return 0u;
+}
+
+size_t BlockIndexForLabel(const std::vector<FunctionBlockView>& blocks,
+                          uint32_t label) {
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].label == label) return i;
+    }
+    SX_REQUIRE(false);
+    return blocks.size();
+}
+
+size_t BlockWithOpcode(const std::vector<FunctionBlockView>& blocks,
+                       uint32_t opcode) {
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        for (const ParsedOp& op : blocks[i].ops) {
+            if (op.opcode == opcode) return i;
+        }
+    }
+    SX_REQUIRE(false);
+    return blocks.size();
+}
+
+struct DefinitionSite {
+    size_t block = 0;
+    size_t index = 0;
+    bool found = false;
+};
+
+DefinitionSite FindDefinition(const std::vector<FunctionBlockView>& blocks,
+                              uint32_t id) {
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        for (size_t i = 0; i < blocks[b].ops.size(); ++i) {
+            const ParsedOp& op = blocks[b].ops[i];
+            const OpInfo info = InfoForOp(op.opcode, op.args);
+            if (info.result_index < 0) continue;
+            const size_t result_index = static_cast<size_t>(info.result_index);
+            if (result_index < op.args.size() && op.args[result_index] == id) {
+                return DefinitionSite{b, i, true};
+            }
+        }
+    }
+    return DefinitionSite{};
+}
+
+bool IsTerminatorOpcode(uint32_t opcode) {
+    return opcode == OpBranch || opcode == OpBranchConditional ||
+           opcode == OpReturn;
+}
+
+// SPIR-V requires every OpPhi of a block to precede every other instruction of
+// that block, with nothing interleaved.
+void RequireContiguousPhis(const std::vector<FunctionBlockView>& blocks) {
+    for (const FunctionBlockView& block : blocks) {
+        bool seen_non_phi = false;
+        for (const ParsedOp& op : block.ops) {
+            if (op.opcode == OpPhi) {
+                SX_REQUIRE(!seen_non_phi);
+            } else {
+                seen_non_phi = true;
+            }
+        }
+    }
+}
+
+uint32_t PhiIncomingForLabel(const ParsedOp& phi, uint32_t label) {
+    for (size_t k = 2u; k + 1u < phi.args.size(); k += 2u) {
+        if (phi.args[k + 1u] == label) return phi.args[k];
+    }
+    SX_REQUIRE(false);
+    return 0u;
+}
+
+// Each incoming operand must be defined in the predecessor block the OpPhi
+// names, and an OpBitcast that produces one must sit inside that predecessor
+// ahead of its terminator.
+void RequirePhiIncomingInPredecessor(
+    const std::vector<FunctionBlockView>& blocks, size_t phi_block) {
+    for (const ParsedOp& op : blocks[phi_block].ops) {
+        if (op.opcode != OpPhi) break;
+        for (size_t k = 2u; k + 1u < op.args.size(); k += 2u) {
+            const uint32_t incoming = op.args[k];
+            const uint32_t pred_label = op.args[k + 1u];
+            const size_t pred_block = BlockIndexForLabel(blocks, pred_label);
+            const DefinitionSite def = FindDefinition(blocks, incoming);
+            SX_REQUIRE(def.found);
+            SX_REQUIRE(def.block == pred_block);
+            if (blocks[pred_block].ops[def.index].opcode == OpBitcast) {
+                SX_REQUIRE(!blocks[pred_block].ops.empty());
+                SX_REQUIRE(IsTerminatorOpcode(blocks[pred_block].ops.back().opcode));
+                SX_REQUIRE(def.index + 1u < blocks[pred_block].ops.size());
+            }
+        }
+    }
+}
+
+void TestMixedPhiCoercion() {
+    IrProgram program;
+    program.wave64 = false;
+    program.vgprs = 16;
+    program.sgprs = 32;
+    program.inputs = {{Reg::V(0), 0u}};
+
+    // Entry: a compare and a branch into the two arms.
+    IrBlock entry;
+    entry.insts.push_back(MakeSopInst(
+        "s_mov_b32", Reg::S(0), {Operand::Literal(1u)}, {}, 1u));
+    entry.insts.push_back(MakeSopInst(
+        "s_cmp_eq_u32", Reg::Scc(),
+        {Operand::Scalar(0), Operand::Scalar(0)}, {{Reg::S(0), 1u}}, 2u));
+    entry.insts.push_back(MakeBranchInst("s_cbranch_scc1", 2u));
+    entry.exit.kind = Exit::Kind::Branch;
+    entry.exit.taken = 1u;
+    entry.exit.not_taken = 2u;
+    program.blocks.push_back(std::move(entry));
+
+    // Then arm: a float result.
+    IrBlock then_block;
+    then_block.preds = {0u};
+    then_block.insts.push_back(MakeValuInst(
+        "v_add_f32", Reg::V(1),
+        {Operand::Literal(0x3F800000u), Operand::Literal(0x3F800000u)}, {},
+        100u));
+    then_block.exit.kind = Exit::Kind::Jump;
+    then_block.exit.taken = 3u;
+    program.blocks.push_back(std::move(then_block));
+
+    // Else arm: an integer result.
+    IrBlock else_block;
+    else_block.preds = {0u};
+    else_block.insts.push_back(MakeValuInst(
+        "v_add_u32", Reg::V(2), {Operand::Literal(4u), Operand::Literal(5u)},
+        {}, 101u));
+    else_block.exit.kind = Exit::Kind::Jump;
+    else_block.exit.taken = 3u;
+    program.blocks.push_back(std::move(else_block));
+
+    // Join: a phi that mixes the float and integer arms.  Its canonical type
+    // is the integer type, so the float arm must be bitcast in its own block.
+    IrBlock join;
+    join.preds = {1u, 2u};
+    Phi phi;
+    phi.reg = Reg::V(1);
+    phi.value = 102u;
+    phi.args = {100u, 101u};
+    join.phis.push_back(phi);
+    join.insts.push_back(MakeValuInst(
+        "v_mul_f32", Reg::V(3),
+        {Operand::Vector(1), Operand::Literal(0x3F800000u)},
+        {{Reg::V(1), 102u}}, 103u));
+    join.exit.kind = Exit::Kind::End;
+    program.blocks.push_back(std::move(join));
+
+    SpirvEmitOptions options;
+    std::vector<uint32_t> words;
+    SX_REQUIRE(EmitRdna2Spirv(program, options, words).ok());
+    ValidateModule(words, 5u, false);
+
+    const std::vector<FunctionBlockView> blocks = FunctionBlocks(words);
+    RequireContiguousPhis(blocks);
+    const size_t phi_block = BlockWithOpcode(blocks, OpPhi);
+    SX_REQUIRE(blocks[phi_block].ops[0].opcode == OpPhi);
+    const ParsedOp& emitted_phi = blocks[phi_block].ops[0];
+    SX_REQUIRE(emitted_phi.args[0] == DefinedTypeId(words, OpTypeInt));
+    RequirePhiIncomingInPredecessor(blocks, phi_block);
+
+    const size_t float_view = BlockWithOpcode(blocks, OpFAdd);
+    const uint32_t float_incoming =
+        PhiIncomingForLabel(emitted_phi, blocks[float_view].label);
+    const DefinitionSite float_def = FindDefinition(blocks, float_incoming);
+    SX_REQUIRE(float_def.found);
+    SX_REQUIRE(float_def.block == float_view);
+    SX_REQUIRE(blocks[float_view].ops[float_def.index].opcode == OpBitcast);
+
+    const size_t int_view = BlockWithOpcode(blocks, OpIAdd);
+    const uint32_t int_incoming =
+        PhiIncomingForLabel(emitted_phi, blocks[int_view].label);
+    const DefinitionSite int_def = FindDefinition(blocks, int_incoming);
+    SX_REQUIRE(int_def.found);
+    SX_REQUIRE(int_def.block == int_view);
+    SX_REQUIRE(blocks[int_view].ops[int_def.index].opcode == OpIAdd);
+}
+
+void TestLoopBackedgePhiCoercion() {
+    IrProgram program;
+    program.wave64 = false;
+    program.vgprs = 16;
+    program.sgprs = 32;
+    program.inputs = {{Reg::V(0), 0u}};
+
+    // Entry: initial integer loop value.
+    IrBlock entry;
+    entry.insts.push_back(MakeSopInst(
+        "s_mov_b32", Reg::S(0), {Operand::Literal(0u)}, {}, 200u));
+    entry.exit.kind = Exit::Kind::Jump;
+    entry.exit.taken = 1u;
+    program.blocks.push_back(std::move(entry));
+
+    // Header: the loop phi mixes the entry integer with the float backedge.
+    IrBlock header;
+    header.preds = {0u, 2u};
+    Phi phi;
+    phi.reg = Reg::S(0);
+    phi.value = 201u;
+    phi.args = {200u, 202u};
+    header.phis.push_back(phi);
+    header.insts.push_back(MakeSopInst(
+        "s_cmp_ge_u32", Reg::Scc(),
+        {Operand::Scalar(0), Operand::Literal(4u)}, {{Reg::S(0), 201u}},
+        203u));
+    header.insts.push_back(MakeBranchInst("s_cbranch_scc1", 203u));
+    header.exit.kind = Exit::Kind::Branch;
+    header.exit.taken = 3u;
+    header.exit.not_taken = 2u;
+    program.blocks.push_back(std::move(header));
+
+    // Latch: produces the float value carried back to the integer phi.
+    IrBlock latch;
+    latch.preds = {1u};
+    latch.insts.push_back(MakeValuInst(
+        "v_add_f32", Reg::V(1),
+        {Operand::Literal(0x3F800000u), Operand::Literal(0x40000000u)}, {},
+        202u));
+    latch.exit.kind = Exit::Kind::Jump;
+    latch.exit.taken = 1u;
+    program.blocks.push_back(std::move(latch));
+
+    IrBlock exit_block;
+    exit_block.preds = {1u};
+    exit_block.insts.push_back(MakeValuInst(
+        "v_mov_b32", Reg::V(2), {Operand::Literal(7u)}, {}, 204u));
+    exit_block.exit.kind = Exit::Kind::End;
+    program.blocks.push_back(std::move(exit_block));
+
+    SpirvEmitOptions options;
+    std::vector<uint32_t> words;
+    SX_REQUIRE(EmitRdna2Spirv(program, options, words).ok());
+    ValidateModule(words, 5u, false);
+    SX_REQUIRE(ModuleHasOpcode(words, OpLoopMerge));
+
+    const std::vector<FunctionBlockView> blocks = FunctionBlocks(words);
+    RequireContiguousPhis(blocks);
+    const size_t phi_block = BlockWithOpcode(blocks, OpPhi);
+    SX_REQUIRE(blocks[phi_block].ops[0].opcode == OpPhi);
+    const ParsedOp& emitted_phi = blocks[phi_block].ops[0];
+    SX_REQUIRE(emitted_phi.args[0] == DefinedTypeId(words, OpTypeInt));
+    RequirePhiIncomingInPredecessor(blocks, phi_block);
+
+    // The backedge value is defined in the latch, so its OpBitcast must sit in
+    // the latch ahead of the branch back to the header, never beside the phi.
+    const size_t latch_view = BlockWithOpcode(blocks, OpFAdd);
+    const uint32_t backedge =
+        PhiIncomingForLabel(emitted_phi, blocks[latch_view].label);
+    const DefinitionSite backedge_def = FindDefinition(blocks, backedge);
+    SX_REQUIRE(backedge_def.found);
+    SX_REQUIRE(backedge_def.block == latch_view);
+    SX_REQUIRE(blocks[latch_view].ops[backedge_def.index].opcode == OpBitcast);
+    SX_REQUIRE(blocks[latch_view].ops.back().opcode == OpBranch);
+
+    // The entry value already has the canonical integer type: no conversion.
+    const size_t entry_view = BlockWithOpcode(blocks, OpCopyObject);
+    const uint32_t entry_incoming =
+        PhiIncomingForLabel(emitted_phi, blocks[entry_view].label);
+    const DefinitionSite entry_def = FindDefinition(blocks, entry_incoming);
+    SX_REQUIRE(entry_def.found);
+    SX_REQUIRE(entry_def.block == entry_view);
+    SX_REQUIRE(blocks[entry_view].ops[entry_def.index].opcode == OpCopyObject);
 }
 
 void TestDriverQuirkFlags() {
@@ -1075,6 +1394,8 @@ int main() {
     TestWordEmissionAndComputeModule();
     TestAluAndSubgroupModule();
     TestCfgModules();
+    TestMixedPhiCoercion();
+    TestLoopBackedgePhiCoercion();
     TestDriverQuirkFlags();
     TestRefusals();
 #if defined(_WIN32)

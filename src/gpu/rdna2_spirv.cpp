@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -257,6 +258,7 @@ public:
         st = PrepareValues();
         if (!st.ok()) return st;
         PrepareTypesAndIo();
+        PlanPhiConversions();
         st = EmitFunction();
         if (!st.ok()) return st;
         out = writer_.Assemble();
@@ -409,6 +411,10 @@ private:
             if (value == kNoValue || values_.count(value) != 0u) continue;
             values_.emplace(value, SpvValue{writer_.NewId(), SpvType::kInt32});
         }
+        // Phi results are seeded with an id so every later pass can look them
+        // up, then given their real type from their incoming operands once all
+        // inputs and instruction results carry a type.
+
         for (const IrBlock& block : program_.blocks) {
             for (const Phi& phi : block.phis) {
                 if (phi.value == kNoValue || values_.count(phi.value) != 0u) continue;
@@ -431,11 +437,163 @@ private:
             block_labels_.push_back(writer_.NewId());
         }
         emitted_.assign(program_.blocks.size(), false);
+        InferPhiTypes();
         for (const LoopRegion& loop : flow_.loops) {
             if (loop.header != kNoBlock) header_loops_[loop.header] = &loop;
         }
         ComputePostdominators();
         return Status::Ok();
+    }
+
+    // Infers each phi's SpvType from the operands that feed it instead of
+    // stamping every phi as a 32-bit integer.  A phi whose incoming operands
+    // all agree keeps their type.  A phi that mixes float and integer bits (or
+    // an otherwise ambiguous mix) takes the canonical integer type, and the
+    // mismatched incoming operands are converted where they are produced.
+    // Phis that name each other across a loop backedge resolve to a fixpoint.
+    void InferPhiTypes() {
+        std::unordered_set<Value> phi_values;
+        std::vector<const Phi*> phis;
+        for (const IrBlock& block : program_.blocks) {
+            for (const Phi& phi : block.phis) {
+                if (phi.value == kNoValue || values_.count(phi.value) == 0u) continue;
+                if (!phi_values.insert(phi.value).second) continue;
+                phis.push_back(&phi);
+            }
+        }
+        std::unordered_map<Value, SpvType> resolved;
+        auto known_type = [&](Value value, SpvType& out) -> bool {
+            auto it = values_.find(value);
+            if (it == values_.end()) return false;
+            if (phi_values.count(value) != 0u) {
+                auto phi_it = resolved.find(value);
+                if (phi_it == resolved.end()) return false;
+                out = phi_it->second;
+                return true;
+            }
+            out = it->second.type;
+            return true;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const Phi* phi : phis) {
+                if (resolved.count(phi->value) != 0u) continue;
+                bool have = false;
+                bool mixed = false;
+                SpvType first = SpvType::kInt32;
+                for (const Value arg : phi->args) {
+                    if (arg == kNoValue) continue;
+                    SpvType type = SpvType::kInt32;
+                    if (!known_type(arg, type)) continue;
+                    if (!have) {
+                        have = true;
+                        first = type;
+                    } else if (type != first) {
+                        mixed = true;
+                    }
+                }
+                if (!have) continue;
+                resolved.emplace(phi->value, mixed ? SpvType::kInt32 : first);
+                changed = true;
+            }
+        }
+        for (const Phi* phi : phis) {
+            auto it = values_.find(phi->value);
+            if (it == values_.end()) continue;
+            auto decoded = resolved.find(phi->value);
+            it->second.type =
+                decoded != resolved.end() ? decoded->second : SpvType::kInt32;
+        }
+    }
+
+    // Plans the conversion each incoming phi operand needs and parks it in the
+    // predecessor block that supplies the operand.  OpPhi instructions must be
+    // contiguous at the start of their block, and an incoming value has to be
+    // defined where the predecessor's terminator can see it (a loop backedge
+    // does not dominate the header at all), so a conversion can never sit
+    // beside the OpPhi that consumes it.
+    void PlanPhiConversions() {
+        phi_incoming_.assign(program_.blocks.size(),
+                             std::vector<std::vector<uint32_t>>{});
+        std::unordered_map<uint64_t, uint32_t> cache;
+        for (size_t b = 0; b < program_.blocks.size(); ++b) {
+            const IrBlock& block = program_.blocks[b];
+            phi_incoming_[b].resize(block.phis.size());
+            for (size_t p = 0; p < block.phis.size(); ++p) {
+                const Phi& phi = block.phis[p];
+                if (phi.value == kNoValue) continue;
+                auto found = values_.find(phi.value);
+                if (found == values_.end()) continue;
+                const SpvType want = found->second.type;
+                std::vector<uint32_t>& incoming = phi_incoming_[b][p];
+                incoming.reserve(block.preds.size());
+                for (size_t i = 0; i < block.preds.size(); ++i) {
+                    const size_t pred = block.preds[i];
+                    const Value arg = i < phi.args.size() ? phi.args[i] : kNoValue;
+                    uint32_t id = 0u;
+                    if (arg != kNoValue) {
+                        auto it = values_.find(arg);
+                        if (it != values_.end()) {
+                            id = PlanCoercion(pred, it->second, want, cache);
+                        }
+                    }
+                    incoming.push_back(id);
+                }
+            }
+        }
+    }
+
+    // Returns the id an incoming phi operand has after conversion to `want`,
+    // queueing the conversion instruction for the end of `pred`.  The cache is
+    // keyed by predecessor as well as value so a conversion is only ever
+    // referenced from the block that defines it.
+    uint32_t PlanCoercion(size_t pred, SpvValue value, SpvType want,
+                          std::unordered_map<uint64_t, uint32_t>& cache) {
+        if (value.type == want) return value.id;
+        if (pred >= program_.blocks.size()) return value.id;
+        const uint64_t key = (static_cast<uint64_t>(pred) << 40u) |
+                             (static_cast<uint64_t>(value.id) << 8u) |
+                             static_cast<uint64_t>(static_cast<uint8_t>(want));
+        auto cached = cache.find(key);
+        if (cached != cache.end()) return cached->second;
+        if (want == SpvType::kFloat32 && value.type == SpvType::kBool) {
+            // A bool has no float bit pattern: widen to integer, then bitcast.
+            const uint32_t widened =
+                PlanCoercion(pred, value, SpvType::kInt32, cache);
+            const uint32_t bits = PlanCoercion(
+                pred, SpvValue{widened, SpvType::kInt32}, SpvType::kFloat32,
+                cache);
+            cache.emplace(key, bits);
+            return bits;
+        }
+        const bool bitcast =
+            (value.type == SpvType::kInt32 && want == SpvType::kFloat32) ||
+            (value.type == SpvType::kFloat32 && want == SpvType::kInt32);
+        const bool bool_to_int =
+            value.type == SpvType::kBool && want == SpvType::kInt32;
+        const bool int_to_bool =
+            value.type == SpvType::kInt32 && want == SpvType::kBool;
+        if (!bitcast && !bool_to_int && !int_to_bool) {
+            // No conversion exists for this pair; keep the value as it stands.
+            cache.emplace(key, value.id);
+            return value.id;
+        }
+        std::vector<uint32_t> words;
+        const uint32_t result = writer_.NewId();
+        if (bitcast) {
+            EmitWords(words, OpBitcast, {TypeId(want), result, value.id});
+        } else if (bool_to_int) {
+            EmitWords(words, OpSelect,
+                      {uint_type_, result, value.id, ConstUint(1u),
+                       ConstUint(0u)});
+        } else {
+            EmitWords(words, OpINotEqual,
+                      {bool_type_, result, value.id, ConstUint(0u)});
+        }
+        pred_coercions_[pred].push_back(std::move(words));
+        cache.emplace(key, result);
+        return result;
     }
 
     void ComputePostdominators() {
@@ -1054,23 +1212,23 @@ private:
         EmitWords(writer_.code, OpLabel, {block_labels_[block_index]});
 
         // OpPhi instructions must precede all non-phi instructions in a block.
-        for (const Phi& phi : block.phis) {
+        // Incoming operands arrive already converted: PlanPhiConversions parks
+        // every conversion in the predecessor block, so nothing is emitted here
+        // but the OpPhi instructions themselves.
+        for (size_t p = 0; p < block.phis.size(); ++p) {
+            const Phi& phi = block.phis[p];
             auto result = values_.find(phi.value);
             if (result == values_.end()) continue;
             std::vector<uint32_t> ops{TypeId(result->second.type),
                                       result->second.id};
             for (size_t i = 0; i < block.preds.size(); ++i) {
                 const size_t pred = block.preds[i];
-                uint32_t incoming = ZeroOf(result->second.type);
-                const Value arg = i < phi.args.size() ? phi.args[i] : kNoValue;
-                if (arg != kNoValue) {
-                    auto it = values_.find(arg);
-                    if (it != values_.end()) {
-                        SpvValue coerced =
-                            Coerce(it->second, result->second.type);
-                        incoming = coerced.id;
-                    }
+                uint32_t incoming = 0u;
+                if (p < phi_incoming_[block_index].size() &&
+                    i < phi_incoming_[block_index][p].size()) {
+                    incoming = phi_incoming_[block_index][p][i];
                 }
+                if (incoming == 0u) incoming = ZeroOf(result->second.type);
                 ops.push_back(incoming);
                 ops.push_back(block_labels_[pred]);
             }
@@ -1082,6 +1240,16 @@ private:
         for (const IrInst& inst : block.insts) {
             Status st = EmitInstruction(inst);
             if (!st.ok()) return st;
+        }
+
+        // Conversions this block owes its successors' OpPhi instructions are
+        // defined here, ahead of the terminator that names the edge.
+        auto pending = pred_coercions_.find(block_index);
+        if (pending != pred_coercions_.end()) {
+            for (const std::vector<uint32_t>& words : pending->second) {
+                writer_.code.insert(writer_.code.end(), words.begin(),
+                                    words.end());
+            }
         }
 
         switch (block.exit.kind) {
@@ -1230,6 +1398,9 @@ private:
     std::unordered_map<Value, SpvValue> values_;
     std::unordered_map<size_t, const LoopRegion*> header_loops_;
     std::vector<uint32_t> block_labels_;
+    std::vector<std::vector<std::vector<uint32_t>>> phi_incoming_;
+    std::unordered_map<size_t, std::vector<std::vector<uint32_t>>>
+        pred_coercions_;
     std::vector<uint8_t> emitted_;
     std::vector<std::vector<uint8_t>> postdom_;
     std::unordered_map<uint32_t, uint32_t> int_constants_;
