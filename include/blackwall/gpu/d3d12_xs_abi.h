@@ -763,6 +763,22 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t TransientConstFills;
     uint64_t TransientConstFillBytes;
     uint64_t TransientConstCloses;
+    // Issue #1063: the issue #999 allocator wiring. `GpuUploadSuballocCarves`
+    // and `*Fallbacks` count small shadow staging requests served by the
+    // 1536-byte GPU_UPLOAD sub-allocator or left to the existing paths, and the
+    // slab counters are the GPU_UPLOAD slab resources created, retained and
+    // released. `StandingCopySlabAcquires`/`*Releases` count pre-zeroed copy
+    // staging slabs leased and returned, and `*Fallbacks` requests that kept
+    // the direct copy path. All stay zero while their class B switches are off.
+    uint64_t GpuUploadSuballocCarves;
+    uint64_t GpuUploadSuballocFallbacks;
+    uint64_t GpuUploadSuballocSlabs;
+    uint64_t GpuUploadSuballocSlabBytes;
+    uint64_t GpuUploadSuballocSlabCreates;
+    uint64_t GpuUploadSuballocSlabReleases;
+    uint64_t StandingCopySlabAcquires;
+    uint64_t StandingCopySlabReleases;
+    uint64_t StandingCopySlabFallbacks;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(

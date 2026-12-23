@@ -1519,6 +1519,87 @@ void TheStagingRingWrapsAndCounts() {
     SX_REQUIRE(ring.allocations() == 4u);
 }
 
+// Issue #1063: a slow copy queue's pending batch covers only the slots that
+// were resident when it was issued. A newer slot on the fast queue recycles
+// without waiting behind the slow queue's fence.
+void SlowQueueDoesNotHeadOfLineBlockANewerSlot() {
+    DescriptorMirror mirror(8u, 2u, 1u);
+    const uint64_t kSlowCopyQueue = 11u;
+    const uint64_t kFastGraphicsQueue = 12u;
+    const DescriptorMirror::WriteTarget first = mirror.BeginWrite(0u);
+    SX_REQUIRE(first.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(0u);
+
+    mirror.MarkAllInFlight(100u, kSlowCopyQueue);
+    const DescriptorMirror::WriteTarget second = mirror.BeginWrite(1u);
+    SX_REQUIRE(second.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(second.host_slot != first.host_slot);
+    mirror.CommitWrite(1u);
+
+    // The graphics submission names both resident slots after the new one was
+    // allocated, then completes. The slow copy batch still names only the first
+    // slot, so the second one is recyclable while the copy queue is pending.
+    mirror.MarkAllInFlight(1u, kFastGraphicsQueue);
+    mirror.AdvanceFence(1u, kFastGraphicsQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 1u);
+    const DescriptorMirror::WriteTarget recycled = mirror.BeginWrite(2u);
+    SX_REQUIRE(recycled.host_slot == second.host_slot);
+    SX_REQUIRE(recycled.recycled);
+    mirror.CommitWrite(2u);
+
+    // The slow copy queue's completion releases the older slot too.
+    mirror.AdvanceFence(100u, kSlowCopyQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+}
+
+// Issue #1063: an individual MarkSlotInFlight names only its slot, and a later
+// mark does not lose an earlier queue's pending claim on the same slot.
+void IndividualSlotFencesTrackEachQueue() {
+    DescriptorMirror mirror(16u, 4u, 1u);
+    const DescriptorMirror::WriteTarget a = mirror.BeginWrite(0u);
+    const DescriptorMirror::WriteTarget b = mirror.BeginWrite(1u);
+    SX_REQUIRE(a.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(b.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(0u);
+    mirror.CommitWrite(1u);
+    const uint64_t kCopyQueue = 21u;
+    const uint64_t kComputeQueue = 22u;
+    mirror.MarkSlotInFlight(0u, 10u, kCopyQueue);
+    mirror.MarkSlotInFlight(0u, 1u, kComputeQueue);
+    mirror.MarkSlotInFlight(1u, 5u, kCopyQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 2u);
+
+    mirror.AdvanceFence(1u, kComputeQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 2u);
+    mirror.AdvanceFence(5u, kCopyQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 1u);
+    mirror.AdvanceFence(10u, kCopyQueue);
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+}
+
+// Issue #1063: concurrent MarkSlotInFlight and AdvanceFence calls leave the
+// slot safe once every queue's fence has completed, and never let an older
+// preempted token publish over a newer one.
+void ConcurrentSlotFencesFinishClean() {
+    DescriptorMirror mirror(16u, 2u, 1u);
+    const DescriptorMirror::WriteTarget target = mirror.BeginWrite(0u);
+    SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(0u);
+    std::vector<std::thread> threads;
+    for (uint64_t q = 1u; q <= 4u; ++q) {
+        threads.emplace_back([&mirror, q]() {
+            for (uint64_t i = 1u; i <= 256u; ++i) {
+                mirror.MarkSlotInFlight(0u, i, q);
+                mirror.AdvanceFence(i, q);
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -1555,6 +1636,9 @@ int main() {
     PlanConsoleDescriptorHeapClampsToAdapterCeiling();
     SmallPoolShardCountIsClampedAndEmptyPoolIsSafe();
     MultiQueueFencesDoNotRetireAnotherQueuesSlots();
+    SlowQueueDoesNotHeadOfLineBlockANewerSlot();
+    IndividualSlotFencesTrackEachQueue();
+    ConcurrentSlotFencesFinishClean();
     EnsureWindowDoesNotEvictInFlightSlots();
     BeginWriteRecycledTracksItsOwnEviction();
     CopySyncedSlotRefusesAMissingCallback();

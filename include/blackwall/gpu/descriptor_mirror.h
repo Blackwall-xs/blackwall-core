@@ -786,6 +786,9 @@ private:
     void NoteResourceReleased(uint32_t host_slot);
 
     bool IsSlotSafeToRecycle(uint32_t host_slot) const noexcept;
+    // Issue #1063: true while a pending fence named `host_slot`. Called with
+    // fence_mutex_ held.
+    bool SlotBlockedByPendingLocked(uint32_t host_slot) const noexcept;
 
     // Issue #773: the per-host-slot second-chance state. Bit 0 is the asked-again
     // mark, set when a resident console slot is written again; bit 1 records
@@ -850,17 +853,28 @@ private:
     std::deque<uint64_t> released_resources_;
 
     // Issue #1017: pending per-queue fences are held in a table keyed by a
-    // monotonic token. Each slot stores the latest token that named it; a slot
-    // is recyclable when no pending token at or below its token remains, so a
-    // lower fence value from another queue cannot retire it early.
+    // monotonic token. Issue #1063: each entry records the host slots it named
+    // (a MarkAllInFlight batch covers every slot resident at its allocation
+    // sequence, a MarkSlotInFlight names one host slot), so a slow queue only
+    // blocks the slots it actually named instead of every newer token.
     struct PendingFence {
         uint64_t queue_id = 0;
         uint64_t fence_value = 0;
+        bool covers_all_used = false;
+        uint64_t alloc_seq_limit = 0;
+        uint32_t host_slot = kInvalidDescriptorSlot;
     };
     mutable std::mutex fence_mutex_;
     std::map<uint64_t, PendingFence> pending_fences_;
     std::map<uint64_t, uint64_t> queue_completed_;
     uint64_t next_fence_token_ = 0;
+    // Issue #1063: every host slot allocation takes a monotonic sequence, and
+    // a MarkAllInFlight entry covers the slots whose sequence is at or below
+    // the value captured when the mark was issued. A slot allocated after the
+    // mark carries a newer sequence and is not blocked by that older pending
+    // mark.
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_alloc_seq_;
+    std::atomic<uint64_t> next_alloc_seq_{0};
 
     std::atomic<uint64_t> completed_fence_{0};
     std::atomic<uint64_t> resources_retained_{0};
