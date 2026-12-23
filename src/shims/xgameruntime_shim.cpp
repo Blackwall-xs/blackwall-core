@@ -4434,6 +4434,7 @@ namespace {
 
 std::mutex g_xbl_mutex;
 bool g_xbl_initialized = false;
+std::atomic<uint32_t> g_xbl_achievement_results_live{0};
 std::string g_xbl_scid;
 std::unordered_map<std::string, XblAchievement> g_xbl_achievements;
 std::unordered_set<std::string> g_xbl_tracked_statistics;
@@ -4657,6 +4658,19 @@ XGameResult XblAchievementsGetAchievementsForTitleIdAsync(
             CompleteHleAsync(st, XGR_E_OUTOFMEMORY, 0);
             return;
         }
+        g_xbl_achievement_results_live.fetch_add(1, std::memory_order_relaxed);
+        // The handle lives in the async state until the title collects it. If the
+        // operation is aborted after the allocation, or the state is released
+        // without the result being collected, close the handle instead of
+        // leaking it. A successful result fetch clears the stored handle before
+        // releasing the state, so ownership passes to the caller untouched.
+        st->cleanup_fn = [](XAsyncState* state) {
+            XblAchievementsResultHandle handle = nullptr;
+            if (state->result_payload.size() >= sizeof(handle)) {
+                std::memcpy(&handle, state->result_payload.data(), sizeof(handle));
+            }
+            if (handle) XblAchievementsResultCloseHandle(handle);
+        };
         {
             std::lock_guard<std::mutex> lock(g_xbl_mutex);
             uint32_t skipped = 0;
@@ -4678,8 +4692,24 @@ XGameResult XblAchievementsGetAchievementsForTitleIdResult(
     XblAchievementsResultHandle* result) {
     if (!async || !result) return XGR_E_INVALIDARG;
     *result = nullptr;
-    size_t used = 0;
-    return CopyAsyncPayloadBytes(async, sizeof(*result), result, &used);
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) return hr;
+    auto state = GetAsyncState(async);
+    if (!state || state->result_payload.size() < sizeof(*result)) return XGR_E_FAIL;
+    XblAchievementsResultHandle handle = nullptr;
+    std::memcpy(&handle, state->result_payload.data(), sizeof(handle));
+    // Ownership moves to the caller. Clear the stored handle so the state's
+    // cleanup hook does not close it when the state is released below.
+    std::memset(state->result_payload.data(), 0, state->result_payload.size());
+    xgr::ReleaseHleAsyncResult(async);
+    *result = handle;
+    return XGR_S_OK;
+}
+
+// Test-only diagnostic export, not part of the guest ABI header: the number of
+// achievement result objects allocated by the shim that have not been released.
+BLACKWALL_XGR_API uint32_t XblAchievementsLiveResultCountForTest(void) {
+    return g_xbl_achievement_results_live.load(std::memory_order_relaxed);
 }
 
 XGameResult XblAchievementsResultGetAchievements(
@@ -4704,6 +4734,7 @@ XGameResult XblAchievementsResultDuplicateHandle(
 void XblAchievementsResultCloseHandle(XblAchievementsResultHandle resultHandle) {
     if (!resultHandle) return;
     if (resultHandle->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        g_xbl_achievement_results_live.fetch_sub(1, std::memory_order_relaxed);
         delete resultHandle;
     }
 }

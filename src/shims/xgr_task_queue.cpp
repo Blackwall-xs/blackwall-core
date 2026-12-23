@@ -1331,9 +1331,15 @@ XGameResult BLACKWALL_GDK_CALLBACK HleProvider(XAsyncOp op, const XAsyncProvider
         }
         case XAsyncOp_GetResult:
             return XGR_E_NOT_SUPPORTED;
-        case XAsyncOp_Cleanup:
+        case XAsyncOp_Cleanup: {
+            if (st && st->cleanup_fn) {
+                std::function<void(HleAsyncState*)> cleanup = std::move(st->cleanup_fn);
+                st->cleanup_fn = nullptr;
+                cleanup(st);
+            }
             delete ref;
             return XGR_S_OK;
+        }
         default:
             return XGR_S_OK;
     }

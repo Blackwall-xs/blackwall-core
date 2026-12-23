@@ -28,6 +28,9 @@ struct HleAsyncState {
     void* result_handle = nullptr;
     XAsyncBlock* block = nullptr;
     std::function<void(HleAsyncState*)> work_fn;
+    // Optional hook run once when the state is released, after the result was
+    // collected or dropped, to free resources the state still owns.
+    std::function<void(HleAsyncState*)> cleanup_fn;
 };
 
 // Starts `work_fn` on the work port of the block's queue. `work_fn` must call

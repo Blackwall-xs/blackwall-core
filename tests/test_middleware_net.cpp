@@ -297,6 +297,23 @@ int main() {
         const char* ct = nullptr;
         SX_CHECK(HCHttpCallResponseGetHeader(call, "Content-Type", &ct) == SX_S_OK);
         SX_CHECK(ct && std::string(ct) == "application/json");
+        // A mocked response enumerates the same two headers the offline
+        // fallback does, in insertion order, through the index API.
+        uint32_t mock_header_count = 0;
+        SX_CHECK(HCHttpCallResponseGetNumHeaders(call, &mock_header_count) == SX_S_OK);
+        SX_CHECK(mock_header_count == 2u);
+        const char* mock_name = nullptr;
+        const char* mock_value = nullptr;
+        SX_CHECK(HCHttpCallResponseGetHeaderAtIndex(call, 0, &mock_name, &mock_value) == SX_S_OK);
+        SX_CHECK(mock_name && std::string(mock_name) == "Content-Type");
+        SX_CHECK(mock_value && std::string(mock_value) == "application/json");
+        mock_name = nullptr;
+        mock_value = nullptr;
+        SX_CHECK(HCHttpCallResponseGetHeaderAtIndex(call, 1, &mock_name, &mock_value) == SX_S_OK);
+        SX_CHECK(mock_name && std::string(mock_name) == "X-Blackwall-Offline");
+        SX_CHECK(mock_value && std::string(mock_value) == "1");
+        SX_CHECK(HCHttpCallResponseGetHeaderAtIndex(call, 2, &mock_name, &mock_value) ==
+                 SX_E_INVALIDARG);
         SX_CHECK(HCHttpCallCloseHandle(call) == SX_S_OK);
 
         // A queued perform runs through XAsyncRun: XAsyncGetStatus reports the

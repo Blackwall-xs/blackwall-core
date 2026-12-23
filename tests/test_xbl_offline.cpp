@@ -6,12 +6,17 @@
 // with the same deterministic offline data every run. No Xbox Live request is
 // made, and a title that never initializes XSAPI is told so instead of being
 // handed a live-looking answer.
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include "blackwall/gdk/xgameruntime_abi.h"
+
+// Test-only diagnostic exported by the shim (deliberately not in the guest ABI).
+extern "C" uint32_t XblAchievementsLiveResultCountForTest(void);
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
@@ -143,6 +148,8 @@ int Run(XTaskQueueHandle queue, XUserHandle user) {
                                                       &list) == XGR_S_OK);
   XblAchievementsResultHandle result = nullptr;
   CHECK(XblAchievementsGetAchievementsForTitleIdResult(&list, &result) == XGR_S_OK);
+  CHECK(result != nullptr);
+  CHECK(XblAchievementsLiveResultCountForTest() == 1u);
   const XblAchievement* items = nullptr;
   size_t item_count = 0;
   CHECK(XblAchievementsResultGetAchievements(result, &items, &item_count) == XGR_S_OK);
@@ -156,6 +163,7 @@ int Run(XTaskQueueHandle queue, XUserHandle user) {
   CHECK(XblAchievementsResultGetAchievements(result, &items, &item_count) == XGR_S_OK);
   CHECK(item_count == 1);
   XblAchievementsResultCloseHandle(result);
+  CHECK(XblAchievementsLiveResultCountForTest() == 0u);
 
   // The unlocked-only filter hides an achievement the title only started.
   XAsyncBlock started{};
@@ -183,6 +191,58 @@ int Run(XTaskQueueHandle queue, XUserHandle user) {
   CHECK(XblAchievementsResultGetAchievements(all_result, &items, &item_count) == XGR_S_OK);
   CHECK(item_count == 2);
   XblAchievementsResultCloseHandle(all_result);
+  CHECK(XblAchievementsLiveResultCountForTest() == 0u);
+
+  // Cancelling a GetAchievementsForTitleIdAsync after its work allocated the
+  // result object, but before the result was collected, closes the handle with
+  // the async state instead of leaking it. Enough achievements are present that
+  // the work copies for long enough to cancel it in that window.
+  constexpr uint32_t kManyAchievements = 2048;
+  for (uint32_t i = 0; i < kManyAchievements; ++i) {
+    char id[32]{};
+    std::snprintf(id, sizeof(id), "ACH_BULK_%u", i);
+    XAsyncBlock bulk{};
+    bulk.queue = queue;
+    CHECK(XblAchievementsUpdateAchievementAsync(context, xuid, id, 100u, &bulk) == XGR_S_OK);
+    CHECK(XAsyncGetStatus(&bulk, true) == XGR_S_OK);
+  }
+  CHECK(XblAchievementsLiveResultCountForTest() == 0u);
+
+  bool aborted_in_work = false;
+  for (int attempt = 0; attempt < 32 && !aborted_in_work; ++attempt) {
+    XAsyncBlock cancel_async{};
+    cancel_async.queue = queue;
+    const uint32_t live_before = XblAchievementsLiveResultCountForTest();
+    CHECK(XblAchievementsGetAchievementsForTitleIdAsync(context, xuid, 0, 0, false, 0, 0, 0,
+                                                        &cancel_async) == XGR_S_OK);
+    // Wait for the work function to allocate its result object, then cancel
+    // while it is still building the list.
+    for (int spin = 0; spin < 1000000; ++spin) {
+      if (XblAchievementsLiveResultCountForTest() != live_before) break;
+      std::this_thread::yield();
+    }
+    CHECK(XblAchievementsLiveResultCountForTest() == live_before + 1u);
+    XAsyncCancel(&cancel_async);
+    const XGameResult cancel_status = XAsyncGetStatus(&cancel_async, true);
+    if (cancel_status == XGR_E_ABORT) {
+      aborted_in_work = true;
+    } else {
+      CHECK(cancel_status == XGR_S_OK);
+      XblAchievementsResultHandle collected = nullptr;
+      CHECK(XblAchievementsGetAchievementsForTitleIdResult(&cancel_async, &collected) ==
+            XGR_S_OK);
+      CHECK(collected != nullptr);
+      XblAchievementsResultCloseHandle(collected);
+    }
+    // The state's cleanup hook closes an aborted result; wait for that cleanup
+    // to finish if the status became visible first.
+    for (int spin = 0; spin < 1000000; ++spin) {
+      if (XblAchievementsLiveResultCountForTest() == live_before) break;
+      std::this_thread::yield();
+    }
+    CHECK(XblAchievementsLiveResultCountForTest() == live_before);
+  }
+  CHECK(aborted_in_work);
 
   // Statistics: tracking a set is accepted, and each statistic's value is
   // stable across calls and different between names.
