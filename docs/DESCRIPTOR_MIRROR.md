@@ -83,6 +83,22 @@ holds is a heap whose:
 did (writes, evictions, pool exhaustions, clears, pinned and refused windows,
 peak host slots), so a run can tell a pooled heap from one the host made whole.
 
+Issue #1103: a console heap can be both backed by title memory and served
+through the mirror. Its `GetCPUDescriptorHandleForHeapStart` answers the base
+the title registered, and the mirror lookup reads the heap's guest descriptor
+range (`GuestDescriptorRange`) rather than its virtual base, so a handle
+computed from the title's storage names its console slot and is placed in the
+pool. `MirroredDescriptorSpans` uses the same guest range, so a bulk copy whose
+end is such a heap is planned as a staged run and each descriptor is translated
+before its host copy. Before a host descriptor write, the translated handle is
+checked against the registered host heaps' CPU slot ranges
+(`HostDescriptorHandleInRange`); a handle that names no registered host heap
+slot, or that was left untranslated outside them, is refused and counted as
+`deschandle_refused=` on the shim `[STATS]` line (also
+`D3D12XboxGetDescriptorHandleRefusalCount`) instead of being forwarded to the
+driver. A title-memory heap the host made whole keeps the direct translation it
+had.
+
 ### 1.2 Byte-offset buffer SRVs (stage F27)
 
 A host buffer SRV states its range in elements, and `FirstElement`/`NumElements`

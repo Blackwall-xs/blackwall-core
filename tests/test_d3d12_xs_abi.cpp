@@ -1369,6 +1369,22 @@ int RunCommandAllocatorFallbackProbe() {
     return 0;
 }
 
+// Issue #1103: the refused-handle field the shim [STATS] line carries, read
+// from the same formatter the line uses, and the refusal getter's starting
+// count before any registered heap exists. Device free.
+int RunDescriptorHandleRefusalProbe() {
+    char field[48] = {};
+    FormatDescriptorHandleRefusedStatsField(field, sizeof(field), 7);
+    SX_CHECK_EQ(std::string(field), std::string("deschandle_refused=7 "));
+    FormatDescriptorHandleRefusedStatsField(field, sizeof(field), 0);
+    SX_CHECK_EQ(std::string(field), std::string("deschandle_refused=0 "));
+    FormatDescriptorHandleRefusedStatsField(field, sizeof(field), 1234567890ull);
+    SX_CHECK_EQ(std::string(field), std::string("deschandle_refused=1234567890 "));
+    FormatDescriptorHandleRefusedStatsField(nullptr, 0, 5);
+    SX_CHECK_EQ(D3D12XboxGetDescriptorHandleRefusalCount(), uint64_t{0});
+    return 0;
+}
+
 // Issue #578: one clear and readback frame on a fresh allocator and list, used
 // twice by the WARP forwarding probe so the pixel bytes before and after the
 // SetResidencyPriority call can be compared. Returns 0 on success.
@@ -2564,6 +2580,8 @@ int main() {
     // Issue #833: the device-free console sampler slot plan and guard run
     // before any device exists.
     if (RunConsoleSamplerSlotDecodeDeviceFree() != 0) return 1;
+    // Issue #1103: the device-free refused-handle stats field and getter.
+    if (RunDescriptorHandleRefusalProbe() != 0) return 1;
 
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
 #if defined(_WIN32)
