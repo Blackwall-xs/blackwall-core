@@ -2001,6 +2001,10 @@ Status LiftRdna2ToDxil(
     uint32_t wave_lane_reads_masked = 0;
     // Issue #993: the opt-in DXIL register-pressure and wave-uniform pass counters.
     dxil::RegisterPressureReport reg_pressure{};
+    // Issue #1075: the opt-in DXIL store-provenance and finite legacy-multiply
+    // pass reports.
+    blackwall::gpu::DxilStoreProvenanceReport store_provenance{};
+    blackwall::gpu::DxilFiniteLegacyMulReport finite_legacy_mul{};
     // Issue #1008: software-lowered BVH traversal count and whether the host
     // path is unavailable or disabled for this lift.  Read once per lift.
     uint32_t ray_nodes_lowered = 0;
@@ -6631,10 +6635,19 @@ Status LiftRdna2ToDxil(
         }
         if ((is("v_mul_legacy_f32") || is("v_mad_legacy_f32")) && v.src.size() >= 2u) {
             // The legacy products are the float multiply and multiply-add of
-            // this ISA, so they lower onto the same operations.
-            const dxil::V prod = mod.EmitBin(cur, dxil::Bin::Mul,
-                                             read_f32(cur, inst, v.src[0]),
-                                             read_f32(cur, inst, v.src[1]));
+            // this ISA, so they lower onto the same operations.  Issue #1075:
+            // with the finite_legacy_mul switch armed the legacy multiply is
+            // guarded for its 0 * Inf = 0 rule; the finite pass folds the
+            // guard back to the plain fmul when both operands are proven
+            // finite, so a finite multiply carries no scaffolding.
+            const dxil::V a = read_f32(cur, inst, v.src[0]);
+            const dxil::V b = read_f32(cur, inst, v.src[1]);
+            dxil::V prod{};
+            if (is("v_mul_legacy_f32") && blackwall::gpu::DxilFiniteLegacyMulEnabled()) {
+                prod = blackwall::gpu::EmitLegacyMulGuard(mod, cur, a, b);
+            } else {
+                prod = mod.EmitBin(cur, dxil::Bin::Mul, a, b);
+            }
             dxil::V r = prod;
             if (is("v_mad_legacy_f32") && v.src.size() >= 3u) {
                 r = mod.EmitBin(cur, dxil::Bin::Add, prod, read_f32(cur, inst, v.src[2]));
@@ -13207,6 +13220,19 @@ Status LiftRdna2ToDxil(
         (void)reg_optimizer.Run();
         reg_pressure = reg_optimizer.report();
     }
+    // Issue #1075: the opt-in DXIL store-provenance and finite legacy-multiply
+    // passes, each behind its own class B switch. With a switch off its pass
+    // never runs and the module bytes stay byte for byte what they were.
+    if (blackwall::gpu::DxilStoreProvenanceEnabled()) {
+        blackwall::gpu::DxilStoreProvenanceReport provenance{};
+        (void)blackwall::gpu::RunDxilStoreProvenancePasses(mod, &provenance);
+        store_provenance = provenance;
+    }
+    if (blackwall::gpu::DxilFiniteLegacyMulEnabled()) {
+        blackwall::gpu::DxilFiniteLegacyMulReport finite_mul{};
+        (void)blackwall::gpu::RunDxilFiniteLegacyMulPasses(mod, &finite_mul);
+        finite_legacy_mul = finite_mul;
+    }
     const bool module_int64 = use_int64 && mod.UsesInt64();
     const bool module_doubles = use_doubles && mod.UsesDouble();
     // The 11.1 double extensions are a narrower flag than the doubles one: the
@@ -13811,6 +13837,11 @@ Status LiftRdna2ToDxil(
         report->dxil_cbv_rows_fused = reg_pressure.cbv_rows_fused;
         report->dxil_integers_rematerialized = reg_pressure.integers_rematerialized;
         report->dxil_wave_uniform_promoted = reg_pressure.wave_uniform_promoted;
+        // Issue #1075: what the store-provenance and finite legacy-multiply
+        // passes did.
+        report->dxil_stores_elided = store_provenance.stores_elided;
+        report->dxil_uav_barriers_elided = store_provenance.uav_barriers_elided;
+        report->dxil_legacy_muls_simplified = finite_legacy_mul.legacy_muls_simplified;
         // Issue #1008: wave-plan split selection and software RayNodes count.
         report->compute_wave_plan_uniform_split =
             compute_wave_plan_selected;
@@ -14094,6 +14125,10 @@ uint64_t LiftOptionsDigest(
     // Issue #994: the barrier-elision and serial-LDS passes change the lifted
     // compute module, so the switch state is part of the options digest.
     h = Fold(h, blackwall::gpu::DxilBarrierLdsEnabled() ? 1u : 0u);
+    // Issue #1075: the store-provenance and finite legacy-multiply switches
+    // change the emitted module, so each state is part of the options digest.
+    h = Fold(h, blackwall::gpu::DxilStoreProvenanceEnabled() ? 1u : 0u);
+    h = Fold(h, blackwall::gpu::DxilFiniteLegacyMulEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.
