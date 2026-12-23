@@ -77,9 +77,11 @@ constexpr uint16_t kMaxQueueCapacity = 0x2000;
 // reported once and the request is carried out without it.
 //
 //   bit 0        the source is an RFC 1950 zlib stream
-//   bits 1..4    the BC number of the blocks: 1, 3, 4, 5, 6 or 7.  It names
-//                the format a BCPack source holds and the format a swizzled
-//                destination holds, so one field serves both.
+//   bits 1..4    the BC number of the blocks: 1, 2, 3, 4, 5, 6, 7 or 8.
+//                2 is BC2 and 8 is BC6H_SF16; 1, 3, 4, 5, 6 and 7 are BC1 to
+//                BC7 as before. It names the format a BCPack source holds and
+//                the format a swizzled destination holds, so one field serves
+//                both.
 //   bits 5..20   the swizzle mode of the destination, an XG_SWIZZLE_MODE
 //                (`blackwall/gpu/xg_xs_abi.h`); 0 is a linear destination.
 //   bit 21       the destination is a view of physical memory

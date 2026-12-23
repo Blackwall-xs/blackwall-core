@@ -33,6 +33,9 @@
 
 #include "blackwall/middleware/bink2_abi.h"
 
+// Test-only diagnostic exported by the shim: frames decoded on a pool worker.
+extern "C" __declspec(dllimport) uint64_t BinkAsyncWorkerDecodedFramesForTest(void);
+
 #if defined(_WIN32)
 #include "blackwall/loader/pe_loader.h"
 #include "blackwall/loader/pe_mapper.h"
@@ -3134,11 +3137,16 @@ int main() {
         SX_CHECK_EQ(BinkGetPlatformInfo(bnk, &platform), 1);
         SX_CHECK_EQ(platform.async_threads, 2u);
 
-        // Two frames in one call: the last one is the picture that is left.
+        // Two frames in one call: the job goes to a pool worker and the wait
+        // answers 1 only once both frames have landed. The last frame is the
+        // picture that is left.
+        const uint64_t worker_frames_before = BinkAsyncWorkerDecodedFramesForTest();
         const uint32_t frames[2] = {1u, 2u};
         SX_CHECK_EQ(BinkDoFrameAsyncMulti(bnk, frames, 2), 0);
-        SX_CHECK_EQ(bnk->FrameNum, 2u);
         SX_CHECK_EQ(BinkDoFrameAsyncWait(bnk, 0), 1);
+        SX_CHECK_EQ(bnk->FrameNum, 2u);
+        SX_CHECK_EQ(BinkWait(bnk), 0);
+        SX_CHECK(BinkAsyncWorkerDecodedFramesForTest() >= worker_frames_before + 2u);
         SX_CHECK_EQ(BinkShouldSkip(bnk), 0);
 
         // Frame 2 of this stream is the flipped one, so the picture changed.
@@ -3175,6 +3183,12 @@ int main() {
         BinkWaitStopAsyncThreadsMulti(0, 2);
         SX_CHECK_EQ(BinkGetPlatformInfo(bnk, &platform), 1);
         SX_CHECK_EQ(platform.async_threads, 0u);
+        // With the pool stopped the same call decodes inline and completes
+        // before it returns, so the wait still reads ready.
+        const uint32_t inline_frames[1] = {1u};
+        SX_CHECK_EQ(BinkDoFrameAsyncMulti(bnk, inline_frames, 1), 0);
+        SX_CHECK_EQ(bnk->FrameNum, 1u);
+        SX_CHECK_EQ(BinkDoFrameAsyncWait(bnk, 0), 1);
         BinkClose(bnk);
     }
 

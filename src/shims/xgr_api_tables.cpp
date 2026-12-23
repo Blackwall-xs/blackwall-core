@@ -878,6 +878,62 @@ bool IsCurrentPackage(const char* package_identifier) {
     return package_identifier && std::strcmp(package_identifier, kCurrentPackageIdentifier) == 0;
 }
 
+// The metadata the three XPackage enumerations read. The running package is the
+// one installed package the offline model carries: it is complete (installing
+// false), main-kind, version 1.0.0.0, and its layout carries one feature and a
+// small chunk set, all of it Ready because the whole package is installed.
+// Enumeration callbacks receive pointers into these static records and must
+// copy what they keep, as the console documents.
+struct OfflinePackageMetadata {
+    const char* identifier;
+    XVersion version;
+    uint32_t kind;
+    const char* display_name;
+    const char* description;
+    const char* publisher;
+    const char* store_id;
+    const char* title_id;
+    const XPackageFeature* features;
+    uint32_t feature_count;
+    const XPackageChunkSelector* chunks;
+    uint32_t chunk_count;
+};
+
+const XPackageFeature kCurrentPackageFeatures[] = {
+    {"Game", "Blackwall", "Game", false, 0u, nullptr},
+};
+
+const XPackageChunkSelector kCurrentPackageChunks[] = {
+    {XPackageChunkSelectorType_Language, 0u, "en-US"},
+    {XPackageChunkSelectorType_Tag, 0u, "Game"},
+    {XPackageChunkSelectorType_Feature, 0u, "Game"},
+    {XPackageChunkSelectorType_ChunkId, 1u, nullptr},
+};
+
+const OfflinePackageMetadata& CurrentPackageMetadata() {
+    static const OfflinePackageMetadata metadata = [] {
+        XVersion version{};
+        version.major = 1u;
+        OfflinePackageMetadata m{};
+        m.identifier = kCurrentPackageIdentifier;
+        m.version = version;
+        m.kind = XPackageKind_Game;
+        m.display_name = "Blackwall";
+        m.description = "Blackwall offline package";
+        m.publisher = "Blackwall";
+        m.store_id = "9BLACKWALL0000";
+        m.title_id = "00000000";
+        m.features = kCurrentPackageFeatures;
+        m.feature_count =
+            static_cast<uint32_t>(sizeof(kCurrentPackageFeatures) / sizeof(kCurrentPackageFeatures[0]));
+        m.chunks = kCurrentPackageChunks;
+        m.chunk_count =
+            static_cast<uint32_t>(sizeof(kCurrentPackageChunks) / sizeof(kCurrentPackageChunks[0]));
+        return m;
+    }();
+    return metadata;
+}
+
 // Every mount and monitor the guest asks for, so the handles it passes back
 // resolve and a released handle stops resolving.
 struct PackageMountRecord {
@@ -954,12 +1010,17 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageGetPackageKind(void* /*self*/, const c
     return XGR_S_OK;
 }
 
-// Slot 6. The layout file declares no features here, so the callback is never
-// invoked and the enumeration succeeds.
+// Slot 6. The features the running package's metadata carries are handed to
+// the callback one at a time; a false return stops the enumeration early.
 XGameResult BLACKWALL_GDK_CALLBACK PackageEnumerateFeatures(void* /*self*/, const char* identifier,
-                                                             void* /*context*/, void* callback) {
+                                                             void* context, void* callback) {
     if (!callback) return XGR_E_INVALIDARG;
     if (identifier && !IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
+    const OfflinePackageMetadata& metadata = CurrentPackageMetadata();
+    const auto invoke = reinterpret_cast<XPackageFeatureEnumerationCallback>(callback);
+    for (uint32_t i = 0; i < metadata.feature_count; ++i) {
+        if (!invoke(context, &metadata.features[i])) break;
+    }
     return XGR_S_OK;
 }
 
@@ -967,14 +1028,27 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageEnumerateFeatures(void* /*self*/, cons
 // download estimate. The running package is installed, so its chunks are Ready
 // and there is nothing to download; any other package cannot be downloaded at
 // all, which is Unavailable rather than Installable because no store answers
-// here.
+// here. With no selectors the enumeration walks the package metadata's chunk
+// list; with selectors it answers each one as Ready for the installed package.
 XGameResult BLACKWALL_GDK_CALLBACK PackageEnumerateChunkAvailability(void* /*self*/, const char* identifier,
-                                                                    uint32_t /*selector_count*/,
-                                                                    const void* /*selectors*/, void* /*context*/,
+                                                                    uint32_t selector_count,
+                                                                    const void* selectors, void* context,
                                                                     void* callback) {
     if (!callback) return XGR_E_INVALIDARG;
     if (identifier && !IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
-    return XGR_S_OK;  // nothing to enumerate: the caller sees no chunks
+    const auto invoke = reinterpret_cast<XPackageChunkAvailabilityCallback>(callback);
+    if (selector_count == 0u || selectors == nullptr) {
+        const OfflinePackageMetadata& metadata = CurrentPackageMetadata();
+        for (uint32_t i = 0; i < metadata.chunk_count; ++i) {
+            if (!invoke(context, &metadata.chunks[i], XPackageChunkAvailability_Ready)) break;
+        }
+        return XGR_S_OK;
+    }
+    const auto* list = static_cast<const XPackageChunkSelector*>(selectors);
+    for (uint32_t i = 0; i < selector_count; ++i) {
+        if (!invoke(context, &list[i], XPackageChunkAvailability_Ready)) break;
+    }
+    return XGR_S_OK;
 }
 
 XGameResult BLACKWALL_GDK_CALLBACK PackageFindChunkAvailability(void* /*self*/, const char* identifier,
@@ -1297,17 +1371,40 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageGetUserLocale(void* /*self*/, size_t s
     return hr;
 }
 
-// Decision for the offline package model: enumeration reports no packages at
-// all, the running main package included. A title enumerates to find add-on
-// content, there is none here, and a title that wants its own package reads
-// the identifier slot instead.
+// The offline package model's enumeration. A Game enumeration is answered from
+// the running package's metadata for every scope (the package is always its
+// own only, related and publisher match); a Content or PublisherContent
+// enumeration has no packages here. The callback's false return stops early.
 XGameResult BLACKWALL_GDK_CALLBACK PackageEnumeratePackages(void* /*self*/, uint32_t kind, uint32_t scope,
-                                                            void* /*context*/, void* callback) {
-    if (Trace()) {
-        std::fprintf(stderr, "[Blackwall][xgameruntime] XPackageEnumeratePackages(kind=%u, scope=%u) -> no packages\n",
-                     static_cast<unsigned>(kind), static_cast<unsigned>(scope));
+                                                            void* context, void* callback) {
+    if (!callback) return XGR_E_INVALIDARG;
+    const OfflinePackageMetadata& metadata = CurrentPackageMetadata();
+    uint32_t enumerated = 0u;
+    if (kind == static_cast<uint32_t>(XPackageKind_Game)) {
+        XPackageDetails details{};
+        details.packageIdentifier = metadata.identifier;
+        details.version = metadata.version;
+        details.kind = metadata.kind;
+        details.displayName = metadata.display_name;
+        details.description = metadata.description;
+        details.publisher = metadata.publisher;
+        details.storeId = metadata.store_id;
+        details.installing = false;
+        details.index = 0u;
+        details.count = 1u;
+        details.ageRestricted = false;
+        details.titleID = metadata.title_id;
+        const auto invoke = reinterpret_cast<XPackageEnumerationCallback>(callback);
+        invoke(context, &details);
+        enumerated = 1u;
     }
-    return callback ? XGR_S_OK : XGR_E_INVALIDARG;
+    if (Trace()) {
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] XPackageEnumeratePackages(kind=%u, scope=%u) -> %u package(s)\n",
+                     static_cast<unsigned>(kind), static_cast<unsigned>(scope),
+                     static_cast<unsigned>(enumerated));
+    }
+    return XGR_S_OK;
 }
 
 // Nothing is ever installed while the title runs, so the callback is never
