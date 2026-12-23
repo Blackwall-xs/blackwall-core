@@ -4,6 +4,7 @@
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/guest_virtual_query.h"
+#include "blackwall/kernel/xmem_dirty_watch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -343,15 +344,22 @@ bool WritableEnd(uintptr_t va, uintptr_t max_end, uintptr_t* out_end) {
 // illegal instruction instead, so raise the write access violation the
 // instruction would have produced and let the exception chain answer it. When
 // a handler answers, the raise returns and the caller retries its permission
-// query; a page nobody answers for ends in an access violation at the CLZERO,
-// exactly as on the console. Returns false when the page is not a committed
-// read-only page, so the caller leaves the fault alone.
+// query. Issue #1066: a read-only page nobody watches is not handed a raised
+// exception, because the raise would report kernelbase!RaiseException and the
+// host VEH frame as the fault origin instead of the guest CLZERO RIP; the
+// caller leaves that fault to continue search so the hardware fault unwinds
+// from the CLZERO itself, exactly as on the console. Returns false when the
+// page is not a committed read-only page or is not watched, so the caller
+// leaves the fault alone.
 bool RaiseClzeroWriteFault(uintptr_t address) {
     PermissionRegion region;
     if (!QueryRegionPermissions(address, &region)) {
         return false;
     }
     if (!region.committed || !region.readable || region.writable) {
+        return false;
+    }
+    if (!XMemDirtyPageWatch::Instance().IsWatched(reinterpret_cast<const void*>(address))) {
         return false;
     }
     const ULONG_PTR arguments[2] = {1u /* write */, static_cast<ULONG_PTR>(address)};

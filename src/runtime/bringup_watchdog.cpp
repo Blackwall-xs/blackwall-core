@@ -231,10 +231,22 @@ bool StartBringupWatchdog() {
 
 void StopBringupWatchdog() {
     if (!g_watchdog_thread) return;
-    SetEvent(g_stop_event);
-    WaitForSingleObject(g_watchdog_thread, WatchdogPollMs() + 5000);
+    if (g_stop_event) {
+        SetEvent(g_stop_event);
+    }
+    // Issue #1066: close the thread handle and the stop event only once the
+    // thread has actually exited. A wait that times out leaves a live thread
+    // behind, and closing its handle there orphans it while a later stop
+    // could no longer join it.
+    if (WaitForSingleObject(g_watchdog_thread, WatchdogPollMs() + 5000) != WAIT_OBJECT_0) {
+        return;
+    }
     CloseHandle(g_watchdog_thread);
     g_watchdog_thread = nullptr;
+    if (g_stop_event) {
+        CloseHandle(g_stop_event);
+        g_stop_event = nullptr;
+    }
     InterlockedExchange(&g_watchdog_running, 0);
 }
 

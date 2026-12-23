@@ -71,6 +71,9 @@ size_t CountOf(const std::string& text, const std::string& needle) {
 
 int main() {
 #if defined(_MSC_VER)
+    // Issue #1066: force a long deterministic interval so the sampler thread
+    // starts and stops without emitting a sample in the middle of the test.
+    _putenv_s("BLACKWALL_THREAD_SAMPLE_MS", "60000");
     // The interval: absent means off, and the answer is stable in a process.
     {
         const unsigned interval = blackwall::runtime::ThreadSampleIntervalMs();
@@ -121,6 +124,28 @@ int main() {
         // the field itself is what the format promises).
         SX_REQUIRE(CountOf(text, " rip=") >= 1);
         SX_REQUIRE(CountOf(text, "[Blackwall][tsample] thread ") >= 1);
+    }
+
+    // Issue #1066: a clean sampler stop joins the thread and closes both its
+    // handle and the stop event, so repeated start/stop cycles leave the
+    // process handle count flat and every restart works.
+    {
+        SX_REQUIRE(blackwall::runtime::StartThreadSampler());
+        SX_REQUIRE(blackwall::runtime::ThreadSamplerRunning());
+        blackwall::runtime::StopThreadSampler();
+        SX_REQUIRE(!blackwall::runtime::ThreadSamplerRunning());
+
+        DWORD handles_before = 0;
+        SX_REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &handles_before) != FALSE);
+        for (int cycle = 0; cycle < 6; ++cycle) {
+            SX_REQUIRE(blackwall::runtime::StartThreadSampler());
+            SX_REQUIRE(blackwall::runtime::ThreadSamplerRunning());
+            blackwall::runtime::StopThreadSampler();
+            SX_REQUIRE(!blackwall::runtime::ThreadSamplerRunning());
+        }
+        DWORD handles_after = 0;
+        SX_REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &handles_after) != FALSE);
+        SX_REQUIRE(handles_after <= handles_before + 2);
     }
 
     // The sync hooks: pass-through with the trace off.

@@ -242,6 +242,27 @@ int main() {
     CHECK(blackwall::runtime::StartBringupWatchdog());  // idempotent
     blackwall::runtime::StopBringupWatchdog();
     CHECK(!blackwall::runtime::BringupWatchdogRunning());
+    // Issue #1066: a clean stop joins the thread and closes both its handle
+    // and the stop event, so repeated start/stop cycles leave the process
+    // handle count flat and every restart works.
+    {
+        DWORD handles_before = 0;
+        CHECK(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != FALSE);
+        for (int cycle = 0; cycle < 6; ++cycle) {
+            CHECK(blackwall::runtime::StartBringupWatchdog());
+            CHECK(blackwall::runtime::BringupWatchdogRunning());
+            blackwall::runtime::StopBringupWatchdog();
+            CHECK(!blackwall::runtime::BringupWatchdogRunning());
+        }
+        DWORD handles_after = 0;
+        CHECK(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != FALSE);
+        if (handles_after > handles_before + 2) {
+            std::fprintf(stderr, "[f73-watchdog] handle count grew from %lu to %lu over 6 cycles\n",
+                         static_cast<unsigned long>(handles_before),
+                         static_cast<unsigned long>(handles_after));
+        }
+        CHECK(handles_after <= handles_before + 2);
+    }
     _putenv("BLACKWALL_WATCHDOG=0");
 
     InitializeCriticalSectionAndSpinCount(&g_lock_a, 0);

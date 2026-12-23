@@ -112,6 +112,12 @@ public:
     bool IsRangeRegistered(uint64_t base, uint64_t size) const;
     size_t RegisteredRangeCount() const;
 
+    // Issue #1066: whether the host page holding `address` is currently
+    // watched. The console CLZERO VEH uses it to raise the write fault only
+    // for a page whose own handler (the watch) will answer it, and to let the
+    // hardware fault continue at the guest RIP for a page nobody watches.
+    bool IsWatched(const void* address) const;
+
     size_t WatchedPageCount() const;
     // The host pages watched under one token.
     size_t WatchedPageCountFor(uint64_t token) const;

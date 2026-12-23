@@ -250,10 +250,21 @@ bool StartThreadSampler() {
 
 void StopThreadSampler() {
     if (!g_thread) return;
-    SetEvent(g_stop_event);
-    WaitForSingleObject(g_thread, 10000);
+    if (g_stop_event) {
+        SetEvent(g_stop_event);
+    }
+    // Issue #1066: close the thread handle and the stop event only once the
+    // thread has actually exited, so a timed-out stop never closes a handle
+    // whose thread is still running and a later stop can still join it.
+    if (WaitForSingleObject(g_thread, 10000) != WAIT_OBJECT_0) {
+        return;
+    }
     CloseHandle(g_thread);
     g_thread = nullptr;
+    if (g_stop_event) {
+        CloseHandle(g_stop_event);
+        g_stop_event = nullptr;
+    }
     InterlockedExchange(&g_running, 0);
 }
 

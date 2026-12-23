@@ -368,6 +368,29 @@ void TestTlsArrayLoadScan() {
     SX_REQUIRE(blackwall::FindTlsArrayLoads(only_hidden, sizeof(only_hidden), nullptr) == 0);
 }
 
+// Issue #1066: `66 0F 78 /r ib ib` is the SSE4a EXTRQ imm8, imm8 form. Both
+// immediate bytes belong to the instruction, so a scan that stopped after the
+// ModRM would read `65 48 ...` as the start of a guest TLS load.
+void TestTlsArrayLoadScanExtrqImmediates() {
+    const uint8_t extrq_hides_load[] = {
+        0x66, 0x0F, 0x78, 0xC1,                          // extrq xmm0, imm8, imm8
+        0x65, 0x48,                                      // the two immediate bytes
+        0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,        // would complete a false load
+    };
+    SX_REQUIRE(blackwall::FindTlsArrayLoads(extrq_hides_load, sizeof(extrq_hides_load), nullptr) == 0);
+
+    // A real `mov rcx, gs:[0x58]` placed after the EXTRQ is still found at its
+    // own instruction boundary.
+    const uint8_t extrq_then_load[] = {
+        0x66, 0x0F, 0x78, 0xC1, 0x11, 0x22,              // extrq xmm0, 0x11, 0x22
+        0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00,  // mov rcx, gs:[0x58]
+    };
+    std::vector<blackwall::TlsArrayLoadSite> sites;
+    SX_REQUIRE(blackwall::FindTlsArrayLoads(extrq_then_load, sizeof(extrq_then_load), &sites) == 1);
+    SX_REQUIRE(sites.size() == 1);
+    SX_REQUIRE(sites[0].offset == 6 && sites[0].target_register == 1);  // rcx
+}
+
 void TestTlsSlot0XmmPreservation() {
     FakeImage image;
     InitFakeImage(&image);
@@ -512,6 +535,84 @@ void TestTlsSlot0Redirect() {
     SX_REQUIRE(TlsArray()[0] == host_slot0);
     VirtualFree(code, 0, MEM_RELEASE);
     VirtualFree(quiet_code, 0, MEM_RELEASE);
+}
+
+// Issue #1066: Remove() restores the original bytes and flushes the
+// instruction cache for every site. The code page here is PAGE_EXECUTE_READ,
+// so the round trip also proves the protection comes back, and the restored
+// instruction runs with no test-side flush.
+void TestTlsSlot0RemoveFlush() {
+    FakeImage image;
+    InitFakeImage(&image);
+    guest::TlsBinding binding;
+    SX_REQUIRE(guest::AttachTls(reinterpret_cast<uint8_t*>(&image), &image.directory, true,
+                                &binding).ok());
+    void* const host_slot0 = TlsArray()[0];
+    uint8_t* const guest_block = GuestBlock(image, true);
+
+    uint8_t* code = AllocateGuestCode(kGuestTlsSlot0Code, sizeof(kGuestTlsSlot0Code));
+    DWORD old = 0;
+    SX_REQUIRE(VirtualProtect(code, 0x1000, PAGE_EXECUTE_READ, &old) != FALSE);
+    using Slot0Fn = void* (*)();
+    auto slot0 = reinterpret_cast<Slot0Fn>(code);
+    SX_REQUIRE(slot0() == host_slot0);
+
+    {
+        blackwall::TlsSlot0Redirect redirect;
+        SX_REQUIRE(redirect.Install(code, 0x1000,
+                                    {blackwall::TlsCodeRange{code, 0x1000}}).ok());
+        SX_REQUIRE(redirect.Stats().sites_patched == 1);
+        SX_REQUIRE(std::memcmp(code, kGuestTlsSlot0Code, sizeof(kGuestTlsSlot0Code)) != 0);
+        SX_REQUIRE(slot0() == guest_block);
+        redirect.Remove();
+        SX_REQUIRE(!redirect.IsInstalled());
+    }
+    SX_REQUIRE(std::memcmp(code, kGuestTlsSlot0Code, sizeof(kGuestTlsSlot0Code)) == 0);
+    MEMORY_BASIC_INFORMATION mbi{};
+    SX_REQUIRE(VirtualQuery(code, &mbi, sizeof(mbi)) == sizeof(mbi));
+    SX_REQUIRE(mbi.Protect == PAGE_EXECUTE_READ);
+    SX_REQUIRE(slot0() == host_slot0);
+
+    guest::DetachTls(&binding);
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// Issue #1066: a host TLS array with fewer committed entries than a used
+// guest slot needs must not advance the thread's generation, or the guest
+// array keeps nullptr for that slot forever. Once the array covers the slot,
+// the next lookup fills it.
+void TestGuestTlsArrayLateGrowth() {
+    FakeImage image;
+    InitFakeImage(&image);
+    guest::TlsBinding binding;
+    SX_REQUIRE(guest::AttachTls(reinterpret_cast<uint8_t*>(&image), &image.directory, false,
+                                &binding).ok());
+    std::thread worker([&] {
+        // The thread's own TEB TLS array, which the loader sized to cover the
+        // carrier slot when this worker started.
+        void** const host_array = TlsArray();
+        void* const expected_block = host_array[binding.index];
+        SX_REQUIRE(expected_block != nullptr);
+        // The host array as an unexpanded TEB presents it: only the entries
+        // below `binding.index` exist, so the carrier slot is not readable yet.
+        std::vector<void*> short_array(64, nullptr);
+        for (size_t i = 0; i < binding.index && i < short_array.size(); ++i) {
+            short_array[i] = host_array[i];
+        }
+        short_array[binding.index] = expected_block;
+        void* filled = guest::GuestTlsArrayFromHostArrayForTest(short_array.data(),
+                                                                binding.index);
+        SX_REQUIRE(filled != nullptr);
+        SX_REQUIRE(static_cast<void**>(filled)[binding.index] == nullptr);
+
+        // The real lookup now sees the grown TEB array. The stale generation
+        // forces a refill, and the slot resolves instead of staying null.
+        void* resolved = guest::GuestTlsArrayForCurrentThread();
+        SX_REQUIRE(resolved != nullptr);
+        SX_REQUIRE(static_cast<void**>(resolved)[binding.index] == expected_block);
+    });
+    worker.join();
+    guest::DetachTls(&binding);
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,8 +1185,11 @@ int main(int argc, char** argv) {
     TestImplicitTls(true);  // attach again after a full detach
     TestModuleQueries();
     TestTlsArrayLoadScan();
+    TestTlsArrayLoadScanExtrqImmediates();
     TestTlsSlot0Redirect();
+    TestTlsSlot0RemoveFlush();
     TestTlsSlot0XmmPreservation();
+    TestGuestTlsArrayLateGrowth();
     TestMappedModuleQueries();
     TestSectionCopyBounds();
     TestLoadConfigPreparation();
