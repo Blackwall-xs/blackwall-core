@@ -523,6 +523,7 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                 Command bind = make_command();
                 bind.op = Op::kBindPipeline;
                 bind.pipeline = plan.pipeline;
+                bind.stage_mask = kStageCompute;
                 translation.commands.push_back(std::move(bind));
 
                 Command dispatch = make_command();
@@ -553,6 +554,16 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                 arguments_barrier.dst_stage = vk::kPipelineStageDrawIndirectBit;
                 arguments_barrier.dst_access = vk::kAccessIndirectCommandReadBit;
                 translation.commands.push_back(std::move(arguments_barrier));
+
+                // Issue #1062: the compute dispatch and the indexed draw do
+                // not share one bind point. The graphics pipeline is bound
+                // explicitly after the barriers so the draw runs on the
+                // graphics bind point the indirect draw needs.
+                Command graphics_bind = make_command();
+                graphics_bind.op = Op::kBindPipeline;
+                graphics_bind.pipeline = plan.pipeline;
+                graphics_bind.stage_mask = kStageVertex | kStageFragment;
+                translation.commands.push_back(std::move(graphics_bind));
 
                 Command draw = make_command();
                 draw.op = Op::kDrawIndexedIndirect;

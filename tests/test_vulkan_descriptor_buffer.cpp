@@ -32,6 +32,18 @@ using blackwall::gpu::vk::PlanDescriptorBufferBinding;
 using blackwall::gpu::vk::PlanDescriptorBufferExtraction;
 using blackwall::gpu::vk::PlanDescriptorBufferLayout;
 using blackwall::gpu::vk::SamplerDescriptorInterner;
+using blackwall::gpu::bridge::Command;
+using blackwall::gpu::bridge::Op;
+using blackwall::gpu::bridge::Translation;
+using blackwall::gpu::vk::DescriptorBindReplayCaps;
+using blackwall::gpu::vk::DescriptorBindReplayPlan;
+using blackwall::gpu::vk::DescriptorBindRoute;
+using blackwall::gpu::vk::IsSelfDependentBarrier;
+using blackwall::gpu::vk::PlanDescriptorBindReplay;
+using blackwall::gpu::vk::PlanTranslatedFrameRenderPass;
+using blackwall::gpu::vk::RenderPassCommandPlan;
+using blackwall::gpu::vk::TranslatedCommandBreaksRenderPass;
+using blackwall::gpu::vk::TranslatedCommandRecordedInRenderPass;
 
 void TestSwitchGate() {
     SX_REQUIRE(DescriptorBufferSwitchArmed("1"));
@@ -291,6 +303,184 @@ void TestSamplerInterning() {
     SX_REQUIRE(interner.Find(first, 0) == SamplerDescriptorInterner::kNoSlot);
 }
 
+void TestRenderPassSplitPlan() {
+    // Issue #1062: compute dispatches, indirect dispatches, buffer copies and
+    // cross-stage barriers are recorded outside the dynamic rendering pass;
+    // draws and self-dependent barriers stay inside it.
+    SX_REQUIRE(IsSelfDependentBarrier(0x80u, 0x80u));
+    SX_REQUIRE(!IsSelfDependentBarrier(0u, 0u));
+    SX_REQUIRE(!IsSelfDependentBarrier(0x800u, 0x4u));
+
+    Translation translation;
+    translation.complete = true;
+    Command bind;
+    bind.op = Op::kBindPipeline;
+    translation.commands.push_back(bind);
+    Command dispatch;
+    dispatch.op = Op::kDispatch;
+    translation.commands.push_back(dispatch);
+    Command draw;
+    draw.op = Op::kDrawIndexed;
+    translation.commands.push_back(draw);
+    Command cross_barrier;
+    cross_barrier.op = Op::kPipelineBarrier;
+    cross_barrier.src_stage = blackwall::gpu::vk::kPipelineStageComputeShaderBit;
+    cross_barrier.dst_stage = blackwall::gpu::vk::kPipelineStageVertexInputBit;
+    translation.commands.push_back(cross_barrier);
+    translation.commands.push_back(draw);
+    Command copy;
+    copy.op = Op::kCopyBuffer;
+    translation.commands.push_back(copy);
+    Command indirect_draw;
+    indirect_draw.op = Op::kDrawIndexedIndirect;
+    translation.commands.push_back(indirect_draw);
+    Command self_barrier;
+    self_barrier.op = Op::kPipelineBarrier;
+    self_barrier.src_stage = blackwall::gpu::vk::kPipelineStageColorAttachmentOutputBit;
+    self_barrier.dst_stage = blackwall::gpu::vk::kPipelineStageColorAttachmentOutputBit;
+    translation.commands.push_back(self_barrier);
+    translation.commands.push_back(draw);
+    Command dispatch_indirect;
+    dispatch_indirect.op = Op::kDispatchIndirect;
+    translation.commands.push_back(dispatch_indirect);
+
+    const std::vector<RenderPassCommandPlan> plan = PlanTranslatedFrameRenderPass(translation);
+    SX_REQUIRE(plan.size() == translation.commands.size());
+    // Pipeline bind and both dispatch forms run outside the pass.
+    SX_REQUIRE(!plan[0].inside_render_pass);
+    SX_REQUIRE(!plan[1].inside_render_pass);
+    SX_REQUIRE(TranslatedCommandBreaksRenderPass(translation.commands[1]));
+    SX_REQUIRE(!TranslatedCommandRecordedInRenderPass(translation.commands[1]));
+    // The first draw opens the pass.
+    SX_REQUIRE(plan[2].inside_render_pass);
+    SX_REQUIRE(plan[2].begin_before);
+    SX_REQUIRE(!plan[2].end_before);
+    // A cross-stage barrier ends the pass before it and the next draw resumes.
+    SX_REQUIRE(!plan[3].inside_render_pass);
+    SX_REQUIRE(plan[3].end_before);
+    SX_REQUIRE(TranslatedCommandBreaksRenderPass(translation.commands[3]));
+    SX_REQUIRE(plan[4].inside_render_pass);
+    SX_REQUIRE(plan[4].begin_before);
+    // The copy ends the pass and breaks it.
+    SX_REQUIRE(!plan[5].inside_render_pass);
+    SX_REQUIRE(plan[5].end_before);
+    SX_REQUIRE(TranslatedCommandBreaksRenderPass(translation.commands[5]));
+    SX_REQUIRE(plan[6].inside_render_pass);
+    SX_REQUIRE(plan[6].begin_before);
+    // A self-dependent barrier stays inside the active pass.
+    SX_REQUIRE(plan[7].inside_render_pass);
+    SX_REQUIRE(!plan[7].begin_before);
+    SX_REQUIRE(!plan[7].end_before);
+    SX_REQUIRE(TranslatedCommandRecordedInRenderPass(translation.commands[7]));
+    SX_REQUIRE(!TranslatedCommandBreaksRenderPass(translation.commands[7]));
+    SX_REQUIRE(plan[8].inside_render_pass);
+    SX_REQUIRE(plan[9].end_before);
+    SX_REQUIRE(TranslatedCommandBreaksRenderPass(translation.commands[9]));
+
+    // An empty translation has no commands to split.
+    Translation empty;
+    empty.complete = true;
+    SX_REQUIRE(PlanTranslatedFrameRenderPass(empty).empty());
+
+    // Every draw op is recorded inside the pass.
+    for (const Op op : {Op::kDrawIndexed, Op::kDrawIndexedIndirect, Op::kDrawIndirect,
+                        Op::kDrawMeshTasks}) {
+        Command command;
+        command.op = op;
+        SX_REQUIRE(TranslatedCommandRecordedInRenderPass(command));
+        SX_REQUIRE(!TranslatedCommandBreaksRenderPass(command));
+    }
+}
+
+void TestDescriptorBindReplayRouting() {
+    // Issue #1062: the replay router honours the table shape and the two new
+    // binding paths before falling back to the legacy descriptor set.
+    Command command;
+    command.op = Op::kBindDescriptorSet;
+    command.set = 0;
+    command.first_binding = 3;
+    command.descriptor_count = 4;
+    command.descriptor_base = 2;
+    command.descriptor_type = blackwall::gpu::vk::kDescriptorTypeStorageBuffer;
+    command.stage_mask = 0x1u | 0x10u;
+
+    DescriptorBindReplayCaps caps;
+    caps.descriptor_buffer_enabled = true;
+    caps.descriptor_buffer_carried = true;
+    caps.descriptor_set_carried = true;
+    const DescriptorBindReplayPlan buffer_plan =
+        PlanDescriptorBindReplay(command, caps, 4096u);
+    SX_REQUIRE(buffer_plan.valid);
+    SX_REQUIRE(buffer_plan.route == DescriptorBindRoute::kDescriptorBuffer);
+    SX_REQUIRE(buffer_plan.bind_descriptor_buffer);
+    SX_REQUIRE(buffer_plan.set == 0u);
+    SX_REQUIRE(buffer_plan.first_binding == 3u);
+    SX_REQUIRE(buffer_plan.descriptor_count == 4u);
+    SX_REQUIRE(buffer_plan.descriptor_base == 2u);
+    SX_REQUIRE(buffer_plan.descriptor_type ==
+               blackwall::gpu::vk::kDescriptorTypeStorageBuffer);
+    SX_REQUIRE(buffer_plan.stage_mask == (0x1u | 0x10u));
+    SX_REQUIRE(buffer_plan.buffer_offset == 4096u);
+
+    // The descriptor buffer wins when both new paths are available.
+    caps.push_descriptor_enabled = true;
+    caps.push_write_slots = 6u;
+    const DescriptorBindReplayPlan prefer_buffer =
+        PlanDescriptorBindReplay(command, caps, 128u);
+    SX_REQUIRE(prefer_buffer.route == DescriptorBindRoute::kDescriptorBuffer);
+
+    // Without a carried descriptor buffer the push path takes the table,
+    // indexing its payloads from descriptor_base for descriptor_count slots.
+    caps.descriptor_buffer_carried = false;
+    const DescriptorBindReplayPlan push_plan =
+        PlanDescriptorBindReplay(command, caps, 128u);
+    SX_REQUIRE(push_plan.valid);
+    SX_REQUIRE(push_plan.route == DescriptorBindRoute::kPushDescriptor);
+    SX_REQUIRE(!push_plan.bind_descriptor_buffer);
+    SX_REQUIRE(push_plan.push_write_count == 4u);
+    SX_REQUIRE(push_plan.descriptor_base == 2u);
+
+    // A payload table shorter than descriptor_base + descriptor_count cannot
+    // serve the command.
+    caps.push_write_slots = 5u;
+    const DescriptorBindReplayPlan short_push =
+        PlanDescriptorBindReplay(command, caps, 128u);
+    SX_REQUIRE(short_push.route == DescriptorBindRoute::kDescriptorSet);
+    SX_REQUIRE(short_push.valid);
+
+    // A disabled path is never chosen even when the payloads are carried.
+    caps.push_descriptor_enabled = false;
+    caps.descriptor_buffer_enabled = false;
+    caps.descriptor_set_carried = false;
+    const DescriptorBindReplayPlan no_path = PlanDescriptorBindReplay(command, caps, 0u);
+    SX_REQUIRE(no_path.route == DescriptorBindRoute::kDescriptorSet);
+    SX_REQUIRE(!no_path.valid);
+
+    // An empty table shape, no visible stage, or an unknown descriptor type
+    // stays on the legacy route.
+    caps.descriptor_buffer_enabled = true;
+    caps.descriptor_buffer_carried = true;
+    caps.descriptor_set_carried = true;
+    Command bad = command;
+    bad.descriptor_count = 0u;
+    SX_REQUIRE(PlanDescriptorBindReplay(bad, caps).route ==
+               DescriptorBindRoute::kDescriptorSet);
+    bad = command;
+    bad.stage_mask = 0u;
+    SX_REQUIRE(PlanDescriptorBindReplay(bad, caps).route ==
+               DescriptorBindRoute::kDescriptorSet);
+    bad = command;
+    bad.descriptor_type = 11u;
+    SX_REQUIRE(PlanDescriptorBindReplay(bad, caps).route ==
+               DescriptorBindRoute::kDescriptorSet);
+
+    // The acceleration-structure descriptor type is known to the router.
+    bad = command;
+    bad.descriptor_type = 1000150000u;
+    SX_REQUIRE(PlanDescriptorBindReplay(bad, caps).route ==
+               DescriptorBindRoute::kDescriptorBuffer);
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +490,8 @@ int main() {
     TestAlignmentAndLayout();
     TestExtractionPlan();
     TestSamplerInterning();
+    TestRenderPassSplitPlan();
+    TestDescriptorBindReplayRouting();
     std::puts("test_vulkan_descriptor_buffer: all checks passed");
     return 0;
 }

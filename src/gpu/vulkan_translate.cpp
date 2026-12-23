@@ -390,14 +390,50 @@ uint32_t TranslateResourceFormat(uint32_t d3d12_format, bool is_depth) {
             return kFormatR32G32B32A32Float;
         case 10:  // DXGI_FORMAT_R16G16B16A16_FLOAT
             return kFormatR16G16B16A16Float;
+        case 24:  // DXGI_FORMAT_R10G10B10A2_UNORM
+            return kFormatR10G10B10A2Unorm;
+        case 26:  // DXGI_FORMAT_R11G11B10_FLOAT
+            return kFormatR11G11B10Float;
         case 28:  // DXGI_FORMAT_R8G8B8A8_UNORM
             return kFormatR8G8B8A8Unorm;
         case 29:  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
             return kFormatR8G8B8A8Srgb;
+        case 34:  // DXGI_FORMAT_R16G16_FLOAT
+            return kFormatR16G16Sfloat;
+        case 41:  // DXGI_FORMAT_R32_FLOAT
+            return kFormatR32Sfloat;
+        case 71:  // DXGI_FORMAT_BC1_UNORM
+            return kFormatBc1RgbaUnormBlock;
+        case 72:  // DXGI_FORMAT_BC1_UNORM_SRGB
+            return kFormatBc1RgbaSrgbBlock;
+        case 74:  // DXGI_FORMAT_BC2_UNORM
+            return kFormatBc2UnormBlock;
+        case 75:  // DXGI_FORMAT_BC2_UNORM_SRGB
+            return kFormatBc2SrgbBlock;
+        case 77:  // DXGI_FORMAT_BC3_UNORM
+            return kFormatBc3UnormBlock;
+        case 78:  // DXGI_FORMAT_BC3_UNORM_SRGB
+            return kFormatBc3SrgbBlock;
+        case 80:  // DXGI_FORMAT_BC4_UNORM
+            return kFormatBc4UnormBlock;
+        case 81:  // DXGI_FORMAT_BC4_SNORM
+            return kFormatBc4SnormBlock;
+        case 83:  // DXGI_FORMAT_BC5_UNORM
+            return kFormatBc5UnormBlock;
+        case 84:  // DXGI_FORMAT_BC5_SNORM
+            return kFormatBc5SnormBlock;
         case 87:  // DXGI_FORMAT_B8G8R8A8_UNORM
             return kFormatB8G8R8A8Unorm;
         case 91:  // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             return kFormatB8G8R8A8Srgb;
+        case 95:  // DXGI_FORMAT_BC6H_UF16
+            return kFormatBc6hUfloatBlock;
+        case 96:  // DXGI_FORMAT_BC6H_SF16
+            return kFormatBc6hSfloatBlock;
+        case 98:  // DXGI_FORMAT_BC7_UNORM
+            return kFormatBc7UnormBlock;
+        case 99:  // DXGI_FORMAT_BC7_UNORM_SRGB
+            return kFormatBc7SrgbBlock;
         default:
             return kFormatUndefined;
     }

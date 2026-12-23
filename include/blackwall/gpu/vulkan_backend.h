@@ -629,6 +629,153 @@ inline SwapchainSyncAction DecideSwapchainSyncAction(bool submitted,
                           : SwapchainSyncAction::RetireDeferred;
 }
 
+// Issue #1062: the device-free rules that split a translated frame around a
+// dynamic rendering pass. A live pass admits draws (and self-dependent
+// barriers); compute dispatches, indirect dispatches, buffer copies and
+// cross-stage barriers must be recorded outside it, and the pass is resumed
+// for the draws that follow. The planner below is one entry per translated
+// command so the backend and the host tests take the same decision.
+struct RenderPassCommandPlan {
+    bool inside_render_pass = false;
+    bool begin_before = false;
+    bool end_before = false;
+};
+
+inline bool IsSelfDependentBarrier(uint32_t src_stage, uint32_t dst_stage) noexcept {
+    return src_stage != 0u && src_stage == dst_stage;
+}
+
+inline bool TranslatedCommandRecordedInRenderPass(
+    const bridge::Command& command) noexcept {
+    switch (command.op) {
+        case bridge::Op::kDrawIndexed:
+        case bridge::Op::kDrawIndexedIndirect:
+        case bridge::Op::kDrawIndirect:
+        case bridge::Op::kDrawMeshTasks:
+            return true;
+        case bridge::Op::kPipelineBarrier:
+            return IsSelfDependentBarrier(command.src_stage, command.dst_stage);
+        default:
+            return false;
+    }
+}
+
+inline bool TranslatedCommandBreaksRenderPass(const bridge::Command& command) noexcept {
+    switch (command.op) {
+        case bridge::Op::kDispatch:
+        case bridge::Op::kDispatchIndirect:
+        case bridge::Op::kCopyBuffer:
+            return true;
+        case bridge::Op::kPipelineBarrier:
+            return !IsSelfDependentBarrier(command.src_stage, command.dst_stage);
+        default:
+            return false;
+    }
+}
+
+inline std::vector<RenderPassCommandPlan> PlanTranslatedFrameRenderPass(
+    const bridge::Translation& translation) {
+    std::vector<RenderPassCommandPlan> plan(translation.commands.size());
+    bool inside = false;
+    for (size_t index = 0; index < translation.commands.size(); ++index) {
+        const bool want = TranslatedCommandRecordedInRenderPass(translation.commands[index]);
+        plan[index].inside_render_pass = want;
+        plan[index].begin_before = want && !inside;
+        plan[index].end_before = !want && inside;
+        inside = want;
+    }
+    return plan;
+}
+
+// Issue #1062: whether a translated pipeline bind targets the graphics bind
+// point or the compute bind point. Stage F66 lowers DispatchMesh into a compute
+// dispatch plus an indexed draw, so the same console pipeline binds the
+// compute pipeline for the dispatch and the graphics pipeline for the draw.
+inline bool TranslatedBindTargetsCompute(uint32_t stage_mask) noexcept {
+    return (stage_mask & bridge::kStageCompute) != 0u;
+}
+
+inline bool TranslatedBindTargetsGraphics(uint32_t stage_mask) noexcept {
+    constexpr uint32_t kGraphicsStages = bridge::kStageVertex | bridge::kStageFragment;
+    return (stage_mask & kGraphicsStages) != 0u &&
+           (stage_mask & (bridge::kStageCompute | bridge::kStageMesh)) == 0u;
+}
+
+// Issue #1062: the device-free routing decision for a translated
+// kBindDescriptorSet command. When the descriptor-buffer path is armed and the
+// frame carries a descriptor buffer, the set is bound through
+// vkCmdBindDescriptorBuffersEXT and vkCmdSetDescriptorBufferOffsetsEXT; when
+// only the push-descriptor path is available and the frame carries the
+// descriptor payloads, vkCmdPushDescriptorSetKHR is used; otherwise the legacy
+// VkDescriptorSet bind stays in place.
+enum class DescriptorBindRoute : uint32_t {
+    kDescriptorSet = 0,
+    kDescriptorBuffer = 1,
+    kPushDescriptor = 2,
+};
+
+struct DescriptorBindReplayCaps {
+    bool descriptor_buffer_enabled = false;
+    bool push_descriptor_enabled = false;
+    bool descriptor_buffer_carried = false;
+    uint32_t push_write_slots = 0;
+    bool descriptor_set_carried = false;
+};
+
+struct DescriptorBindReplayPlan {
+    DescriptorBindRoute route = DescriptorBindRoute::kDescriptorSet;
+    bool valid = false;
+    bool bind_descriptor_buffer = false;
+    uint32_t set = 0;
+    uint32_t first_binding = 0;
+    uint32_t descriptor_count = 0;
+    uint32_t descriptor_base = 0;
+    uint32_t descriptor_type = 0;
+    uint32_t stage_mask = 0;
+    uint32_t push_write_count = 0;
+    uint64_t buffer_offset = 0;
+};
+
+inline bool IsReplayableDescriptorType(uint32_t descriptor_type) noexcept {
+    return descriptor_type <= 10u || descriptor_type == 1000150000u;
+}
+
+inline DescriptorBindReplayPlan PlanDescriptorBindReplay(
+    const bridge::Command& command, const DescriptorBindReplayCaps& caps,
+    uint64_t descriptor_buffer_offset = 0) {
+    DescriptorBindReplayPlan plan;
+    plan.set = command.set;
+    plan.first_binding = command.first_binding;
+    plan.descriptor_count = command.descriptor_count;
+    plan.descriptor_base = command.descriptor_base;
+    plan.descriptor_type = command.descriptor_type;
+    plan.stage_mask = command.stage_mask;
+    plan.buffer_offset = descriptor_buffer_offset;
+
+    const bool table_shape_ok = command.descriptor_count > 0u &&
+                                command.stage_mask != 0u &&
+                                IsReplayableDescriptorType(command.descriptor_type);
+    if (caps.descriptor_buffer_enabled && caps.descriptor_buffer_carried &&
+        table_shape_ok) {
+        plan.route = DescriptorBindRoute::kDescriptorBuffer;
+        plan.bind_descriptor_buffer = true;
+        plan.valid = true;
+        return plan;
+    }
+    const uint64_t write_end = static_cast<uint64_t>(command.descriptor_base) +
+                               static_cast<uint64_t>(command.descriptor_count);
+    if (caps.push_descriptor_enabled && table_shape_ok && write_end > 0u &&
+        write_end <= caps.push_write_slots) {
+        plan.route = DescriptorBindRoute::kPushDescriptor;
+        plan.push_write_count = command.descriptor_count;
+        plan.valid = true;
+        return plan;
+    }
+    plan.route = DescriptorBindRoute::kDescriptorSet;
+    plan.valid = caps.descriptor_set_carried;
+    return plan;
+}
+
 }  // namespace vk
 }  // namespace gpu
 
@@ -966,6 +1113,7 @@ public:
     // The descriptor write of vkCmdPushDescriptorSetKHR.
     struct PushDescriptorWrite {
         uint32_t binding = 0;
+        uint32_t array_element = 0;
         uint32_t descriptor_type = gpu::vk::kDescriptorTypeStorageBuffer;
         const Buffer* buffer = nullptr;
         uint64_t offset = 0;
@@ -1383,6 +1531,14 @@ public:
         const Buffer* index_buffer = nullptr;
         uint32_t index_offset = 0;
         bool index_32bit = true;
+        // Issue #1062: the descriptor replay state. A caller that wrote the
+        // frame's table into a descriptor buffer hands it over here (with the
+        // offset of the set in that buffer); a caller using push descriptors
+        // hands the descriptor payloads over indexed by the console descriptor
+        // index, so a table starting at descriptor_base picks its slots there.
+        const DescriptorBuffer* descriptor_buffer = nullptr;
+        uint64_t descriptor_buffer_offset = 0;
+        std::vector<PushDescriptorWrite> push_descriptor_writes;
     };
 
     // Records the command list a translated frame becomes. The list has to
