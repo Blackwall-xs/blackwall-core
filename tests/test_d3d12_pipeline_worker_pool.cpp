@@ -16,7 +16,15 @@
 #include <vector>
 
 #if defined(_WIN32)
+#include <windows.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
 #include <process.h>
+// rpcndr.h defines `small` as char, which collides with the test's own locals.
+#ifdef small
+#undef small
+#endif
 #define BLACKWALL_TEST_GETPID _getpid
 #else
 #include <unistd.h>
@@ -25,6 +33,8 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "skip_report.h"
 
 using namespace blackwall;
 using namespace blackwall::gpu;
@@ -1815,6 +1825,301 @@ void AQueuedFamilyLiftJobKeepsItsCacheAlive() {
     SX_REQUIRE(watch.expired());
 }
 
+#if defined(_WIN32)
+std::vector<uint8_t> MakeTestRootSignatureBytes() {
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = 0;
+    desc.pParameters = nullptr;
+    desc.NumStaticSamplers = 0;
+    desc.pStaticSamplers = nullptr;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT hr =
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    SX_REQUIRE(SUCCEEDED(hr) && blob != nullptr);
+    std::vector<uint8_t> bytes(static_cast<const uint8_t*>(blob->GetBufferPointer()),
+                               static_cast<const uint8_t*>(blob->GetBufferPointer()) +
+                                   blob->GetBufferSize());
+    blob->Release();
+    if (errors != nullptr) errors->Release();
+    return bytes;
+}
+#else
+std::vector<uint8_t> MakeTestRootSignatureBytes() {
+    return {0x44, 0x58, 0x42, 0x43, 1, 0, 0, 0};
+}
+#endif
+
+// Issue #1107: the pipeline book header identity decides what a preload does.
+// A matching header admits the compute entry and builds its host compute PSO
+// through the preload sink when the entry carries the full description and the
+// certificate matches; a header naming another driver, adapter or lifting ABI
+// refuses every entry with the identity_refused counter and builds nothing; a
+// record with no header line is lifted as before and builds no host PSO.
+void ThePreloadChecksTheBookIdentityAndBuildsComputeHostPso() {
+    SX_REQUIRE(std::string(PipelinePreloadIdentityName(PipelinePreloadIdentity::kUnchecked)) ==
+               "unchecked");
+    SX_REQUIRE(std::string(PipelinePreloadIdentityName(PipelinePreloadIdentity::kMatched)) ==
+               "matched");
+    SX_REQUIRE(std::string(PipelinePreloadIdentityName(PipelinePreloadIdentity::kMismatch)) ==
+               "mismatch");
+    SX_REQUIRE(PipelineBookCurrentLiftAbiVersion() != 0u);
+
+    const std::vector<uint8_t> root_sig = MakeTestRootSignatureBytes();
+    PipelineBookHostIdentity host;
+    host.adapter_description_hash = PipelineBookAdapterDescriptionHash("Blackwall Software Adapter");
+    host.vendor_id = 0x1414u;
+    host.device_id = 0x008cu;
+    host.driver_version = 0x0123456789abcdefull;
+    SX_REQUIRE(host.Known());
+    SX_REQUIRE(host.lift_abi_version == PipelineBookCurrentLiftAbiVersion());
+
+    constexpr uint64_t kCertLift = 0xC1C1ull;
+    constexpr uint64_t kCertIr = 0x1212ull;
+    auto write_book = [&root_sig](const std::string& dir, uint64_t key,
+                                  const PipelineBookHostIdentity* header, uint64_t cert_lift,
+                                  uint64_t cert_ir) {
+        const std::vector<uint8_t> shader = {'b', 'w', 'c', 's'};
+        const uint64_t rs_digest = blackwall::HashShaderBytes(root_sig.data(), root_sig.size());
+        return RecordComputePipelineBookEntry(
+            dir, key, shader, blackwall::HashShaderBytes(shader.data(), shader.size()),
+            static_cast<uint64_t>(shader.size()), rs_digest, root_sig, header, cert_lift, cert_ir);
+    };
+
+    // A matching header admits the state, lifts it and builds its host PSO.
+    {
+        TempDirectory temp("bw-preload-host-match");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_book(dir, 0x1107ull, &host, kCertLift, kCertIr));
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, host) == PipelinePreloadIdentity::kMatched);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry& entry) -> Status {
+            if (!entry.HasComputeHostPsoDescription()) {
+                return Status::Error(StatusCode::InvalidArgument, "description missing");
+            }
+            if (entry.lift_options_digest != kCertLift || entry.shader_ir_digest != kCertIr) {
+                return Status::Error(StatusCode::ShaderError, "certificate mismatch");
+            }
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        SX_REQUIRE(run != nullptr);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.entries == 1u);
+        SX_REQUIRE(stats.unique == 1u);
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.submitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(builds.load() == 1);
+    }
+
+    // Another driver, adapter or lifting ABI refuses every entry first.
+    {
+        TempDirectory temp("bw-preload-host-mismatch");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_book(dir, 0x1108ull, &host, kCertLift, kCertIr));
+        PipelineBookHostIdentity other = host;
+        other.driver_version ^= 0x1ull;
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, other) ==
+                   PipelinePreloadIdentity::kMismatch);
+        PipelineBookHostIdentity other_abi = host;
+        other_abi.lift_abi_version = host.lift_abi_version + 1u;
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, other_abi) ==
+                   PipelinePreloadIdentity::kMismatch);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        std::atomic<int> lifts{0};
+        PipelinePreloadSink sink;
+        sink.compile = [&lifts](const PipelineBookEntry&) {
+            lifts.fetch_add(1);
+            return Status::Ok();
+        };
+        sink.build_host_pso = [&builds](const PipelineBookEntry&) {
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, other, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.unique == 1u);
+        SX_REQUIRE(stats.admitted == 0u);
+        SX_REQUIRE(stats.submitted == 0u);
+        SX_REQUIRE(stats.preloaded == 0u);
+        SX_REQUIRE(stats.refused == 1u);
+        SX_REQUIRE(stats.identity_refused == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(lifts.load() == 0);
+        SX_REQUIRE(builds.load() == 0);
+    }
+
+    // A matching identity with another certificate lifts but builds nothing.
+    {
+        TempDirectory temp("bw-preload-cert-mismatch");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_book(dir, 0x1109ull, &host, kCertLift ^ 0x5ull, kCertIr));
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry& entry) -> Status {
+            builds.fetch_add(1);
+            if (entry.lift_options_digest != kCertLift || entry.shader_ir_digest != kCertIr) {
+                return Status::Error(StatusCode::ShaderError, "certificate mismatch");
+            }
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(builds.load() == 1);
+    }
+
+    // An older book with no header line is lifted as before and builds nothing.
+    {
+        TempDirectory temp("bw-preload-no-header");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_book(dir, 0x110aull, nullptr, kCertLift, kCertIr));
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, host) ==
+                   PipelinePreloadIdentity::kUnchecked);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry&) {
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(builds.load() == 0);
+    }
+
+#if defined(_WIN32)
+    // The software-adapter half: a real host compute PSO is built on a WARP
+    // device at device creation through the preload sink when the identity and
+    // the certificate match, and no PSO is built when the identity differs.
+    IDXGIFactory4* factory = nullptr;
+    IDXGIAdapter* warp_adapter = nullptr;
+    ID3D12Device* device = nullptr;
+    ID3D12RootSignature* native_rs = nullptr;
+    ID3DBlob* cs_blob = nullptr;
+    ID3DBlob* cs_errors = nullptr;
+    const auto release_warp = [&]() {
+        if (native_rs != nullptr) native_rs->Release();
+        if (cs_blob != nullptr) cs_blob->Release();
+        if (cs_errors != nullptr) cs_errors->Release();
+        if (device != nullptr) device->Release();
+        if (warp_adapter != nullptr) warp_adapter->Release();
+        if (factory != nullptr) factory->Release();
+    };
+    const auto skip_warp = [&](const std::string& reason) {
+        release_warp();
+        blackwall::test::ReportSkippedPart("test_d3d12_pipeline_worker_pool",
+                                           "WARP compute host PSO build", reason);
+        blackwall::test::ReportSkipSummary("test_d3d12_pipeline_worker_pool", 4, 1);
+    };
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+        skip_warp("no DXGI factory");
+        return;
+    }
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter))) || warp_adapter == nullptr) {
+        skip_warp("no WARP adapter");
+        return;
+    }
+    HRESULT device_hr = D3D12CreateDevice(warp_adapter, D3D_FEATURE_LEVEL_12_0,
+                                          IID_PPV_ARGS(&device));
+    if (FAILED(device_hr) || device == nullptr) {
+        device_hr = D3D12CreateDevice(warp_adapter, D3D_FEATURE_LEVEL_11_0,
+                                      IID_PPV_ARGS(&device));
+    }
+    if (FAILED(device_hr) || device == nullptr) {
+        skip_warp("WARP device creation failed");
+        return;
+    }
+    static const char kHlsl[] = "[numthreads(1,1,1)] void main() {}";
+    if (FAILED(D3DCompile(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0",
+                          0, 0, &cs_blob, &cs_errors)) ||
+        cs_blob == nullptr) {
+        skip_warp("compute shader compile failed");
+        return;
+    }
+    if (FAILED(device->CreateRootSignature(0, root_sig.data(), root_sig.size(),
+                                           IID_PPV_ARGS(&native_rs))) ||
+        native_rs == nullptr) {
+        skip_warp("root signature creation failed");
+        return;
+    }
+
+    TempDirectory temp("bw-preload-host-warp");
+    const std::string dir = temp.path();
+    SX_REQUIRE(write_book(dir, 0x110bull, &host, kCertLift, kCertIr));
+    PipelineWorkerPool frame(2, 100);
+    std::atomic<int> warp_builds{0};
+    std::atomic<int> warp_failures{0};
+    PipelinePreloadSink warp_sink;
+    warp_sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+    warp_sink.build_host_pso = [&](const PipelineBookEntry& entry) -> Status {
+        if (entry.lift_options_digest != kCertLift || entry.shader_ir_digest != kCertIr) {
+            return Status::Error(StatusCode::ShaderError, "certificate mismatch");
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = native_rs;
+        desc.CS.pShaderBytecode = cs_blob->GetBufferPointer();
+        desc.CS.BytecodeLength = cs_blob->GetBufferSize();
+        ID3D12PipelineState* pso = nullptr;
+        const HRESULT hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
+        if (FAILED(hr) || pso == nullptr) {
+            warp_failures.fetch_add(1);
+            return Status::Error(StatusCode::DeviceError,
+                                 "WARP compute host PSO creation refused");
+        }
+        pso->Release();
+        warp_builds.fetch_add(1);
+        return Status::Ok();
+    };
+    {
+        auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(warp_failures.load() == 0);
+    }
+    {
+        PipelineBookHostIdentity other = host;
+        other.vendor_id ^= 0x1u;
+        auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, other, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.identity_refused == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(warp_failures.load() == 0);
+    }
+    release_warp();
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1849,6 +2154,7 @@ int main() {
     ThePreloadCancelsBeforeAdmission();
     TheBookPreloadHandlesAMissingBook();
     ThePreloadKeepsFramePoolKeysSeparate();
+    ThePreloadChecksTheBookIdentityAndBuildsComputeHostPso();
     TheFamilyPrefetchQueuesSiblingsOnce();
     AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
     AQueuedFamilyLiftJobKeepsItsCacheAlive();

@@ -1002,11 +1002,169 @@ void TheEnvClassificationStaysInSyncWithTheSwitchList() {
     SX_REQUIRE(!IsCacheAffectingEnvSwitch(""));
 }
 
+// Issue #1107: the pipeline book header line and the additive state-shape,
+// root-signature and translation-certificate entry members round-trip, and an
+// older book line without them still parses with the fields at their defaults.
+void TheBookHeaderAndStateShapeRoundTrip() {
+    TempDirectory temp("bw-book-header-shape");
+    const std::string root = temp.path();
+    const std::string book_path =
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string();
+
+    // An older line, exactly the shape earlier builds wrote.
+    const std::string old_line =
+        "{\"v\":1,\"key\":\"0000000000001234\",\"kind\":\"graphics\","
+        "\"vs\":\"0000000000000a01\",\"ps\":\"0000000000000a02\","
+        "\"rs\":\"0000000000000a03\",\"bytes\":96,\"rtv\":28,\"samples\":1,"
+        "\"vs_blob\":\"shader-0000000000000a01.bin\",\"ps_blob\":\"\"}\n";
+    SX_REQUIRE(WriteBytes(book_path, old_line));
+
+    PipelineBookHostIdentity host;
+    host.adapter_description_hash = 0x1111222233334444ull;
+    host.vendor_id = 0x1002u;
+    host.device_id = 0x73bfu;
+    host.driver_version = 0x5555666677778888ull;
+    SX_REQUIRE(host.lift_abi_version == PipelineBookCurrentLiftAbiVersion());
+    SX_REQUIRE(host.lift_abi_version != 0u);
+    const PipelineBookHeader header{host};
+    SX_REQUIRE(AppendPipelineBookHeader(book_path, header));
+    PipelineBookHeader read_header;
+    SX_REQUIRE(ReadPipelineBookHeader(book_path, &read_header));
+    SX_REQUIRE(read_header == header);
+    // A second ask for the same identity appends nothing.
+    SX_REQUIRE(EnsurePipelineBookHeader(book_path, header));
+    const std::string text = ReadText(book_path);
+    const size_t first = text.find("\"kind\":\"header\"");
+    SX_REQUIRE(first != std::string::npos);
+    SX_REQUIRE(text.find("\"kind\":\"header\"", first + 1) == std::string::npos);
+
+    PipelineBookEntry extended;
+    extended.key = 0x1234567890abcdefull;
+    extended.kind = "graphics";
+    extended.vs_digest = 0x101ull;
+    extended.ps_digest = 0x202ull;
+    extended.root_signature_digest = 0x303ull;
+    extended.shader_bytes = 4096u;
+    extended.rtv_format = 10u;
+    extended.sample_count = 4u;
+    extended.vs_blob = PipelineBookShaderBlobName(extended.vs_digest);
+    extended.topology = 4u;
+    extended.blend_state_hash = 0xaaaa1111bbbb2222ull;
+    extended.rasterizer_state_hash = 0xcccc3333dddd4444ull;
+    extended.depth_stencil_state_hash = 0xeeee5555ffff6666ull;
+    extended.input_layout_hash = 0x1234123412341234ull;
+    extended.sample_mask = 0xfu;
+    extended.dsv_format = 45u;
+    extended.lift_options_digest = 0x777788889999aaaaull;
+    extended.shader_ir_digest = 0xbbbbccccddddeeeeull;
+    extended.rs_blob = PipelineBookRootSignatureBlobName(extended.root_signature_digest);
+    SX_REQUIRE(extended.HasStateShape());
+    SX_REQUIRE(extended.HasLiftCertificate());
+    SX_REQUIRE(AppendPipelineBook(book_path, extended));
+
+    const std::vector<PipelineBookEntry> entries = ReadPipelineBook(book_path);
+    SX_REQUIRE(entries.size() == 2u);
+    // The older line parses with the additive members at their defaults.
+    SX_REQUIRE(entries[0].key == 0x1234ull);
+    SX_REQUIRE(entries[0].kind == "graphics");
+    SX_REQUIRE(entries[0].shader_bytes == 96u);
+    SX_REQUIRE(entries[0].rtv_format == 28u);
+    SX_REQUIRE(entries[0].topology == 0u);
+    SX_REQUIRE(entries[0].blend_state_hash == 0u);
+    SX_REQUIRE(entries[0].input_layout_hash == 0u);
+    SX_REQUIRE(entries[0].sample_mask == 0u);
+    SX_REQUIRE(entries[0].dsv_format == 0u);
+    SX_REQUIRE(entries[0].rs_blob.empty());
+    SX_REQUIRE(!entries[0].HasStateShape());
+    SX_REQUIRE(!entries[0].HasLiftCertificate());
+    // The extended line round-trips every additive member.
+    const PipelineBookEntry& back = entries[1];
+    SX_REQUIRE(back.key == extended.key);
+    SX_REQUIRE(back.kind == extended.kind);
+    SX_REQUIRE(back.root_signature_digest == extended.root_signature_digest);
+    SX_REQUIRE(back.shader_bytes == extended.shader_bytes);
+    SX_REQUIRE(back.rtv_format == extended.rtv_format);
+    SX_REQUIRE(back.sample_count == extended.sample_count);
+    SX_REQUIRE(back.topology == extended.topology);
+    SX_REQUIRE(back.blend_state_hash == extended.blend_state_hash);
+    SX_REQUIRE(back.rasterizer_state_hash == extended.rasterizer_state_hash);
+    SX_REQUIRE(back.depth_stencil_state_hash == extended.depth_stencil_state_hash);
+    SX_REQUIRE(back.input_layout_hash == extended.input_layout_hash);
+    SX_REQUIRE(back.sample_mask == extended.sample_mask);
+    SX_REQUIRE(back.dsv_format == extended.dsv_format);
+    SX_REQUIRE(back.lift_options_digest == extended.lift_options_digest);
+    SX_REQUIRE(back.shader_ir_digest == extended.shader_ir_digest);
+    SX_REQUIRE(back.rs_blob == extended.rs_blob);
+    SX_REQUIRE(back.HasStateShape());
+    SX_REQUIRE(back.HasLiftCertificate());
+    SX_REQUIRE(!back.HasComputeHostPsoDescription());
+}
+
+// Issue #1107: a recorded compute state writes its root-signature blob beside
+// the book, the book carries the host header line, and the warm manifest lists
+// the root-signature blob as an artifact and verifies its extended pipeline
+// record.
+void TheManifestCoversTheRootSignatureBlobAndHeader() {
+    TempDirectory temp("bw-book-rs-blob");
+    const std::string root = temp.path();
+    const std::vector<uint8_t> shader = {'c', 'o', 'm', 'p', 'u', 't', 'e', '2'};
+    const std::vector<uint8_t> root_sig = {0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4, 5};
+    const uint64_t rs_digest = blackwall::HashShaderBytes(root_sig.data(), root_sig.size());
+    PipelineBookHostIdentity host;
+    host.adapter_description_hash = 0x9999aaaabbbbccccull;
+    host.vendor_id = 0x10deu;
+    host.device_id = 0x2684u;
+    host.driver_version = 0xddddeeeeffff0000ull;
+    SX_REQUIRE(RecordComputePipelineBookEntry(
+        root, 0x9300ull, shader,
+        blackwall::HashShaderBytes(shader.data(), shader.size()), 512u, rs_digest, root_sig,
+        &host, 0x1111ull, 0x2222ull));
+    PipelineBookHeader header;
+    SX_REQUIRE(ReadPipelineBookHeader(
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string(), &header));
+    SX_REQUIRE(header.identity == host);
+    const std::vector<PipelineBookEntry> entries =
+        ReadPipelineBook((std::filesystem::path(root) / std::string(kPipelineBookFileName))
+                             .string());
+    SX_REQUIRE(entries.size() == 1u);
+    SX_REQUIRE(entries[0].rs_blob == PipelineBookRootSignatureBlobName(rs_digest));
+    SX_REQUIRE(entries[0].lift_options_digest == 0x1111ull);
+    SX_REQUIRE(entries[0].shader_ir_digest == 0x2222ull);
+    SX_REQUIRE(entries[0].HasComputeHostPsoDescription());
+    SX_REQUIRE(std::filesystem::exists(std::filesystem::path(root) / entries[0].rs_blob));
+    SX_REQUIRE(ReadText((std::filesystem::path(root) / entries[0].rs_blob).string()) ==
+               std::string(reinterpret_cast<const char*>(root_sig.data()), root_sig.size()));
+
+    const WarmManifestBuildResult built = BuildWarmManifest(root);
+    SX_REQUIRE(built.ok);
+    const std::string manifest = ReadText(built.path);
+    SX_REQUIRE(manifest.find("b rsblob ") != std::string::npos);
+    SX_REQUIRE(manifest.find(entries[0].rs_blob) != std::string::npos);
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.mismatched == 0u);
+    SX_REQUIRE(verify.skipped == 0u);
+    SX_REQUIRE(verify.expected == 3u);  // shader blob, root-signature blob, pipeline record
+    SX_REQUIRE(verify.loaded == 3u);
+
+    // A changed root-signature blob no longer verifies as that artifact.
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / entries[0].rs_blob).string(),
+                          "tampered root signature"));
+    const WarmManifestVerify changed = VerifyWarmManifest(root);
+    SX_REQUIRE(changed.present);
+    SX_REQUIRE(!changed.damaged);
+    SX_REQUIRE(changed.mismatched == 1u);
+    SX_REQUIRE(changed.loaded == 2u);
+}
+
 }  // namespace
 
 int main() {
     TheManifestListsOnlyBlackwallArtifacts();
     TheManifestCoversComputeBookEntries();
+    TheBookHeaderAndStateShapeRoundTrip();
+    TheManifestCoversTheRootSignatureBlobAndHeader();
     VerifyReportsMismatchAndMissingWithoutDeleting();
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();

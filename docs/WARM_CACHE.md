@@ -82,6 +82,46 @@ compute path names the state by the library digest that folds the translated
 module and the root signature blob digest, which is the same key the COM
 compute proxy carries as its manifest pipeline key.
 
+## Full state shape and host identity in the pipeline book (issue #1107)
+
+The pipeline book keeps the lines earlier builds wrote and gains two additive
+parts. A header line names the host that recorded the book, written once per
+book as the last header line wins:
+
+```
+{"v":1,"kind":"header","adapter_desc":"<16 hex>","vendor":<u32>,"device":<u32>,"driver":"<16 hex>","lift_abi":<u32>}
+```
+
+`adapter_desc` is the 64-bit FNV-1a digest of the adapter description string,
+`driver` is the driver build identity the per-state blob cache already folds
+into its scope, and `lift_abi` is the lifting ABI version this build lifts
+under (the core lowering version of the translator identity). The header line
+has no `key` member, so an older reader that reads entries by key skips it and
+keeps parsing every line it knew.
+
+An entry line gains additive members, written only when the record carries them
+so an older line stays byte for byte what earlier builds wrote:
+
+- the state shape that decides a graphics PSO: `topology`, `blend`,
+  `rasterizer`, `depth_stencil`, `input_layout` (the blend, rasterizer and
+  depth-stencil description digests and the input-layout digest, sixteen hex
+  digits each), `sample_mask` and `dsv` (the depth-stencil format); the
+  existing `rtv` is the render-target format and `samples` the sample count;
+- the translation certificate of the state's shader lift: `cert_lift`
+  (`LiftOptionsDigest`) and `cert_ir` (the program IR digest);
+- `rs_blob`, the name of the serialized root signature the state was built
+  under, written beside the book as `rs-<16 hex>.bin` and hashed by the book's
+  `root_signature_digest`.
+
+`ReadPipelineBook` still reads every older line with the additive members at
+their defaults. The warm manifest lists the root-signature blob as an `rsblob`
+artifact, and an entry carrying any of the additive fields writes the extended
+twenty-four-field `p` record whose layout the manifest verifies; a record with
+none of them keeps the twelve-field or fourteen-field line and digest it always
+had. A recorded compute state created through either compute entry writes the
+root signature blob beside its compute shader blob and records its translation
+certificate.
+
 ## Verify mode
 
 Verify reads the manifest, checks its header and body digest, and then:
@@ -171,29 +211,51 @@ run and its own lift cache, so a second device or a guest device fills its own
 cache instead of treating another device's completed lifts as its own. Device
 teardown waits on its run before releasing the cache.
 
+Issue #1107: before admitting any entry the preload checks the book header
+against the host identity the device reports (its adapter description digest,
+vendor and device id, driver build identity and the lifting ABI version of this
+build). A book with no header line is an older book and its entries are lifted
+exactly as before, with no host PSO built. A header that names this host admits
+its entries and, for an admitted `kind: compute` entry that carries its full
+description (`cs`, `cs_blob`, `rs_blob`, `root_signature_digest`,
+`shader_bytes` and both certificate members), the preload sink builds the host
+compute PSO at device creation once the recorded translation certificate matches
+the translation this build produces. The built PSO is kept under the entry key
+and the frame's own compute creation adopts it instead of compiling the state
+again. A header that names another adapter, driver or lifting ABI refuses every
+entry before the bad set, the memory gate or the ceiling is asked, counts each
+unique entry in `identity_refused` (inside `refused`), and builds no host PSO.
+Graphics entries stay lift-only in every case.
+
 One line is logged at device creation:
 
 ```
-[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve>
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve> host_built=N identity_refused=N
 ```
 
 `D3D12XboxGetPipelineCacheStats` reports this device's own run in the
 `PsoPreloadEntries`, `PsoPreloadUnique`, `PsoPreloadAdmitted`,
 `PsoPreloadSubmitted`, `PsoPreloaded`, `PsoPreloadDeferred`,
-`PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes` and
-`PsoPreloadStopReason` fields, plus the device lift cache's `LiftCacheHits` and
-`LiftCacheMisses`. A state refused by the ceiling or by a bad record is left to
-on-demand loading and never fails the device creation. The synthetic harness API
-`BlackwallGetProxyLiftCacheStats` exposes a COM device proxy's lift cache hit
-and miss counts to the tests.
+`PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes`,
+`PsoPreloadStopReason`, `PsoPreloadHostBuilt` and
+`PsoPreloadIdentityRefused` fields, plus the device lift cache's
+`LiftCacheHits` and `LiftCacheMisses`. A state refused by the ceiling or by a
+bad record is left to on-demand loading and never fails the device creation.
+The synthetic harness API `BlackwallGetProxyLiftCacheStats` exposes a COM device
+proxy's lift cache hit and miss counts to the tests.
 
-Limits: the preload lifts recorded shader modules; it does not build host
-pipeline states at device creation, because the book records shader blobs and
-root signature digests, not the full pipeline description. A host whose widest
-wave is narrower than the lifted module's wave refuses the driver compile of
-that state, as the Gen9 bring-up harness records. The book-to-device identity
-check is the recorded blob digest and the root signature contract digest; the
-book carries no adapter or driver identity.
+Limits: the preload lifts recorded shader modules and builds host compute PSOs
+only for compute entries whose full description and certificate are present;
+graphics entries stay lift-only, because the host graphics state needs the full
+graphics description and is left to the frame path. A host whose widest wave is
+narrower than the lifted module's wave refuses the driver compile of that
+state, and the WARP software adapter on this host reports a widest wave of 4
+lanes, so the driver compile half of `test_pipeline_preload_warp` and of the
+real-device host PSO build is refused while the lift cache reuse and the
+identity gate are proved. The driver identity in the header is the runtime
+module's file identity (the same value the blob cache stores as
+`driver_version`), not a version string reported by a driver call. A book with
+no header line is trusted for lifting only and builds no host PSO.
 
 ## Compile gate on the warm-up and the preload
 

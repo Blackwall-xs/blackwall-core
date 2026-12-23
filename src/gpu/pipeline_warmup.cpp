@@ -60,10 +60,14 @@ PipelineFrameGate MakePreloadCompileGate() {
 
 }  // namespace
 
-std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+namespace {
+
+std::shared_ptr<PipelinePreloadRun> StartPreloadRunWithIdentity(
     const std::string& book_directory,
     const PipelineWorkerPool& known_bad,
     const std::function<Status(const PipelineBookEntry&)>& compile,
+    const std::function<Status(const PipelineBookEntry&)>& build_host_pso,
+    PipelinePreloadIdentity identity,
     const PreloadMemoryFacts& memory_facts,
     uint32_t workers) {
     // Issue #576: the in-run preload reads the same ceiling switches the
@@ -84,7 +88,51 @@ std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const std::vector<PipelineBookEntry> book =
         ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
     return PipelinePreloadRun::Start(book, known_bad, compile, &ceiling, {}, workers,
-                                     &frame_gate);
+                                     &frame_gate, identity, build_host_pso);
+}
+
+}  // namespace
+
+PipelinePreloadIdentity EvaluatePipelineBookIdentity(
+    const std::string& book_directory, const PipelineBookHostIdentity& host_identity) {
+    const std::filesystem::path directory(book_directory);
+    PipelineBookHeader header;
+    if (!ReadPipelineBookHeader((directory / std::string(kPipelineBookFileName)).string(),
+                                &header)) {
+        return PipelinePreloadIdentity::kUnchecked;
+    }
+    return header.identity == host_identity ? PipelinePreloadIdentity::kMatched
+                                            : PipelinePreloadIdentity::kMismatch;
+}
+
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    const PipelineWorkerPool& known_bad,
+    const PipelinePreloadSink& sink,
+    const PreloadMemoryFacts& memory_facts,
+    const PipelineBookHostIdentity& host_identity,
+    uint32_t workers) {
+    // Issue #1107: the book header decides admission. A book with no header is
+    // an older book and is lifted as before; a header that matches this host
+    // admits its entries and lets the sink build compute host PSOs; a header
+    // that names another adapter, driver or lifting ABI refuses every entry.
+    const PipelinePreloadIdentity identity =
+        EvaluatePipelineBookIdentity(book_directory, host_identity);
+    return StartPreloadRunWithIdentity(book_directory, known_bad, sink.compile,
+                                       sink.build_host_pso, identity, memory_facts, workers);
+}
+
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    const PipelineWorkerPool& known_bad,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    const PreloadMemoryFacts& memory_facts,
+    uint32_t workers) {
+    // The identity-unaware overload keeps the pre-issue #1107 behaviour: every
+    // entry is admitted for lifting and no host PSO is built.
+    return StartPreloadRunWithIdentity(book_directory, known_bad, compile, {},
+                                       PipelinePreloadIdentity::kUnchecked, memory_facts,
+                                       workers);
 }
 
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {

@@ -1352,6 +1352,12 @@ struct D3D12XsDeviceState {
     std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
+    // Issue #1107: compute host PSOs the preload sink built at device creation
+    // from a book whose header identity matched, keyed by the state digest the
+    // frame's compute creation path computes. The frame path adopts one instead
+    // of compiling the state again; leftovers are released with the device.
+    std::unordered_map<uint64_t, ID3D12PipelineState*> preloaded_compute_psos;
+    std::mutex preloaded_compute_mutex;
     // Issue #96: the buffer the lifted `scratch_*` accesses read and write.  One
     // per device, made under the lock on the first dispatch that needs it and
     // kept in UNORDERED_ACCESS, because a spill's bytes belong to the draw that
@@ -5315,6 +5321,7 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         spill_arena = nullptr;
         present_sync.clear();
         pso_cache.clear();
+        preloaded_compute_psos.clear();
         return;
     }
     // i378: armed workers drain before the device goes away. A compile still
@@ -5370,6 +5377,13 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         if (kv.second) kv.second->Release();
     }
     pso_cache.clear();
+    {
+        std::lock_guard<std::mutex> lock(preloaded_compute_mutex);
+        for (auto& kv : preloaded_compute_psos) {
+            if (kv.second) kv.second->Release();
+        }
+        preloaded_compute_psos.clear();
+    }
     psos.clear();
     descriptor_heaps.clear();
     root_signatures.clear();
@@ -5795,7 +5809,8 @@ std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& 
     char text[256] = {};
     std::snprintf(text, sizeof(text),
                   "entries=%llu unique=%llu admitted=%llu submitted=%llu preloaded=%llu "
-                  "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s",
+                  "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s "
+                  "host_built=%llu identity_refused=%llu",
                   static_cast<unsigned long long>(stats.entries),
                   static_cast<unsigned long long>(stats.unique),
                   static_cast<unsigned long long>(stats.admitted),
@@ -5806,7 +5821,9 @@ std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& 
                   static_cast<unsigned long long>(stats.cancelled),
                   static_cast<unsigned long long>(stats.admitted_bytes /
                                                   blackwall::gpu::kPreloadBytesPerMiB),
-                  blackwall::gpu::PreloadStopReasonName(stats.stop));
+                  blackwall::gpu::PreloadStopReasonName(stats.stop),
+                  static_cast<unsigned long long>(stats.host_pso_built),
+                  static_cast<unsigned long long>(stats.identity_refused));
     return std::string(text);
 }
 
@@ -5842,9 +5859,13 @@ struct PreloadCompileGateSlot {
 // different shader and is refused), and lifted into `lift_cache` under the
 // book's root signature digest as the lift contract, the same contract the
 // frame's creation path keys its lift by.
-blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& directory,
-                                                const blackwall::gpu::PipelineBookEntry& entry,
-                                                blackwall::rdna2::LiftCache& lift_cache) {
+blackwall::Status TranslateRecordedPreloadEntry(
+    const std::filesystem::path& directory, const blackwall::gpu::PipelineBookEntry& entry,
+    blackwall::rdna2::LiftCache& lift_cache,
+    blackwall::ShaderTranslationResult* compute_out = nullptr,
+    bool* compute_translated = nullptr) {
+    if (compute_translated != nullptr) *compute_translated = false;
+    if (compute_out != nullptr) *compute_out = blackwall::ShaderTranslationResult{};
     struct Blob {
         const std::string* name;
         uint64_t digest;
@@ -5853,7 +5874,8 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
                            {&entry.ps_blob, entry.ps_digest},
                            {&entry.cs_blob, entry.cs_digest}};
     bool translated_any = false;
-    for (const Blob& blob : blobs) {
+    for (size_t blob_index = 0; blob_index < 3; ++blob_index) {
+        const Blob& blob = blobs[blob_index];
         if (blob.name->empty()) continue;
         std::vector<uint8_t> bytes;
         if (!ReadRecordedShaderBlob(directory / *blob.name, bytes)) {
@@ -5870,6 +5892,12 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
         const blackwall::Status status = blackwall::TranslateXboxShaderToPc(
             bytes, translated, &lift_cache, entry.root_signature_digest);
         if (!status.ok()) return status;
+        // Issue #1107: the compute slot's translation is handed back so the
+        // preload host compute PSO build reuses it instead of lifting twice.
+        if (blob_index == 2) {
+            if (compute_out != nullptr) *compute_out = translated;
+            if (compute_translated != nullptr) *compute_translated = true;
+        }
         translated_any = true;
     }
     if (!translated_any) {
@@ -5951,7 +5979,11 @@ blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory ShimFamilyCompileFactor
 // with the switch off or with no book directory named. The frame pool is
 // passed as a read-only bad-set source; the run compiles in its own pool.
 std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
-    blackwall::rdna2::LiftCache& lift_cache) {
+    blackwall::rdna2::LiftCache& lift_cache,
+    const blackwall::gpu::PipelineBookHostIdentity& host_identity,
+    const std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                          const blackwall::ShaderTranslationResult&)>&
+        build_host_pso) {
     if (!ShimPipelineWarmupArmed()) return nullptr;
     const std::string directory = ShimPipelineBookDirectory();
     if (directory.empty()) return nullptr;
@@ -5959,13 +5991,48 @@ std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
     const std::filesystem::path book_dir(directory);
     const blackwall::gpu::PreloadMemoryFacts facts =
         blackwall::gpu::QueryHostPreloadMemoryFacts();
+    struct ComputeLiftResult {
+        bool present = false;
+        blackwall::ShaderTranslationResult translation{};
+    };
+    auto compute_lifts = std::make_shared<std::unordered_map<uint64_t, ComputeLiftResult>>();
+    auto compute_lifts_mutex = std::make_shared<std::mutex>();
+    blackwall::gpu::PipelinePreloadSink sink;
+    sink.compile = [book_dir, &lift_cache, compute_lifts,
+                    compute_lifts_mutex](const blackwall::gpu::PipelineBookEntry& entry) {
+        blackwall::ShaderTranslationResult cs_tr{};
+        bool has_compute = false;
+        const blackwall::Status status =
+            TranslateRecordedPreloadEntry(book_dir, entry, lift_cache, &cs_tr, &has_compute);
+        if (status.ok() && has_compute) {
+            std::lock_guard<std::mutex> lock(*compute_lifts_mutex);
+            ComputeLiftResult result;
+            result.present = true;
+            result.translation = cs_tr;
+            (*compute_lifts)[entry.key] = std::move(result);
+        }
+        return status;
+    };
+    if (build_host_pso) {
+        sink.build_host_pso = [build_host_pso, compute_lifts, compute_lifts_mutex](
+                                  const blackwall::gpu::PipelineBookEntry& entry) {
+            blackwall::ShaderTranslationResult cs_tr{};
+            {
+                std::lock_guard<std::mutex> lock(*compute_lifts_mutex);
+                const auto found = compute_lifts->find(entry.key);
+                if (found == compute_lifts->end() || !found->second.present) {
+                    return blackwall::Status::Error(
+                        blackwall::StatusCode::NotFound,
+                        "no translated compute module for the preload host build");
+                }
+                cs_tr = found->second.translation;
+            }
+            return build_host_pso(entry, cs_tr);
+        };
+    }
     std::shared_ptr<blackwall::gpu::PipelinePreloadRun> run =
-        blackwall::gpu::StartPipelineBookPreload(
-            directory, ShimPipelinePool(),
-            [book_dir, &lift_cache](const blackwall::gpu::PipelineBookEntry& entry) {
-                return TranslateRecordedPreloadEntry(book_dir, entry, lift_cache);
-            },
-            facts, ShimPipelineWorkers());
+        blackwall::gpu::StartPipelineBookPreload(directory, ShimPipelinePool(), sink, facts,
+                                                 host_identity, ShimPipelineWorkers());
     const blackwall::gpu::PipelinePreloadStats stats = run->Stats();
     std::fprintf(stderr, "[Blackwall][d3d12_xs] pipeline preload: %s\n",
                  ShimPipelinePreloadLine(stats).c_str());
@@ -7104,7 +7171,8 @@ void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
     const blackwall::ShaderTranslationResult& ps_tr, uint32_t rtv_format,
-    uint32_t sample_count, uint64_t root_signature_digest) {
+    uint32_t sample_count, uint64_t root_signature_digest,
+    const blackwall::gpu::PipelineBookHostIdentity* host_identity = nullptr) {
     if (book_directory.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(book_directory, ec);
@@ -7138,10 +7206,14 @@ void RecordGraphicsPipelineInBook(
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    blackwall::gpu::AppendPipelineBook(
+    const std::string book_path =
         (std::filesystem::path(book_directory) /
-         std::string(blackwall::gpu::kPipelineBookFileName)).string(),
-        entry);
+         std::string(blackwall::gpu::kPipelineBookFileName)).string();
+    if (host_identity != nullptr) {
+        blackwall::gpu::EnsurePipelineBookHeader(
+            book_path, blackwall::gpu::PipelineBookHeader{*host_identity});
+    }
+    blackwall::gpu::AppendPipelineBook(book_path, entry);
 }
 
 // Issue #746: records one built compute state in the pipeline book, beside the
@@ -7151,11 +7223,14 @@ void RecordGraphicsPipelineInBook(
 // book writes nothing.
 void RecordComputePipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
-    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
+    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest,
+    const std::vector<uint8_t>& root_signature = {},
+    const blackwall::gpu::PipelineBookHostIdentity* host_identity = nullptr) {
     blackwall::gpu::RecordComputePipelineBookEntry(
         book_directory, digest, cs_raw,
         blackwall::HashShaderBytes(cs_raw.data(), cs_raw.size()),
-        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest);
+        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest, root_signature,
+        host_identity, cs_tr.lift_options_digest, cs_tr.shader_ir_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -7381,6 +7456,161 @@ blackwall::gpu::PsoBlobScope PsoScopeOf(ID3D12Device* device) {
     scope.adapter_luid = AdapterLuidDigest(device);
     scope.driver_version = ShimDriverBuildIdentity();
     return scope;
+}
+
+#if defined(_WIN32)
+std::string ShimNarrowAdapterDescription(const wchar_t* description) {
+    if (description == nullptr || description[0] == L'\0') return std::string();
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, description, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return std::string();
+    std::string narrow(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, description, -1, narrow.data(), needed, nullptr, nullptr);
+    return narrow;
+}
+
+// Issue #1107: the host identity a pipeline book header records for a proxy's
+// adapter: the adapter description digest, vendor and device id, and the driver
+// build identity the blob cache already uses.
+blackwall::gpu::PipelineBookHostIdentity ShimBookHostIdentityFromAdapter(IDXGIAdapter1* adapter) {
+    blackwall::gpu::PipelineBookHostIdentity identity;
+    identity.driver_version = ShimDriverBuildIdentity();
+    if (adapter != nullptr) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            identity.adapter_description_hash =
+                blackwall::gpu::PipelineBookAdapterDescriptionHash(
+                    ShimNarrowAdapterDescription(desc.Description));
+            identity.vendor_id = desc.VendorId;
+            identity.device_id = desc.DeviceId;
+        }
+    }
+    return identity;
+}
+#endif
+
+blackwall::gpu::PipelineBookHostIdentity ShimBackendBookHostIdentity(
+    const blackwall::D3D12Backend* backend) {
+    blackwall::gpu::PipelineBookHostIdentity identity;
+#if defined(_WIN32)
+    identity.driver_version = ShimDriverBuildIdentity();
+#endif
+    if (backend != nullptr) {
+        const blackwall::D3D12AdapterInfo& info = backend->AdapterInfo();
+        identity.adapter_description_hash =
+            blackwall::gpu::PipelineBookAdapterDescriptionHash(info.description);
+        identity.vendor_id = info.vendor_id;
+        identity.device_id = info.device_id;
+    }
+    return identity;
+}
+
+#if defined(_WIN32)
+// Issue #1107: builds the host compute PSO for one admitted book entry on the
+// device that created the preload. The recorded compute shader and root
+// signature blobs are checked against the digests the book recorded, the
+// translation certificate is checked against the one this build produces, and
+// only then is a native root signature and compute pipeline state made. The
+// built state is kept under the entry key so the frame's own compute creation
+// adopts it without a second compile.
+blackwall::Status ShimBuildPreloadedComputePso(
+    const std::filesystem::path& book_directory,
+    const blackwall::gpu::PipelineBookEntry& entry,
+    const blackwall::ShaderTranslationResult& cs_tr, ID3D12Device* device,
+    blackwall::gpu::PsoRefusalTable* refused,
+    std::unordered_map<uint64_t, ID3D12PipelineState*>* built, std::mutex* built_mutex) {
+    if (device == nullptr || built == nullptr || built_mutex == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                        "no host device for the preload host compute build");
+    }
+    if (!entry.HasComputeHostPsoDescription()) {
+        return blackwall::Status::Error(blackwall::StatusCode::InvalidArgument,
+                                        "the recorded compute state has no full description");
+    }
+    std::vector<uint8_t> cs_bytes;
+    if (!ReadRecordedShaderBlob(book_directory / entry.cs_blob, cs_bytes)) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded compute shader blob is missing");
+    }
+    if (blackwall::HashShaderBytes(cs_bytes.data(), cs_bytes.size()) != entry.cs_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded compute shader blob does not match its record");
+    }
+    std::vector<uint8_t> rs_bytes;
+    if (!ReadRecordedShaderBlob(book_directory / entry.rs_blob, rs_bytes)) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded root signature blob is missing");
+    }
+    if (blackwall::HashShaderBytes(rs_bytes.data(), rs_bytes.size()) !=
+        entry.root_signature_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded root signature blob does not match its record");
+    }
+    if (cs_tr.lift_options_digest != entry.lift_options_digest ||
+        cs_tr.shader_ir_digest != entry.shader_ir_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::ShaderError,
+                                        "recorded translation certificate does not match");
+    }
+    PreloadCompileGateSlot slot(DriverCompileGate());
+    ID3D12RootSignature* root_signature = nullptr;
+    HRESULT hr = device->CreateRootSignature(0, rs_bytes.data(), rs_bytes.size(),
+                                             __uuidof(ID3D12RootSignature),
+                                             reinterpret_cast<void**>(&root_signature));
+    if (FAILED(hr) || root_signature == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                        "preload host root signature creation refused");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root_signature;
+    desc.CS = {cs_tr.pc_bytecode.data(), cs_tr.pc_bytecode.size()};
+    ID3D12PipelineState* pso = nullptr;
+    const uint32_t compute_shape = ComputeShapeFrom(cs_tr.uses_spill_arena, false);
+    hr = GuardedCreateComputePipeline(device, desc, &pso, entry.key, cs_tr.translated_hash,
+                                      compute_shape, refused);
+    root_signature->Release();
+    if (FAILED(hr) || pso == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                        "preload host compute PSO creation refused");
+    }
+    bool kept = false;
+    {
+        std::lock_guard<std::mutex> lock(*built_mutex);
+        kept = built->emplace(entry.key, pso).second;
+    }
+    if (!kept) pso->Release();
+    return blackwall::Status::Ok();
+}
+
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForDevice(const std::string& book_directory, ID3D12Device* device,
+                              blackwall::gpu::PsoRefusalTable* refused,
+                              std::unordered_map<uint64_t, ID3D12PipelineState*>* built,
+                              std::mutex* built_mutex) {
+    return [book_directory, device, refused, built, built_mutex](
+               const blackwall::gpu::PipelineBookEntry& entry,
+               const blackwall::ShaderTranslationResult& cs_tr) {
+        return ShimBuildPreloadedComputePso(std::filesystem::path(book_directory), entry, cs_tr,
+                                            device, refused, built, built_mutex);
+    };
+}
+#endif
+
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForState(D3D12XsDeviceState& state, const std::string& book_directory) {
+#if defined(_WIN32)
+    if (state.backend != nullptr) {
+        return ShimPreloadHostBuildForDevice(
+            book_directory, static_cast<ID3D12Device*>(state.backend->NativeDevice()),
+            &state.pso_refused, &state.preloaded_compute_psos,
+            &state.preloaded_compute_mutex);
+    }
+#else
+    (void)state;
+    (void)book_directory;
+#endif
+    return {};
 }
 
 // Points the device's per-state cache at the directory the title named, once. The
@@ -20798,6 +21028,11 @@ struct XboxD3D12DeviceProxy {
 #if defined(_WIN32)
     ID3D12Device* pc_device = nullptr;
     IDXGIAdapter1* pc_adapter = nullptr;
+    // Issue #1107: the host identity this device reports to the pipeline book
+    // header, and the compute host PSOs the preload sink built at creation.
+    blackwall::gpu::PipelineBookHostIdentity book_host_identity{};
+    std::unordered_map<uint64_t, ID3D12PipelineState*> preloaded_compute_psos;
+    std::mutex preloaded_compute_mutex;
     // The GPU clamping pass of the indirect arguments (stage D3). Its root
     // signature and pipeline state belong to this device, so it lives and dies
     // with the device: a cache keyed by a bare device pointer would answer a new
@@ -21806,6 +22041,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyAddRef(void* self, uintptr_t, uintptr_t, ui
         static_cast<XboxD3D12DeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
+#if defined(_WIN32)
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForProxy(XboxD3D12DeviceProxy& proxy, const std::string& book_directory) {
+    return ShimPreloadHostBuildForDevice(book_directory, proxy.pc_device, &proxy.pso_refused,
+                                         &proxy.preloaded_compute_psos,
+                                         &proxy.preloaded_compute_mutex);
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -21827,6 +22072,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
         // so the run is waited on before the proxy (and its cache) is freed.
         WaitShimPipelinePreload(obj->preload_run);
         obj->preload_run.reset();
+        {
+            std::lock_guard<std::mutex> lock(obj->preloaded_compute_mutex);
+            for (auto& kv : obj->preloaded_compute_psos) {
+                if (kv.second != nullptr) kv.second->Release();
+            }
+            obj->preloaded_compute_psos.clear();
+        }
         if (obj->pc_device) {
             if (obj->owner_device_handle == 0) {
                 blackwall::XMemClearProcessDevice(obj->pc_device);
@@ -22971,6 +23223,19 @@ intptr_t CreateGraphicsPipelineStateBody(
         manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
+    // Issue #1107: a host compute PSO the preload sink built at device creation
+    // for this manifest key is adopted instead of compiling the state again.
+    {
+        std::lock_guard<std::mutex> preload_lock(obj->preloaded_compute_mutex);
+        auto preloaded_it = obj->preloaded_compute_psos.find(
+            CacheFold(state_digest, root_sig_manifest_digest));
+        if (preloaded_it != obj->preloaded_compute_psos.end() &&
+            preloaded_it->second != nullptr) {
+            pc_pso = preloaded_it->second;
+            obj->preloaded_compute_psos.erase(preloaded_it);
+            answered_by_library = true;
+        }
+    }
     if (library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
         if (SUCCEEDED(library.library->native->LoadGraphicsPipeline(
@@ -23698,8 +23963,13 @@ intptr_t CreateComputePipelineStateBody(
     // that manifest pipeline key, with the console compute shader blob it was
     // built from. A state the device builds again is not appended a second
     // time.
-    RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
-                                root_sig_contract);
+    {
+        const std::vector<uint8_t> root_sig_bytes =
+            state_rs_proxy != nullptr ? state_rs_proxy->root_sig_blob : std::vector<uint8_t>{};
+        RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
+                                    root_sig_contract, root_sig_bytes,
+                                    &obj->book_host_identity);
+    }
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
@@ -29392,6 +29662,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
+        proxy->book_host_identity = ShimBookHostIdentityFromAdapter(adapter);
         AcquireVramSlabSpareHeapProbe();
         proxy->holds_vram_slab_spare_probe = true;
         // Stage F78: the per-queue timestamp profiler holds one query heap per
@@ -29412,7 +29683,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         if (ShimPipelineWarmupArmed()) {
             const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
                 proxy->LiftCacheRef();
-            proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+            proxy->preload_run = StartShimPipelinePreload(
+                *lift_cache, proxy->book_host_identity,
+                ShimPreloadHostBuildForProxy(*proxy, ShimPipelineBookDirectory()));
         }
         *ppvDevice = proxy;
         return S_OK;
@@ -30026,7 +30299,15 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // same cache, so the recorded states are reused without a second lift.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed() && state->backend != nullptr) {
-        state->preload_run = StartShimPipelinePreload(state->backend->LiftCache());
+        blackwall::rdna2::LiftCache& lift_cache = state->backend->LiftCache();
+#if defined(_WIN32)
+        state->preload_run = StartShimPipelinePreload(
+            lift_cache, ShimBackendBookHostIdentity(state->backend.get()),
+            ShimPreloadHostBuildForState(*state, ShimPipelineBookDirectory()));
+#else
+        state->preload_run = StartShimPipelinePreload(
+            lift_cache, blackwall::gpu::PipelineBookHostIdentity{}, {});
+#endif
     }
 
     AcquireVramSlabSpareHeapProbe();
@@ -33246,13 +33527,16 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // F22: the COM creation path answers from the pipeline library this handle
     // device carries, so the proxy remembers which device it was opened from.
     proxy->owner_device_handle = device_handle;
+    proxy->book_host_identity = ShimBackendBookHostIdentity(it->second->backend.get());
     // Issue #576: the guest COM device proxy has its own lift cache, so the
     // recorded book is preloaded into it as well when the switch arms it.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed()) {
         const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
             proxy->LiftCacheRef();
-        proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+        proxy->preload_run = StartShimPipelinePreload(
+            *lift_cache, proxy->book_host_identity,
+            ShimPreloadHostBuildForProxy(*proxy, ShimPipelineBookDirectory()));
     }
     *out_guest_device = proxy;
     return 0;
@@ -34437,9 +34721,14 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         // F9: the state is recorded in the run's pipeline book, with the console
         // shader blobs it was built from, so the offline warm-up can translate
         // them without this title.
-        RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
-                                     vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
-                                     rs_it->second->lift_contract_digest);
+        {
+            const blackwall::gpu::PipelineBookHostIdentity book_host_identity =
+                ShimBackendBookHostIdentity(dev.backend.get());
+            RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in,
+                                         ps_in, vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
+                                         rs_it->second->lift_contract_digest,
+                                         &book_host_identity);
+        }
         // F29: a state this run compiled has its blob written for the next run, and
         // is tracked as resident so a later sweep can tell a state the frame draws
         // with from one it never touches. A state the twin built stays out of it:
@@ -34558,6 +34847,19 @@ static int32_t CreateComputePipelineStateHandleBody(
     }
 
 #if defined(_WIN32)
+    // Issue #1107: a host compute PSO the preload sink built at device creation
+    // for this state digest is adopted as the state cache entry instead of
+    // compiling the state again.
+    {
+        std::lock_guard<std::mutex> preload_lock(dev.preloaded_compute_mutex);
+        auto preloaded_it = dev.preloaded_compute_psos.find(library_digest);
+        if (preloaded_it != dev.preloaded_compute_psos.end() && preloaded_it->second != nullptr &&
+            dev.pso_cache.find(pso_key) == dev.pso_cache.end()) {
+            dev.pso_cache[pso_key] = preloaded_it->second;
+            dev.pso_cache_key_of_digest[library_digest] = pso_key;
+            dev.preloaded_compute_psos.erase(preloaded_it);
+        }
+    }
     auto cache_it = dev.pso_cache.find(pso_key);
     if (cache_it != dev.pso_cache.end() && cache_it->second) {
         ++dev.pso_cache_hits;
@@ -34683,8 +34985,13 @@ static int32_t CreateComputePipelineStateHandleBody(
         // Issue #746: the built state is recorded in the run's pipeline book,
         // with the console compute shader blob it was built from. The digest
         // the book names it by is the state_digest set above for both paths.
-        RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
-                                    rs_it->second->lift_contract_digest);
+        {
+            const blackwall::gpu::PipelineBookHostIdentity book_host_identity =
+                ShimBackendBookHostIdentity(dev.backend.get());
+            RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
+                                        rs_it->second->lift_contract_digest,
+                                        rs_it->second->serialized, &book_host_identity);
+        }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
@@ -35650,6 +35957,8 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoPreloadCancelled = preload.cancelled;
     out_stats->PsoPreloadAdmittedBytes = preload.admitted_bytes;
     out_stats->PsoPreloadStopReason = static_cast<uint64_t>(preload.stop);
+    out_stats->PsoPreloadHostBuilt = preload.host_pso_built;
+    out_stats->PsoPreloadIdentityRefused = preload.identity_refused;
     if (dev.backend != nullptr) {
         const blackwall::rdna2::LiftCache* lift_cache = dev.backend->LiftCacheIfCreated();
         if (lift_cache != nullptr) {
