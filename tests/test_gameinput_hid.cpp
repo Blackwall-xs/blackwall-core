@@ -253,14 +253,42 @@ void TestKeyboardMapper() {
     CHECK_NEAR(state.LeftTrigger, 1.0);
     CHECK_NEAR(state.RightTrigger, 0.0);
 
-    // WASD is the left stick, IJKL the right one, and opposite keys cancel.
+    // WASD is the left stick, IJKL the right one, and opposite keys cancel. A
+    // diagonal pair is normalized onto the unit circle rather than reaching
+    // sqrt(2) of magnitude.
     const uint32_t wasd[] = {'W', 'D'};
     input.PressedKeys = wasd;
     input.PressedKeyCount = 2;
     CHECK_EQ(GameInputTranslateKeyboardMouse(&input, &state), 0);
-    CHECK_NEAR(state.LeftThumbstickX, 1.0);
-    CHECK_NEAR(state.LeftThumbstickY, 1.0);
+    const double diagonal = 1.0 / std::sqrt(2.0);
+    CHECK_NEAR(state.LeftThumbstickX, diagonal);
+    CHECK_NEAR(state.LeftThumbstickY, diagonal);
+    CHECK_NEAR(std::sqrt(state.LeftThumbstickX * state.LeftThumbstickX +
+                         state.LeftThumbstickY * state.LeftThumbstickY),
+               1.0);
     CHECK_EQ(state.Buttons, 0u);
+
+    // The other two diagonal pairs land on the same unit circle.
+    const uint32_t wasd_left[] = {'W', 'A'};
+    input.PressedKeys = wasd_left;
+    input.PressedKeyCount = 2;
+    CHECK_EQ(GameInputTranslateKeyboardMouse(&input, &state), 0);
+    CHECK_NEAR(state.LeftThumbstickX, -diagonal);
+    CHECK_NEAR(state.LeftThumbstickY, diagonal);
+    const uint32_t wasd_down[] = {'S', 'D'};
+    input.PressedKeys = wasd_down;
+    input.PressedKeyCount = 2;
+    CHECK_EQ(GameInputTranslateKeyboardMouse(&input, &state), 0);
+    CHECK_NEAR(state.LeftThumbstickX, diagonal);
+    CHECK_NEAR(state.LeftThumbstickY, -diagonal);
+
+    // A single axis key stays at full deflection.
+    const uint32_t wasd_single[] = {'D'};
+    input.PressedKeys = wasd_single;
+    input.PressedKeyCount = 1;
+    CHECK_EQ(GameInputTranslateKeyboardMouse(&input, &state), 0);
+    CHECK_NEAR(state.LeftThumbstickX, 1.0);
+    CHECK_NEAR(state.LeftThumbstickY, 0.0);
 
     const uint32_t opposite[] = {'A', 'D'};
     input.PressedKeys = opposite;
@@ -349,9 +377,9 @@ void TestKeyboardMapperConfig() {
     CHECK_EQ(GameInputTranslateKeyboardMouse(&input, &state), 0);
     CHECK_EQ(state.Buttons,
              GAMEINPUT_GAMEPAD_MENU | GAMEINPUT_GAMEPAD_VIEW | GAMEINPUT_GAMEPAD_LEFT_THUMBSTICK);
-    CHECK_NEAR(state.LeftThumbstickX, -1.0);  // left key down
-    CHECK_NEAR(state.LeftThumbstickY, -1.0);  // down key down
-    CHECK_NEAR(state.LeftTrigger, 1.0);       // shift is the left trigger here
+    CHECK_NEAR(state.LeftThumbstickX, -1.0 / std::sqrt(2.0));  // left key down, normalized
+    CHECK_NEAR(state.LeftThumbstickY, -1.0 / std::sqrt(2.0));  // down key down, normalized
+    CHECK_NEAR(state.LeftTrigger, 1.0);                        // shift is the left trigger here
 
     // Inverted Y: the pointer moving down (positive delta) now pushes the stick up.
     input.PressedKeys = nullptr;

@@ -201,6 +201,40 @@ uint8_t MotorByte(float value) {
     return static_cast<uint8_t>(clamped * 255.0f + 0.5f);
 }
 
+// DualSense output report offsets. The USB report 0x02 carries the common block
+// from byte 1: valid flags [1..2], motors [3..4], reserved [5..8], mute LED [9],
+// power save [10], right adaptive trigger [11..21], left adaptive trigger
+// [22..32]. The Bluetooth report 0x31 puts the sequence tag after the report id
+// and the same common block one byte later.
+constexpr uint32_t kDualSenseUsbRightTriggerOffset = 11;
+constexpr uint32_t kDualSenseUsbLeftTriggerOffset = 22;
+constexpr uint32_t kDualSenseBluetoothShift = 1;
+
+// One byte of IEEE CRC-32 (reflected polynomial 0xEDB88320).
+uint32_t Crc32Update(uint32_t crc, uint8_t byte) {
+    crc ^= byte;
+    for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+    }
+    return crc;
+}
+
+// The Bluetooth 0x31 output report ends in a 4-byte little-endian CRC-32 over
+// the HID output header byte 0xA2 followed by the report bytes before the
+// trailer. DualSense hardware drops a Bluetooth output report whose CRC does
+// not match.
+void AppendDualSenseBluetoothCrc(uint8_t* out, uint32_t report_bytes) {
+    const uint32_t crc_offset = report_bytes - 4u;
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = Crc32Update(crc, 0xA2u);
+    for (uint32_t i = 0; i < crc_offset; ++i) crc = Crc32Update(crc, out[i]);
+    crc = ~crc;
+    out[crc_offset + 0] = static_cast<uint8_t>(crc & 0xFFu);
+    out[crc_offset + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+    out[crc_offset + 2] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
+    out[crc_offset + 3] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
+}
+
 }  // namespace
 
 uint32_t EncodeHidRumbleReport(
@@ -237,7 +271,9 @@ uint32_t EncodeHidRumbleReport(
         return bytes;
     }
 
-    // DualSense: the trigger motors ride along with the two rumble motors.
+    // DualSense: the trigger motors ride along with the two rumble motors, in
+    // the adaptive trigger blocks of the output report rather than the audio
+    // and mute LED bytes.
     if (transport == HidTransport::Bluetooth) {
         const uint32_t bytes = kDualSenseBluetoothReportBytes;
         if (capacity < bytes) return 0;
@@ -245,13 +281,14 @@ uint32_t EncodeHidRumbleReport(
         out[0] = kDualSenseBluetoothOutputReportId;
         out[1] = 0x10;  // sequence tag
         // The USB report from its flags byte on, so the flags sit at [2] and the
-        // motor bytes at [3] through [6].
+        // motor bytes at [3] through [6], one byte later than USB throughout.
         out[2] = 0x03;
         out[3] = 0x00;
         out[4] = high;
         out[5] = low;
-        out[6] = right_trigger;
-        out[7] = left_trigger;
+        out[kDualSenseUsbRightTriggerOffset + kDualSenseBluetoothShift] = right_trigger;
+        out[kDualSenseUsbLeftTriggerOffset + kDualSenseBluetoothShift] = left_trigger;
+        AppendDualSenseBluetoothCrc(out, bytes);
         return bytes;
     }
     const uint32_t bytes = kDualSenseUsbReportBytes;
@@ -262,8 +299,8 @@ uint32_t EncodeHidRumbleReport(
     out[2] = 0x00;
     out[3] = high;
     out[4] = low;
-    out[5] = right_trigger;
-    out[6] = left_trigger;
+    out[kDualSenseUsbRightTriggerOffset] = right_trigger;
+    out[kDualSenseUsbLeftTriggerOffset] = left_trigger;
     return bytes;
 }
 
@@ -352,8 +389,14 @@ void TranslateKeyboardMouse(const KbmConfig& config, const KbmState& state, GAME
     const float left_y = axis(config.left_stick_down, config.left_stick_up);
     const float right_x = axis(config.right_stick_left, config.right_stick_right);
     const float right_y = axis(config.right_stick_down, config.right_stick_up);
-    if (left_x != 0.0f) result.LeftThumbstickX = left_x;
-    if (left_y != 0.0f) result.LeftThumbstickY = left_y;
+    if (left_x != 0.0f || left_y != 0.0f) {
+        // A diagonal WASD pair is two unit axes at once; scaling a magnitude
+        // above one puts the vector on the unit circle instead of at sqrt(2).
+        const float magnitude = std::sqrt(left_x * left_x + left_y * left_y);
+        const float scale = magnitude > 1.0f ? 1.0f / magnitude : 1.0f;
+        result.LeftThumbstickX = left_x * scale;
+        result.LeftThumbstickY = left_y * scale;
+    }
     if (right_x != 0.0f) result.RightThumbstickX = right_x;
     if (right_y != 0.0f) result.RightThumbstickY = right_y;
     if (InSnapshot(pressed, config.left_trigger)) result.LeftTrigger = 1.0f;

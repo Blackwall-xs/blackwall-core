@@ -124,6 +124,21 @@ void TestDualShock4Reports() {
     CHECK_EQ(bluetooth[4], 255u);
 }
 
+// Independent IEEE CRC-32 over the 0xA2 HID output header byte and the report
+// bytes before the 4-byte trailer.
+uint32_t DualSenseBluetoothCrc(const std::vector<uint8_t>& report) {
+    uint32_t crc = 0xFFFFFFFFu;
+    const auto update = [&crc](uint8_t byte) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+        }
+    };
+    update(0xA2u);
+    for (size_t i = 0; i + 4 < report.size(); ++i) update(report[i]);
+    return ~crc;
+}
+
 void TestDualSenseReports() {
     const std::vector<uint8_t> usb =
         Encode(kSony, kDualSense, GAMEINPUT_HID_TRANSPORT_USB, 1.0f, 0.25f, 0.5f, 1.0f);
@@ -133,21 +148,52 @@ void TestDualSenseReports() {
     CHECK_EQ(usb[2], 0x00u);
     CHECK_EQ(usb[3], 64u);    // high-frequency motor
     CHECK_EQ(usb[4], 255u);   // low-frequency motor
-    CHECK_EQ(usb[5], 255u);   // right trigger
-    CHECK_EQ(usb[6], 128u);   // left trigger
-    for (size_t i = 7; i < usb.size(); ++i) CHECK_EQ(usb[i], 0u);
+    // The audio and mute LED bytes between the motors and the trigger blocks
+    // stay untouched.
+    for (size_t i = 5; i <= 10; ++i) CHECK_EQ(usb[i], 0u);
+    CHECK_EQ(usb[11], 255u);  // right adaptive trigger payload block start
+    for (size_t i = 12; i <= 21; ++i) CHECK_EQ(usb[i], 0u);
+    CHECK_EQ(usb[22], 128u);  // left adaptive trigger payload block start
+    for (size_t i = 23; i < usb.size(); ++i) CHECK_EQ(usb[i], 0u);
 
     const std::vector<uint8_t> bluetooth =
         Encode(kSony, kDualSense, GAMEINPUT_HID_TRANSPORT_BLUETOOTH, 1.0f, 1.0f, 0.0f, 1.0f);
     CHECK_EQ(bluetooth.size(), 78u);
     CHECK_EQ(bluetooth[0], 0x31u);
     CHECK_EQ(bluetooth[1], 0x10u);  // sequence tag
-    CHECK_EQ(bluetooth[2], 0x03u);  // the USB report's flags
+    CHECK_EQ(bluetooth[2], 0x03u);  // the USB report's flags, one byte later
     CHECK_EQ(bluetooth[3], 0x00u);
     CHECK_EQ(bluetooth[4], 255u);   // high-frequency motor
     CHECK_EQ(bluetooth[5], 255u);   // low-frequency motor
-    CHECK_EQ(bluetooth[6], 255u);   // right trigger
-    CHECK_EQ(bluetooth[7], 0u);     // left trigger
+    for (size_t i = 6; i <= 11; ++i) CHECK_EQ(bluetooth[i], 0u);
+    CHECK_EQ(bluetooth[12], 255u);  // right trigger payload block start
+    for (size_t i = 13; i <= 22; ++i) CHECK_EQ(bluetooth[i], 0u);
+    CHECK_EQ(bluetooth[23], 0u);    // left trigger stays off when not requested
+    for (size_t i = 24; i < 74; ++i) CHECK_EQ(bluetooth[i], 0u);
+
+    // The Bluetooth trailer is the little-endian CRC-32 over 0xA2 and bytes
+    // [0..73], and it changes with the payload.
+    const uint32_t expected_crc = DualSenseBluetoothCrc(bluetooth);
+    const uint32_t stored_crc = static_cast<uint32_t>(bluetooth[74]) |
+                                (static_cast<uint32_t>(bluetooth[75]) << 8) |
+                                (static_cast<uint32_t>(bluetooth[76]) << 16) |
+                                (static_cast<uint32_t>(bluetooth[77]) << 24);
+    CHECK_EQ(stored_crc, expected_crc);
+    // Fixed vector for this report (0x31, 0x10, 0x03, 0x00, 0xFF, 0xFF,
+    // 0xFF at [12], rest zero): 0xC4DAE22D stored little-endian.
+    CHECK_EQ(stored_crc, 0xC4DAE22Du);
+
+    const std::vector<uint8_t> bluetooth_left =
+        Encode(kSony, kDualSense, GAMEINPUT_HID_TRANSPORT_BLUETOOTH, 0.0f, 0.0f, 1.0f, 0.0f);
+    CHECK_EQ(bluetooth_left.size(), 78u);
+    CHECK_EQ(bluetooth_left[12], 0u);
+    CHECK_EQ(bluetooth_left[23], 255u);  // left trigger payload block start
+    const uint32_t left_crc = static_cast<uint32_t>(bluetooth_left[74]) |
+                              (static_cast<uint32_t>(bluetooth_left[75]) << 8) |
+                              (static_cast<uint32_t>(bluetooth_left[76]) << 16) |
+                              (static_cast<uint32_t>(bluetooth_left[77]) << 24);
+    CHECK_EQ(left_crc, DualSenseBluetoothCrc(bluetooth_left));
+    CHECK(left_crc != stored_crc);
 }
 
 void TestClampingAndCapacity() {
