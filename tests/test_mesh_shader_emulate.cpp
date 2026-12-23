@@ -83,14 +83,16 @@ void TestEmulatedSequence() {
     // Two meshlets of three float4 vertices and three uint32 indices.
     SX_REQUIRE(emulated.geometry_bytes == 2u * (3u * 16u + 3u * 4u));
 
-    // One command for the pipeline state the frame set, then the five the
-    // emulation lowers the dispatch into.
-    SX_REQUIRE(translation.commands.size() == 6);
+    // One command for the pipeline state the frame set, then the six the
+    // emulation lowers the dispatch into (issue #1062 adds the explicit
+    // graphics bind before the indexed draw).
+    SX_REQUIRE(translation.commands.size() == 7);
     SX_REQUIRE(translation.commands[0].op == bridge::Op::kBindPipeline);
     SX_REQUIRE(translation.commands[0].pipeline == 1);
     SX_REQUIRE(translation.commands[0].sequence == 4);
     SX_REQUIRE(translation.commands[1].op == bridge::Op::kBindPipeline);
     SX_REQUIRE(translation.commands[1].pipeline == 1);
+    SX_REQUIRE(translation.commands[1].stage_mask == bridge::kStageCompute);
     SX_REQUIRE(translation.commands[2].op == bridge::Op::kDispatch);
     SX_REQUIRE(translation.commands[2].groups[0] == 2);
     SX_REQUIRE(translation.commands[2].groups[1] == 1);
@@ -108,10 +110,14 @@ void TestEmulatedSequence() {
     SX_REQUIRE(translation.commands[4].src_access == vk::kAccessShaderWriteBit);
     SX_REQUIRE(translation.commands[4].dst_stage == vk::kPipelineStageDrawIndirectBit);
     SX_REQUIRE(translation.commands[4].dst_access == vk::kAccessIndirectCommandReadBit);
-    SX_REQUIRE(translation.commands[5].op == bridge::Op::kDrawIndexedIndirect);
-    SX_REQUIRE(translation.commands[5].resource == emulated.arguments_resource);
-    SX_REQUIRE(translation.commands[5].draw_count == 1);
-    SX_REQUIRE(translation.commands[5].stride == bridge::kMeshEmulationArgumentStride);
+    SX_REQUIRE(translation.commands[5].op == bridge::Op::kBindPipeline);
+    SX_REQUIRE(translation.commands[5].pipeline == 1);
+    SX_REQUIRE(translation.commands[5].stage_mask ==
+               (bridge::kStageVertex | bridge::kStageFragment));
+    SX_REQUIRE(translation.commands[6].op == bridge::Op::kDrawIndexedIndirect);
+    SX_REQUIRE(translation.commands[6].resource == emulated.arguments_resource);
+    SX_REQUIRE(translation.commands[6].draw_count == 1);
+    SX_REQUIRE(translation.commands[6].stride == bridge::kMeshEmulationArgumentStride);
     // Every command of the lowering carries the call it came from.
     for (std::size_t index = 1; index < translation.commands.size(); ++index) {
         SX_REQUIRE(translation.commands[index].sequence == 9);

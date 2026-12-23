@@ -2019,8 +2019,6 @@ struct VulkanBackend::Impl {
     // Issue #1061: one mutex guards both slab heaps and their allocation and
     // trim counters across concurrent allocate, free, trim and stats calls.
     mutable std::mutex heap_mutex;
-    // Cached at Initialize so the hot path never calls std::getenv.
-    bool slabs_enabled_cached = false;
 
     // Issue #1061: swapchain sync objects whose submit reached the queue but
     // whose fence wait timed out or failed. They may still be referenced by
@@ -2042,12 +2040,12 @@ struct VulkanBackend::Impl {
         uint8_t pool = 0;
     };
 
-    bool SlabsEnabled() const { return slabs_enabled_cached; }
-
-    void RefreshSlabsEnabled() {
+    // Issue #1005/#1062: the slab switch is read at use, as the switch table
+    // documents, so a run and the live stage can arm or disarm it between
+    // allocations without recreating the device.
+    bool SlabsEnabled() const {
         const char* value = std::getenv(gpu::vk::kVulkanMemorySlabsEnvVar);
-        slabs_enabled_cached =
-            value != nullptr && gpu::vk::VulkanMemorySlabsEnabledValue(value);
+        return value != nullptr && gpu::vk::VulkanMemorySlabsEnabledValue(value);
     }
 
     bool AllocateResourceMemory(bool host_visible, bool device_local,
@@ -3745,8 +3743,6 @@ Status VulkanBackend::Initialize() {
     // Issue #1005: configure the two slab tiers and choose their memory types.
     // Card memory must be device local and not host visible; ReBAR/upload
     // memory is host visible and coherent, preferring a device-local heap.
-    // Issue #1061: the slab switch is read once here and cached on Impl.
-    impl_->RefreshSlabsEnabled();
     impl_->card_heap.Configure(gpu::vk::kVulkanDeviceLocalSlabBytes, 256u);
     impl_->rebar_heap.Configure(gpu::vk::kVulkanReBarSlabBytes, gpu::vk::kVulkanSparsePage64K);
     impl_->card_memory_type = 0xFFFFFFFFu;
@@ -5260,7 +5256,7 @@ void VulkanBackend::CmdPushDescriptorSet(CommandList& list, const Pipeline& pipe
         VkWriteDescriptorSet write{};
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstBinding = source.binding;
-        write.dstArrayElement = 0;
+        write.dstArrayElement = source.array_element;
         write.descriptorCount = 1;
         write.descriptorType = source.descriptor_type;
         const bool buffer_type =
@@ -6444,6 +6440,239 @@ void VulkanBackend::CmdBarrierMemory(CommandList& list, uint32_t src_stage, uint
                              dst_stage, dst_access);
 }
 
+namespace {
+
+// The replay state of a translated frame that survives a chunk boundary: the
+// render-pass split in PresentTranslatedFrame records the same commands in
+// several ranges, and the bound pipeline, index buffer and descriptor buffer
+// are command-buffer state that must carry across them.
+struct TranslatedRecordState {
+    const VulkanBackend::Pipeline* bound = nullptr;
+    bool index_bound = false;
+    const VulkanBackend::DescriptorBuffer* descriptor_buffer = nullptr;
+};
+
+Status RecordTranslatedCommandRange(VulkanBackend& backend,
+                                    VulkanBackend::CommandList& list,
+                                    const gpu::bridge::Translation& translation,
+                                    const VulkanBackend::FrameObjects& objects,
+                                    size_t begin_command, size_t end_command,
+                                    TranslatedRecordState& state) {
+    const auto find_pipeline = [&objects](uint32_t id, bool want_compute,
+                                          bool want_graphics) -> const VulkanBackend::Pipeline* {
+        const VulkanBackend::Pipeline* fallback = nullptr;
+        for (const auto& entry : objects.pipelines) {
+            if (entry.first != id || entry.second == nullptr) continue;
+            if (fallback == nullptr) fallback = entry.second;
+            if (want_compute && entry.second->IsCompute()) return entry.second;
+            if (want_graphics && !entry.second->IsCompute()) return entry.second;
+        }
+        return fallback;
+    };
+    const auto find_buffer = [&objects](uint32_t id) -> const VulkanBackend::Buffer* {
+        for (const auto& entry : objects.buffers) {
+            if (entry.first == id) return entry.second;
+        }
+        return nullptr;
+    };
+    const auto find_image = [&objects](uint32_t id) -> const VulkanBackend::Image* {
+        for (const auto& entry : objects.images) {
+            if (entry.first == id) return entry.second;
+        }
+        for (const auto& entry : objects.textures) {
+            if (entry.first == id) return entry.second;
+        }
+        return nullptr;
+    };
+
+    for (size_t command_index = begin_command; command_index < end_command; ++command_index) {
+        const gpu::bridge::Command& command = translation.commands[command_index];
+        switch (command.op) {
+            case gpu::bridge::Op::kBindPipeline: {
+                const bool want_compute =
+                    gpu::vk::TranslatedBindTargetsCompute(command.stage_mask);
+                const bool want_graphics =
+                    gpu::vk::TranslatedBindTargetsGraphics(command.stage_mask);
+                state.bound =
+                    find_pipeline(command.pipeline, want_compute, want_graphics);
+                if (state.bound == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame binds a pipeline it does not carry");
+                }
+                backend.CmdBindPipeline(list, *state.bound);
+                break;
+            }
+            case gpu::bridge::Op::kBindDescriptorSet: {
+                if (state.bound == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame binds a table with no pipeline bound");
+                }
+                gpu::vk::DescriptorBindReplayCaps caps;
+                caps.descriptor_buffer_enabled = backend.SupportsDescriptorBuffers();
+                caps.push_descriptor_enabled = backend.SupportsPushDescriptors();
+                caps.descriptor_buffer_carried = objects.descriptor_buffer != nullptr;
+                caps.push_write_slots =
+                    static_cast<uint32_t>(objects.push_descriptor_writes.size());
+                caps.descriptor_set_carried =
+                    objects.set != nullptr && objects.layout != nullptr;
+                const gpu::vk::DescriptorBindReplayPlan plan =
+                    gpu::vk::PlanDescriptorBindReplay(command, caps,
+                                                      objects.descriptor_buffer_offset);
+                if (plan.valid && plan.route == gpu::vk::DescriptorBindRoute::kDescriptorBuffer) {
+                    if (state.descriptor_buffer != objects.descriptor_buffer) {
+                        backend.CmdBindDescriptorBuffers(list, *objects.descriptor_buffer);
+                        state.descriptor_buffer = objects.descriptor_buffer;
+                    }
+                    backend.CmdSetDescriptorBufferOffsets(list, *state.bound, plan.set, 0u,
+                                                          plan.buffer_offset);
+                    break;
+                }
+                if (plan.valid && plan.route == gpu::vk::DescriptorBindRoute::kPushDescriptor) {
+                    std::vector<VulkanBackend::PushDescriptorWrite> writes;
+                    writes.reserve(plan.push_write_count);
+                    for (uint32_t slot = 0; slot < plan.descriptor_count; ++slot) {
+                        const size_t source_index =
+                            static_cast<size_t>(plan.descriptor_base) + slot;
+                        VulkanBackend::PushDescriptorWrite write =
+                            objects.push_descriptor_writes[source_index];
+                        write.binding = plan.first_binding;
+                        write.array_element = plan.descriptor_base + slot;
+                        write.descriptor_type = plan.descriptor_type;
+                        writes.push_back(write);
+                    }
+                    backend.CmdPushDescriptorSet(list, *state.bound, plan.set, writes);
+                    break;
+                }
+                if (objects.set == nullptr || objects.layout == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame binds a table with no set or layout");
+                }
+                backend.CmdBindDescriptorSets(list, *state.bound, *objects.layout,
+                                              *objects.set, command.set);
+                break;
+            }
+            case gpu::bridge::Op::kPushConstants: {
+                if (state.bound == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame sets constants with no pipeline bound");
+                }
+                backend.CmdPushConstants(
+                    list, *state.bound, command.stage_mask, command.constant_offset,
+                    command.constants.empty() ? nullptr : command.constants.data(),
+                    static_cast<uint32_t>(command.constants.size()));
+                break;
+            }
+            case gpu::bridge::Op::kPipelineBarrier: {
+                if (command.image) {
+                    const VulkanBackend::Image* image = find_image(command.resource);
+                    if (image != nullptr) {
+                        backend.CmdBarrierImage(list, *image, command.src_stage,
+                                                command.src_access, command.dst_stage,
+                                                command.dst_access, command.old_layout,
+                                                command.new_layout);
+                        break;
+                    }
+                    // The frame did not hand over the texture object. Order the
+                    // two sides of the barrier with a global memory barrier
+                    // rather than refusing the whole frame; a caller that
+                    // carries the texture gets the image barrier above.
+                    backend.CmdBarrierMemory(list, command.src_stage, command.src_access,
+                                             command.dst_stage, command.dst_access);
+                    break;
+                }
+                const VulkanBackend::Buffer* buffer = find_buffer(command.resource);
+                if (buffer == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame barriers a buffer it does not carry");
+                }
+                backend.CmdBarrierBuffer(list, *buffer, command.src_stage, command.src_access,
+                                         command.dst_stage, command.dst_access);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndexed:
+                // The console's indexed draw reads the index buffer the title
+                // bound before it; a frame recorded from nothing names it here.
+                if (!state.index_bound) {
+                    backend.CmdBindIndexBuffer(list, *objects.index_buffer,
+                                               objects.index_offset, objects.index_32bit);
+                    state.index_bound = true;
+                }
+                backend.CmdDrawIndexed(list, command.index_count, command.instance_count,
+                                       command.first_index, command.base_vertex,
+                                       command.first_instance);
+                break;
+            case gpu::bridge::Op::kDispatch:
+                backend.CmdDispatch(list, command.groups[0], command.groups[1],
+                                    command.groups[2]);
+                break;
+            case gpu::bridge::Op::kDispatchIndirect: {
+                const VulkanBackend::Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame dispatches indirectly from a buffer it does not carry");
+                }
+                backend.CmdDispatchIndirect(list, *arguments, command.offset);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndirect: {
+                const VulkanBackend::Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame draws indirectly from a buffer it does not carry");
+                }
+                backend.CmdDrawIndirect(list, *arguments, command.offset, command.draw_count,
+                                        command.stride);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndexedIndirect: {
+                const VulkanBackend::Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame draws indirectly from a buffer it does not carry");
+                }
+                if (!state.index_bound) {
+                    backend.CmdBindIndexBuffer(list, *objects.index_buffer,
+                                               objects.index_offset, objects.index_32bit);
+                    state.index_bound = true;
+                }
+                backend.CmdDrawIndexedIndirect(list, *arguments, command.offset,
+                                               command.draw_count, command.stride);
+                break;
+            }
+            case gpu::bridge::Op::kDrawMeshTasks:
+                // Stage F60: the mesh dispatch records when the device took
+                // VK_EXT_mesh_shader; the refusal stays a whole-frame one
+                // where it does not, so a title sees the gap by name.
+                if (!backend.SupportsMeshShaders()) {
+                    return Status::Error(
+                        StatusCode::DeviceError,
+                        "mesh tasks need VK_EXT_mesh_shader, which this device does not enable");
+                }
+                backend.CmdDrawMeshTasks(list, command.groups[0], command.groups[1],
+                                         command.groups[2]);
+                break;
+            case gpu::bridge::Op::kCopyBuffer: {
+                const VulkanBackend::Buffer* source = find_buffer(command.resource);
+                const VulkanBackend::Buffer* destination =
+                    find_buffer(command.resource_destination);
+                if (source == nullptr || destination == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame copies a buffer it does not carry");
+                }
+                backend.CmdCopyBuffer(list, *source, *destination, command.offset,
+                                      command.destination_offset, command.size);
+                break;
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+}  // namespace
+
 Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                                             const gpu::bridge::Translation& translation,
                                             const FrameObjects& objects) {
@@ -6460,163 +6689,10 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
         if (!translation.unsupported.empty()) note += ": " + translation.unsupported.front();
         return Status::Error(StatusCode::DeviceError, note);
     }
-
-    const auto find_pipeline = [&objects](uint32_t id) -> const Pipeline* {
-        for (const auto& entry : objects.pipelines) {
-            if (entry.first == id) return entry.second;
-        }
-        return nullptr;
-    };
-    const auto find_buffer = [&objects](uint32_t id) -> const Buffer* {
-        for (const auto& entry : objects.buffers) {
-            if (entry.first == id) return entry.second;
-        }
-        return nullptr;
-    };
-    const auto find_image = [&objects](uint32_t id) -> const Image* {
-        for (const auto& entry : objects.images) {
-            if (entry.first == id) return entry.second;
-        }
-        for (const auto& entry : objects.textures) {
-            if (entry.first == id) return entry.second;
-        }
-        return nullptr;
-    };
-
-    const Pipeline* bound = nullptr;
-    bool index_bound = objects.index_buffer == nullptr;
-    for (const gpu::bridge::Command& command : translation.commands) {
-        switch (command.op) {
-            case gpu::bridge::Op::kBindPipeline: {
-                bound = find_pipeline(command.pipeline);
-                if (bound == nullptr) {
-                    return Status::Error(StatusCode::InvalidArgument,
-                                         "the frame binds a pipeline it does not carry");
-                }
-                CmdBindPipeline(list, *bound);
-                break;
-            }
-            case gpu::bridge::Op::kBindDescriptorSet: {
-                if (bound == nullptr || objects.set == nullptr || objects.layout == nullptr) {
-                    return Status::Error(StatusCode::InvalidArgument,
-                                         "the frame binds a table with no set or layout");
-                }
-                CmdBindDescriptorSets(list, *bound, *objects.layout, *objects.set,
-                                      command.set);
-                break;
-            }
-            case gpu::bridge::Op::kPushConstants: {
-                if (bound == nullptr) {
-                    return Status::Error(StatusCode::InvalidArgument,
-                                         "the frame sets constants with no pipeline bound");
-                }
-                CmdPushConstants(list, *bound, command.stage_mask, command.constant_offset,
-                                 command.constants.empty() ? nullptr : command.constants.data(),
-                                 static_cast<uint32_t>(command.constants.size()));
-                break;
-            }
-            case gpu::bridge::Op::kPipelineBarrier: {
-                if (command.image) {
-                    const Image* image = find_image(command.resource);
-                    if (image != nullptr) {
-                        CmdBarrierImage(list, *image, command.src_stage, command.src_access,
-                                        command.dst_stage, command.dst_access,
-                                        command.old_layout, command.new_layout);
-                        break;
-                    }
-                    // The frame did not hand over the texture object. Order the
-                    // two sides of the barrier with a global memory barrier
-                    // rather than refusing the whole frame; a caller that
-                    // carries the texture gets the image barrier above.
-                    CmdBarrierMemory(list, command.src_stage, command.src_access,
-                                     command.dst_stage, command.dst_access);
-                    break;
-                }
-                const Buffer* buffer = find_buffer(command.resource);
-                if (buffer == nullptr) {
-                    return Status::Error(StatusCode::InvalidArgument,
-                                         "the frame barriers a buffer it does not carry");
-                }
-                CmdBarrierBuffer(list, *buffer, command.src_stage, command.src_access,
-                                 command.dst_stage, command.dst_access);
-                break;
-            }
-            case gpu::bridge::Op::kDrawIndexed:
-                // The console's indexed draw reads the index buffer the title
-                // bound before it; a frame recorded from nothing names it here.
-                if (!index_bound) {
-                    CmdBindIndexBuffer(list, *objects.index_buffer, objects.index_offset,
-                                       objects.index_32bit);
-                    index_bound = true;
-                }
-                CmdDrawIndexed(list, command.index_count, command.instance_count,
-                               command.first_index, command.base_vertex, command.first_instance);
-                break;
-            case gpu::bridge::Op::kDispatch:
-                CmdDispatch(list, command.groups[0], command.groups[1], command.groups[2]);
-                break;
-            case gpu::bridge::Op::kDispatchIndirect: {
-                const Buffer* arguments = find_buffer(command.resource);
-                if (arguments == nullptr) {
-                    return Status::Error(
-                        StatusCode::InvalidArgument,
-                        "the frame dispatches indirectly from a buffer it does not carry");
-                }
-                CmdDispatchIndirect(list, *arguments, command.offset);
-                break;
-            }
-            case gpu::bridge::Op::kDrawIndirect: {
-                const Buffer* arguments = find_buffer(command.resource);
-                if (arguments == nullptr) {
-                    return Status::Error(
-                        StatusCode::InvalidArgument,
-                        "the frame draws indirectly from a buffer it does not carry");
-                }
-                CmdDrawIndirect(list, *arguments, command.offset, command.draw_count,
-                                command.stride);
-                break;
-            }
-            case gpu::bridge::Op::kDrawIndexedIndirect: {
-                const Buffer* arguments = find_buffer(command.resource);
-                if (arguments == nullptr) {
-                    return Status::Error(
-                        StatusCode::InvalidArgument,
-                        "the frame draws indirectly from a buffer it does not carry");
-                }
-                if (!index_bound) {
-                    CmdBindIndexBuffer(list, *objects.index_buffer, objects.index_offset,
-                                       objects.index_32bit);
-                    index_bound = true;
-                }
-                CmdDrawIndexedIndirect(list, *arguments, command.offset, command.draw_count,
-                                       command.stride);
-                break;
-            }
-            case gpu::bridge::Op::kDrawMeshTasks:
-                // Stage F60: the mesh dispatch records when the device took
-                // VK_EXT_mesh_shader; the refusal stays a whole-frame one
-                // where it does not, so a title sees the gap by name.
-                if (!adapter_info_.mesh_shader_enabled) {
-                    return Status::Error(
-                        StatusCode::DeviceError,
-                        "mesh tasks need VK_EXT_mesh_shader, which this device does not enable");
-                }
-                CmdDrawMeshTasks(list, command.groups[0], command.groups[1], command.groups[2]);
-                break;
-            case gpu::bridge::Op::kCopyBuffer: {
-                const Buffer* source = find_buffer(command.resource);
-                const Buffer* destination = find_buffer(command.resource_destination);
-                if (source == nullptr || destination == nullptr) {
-                    return Status::Error(StatusCode::InvalidArgument,
-                                         "the frame copies a buffer it does not carry");
-                }
-                CmdCopyBuffer(list, *source, *destination, command.offset,
-                              command.destination_offset, command.size);
-                break;
-            }
-        }
-    }
-    return Status::Ok();
+    TranslatedRecordState state;
+    state.index_bound = objects.index_buffer == nullptr;
+    return RecordTranslatedCommandRange(*this, list, translation, objects, 0u,
+                                        translation.commands.size(), state);
 }
 
 namespace {
@@ -7914,16 +7990,49 @@ Status VulkanBackend::PresentTranslatedFrame(const gpu::bridge::Translation& tra
     }
     rendering.color_format = desc.color_format;
 
-    CmdBeginRendering(list, rendering);
-    if (desc.set_viewport) {
-        CmdSetViewport(list, 0.0f, 0.0f, static_cast<float>(chain.Width()),
-                       static_cast<float>(chain.Height()), 0.0f, 1.0f);
-        CmdSetScissor(list, 0, 0, chain.Width(), chain.Height());
+    // Issue #1062: a dynamic rendering pass only admits draw commands and
+    // self-dependent barriers. Compute dispatches, indirect dispatches, buffer
+    // copies and cross-stage barriers are recorded with the pass closed, and
+    // the pass is reopened (loading the existing attachment, no second clear)
+    // before the draws that follow. The frame itself is the same recording a
+    // caller would get from `RecordTranslatedFrame`.
+    bool pass_open = false;
+    bool cleared_once = false;
+    const auto open_pass = [&]() {
+        if (pass_open) return;
+        RenderingDesc pass = rendering;
+        pass.colors[0].clear = desc.clear && !cleared_once;
+        CmdBeginRendering(list, pass);
+        if (desc.set_viewport) {
+            CmdSetViewport(list, 0.0f, 0.0f, static_cast<float>(chain.Width()),
+                           static_cast<float>(chain.Height()), 0.0f, 1.0f);
+            CmdSetScissor(list, 0, 0, chain.Width(), chain.Height());
+        }
+        cleared_once = true;
+        pass_open = true;
+    };
+    const auto close_pass = [&]() {
+        if (!pass_open) return;
+        CmdEndRendering(list);
+        pass_open = false;
+    };
+
+    const std::vector<gpu::vk::RenderPassCommandPlan> pass_plan =
+        gpu::vk::PlanTranslatedFrameRenderPass(translation);
+    TranslatedRecordState state;
+    state.index_bound = objects.index_buffer == nullptr;
+    st = Status::Ok();
+    for (size_t command_index = 0; command_index < translation.commands.size();
+         ++command_index) {
+        if (pass_plan[command_index].end_before) close_pass();
+        if (pass_plan[command_index].begin_before) open_pass();
+        st = RecordTranslatedCommandRange(*this, list, translation, objects, command_index,
+                                          command_index + 1, state);
+        if (!st.ok()) break;
     }
-    // The frame itself: the same recording a caller would get from
-    // `RecordTranslatedFrame`, inside the pass over the presented image.
-    st = RecordTranslatedFrame(list, translation, objects);
-    CmdEndRendering(list);
+    // A frame with only compute or copy work still clears the presented image.
+    if (!cleared_once) open_pass();
+    close_pass();
 
     // The frame is left in the image even when its recording failed: the pass
     // held a clear the driver has already recorded, and a present that skipped

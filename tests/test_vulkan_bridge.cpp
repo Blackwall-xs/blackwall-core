@@ -267,6 +267,28 @@ void TestFormatAndLayoutTranslation() {
     SX_REQUIRE(TranslateResourceFormat(29u, false) == 43u);
     SX_REQUIRE(TranslateResourceFormat(87u, false) == 44u);
     SX_REQUIRE(TranslateResourceFormat(91u, false) == 50u);  // B8G8R8A8_UNORM_SRGB
+    // Issue #1062: common colour and block-compressed formats.
+    SX_REQUIRE(TranslateResourceFormat(24u, false) == 64u);  // R10G10B10A2_UNORM
+    SX_REQUIRE(TranslateResourceFormat(26u, false) == 122u);  // R11G11B10_FLOAT
+    SX_REQUIRE(TranslateResourceFormat(41u, false) == 100u);  // R32_FLOAT
+    SX_REQUIRE(TranslateResourceFormat(34u, false) == 83u);  // R16G16_FLOAT
+    SX_REQUIRE(TranslateResourceFormat(71u, false) == 133u);  // BC1_UNORM
+    SX_REQUIRE(TranslateResourceFormat(72u, false) == 134u);  // BC1_UNORM_SRGB
+    SX_REQUIRE(TranslateResourceFormat(74u, false) == 135u);  // BC2_UNORM
+    SX_REQUIRE(TranslateResourceFormat(75u, false) == 136u);  // BC2_UNORM_SRGB
+    SX_REQUIRE(TranslateResourceFormat(77u, false) == 137u);  // BC3_UNORM
+    SX_REQUIRE(TranslateResourceFormat(78u, false) == 138u);  // BC3_UNORM_SRGB
+    SX_REQUIRE(TranslateResourceFormat(80u, false) == 139u);  // BC4_UNORM
+    SX_REQUIRE(TranslateResourceFormat(81u, false) == 140u);  // BC4_SNORM
+    SX_REQUIRE(TranslateResourceFormat(83u, false) == 141u);  // BC5_UNORM
+    SX_REQUIRE(TranslateResourceFormat(84u, false) == 142u);  // BC5_SNORM
+    SX_REQUIRE(TranslateResourceFormat(95u, false) == 143u);  // BC6H_UF16
+    SX_REQUIRE(TranslateResourceFormat(96u, false) == 144u);  // BC6H_SF16
+    SX_REQUIRE(TranslateResourceFormat(98u, false) == 145u);  // BC7_UNORM
+    SX_REQUIRE(TranslateResourceFormat(99u, false) == 146u);  // BC7_UNORM_SRGB
+    // A depth request never reads the colour table.
+    SX_REQUIRE(TranslateResourceFormat(24u, true) == 0u);
+    SX_REQUIRE(TranslateResourceFormat(98u, true) == 0u);
 
     // COMMON is the general-purpose layout, not an attachment-optimal one.
     SX_REQUIRE(TranslateImageLayout(VkResourceState::kCommon, false) == 1u);
@@ -481,6 +503,59 @@ void TestFeatureQueries() {
     dispatch.kind = blackwall::gpu::capture::CallKind::kDispatch;
     SX_REQUIRE(!blackwall::gpu::bridge::RequiresMeshShader(dispatch));
     SX_REQUIRE(!blackwall::gpu::bridge::RequiresIndirectBuffer(dispatch));
+}
+
+void TestMeshEmulationGraphicsRebind() {
+    // Issue #1062: the F66 emulation must bind the graphics pipeline after the
+    // compute dispatch and its barriers, so the compute dispatch and the
+    // indexed draw do not share one bind point.
+    Frame frame;
+    frame.width = 16;
+    frame.height = 16;
+    PipelineSnapshot pipeline;
+    pipeline.id = 1;
+    pipeline.shaders.mesh = true;
+    frame.pipelines.push_back(pipeline);
+    blackwall::gpu::capture::ResourceSnapshot resource;
+    resource.id = 7;
+    resource.kind = ResourceKind::kVertexBuffer;
+    frame.resources.push_back(resource);
+    blackwall::gpu::capture::FrameCall select;
+    select.sequence = 4;
+    select.kind = blackwall::gpu::capture::CallKind::kSetPipelineState;
+    select.pipeline = 1;
+    frame.calls.push_back(select);
+    blackwall::gpu::capture::FrameCall mesh;
+    mesh.sequence = 9;
+    mesh.kind = blackwall::gpu::capture::CallKind::kDispatchMesh;
+    mesh.groups[0] = 2;
+    mesh.groups[1] = 1;
+    mesh.groups[2] = 1;
+    frame.calls.push_back(mesh);
+
+    Features features;
+    features.mesh_shader = false;
+    features.mesh_shader_emulation = true;
+    const Translation translation = blackwall::gpu::bridge::TranslateFrame(frame, features);
+    SX_REQUIRE(translation.complete);
+    SX_REQUIRE(translation.commands.size() == 7);
+    SX_REQUIRE(translation.commands[1].op == Op::kBindPipeline);
+    SX_REQUIRE(translation.commands[1].stage_mask == blackwall::gpu::bridge::kStageCompute);
+    SX_REQUIRE(translation.commands[2].op == Op::kDispatch);
+    SX_REQUIRE(translation.commands[3].op == Op::kPipelineBarrier);
+    SX_REQUIRE(translation.commands[4].op == Op::kPipelineBarrier);
+    SX_REQUIRE(translation.commands[5].op == Op::kBindPipeline);
+    SX_REQUIRE(translation.commands[5].stage_mask ==
+               (blackwall::gpu::bridge::kStageVertex | blackwall::gpu::bridge::kStageFragment));
+    SX_REQUIRE(translation.commands[6].op == Op::kDrawIndexedIndirect);
+    SX_REQUIRE(blackwall::gpu::vk::TranslatedBindTargetsCompute(
+                   translation.commands[1].stage_mask));
+    SX_REQUIRE(blackwall::gpu::vk::TranslatedBindTargetsGraphics(
+                   translation.commands[5].stage_mask));
+    SX_REQUIRE(!blackwall::gpu::vk::TranslatedBindTargetsGraphics(
+                   translation.commands[1].stage_mask));
+    SX_REQUIRE(!blackwall::gpu::vk::TranslatedBindTargetsCompute(
+                   translation.commands[5].stage_mask));
 }
 
 void TestOpNames() {
@@ -917,6 +992,7 @@ int main() {
     TestTranslatedFrame();
     TestFrameWithoutMesh();
     TestFrameWithoutIndirect();
+    TestMeshEmulationGraphicsRebind();
     TestMissingObjectsAreReported();
     TestFeatureQueries();
     TestOpNames();
