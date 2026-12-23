@@ -194,7 +194,7 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
 # plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
 # not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
 # body line is a template for the name it was given, not a target of its own.
-# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
+# The fourteen `linux-safe` host targets are registered only under `if(NOT WIN32)`
 # and are managed separately by the #657 label contract (gate G6).
 HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
 LITERAL_ADD_TEST = re.compile(

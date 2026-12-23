@@ -2,7 +2,7 @@
   "schema": "blackwall.bench.title/1",
   "title_id": "blackwall-synthetic",
   "profile": "blackwall-synthetic",
-  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter; translation cache counts derive from the harness frame loop (--frames 60 --warmup 4): warm hits 60-60, misses 0-0, entries 1-1; cold hits 59-59, misses 1-1, entries 1-1, and the local run over the same flags matched both; the cache floors warm_hits_floor 1 and cold_misses_floor 1 reject a warm report with zero hits and a cold report with zero misses without pinning the recorded frame count; the additive shader_cache and pso_cache sub-objects use the same floors over the four-blob synthetic shader set (--frames 60 --warmup 4): warm hits 240, misses 0, entries 4 each; cold hits 236, misses 4, entries 4 each, and the CI warm-cache coverage step checks the synthetic pipeline book fixture with hot set coverage 3/4 = 75% against the hotset_floor_pct 75 floor; the memory_bands table is the five-band memory policy fixture of issue #755 (under-4gib to 16gib-plus, the same RSS, commit and tracked GPU ceilings include/blackwall/gpu/coherence.h sets): the gate compares the report's stage4 memory_budget block and the three memory and copy metric rows of a band-selected budget tier against it, and fails a report whose memory band status is fail while targets_met is still true; issue #842 host_classes selects a ceiling row by adapter description pattern plus cpu and ram class; the legacy single-object shape (top-level metrics and host_class-keyed cache) stays accepted",
+  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter; translation cache counts derive from the harness frame loop (--frames 60 --warmup 4): warm hits 60-60, misses 0-0, entries 1-1; cold hits 59-59, misses 1-1, entries 1-1, and the local run over the same flags matched both; the cache floors warm_hits_floor 1 and cold_misses_floor 1 reject a warm report with zero hits and a cold report with zero misses without pinning the recorded frame count; the additive shader_cache and pso_cache sub-objects use the same floors over the four-blob synthetic shader set (--frames 60 --warmup 4): warm hits 240, misses 0, entries 4 each; cold hits 236, misses 4, entries 4 each, and the CI warm-cache coverage step checks the synthetic pipeline book fixture with hot set coverage 3/4 = 75% against the hotset_floor_pct 75 floor; the memory_bands table is the five-band memory policy fixture of issue #755 (under-4gib to 16gib-plus, the same RSS, commit and tracked GPU ceilings include/blackwall/gpu/coherence.h sets): the gate compares the report's stage4 memory_budget block and the three memory and copy metric rows of a band-selected budget tier against it, and fails a report whose memory band status is fail while targets_met is still true; issue #842 host_classes selects a ceiling row by adapter description pattern plus cpu and ram class; issue #1072 extends the host-class row and the frame-log profile with ceilings for frame_time_p95_ms (36.0 ms, 60% tolerance), bytes_copied_per_frame (64 MiB, 25% tolerance), gpu_time_mean_ms (16.667 ms, 50% tolerance) and gpu_time_p95_ms (25.0 ms, 75% tolerance) beside frame_time_mean_ms and frame_time_p99_ms, read from frame_time.p95_ms, copies.bytes_per_frame_mean and the gpu_time object when a report carries them; the legacy single-object shape (top-level metrics and host_class-keyed cache) stays accepted",
   "memory_bands": {
     "under-4gib": {
       "rss_limit_bytes": 2147483648,
@@ -32,7 +32,11 @@
   },
   "hidden_regression_margin_pct": {
     "frame_time_mean_ms": 50.0,
-    "frame_time_p99_ms": 75.0
+    "frame_time_p95_ms": 60.0,
+    "frame_time_p99_ms": 75.0,
+    "bytes_copied_per_frame": 25.0,
+    "gpu_time_mean_ms": 50.0,
+    "gpu_time_p95_ms": 75.0
   },
   "host_classes": [
     {
@@ -52,12 +56,40 @@
           "tolerance_pct": 50.0,
           "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 18.923-35.4 ms mean on 2 vCPU / 8 GiB); 50% tolerance covers CI VM jitter, not a claim that every real regression fails"
         },
+        "frame_time_p95_ms": {
+          "target": 36.0,
+          "unit": "ms",
+          "direction": "at_most",
+          "tolerance_pct": 60.0,
+          "note": "runner-class regression ceiling for the p95 frame time, between the mean target 27.0 ms and the p99 target 45.0 ms (issue #1072); 60% tolerance keeps the ceiling between the mean and p99 ceilings (57.6 ms against 40.5 ms and 78.75 ms), covering CI VM jitter without a claim that every real regression fails"
+        },
         "frame_time_p99_ms": {
           "target": 45.0,
           "unit": "ms",
           "direction": "at_most",
           "tolerance_pct": 75.0,
           "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 24.912-68.8 ms p99 on 2 vCPU / 8 GiB); 75% tolerance covers CI VM jitter, not a claim that every real regression fails"
+        },
+        "bytes_copied_per_frame": {
+          "target": 67108864,
+          "unit": "bytes",
+          "direction": "at_most",
+          "tolerance_pct": 25.0,
+          "note": "runner-class regression ceiling for the mean bytes copied per frame, the docs/BENCHMARKS.md section 6.3 synthetic profile ceiling of 64 MiB (issue #1072); 25% tolerance allows 80 MiB per frame before the gate fails"
+        },
+        "gpu_time_mean_ms": {
+          "target": 16.667,
+          "unit": "ms",
+          "direction": "at_most",
+          "tolerance_pct": 50.0,
+          "note": "runner-class regression ceiling for the mean per-frame GPU execution time, the section 6.3 synthetic profile ceiling of 16.667 ms (issue #1072); 50% tolerance mirrors the frame-time mean margin"
+        },
+        "gpu_time_p95_ms": {
+          "target": 25.0,
+          "unit": "ms",
+          "direction": "at_most",
+          "tolerance_pct": 75.0,
+          "note": "runner-class regression ceiling for the p95 per-frame GPU execution time, the section 6.3 synthetic profile ceiling of 25 ms (issue #1072); 75% tolerance mirrors the frame-time p99 margin so CI VM GPU jitter does not trip the gate"
         }
       }
     }
@@ -71,8 +103,32 @@
         "direction": "at_most",
         "tolerance_pct": 50.0
       },
+      "frame_time_p95_ms": {
+        "target": 36.0,
+        "unit": "ms",
+        "direction": "at_most",
+        "tolerance_pct": 60.0
+      },
       "frame_time_p99_ms": {
         "target": 45.0,
+        "unit": "ms",
+        "direction": "at_most",
+        "tolerance_pct": 75.0
+      },
+      "bytes_copied_per_frame": {
+        "target": 67108864,
+        "unit": "bytes",
+        "direction": "at_most",
+        "tolerance_pct": 25.0
+      },
+      "gpu_time_mean_ms": {
+        "target": 16.667,
+        "unit": "ms",
+        "direction": "at_most",
+        "tolerance_pct": 50.0
+      },
+      "gpu_time_p95_ms": {
+        "target": 25.0,
         "unit": "ms",
         "direction": "at_most",
         "tolerance_pct": 75.0

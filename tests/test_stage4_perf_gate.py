@@ -34,7 +34,9 @@ def read_json(path):
         return json.load(handle)
 
 
-def baseline(target_mean=16.667, target_p99=33.333, tolerance=25.0):
+def baseline(target_mean=16.667, target_p99=33.333, tolerance=25.0,
+             target_p95=25.0, target_bytes=67108864.0,
+             target_gpu_mean=16.667, target_gpu_p95=25.0):
     return {
         "schema": "blackwall.bench.title/1",
         "title_id": "blackwall-synthetic",
@@ -42,7 +44,11 @@ def baseline(target_mean=16.667, target_p99=33.333, tolerance=25.0):
         "source": "test baseline",
         "metrics": {
             "frame_time_mean_ms": {"target": target_mean, "tolerance_pct": tolerance},
+            "frame_time_p95_ms": {"target": target_p95, "tolerance_pct": tolerance},
             "frame_time_p99_ms": {"target": target_p99, "tolerance_pct": tolerance},
+            "bytes_copied_per_frame": {"target": target_bytes, "tolerance_pct": tolerance},
+            "gpu_time_mean_ms": {"target": target_gpu_mean, "tolerance_pct": tolerance},
+            "gpu_time_p95_ms": {"target": target_gpu_p95, "tolerance_pct": tolerance},
         },
     }
 
@@ -55,11 +61,28 @@ def report(adapters):
     }
 
 
-def adapter(description, mean_ms, p99_ms):
-    return {
+def adapter(description, mean_ms, p99_ms, p95_ms=None, bytes_per_frame_mean=None):
+    frame_time = {"mean_ms": mean_ms, "p99_ms": p99_ms}
+    if p95_ms is not None:
+        frame_time["p95_ms"] = p95_ms
+    row = {
         "description": description,
-        "frame_time": {"mean_ms": mean_ms, "p99_ms": p99_ms},
+        "frame_time": frame_time,
     }
+    if bytes_per_frame_mean is not None:
+        row["copies"] = {"bytes_per_frame_mean": bytes_per_frame_mean}
+    return row
+
+
+def gpu_time_report(adapters, mean_ms=0.0, p95_ms=0.0):
+    content = report(adapters)
+    content["gpu_time"] = {
+        "frames": 60,
+        "mean_ms": mean_ms,
+        "p95_ms": p95_ms,
+        "max_ms": p95_ms,
+    }
+    return content
 
 
 def cache_kind(hits, misses, entries):
@@ -371,6 +394,111 @@ class TestStage4PerfGate(unittest.TestCase):
         p99_lines = [l for l in lines if "frame_time_p99_ms" in l]
         self.assertTrue(any("REGRESSED" in l for l in mean_lines))
         self.assertTrue(any("REGRESSED" in l for l in p99_lines))
+
+    # --- Issue #1072: p95, bytes copied and GPU time ceilings ---
+
+    def test_frame_time_p95_within_tolerance_passes(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # p95 ceiling = 25.0 * 1.25 = 31.25; 31.0 is within tolerance.
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 30.0, p95_ms=31.0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("frame_time_p95_ms:" in line and "status=ok" in line for line in lines))
+
+    def test_frame_time_p95_regression_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # p95 ceiling = 25.0 * 1.25 = 31.25; 32.0 regresses.
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 40.0, p95_ms=32.0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any(
+            "REGRESSED" in line and "frame_time_p95_ms" in line for line in lines
+        ))
+
+    def test_bytes_copied_per_frame_regression_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # bytes ceiling = 67108864 * 1.25 = 83886080; 88000000 regresses.
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 12.0, p95_ms=11.0, bytes_per_frame_mean=88000000),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any(
+            "REGRESSED" in line and "bytes_copied_per_frame" in line for line in lines
+        ))
+
+    def test_bytes_copied_per_frame_within_tolerance_passes(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 12.0, p95_ms=11.0, bytes_per_frame_mean=80000000),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "bytes_copied_per_frame:" in line and "status=ok" in line for line in lines
+        ))
+
+    def test_gpu_time_mean_regression_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # gpu mean ceiling = 16.667 * 1.25 = 20.83375; 21.0 regresses.
+        rep = write_json(self.tmp, "report.json", gpu_time_report([
+            adapter("WARP", 10.0, 12.0, p95_ms=11.0, bytes_per_frame_mean=0.0),
+        ], mean_ms=21.0, p95_ms=20.0))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any(
+            "REGRESSED" in line and "gpu_time_mean_ms" in line for line in lines
+        ))
+
+    def test_gpu_time_p95_regression_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # gpu p95 ceiling = 25.0 * 1.25 = 31.25; 32.0 regresses.
+        rep = write_json(self.tmp, "report.json", gpu_time_report([
+            adapter("WARP", 10.0, 12.0, p95_ms=11.0, bytes_per_frame_mean=0.0),
+        ], mean_ms=10.0, p95_ms=32.0))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any(
+            "REGRESSED" in line and "gpu_time_p95_ms" in line for line in lines
+        ))
+
+    def test_gpu_time_within_tolerance_passes(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", gpu_time_report([
+            adapter("WARP", 10.0, 12.0, p95_ms=11.0, bytes_per_frame_mean=0.0),
+        ], mean_ms=20.0, p95_ms=30.0))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("gpu_time_mean_ms:" in line and "status=ok" in line for line in lines))
+        self.assertTrue(any("gpu_time_p95_ms:" in line and "status=ok" in line for line in lines))
+
+    def test_cli_fails_on_p95_regression_and_gpu_time_regression(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", gpu_time_report([
+            adapter("WARP", 10.0, 40.0, p95_ms=32.0, bytes_per_frame_mean=88000000),
+        ], mean_ms=21.0, p95_ms=32.0))
+        result = self.run_cli(rep, base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
+        for metric in ("frame_time_p95_ms", "bytes_copied_per_frame",
+                       "gpu_time_mean_ms", "gpu_time_p95_ms"):
+            self.assertIn(metric, result.stdout)
+
+    def test_shipped_baseline_carries_the_extended_ceilings(self):
+        path = stage4_perf_gate.baseline_path()
+        content = read_json(path)
+        rows = content["host_classes"][0]["metrics"]
+        for metric in ("frame_time_p95_ms", "bytes_copied_per_frame",
+                       "gpu_time_mean_ms", "gpu_time_p95_ms"):
+            self.assertIn(metric, rows)
+            self.assertGreater(rows[metric]["target"], 0.0)
+        profile = content["frame_log"]["metrics"]
+        for metric in ("frame_time_p95_ms", "gpu_time_mean_ms", "gpu_time_p95_ms"):
+            self.assertIn(metric, profile)
 
     def assertGateError(self, report_content, baseline_path):
         with self.assertRaises(stage4_perf_gate.GateError):

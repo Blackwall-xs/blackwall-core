@@ -134,10 +134,39 @@ REQUIRED_TOP = ("schema", "title_id", "adapters")
 REQUIRED_ADAPTER = ("description", "frame_time")
 # Required members of the frame_time block.
 REQUIRED_FRAME_TIME = ("mean_ms", "p99_ms")
+# Frame-time block keys for the cost rows the gate compares.
+FRAME_TIME_KEYS = {
+    "frame_time_mean_ms": "mean_ms",
+    "frame_time_p95_ms": "p95_ms",
+    "frame_time_p99_ms": "p99_ms",
+}
+# gpu_time object keys for the two GPU time rows.
+GPU_TIME_KEYS = {
+    "gpu_time_mean_ms": "mean_ms",
+    "gpu_time_p95_ms": "p95_ms",
+}
 
-# Stage 4 metrics the gate compares, in the order docs/BENCHMARKS.md 6.1 lists them.
-# Both are costs: a larger value is worse, so the target is a ceiling.
-METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
+# Stage 4 metrics the gate compares, in the order docs/BENCHMARKS.md 6.1 lists
+# them. All are costs: a larger value is worse, so the target is a ceiling.
+# Issue #1072 extends the frame-time pair with the p95 frame time, the mean
+# bytes copied per frame and the two per-frame GPU time rows.
+METRICS = (
+    "frame_time_mean_ms",
+    "frame_time_p95_ms",
+    "frame_time_p99_ms",
+    "bytes_copied_per_frame",
+    "gpu_time_mean_ms",
+    "gpu_time_p95_ms",
+)
+# The frame-time and copy rows are read from the adapter row; the GPU time rows
+# come from a `gpu_time` object (top-level on the report, or on the adapter
+# row when a report carries one).
+FRAME_TIME_METRICS = ("frame_time_mean_ms", "frame_time_p95_ms", "frame_time_p99_ms")
+COPY_METRICS = ("bytes_copied_per_frame",)
+GPU_TIME_METRICS = ("gpu_time_mean_ms", "gpu_time_p95_ms")
+# The rows an older baseline must carry; the issue #1072 rows are additive so
+# an older baseline keeps loading and only the rows it names are gated.
+REQUIRED_COST_METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
 # Issue #951: the two rate rows a frame-log report carries beside its frame
 # times. A rate is a floor: it regresses when it falls below target * (1 -
 # tolerance / 100).
@@ -355,19 +384,37 @@ def validate_report(report):
                     "report.adapters[%d].frame_time.%s must be positive: %s"
                     % (index, key, value)
                 )
+        if "p95_ms" in frame_time:
+            value = require_number(
+                frame_time.get("p95_ms"), "report.adapters[%d].frame_time.p95_ms" % index
+            )
+            if value <= 0:
+                raise GateError(
+                    "report.adapters[%d].frame_time.p95_ms must be positive: %s"
+                    % (index, value)
+                )
         read_cache(adapter, index)
     return adapters
 
 
-def load_metric_rows(metrics, what, metric_names=METRICS):
-    """Validate one metrics object and return its target/tolerance table."""
+def load_metric_rows(metrics, what, metric_names=METRICS, required=REQUIRED_COST_METRICS):
+    """Validate one metrics object and return its target/tolerance table.
+
+    The required rows must be present; the issue #1072 rows (p95, bytes copied
+    and the two GPU time rows) are additive, so a baseline that names only the
+    original pair keeps loading and only the rows it names are gated.
+    """
     if not isinstance(metrics, dict):
         raise GateError("%s is missing or not an object" % what)
     targets = {}
     for metric in metric_names:
         row = metrics.get(metric)
+        if row is None:
+            if metric in required:
+                raise GateError("%s.%s is missing or not an object" % (what, metric))
+            continue
         if not isinstance(row, dict):
-            raise GateError("%s.%s is missing or not an object" % (what, metric))
+            raise GateError("%s.%s is not an object" % (what, metric))
         target = require_number(row.get("target"), "%s.%s.target" % (what, metric))
         if target <= 0:
             raise GateError("%s.%s.target must be positive: %s" % (what, metric, target))
@@ -520,7 +567,10 @@ def load_frame_log_profile(baseline):
     require_mapping(block, "baseline.frame_log")
     return {
         "metrics": load_metric_rows(
-            block.get("metrics"), "baseline.frame_log.metrics", METRICS + RATE_METRICS
+            block.get("metrics"),
+            "baseline.frame_log.metrics",
+            METRICS + RATE_METRICS,
+            REQUIRED_COST_METRICS + RATE_METRICS,
         )
     }
 
@@ -752,13 +802,82 @@ def fmt_delta(value, target):
     return "%s%g ms (%s%g%%)" % (sign, abs(delta), sign, abs(pct))
 
 
+def fmt_bytes_delta(value, target):
+    delta = value - target
+    pct = (delta / target * 100.0) if target else 0.0
+    sign = "+" if delta >= 0 else "-"
+    return "%s%g bytes (%s%g%%)" % (sign, abs(delta), sign, abs(pct))
+
+
 def metric_frame_time_key(metric):
     """Map a Stage 4 metric name to its frame_time block key."""
-    if metric == "frame_time_mean_ms":
-        return "mean_ms"
-    if metric == "frame_time_p99_ms":
-        return "p99_ms"
+    key = FRAME_TIME_KEYS.get(metric)
+    if key is None:
+        raise GateError("unknown metric %r" % metric)
+    return key
+
+
+def read_gpu_time_metric(gpu, metric, what):
+    """Return (value, None) for one GPU time metric, or (None, reason) when absent."""
+    require_mapping(gpu, what)
+    key = GPU_TIME_KEYS[metric]
+    if key not in gpu:
+        return None, "%s.%s is missing" % (what, key)
+    value = require_number(gpu.get(key), "%s.%s" % (what, key))
+    if value < 0:
+        raise GateError("%s.%s must not be negative: %s" % (what, key, value))
+    return value, None
+
+
+def read_adapter_metric_value(report, adapter, index, metric):
+    """Return (value, None) for one adapter-row cost metric, or (None, reason)."""
+    what = "report.adapters[%d]" % index
+    if metric in FRAME_TIME_KEYS:
+        key = FRAME_TIME_KEYS[metric]
+        frame_time = adapter.get("frame_time", {})
+        if key not in frame_time:
+            return None, "frame_time.%s is not reported" % key
+        value = require_number(frame_time.get(key), "%s.frame_time.%s" % (what, key))
+        if value <= 0:
+            raise GateError(
+                "%s.frame_time.%s must be positive: %s" % (what, key, value)
+            )
+        return value, None
+    if metric in COPY_METRICS:
+        copies = adapter.get("copies")
+        if copies is None:
+            return None, "copies is not reported"
+        require_mapping(copies, what + ".copies")
+        if "bytes_per_frame_mean" not in copies:
+            return None, "copies.bytes_per_frame_mean is not reported"
+        value = require_number(
+            copies.get("bytes_per_frame_mean"), what + ".copies.bytes_per_frame_mean"
+        )
+        if value < 0:
+            raise GateError(
+                "%s.copies.bytes_per_frame_mean must not be negative: %s" % (what, value)
+            )
+        return value, None
+    if metric in GPU_TIME_KEYS:
+        gpu = adapter.get("gpu_time")
+        if gpu is None:
+            return None, "gpu_time is not reported"
+        return read_gpu_time_metric(gpu, metric, what + ".gpu_time")
     raise GateError("unknown metric %r" % metric)
+
+
+def compare_cost_metric(lines, metric, value, target_row):
+    """Append one comparison line and return whether the metric regressed."""
+    target = target_row["target"]
+    tolerance = target_row["tolerance_pct"]
+    regressed = is_regression(metric, value, target, tolerance)
+    delta = (fmt_bytes_delta(value, target)
+             if metric in COPY_METRICS else fmt_delta(value, target))
+    lines.append(
+        "  %s: value=%g target=%g tolerance=%g%% status=%s delta=%s"
+        % (metric, value, target, tolerance, "REGRESSED" if regressed else "ok", delta)
+    )
+    return regressed
 
 
 def cache_floors(targets):
@@ -1103,19 +1222,16 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
         frame_time = adapter["frame_time"]
         rate_values = read_frame_log_rates(adapter, index) if frame_log else {}
         lines.append("adapter %d: %s" % (index, description))
-        for metric in METRICS:
-            key = metric_frame_time_key(metric)
-            target_row = active[metric]
-            target = target_row["target"]
-            tolerance = target_row["tolerance_pct"]
-            value = frame_time[key]
-            regressed = is_regression(metric, value, target, tolerance)
-            if regressed:
+        for metric in FRAME_TIME_METRICS + COPY_METRICS:
+            target_row = active.get(metric)
+            if target_row is None:
+                continue
+            value, skip_reason = read_adapter_metric_value(report, adapter, index, metric)
+            if value is None:
+                lines.append("  %s: status=skipped reason=%s" % (metric, skip_reason))
+                continue
+            if compare_cost_metric(lines, metric, value, target_row):
                 passed = False
-            lines.append(
-                "  %s: value=%g target=%g tolerance=%g%% status=%s delta=%s"
-                % (metric, value, target, tolerance, "REGRESSED" if regressed else "ok", fmt_delta(value, target))
-            )
         if frame_log:
             for metric in RATE_METRICS:
                 target_row = active[metric]
@@ -1135,6 +1251,42 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
         if not cache_passed:
             passed = False
         lines.extend(cache_lines)
+    adapter_gpu_seen = any(
+        isinstance(adapter, dict) and adapter.get("gpu_time") is not None
+        for adapter in adapters
+    )
+    if adapter_gpu_seen:
+        for index, adapter in enumerate(adapters):
+            if adapter.get("gpu_time") is None:
+                continue
+            for metric in GPU_TIME_METRICS:
+                target_row = active.get(metric)
+                if target_row is None:
+                    continue
+                value, skip_reason = read_gpu_time_metric(
+                    adapter.get("gpu_time"), metric,
+                    "report.adapters[%d].gpu_time" % index,
+                )
+                if value is None:
+                    lines.append("  %s: status=skipped reason=%s" % (metric, skip_reason))
+                    continue
+                if compare_cost_metric(lines, metric, value, target_row):
+                    passed = False
+    else:
+        report_gpu = report.get("gpu_time")
+        for metric in GPU_TIME_METRICS:
+            target_row = active.get(metric)
+            if target_row is None:
+                continue
+            if report_gpu is None:
+                lines.append("  %s: status=skipped reason=gpu_time is not reported" % metric)
+                continue
+            value, skip_reason = read_gpu_time_metric(report_gpu, metric, "report.gpu_time")
+            if value is None:
+                lines.append("  %s: status=skipped reason=%s" % (metric, skip_reason))
+                continue
+            if compare_cost_metric(lines, metric, value, target_row):
+                passed = False
     memory_passed, memory_lines = evaluate_memory_band(
         report, targets.get("memory_bands", {})
     )
