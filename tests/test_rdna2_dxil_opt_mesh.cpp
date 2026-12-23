@@ -826,6 +826,441 @@ int RunBarrierLdsPassTests() {
     return 0;
 }
 
+// Issue #1075: a compute kernel that writes the same global dword twice with
+// no read between the two stores, so the store-provenance pass has a dead
+// store to remove.
+blackwall::rdna2::NativeProgram DoubleStoreComputeProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {32u, 1u, 1u};
+    prog.wave64 = false;
+    prog.vgprs = 8u;
+    prog.sgprs = 8u;
+    prog.lds_bytes = 64u;
+    auto word = [&](uint32_t w) { PushCode(prog.code, w); };
+    auto mov_literal = [&](uint32_t vdst, uint32_t value) {
+        word((0x3Fu << 25) | ((vdst & 0xFFu) << 17) | (0x001u << 9) | 255u);
+        word(value);
+    };
+    auto global_store = [&](uint32_t vdata, uint32_t vaddr, int32_t byte_offset) {
+        const uint32_t off = static_cast<uint32_t>(byte_offset) & 0xFFFu;
+        word((0x37u << 26) | (2u << 14) | (0x01Cu << 18) | off);
+        word((125u << 16) | ((vdata & 0xFFu) << 8) | (vaddr & 0xFFu));
+    };
+    mov_literal(1u, 7u);
+    mov_literal(3u, 0u);
+    global_store(1u, 3u, 0);
+    mov_literal(2u, 9u);
+    global_store(2u, 3u, 0);
+    word((0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// Issue #1075: a pixel program whose v_mul_legacy_f32 multiplies two stage
+// inputs, so neither operand is provably finite.
+blackwall::rdna2::NativeProgram LegacyMulUnknownPixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    // v_interp_p1_f32 v0, v2, attr 0 and v_interp_p1_f32 v1, v2, attr 1
+    PushCode(prog.code, (0x32u << 26) | (0u << 18) | (0u << 10) | 2u);
+    PushCode(prog.code, (0x32u << 26) | (1u << 18) | (1u << 10) | 2u);
+    // v_mul_legacy_f32 v3, v0, v1
+    PushCode(prog.code, (0x007u << 25) | (3u << 17) | (1u << 9) | 0u);
+    // exp mrt0, v3, off, off, off done
+    PushExport(prog.code, 0u, 0x1u, 3u, 0u, 0u, 0u, true, true);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// Issue #1075: a pixel program whose second v_mul_legacy_f32 multiplies the
+// clamped (saturated) result of the first, so both operands of the second
+// multiply are provably finite and its guard folds to a native fmul.
+blackwall::rdna2::NativeProgram LegacyMulSaturatedPixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    PushCode(prog.code, (0x32u << 26) | (0u << 18) | (0u << 10) | 2u);
+    PushCode(prog.code, (0x32u << 26) | (1u << 18) | (1u << 10) | 2u);
+    // VOP3 v_mul_legacy_f32 with the clamp bit: v2 = saturate(v0 * v1)
+    PushCode(prog.code, (0x35u << 26) | (0x107u << 16) | (1u << 15) | 2u);
+    PushCode(prog.code, 0u | (1u << 9) | (0u << 18));
+    // v_mul_legacy_f32 v3, v2, v2
+    PushCode(prog.code, (0x007u << 25) | (3u << 17) | (2u << 9) | 2u);
+    PushExport(prog.code, 0u, 0x1u, 3u, 0u, 0u, 0u, true, true);
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+int RunStoreProvenanceAndFiniteMulTests() {
+    using namespace blackwall::dxil;
+    using namespace blackwall::gpu;
+
+    // ---- 1. The switches are exact "1" and everything else leaves them off ----
+    SX_CHECK(!DxilStoreProvenanceEnabled(nullptr));
+    SX_CHECK(!DxilStoreProvenanceEnabled(""));
+    SX_CHECK(!DxilStoreProvenanceEnabled("0"));
+    SX_CHECK(!DxilStoreProvenanceEnabled("true"));
+    SX_CHECK(!DxilStoreProvenanceEnabled("on"));
+    SX_CHECK(DxilStoreProvenanceEnabled("1"));
+    SX_CHECK(!DxilFiniteLegacyMulEnabled(nullptr));
+    SX_CHECK(!DxilFiniteLegacyMulEnabled(""));
+    SX_CHECK(!DxilFiniteLegacyMulEnabled("0"));
+    SX_CHECK(!DxilFiniteLegacyMulEnabled("true"));
+    SX_CHECK(!DxilFiniteLegacyMulEnabled("on"));
+    SX_CHECK(DxilFiniteLegacyMulEnabled("1"));
+
+    // ---- 2. An LDS store overwritten before any read is elided ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const V p0 = mod.EmitElement(entry, lds, mod.I32(0u));
+        mod.EmitStore(entry, p0, mod.I32(7u));
+        mod.EmitStore(entry, p0, mod.I32(9u));
+        mod.Terminate(entry, Term::Ret());
+        DxilStoreProvenanceReport report{};
+        SX_CHECK(ElideRedundantStores(mod, &report) == 1u);
+        SX_CHECK(report.stores_elided == 1u);
+        SX_CHECK(report.stores_analyzed == 2u);
+        const std::vector<uint8_t> settled = mod.Write();
+        DxilStoreProvenanceReport again{};
+        SX_CHECK(ElideRedundantStores(mod, &again) == 0u);
+        SX_CHECK(again.stores_elided == 0u);
+        SX_CHECK(mod.Write() == settled);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "LDS store-provenance output"));
+    }
+
+    // ---- 3. An LDS store a load can observe is kept ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V lds = mod.Global("lds", mod.Array(64u, i32_t), 3u);
+        const size_t entry = mod.NewBlock();
+        const V p0 = mod.EmitElement(entry, lds, mod.I32(0u));
+        const V p1 = mod.EmitElement(entry, lds, mod.I32(1u));
+        mod.EmitStore(entry, p0, mod.I32(7u));
+        const V read = mod.EmitLoad(entry, p0);
+        mod.EmitStore(entry, p1, read);
+        mod.EmitStore(entry, p0, mod.I32(9u));
+        mod.Terminate(entry, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilStoreProvenanceReport report{};
+        SX_CHECK(ElideRedundantStores(mod, &report) == 0u);
+        SX_CHECK(report.stores_elided == 0u);
+        SX_CHECK(mod.Write() == before);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "observed LDS store output"));
+    }
+
+    // ---- 4. UAV dead store elision and disjoint bounded footprints ----
+    {
+        const auto make_store_module = [](BitcodeModule& mod, V& main_fn, V& handle,
+                                          V& raw_store) {
+            const Ty void_t = mod.Void();
+            const Ty i32_t = mod.Int(32);
+            const Ty i8_t = mod.Int(8);
+            const Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
+            const Ty main_ty = mod.FuncTy(void_t, {});
+            (void)mod.Ptr(main_ty);
+            main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+            raw_store = mod.Function(
+                "dx.op.rawBufferStore.i32",
+                mod.FuncTy(void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t,
+                                    i32_t, i8_t, i32_t}),
+                Attr::NoUnwind, false);
+            handle = mod.Undef(handle_ty);
+        };
+        const auto emit_store = [](BitcodeModule& mod, size_t entry, V raw_store, V handle,
+                                   uint32_t byte_offset, uint32_t value) {
+            const Ty i32_t = mod.Int(32);
+            const Ty i8_t = mod.Int(8);
+            const V unused = mod.Undef(i32_t);
+            mod.EmitCall(entry, raw_store,
+                         {mod.I32(140u), handle, mod.I32(byte_offset), unused, mod.I32(value),
+                          unused, unused, unused, mod.I8(0x1u), mod.I32(4u)});
+        };
+        {
+            BitcodeModule mod;
+            V main_fn{};
+            V handle{};
+            V raw_store{};
+            make_store_module(mod, main_fn, handle, raw_store);
+            const size_t entry = mod.NewBlock();
+            emit_store(mod, entry, raw_store, handle, 0u, 7u);
+            emit_store(mod, entry, raw_store, handle, 0u, 9u);
+            mod.Terminate(entry, Term::Ret());
+            DxilStoreProvenanceReport report{};
+            SX_CHECK(ElideRedundantStores(mod, &report) == 1u);
+            SX_CHECK(report.stores_elided == 1u);
+            SX_CHECK(report.stores_analyzed == 2u);
+            SX_CHECK(ElideRedundantStores(mod, nullptr) == 0u);
+        }
+        {
+            // Two bounded footprints that do not intersect are disjoint, so
+            // both stores stay.
+            BitcodeModule mod;
+            V main_fn{};
+            V handle{};
+            V raw_store{};
+            make_store_module(mod, main_fn, handle, raw_store);
+            const size_t entry = mod.NewBlock();
+            emit_store(mod, entry, raw_store, handle, 0u, 7u);
+            emit_store(mod, entry, raw_store, handle, 4u, 9u);
+            mod.Terminate(entry, Term::Ret());
+            const std::vector<uint8_t> before = mod.Write();
+            DxilStoreProvenanceReport report{};
+            SX_CHECK(ElideRedundantStores(mod, &report) == 0u);
+            SX_CHECK(report.stores_elided == 0u);
+            SX_CHECK(mod.Write() == before);
+        }
+    }
+
+    // ---- 5. A UAV-only barrier between disjoint bounded footprints is elided ----
+    {
+        const auto make_barrier_module = [](BitcodeModule& mod, V& main_fn, V& handle,
+                                            V& raw_store, V& barrier_fn) {
+            const Ty void_t = mod.Void();
+            const Ty i32_t = mod.Int(32);
+            const Ty i8_t = mod.Int(8);
+            const Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
+            const Ty main_ty = mod.FuncTy(void_t, {});
+            (void)mod.Ptr(main_ty);
+            main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+            raw_store = mod.Function(
+                "dx.op.rawBufferStore.i32",
+                mod.FuncTy(void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t,
+                                    i32_t, i8_t, i32_t}),
+                Attr::NoUnwind, false);
+            barrier_fn = mod.Function("dx.op.barrier", mod.FuncTy(void_t, {i32_t, i32_t}),
+                                      Attr::NoUnwind, false);
+            handle = mod.Undef(handle_ty);
+        };
+        const auto emit_store = [](BitcodeModule& mod, size_t entry, V raw_store, V handle,
+                                   uint32_t byte_offset, uint32_t value) {
+            const Ty i32_t = mod.Int(32);
+            const Ty i8_t = mod.Int(8);
+            const V unused = mod.Undef(i32_t);
+            mod.EmitCall(entry, raw_store,
+                         {mod.I32(140u), handle, mod.I32(byte_offset), unused, mod.I32(value),
+                          unused, unused, unused, mod.I8(0x1u), mod.I32(4u)});
+        };
+        {
+            BitcodeModule mod;
+            V main_fn{};
+            V handle{};
+            V raw_store{};
+            V barrier_fn{};
+            make_barrier_module(mod, main_fn, handle, raw_store, barrier_fn);
+            const size_t entry = mod.NewBlock();
+            emit_store(mod, entry, raw_store, handle, 0u, 7u);
+            mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x2u)});
+            emit_store(mod, entry, raw_store, handle, 4u, 9u);
+            mod.Terminate(entry, Term::Ret());
+            DxilStoreProvenanceReport report{};
+            SX_CHECK(ElideDisjointUavBarriers(mod, &report) == 1u);
+            SX_CHECK(report.uav_barriers_elided == 1u);
+            SX_CHECK(ElideDisjointUavBarriers(mod, nullptr) == 0u);
+        }
+        {
+            // The same offset on both sides aliases, so the barrier stays.
+            BitcodeModule mod;
+            V main_fn{};
+            V handle{};
+            V raw_store{};
+            V barrier_fn{};
+            make_barrier_module(mod, main_fn, handle, raw_store, barrier_fn);
+            const size_t entry = mod.NewBlock();
+            emit_store(mod, entry, raw_store, handle, 0u, 7u);
+            mod.EmitCall(entry, barrier_fn, {mod.I32(80u), mod.I32(0x2u)});
+            emit_store(mod, entry, raw_store, handle, 0u, 9u);
+            mod.Terminate(entry, Term::Ret());
+            const std::vector<uint8_t> before = mod.Write();
+            DxilStoreProvenanceReport report{};
+            SX_CHECK(ElideDisjointUavBarriers(mod, &report) == 0u);
+            SX_CHECK(report.uav_barriers_elided == 0u);
+            SX_CHECK(mod.Write() == before);
+        }
+    }
+
+    // ---- 6. The finite legacy-multiply guard folds for a saturate operand ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V unary_f32 = mod.Function("dx.op.unary.f32",
+                                         mod.FuncTy(f32_t, {i32_t, f32_t}),
+                                         Attr::ReadNone, false);
+        const size_t entry = mod.NewBlock();
+        const V arena = mod.EmitAlloca(entry, i32_t);
+        const V input = mod.EmitCast(entry, Cast::Bitcast, mod.EmitLoad(entry, arena), f32_t);
+        const V saturated = mod.EmitCall(entry, unary_f32, {mod.I32(7u), input});
+        const V guarded = EmitLegacyMulGuard(mod, entry, saturated, saturated);
+        mod.EmitStore(entry, arena, mod.EmitCast(entry, Cast::Bitcast, guarded, i32_t));
+        mod.Terminate(entry, Term::Ret());
+        const size_t before_insts = mod.InstructionCount();
+        const std::vector<uint8_t> before = mod.Write();
+        DxilFiniteLegacyMulReport report{};
+        SX_CHECK(SimplifyFiniteLegacyMuls(mod, &report) == 1u);
+        SX_CHECK(report.legacy_muls_simplified == 1u);
+        SX_CHECK(report.values_proven_finite >= 1u);
+        SX_CHECK(mod.InstructionCount() + 8u <= before_insts);
+        SX_CHECK(mod.Write() != before);
+        const std::vector<uint8_t> settled = mod.Write();
+        DxilFiniteLegacyMulReport again{};
+        SX_CHECK(SimplifyFiniteLegacyMuls(mod, &again) == 0u);
+        SX_CHECK(again.legacy_muls_simplified == 0u);
+        SX_CHECK(mod.Write() == settled);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "finite legacy-multiply folded output"));
+    }
+
+    // ---- 7. Unknown operands keep the guard and the module bytes ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const size_t entry = mod.NewBlock();
+        const V arena = mod.EmitAlloca(entry, i32_t);
+        const V unknown = mod.EmitCast(entry, Cast::Bitcast, mod.EmitLoad(entry, arena), f32_t);
+        const V guarded = EmitLegacyMulGuard(mod, entry, unknown, unknown);
+        mod.EmitStore(entry, arena, mod.EmitCast(entry, Cast::Bitcast, guarded, i32_t));
+        mod.Terminate(entry, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilFiniteLegacyMulReport report{};
+        SX_CHECK(SimplifyFiniteLegacyMuls(mod, &report) == 0u);
+        SX_CHECK(report.legacy_muls_simplified == 0u);
+        SX_CHECK(report.values_proven_finite == 0u);
+        SX_CHECK(mod.Write() == before);
+        SX_CHECK(ValidateIfAvailable(MinimalComputeContainer(mod, main_fn),
+                                     "finite legacy-multiply kept guard output"));
+    }
+
+    // ---- 8. A saturate value is counted finite without any guard to fold ----
+    {
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V unary_f32 = mod.Function("dx.op.unary.f32",
+                                         mod.FuncTy(f32_t, {i32_t, f32_t}),
+                                         Attr::ReadNone, false);
+        const size_t entry = mod.NewBlock();
+        const V arena = mod.EmitAlloca(entry, i32_t);
+        const V input = mod.EmitCast(entry, Cast::Bitcast, mod.EmitLoad(entry, arena), f32_t);
+        const V saturated = mod.EmitCall(entry, unary_f32, {mod.I32(7u), input});
+        mod.EmitStore(entry, arena, mod.EmitCast(entry, Cast::Bitcast, saturated, i32_t));
+        mod.Terminate(entry, Term::Ret());
+        const std::vector<uint8_t> before = mod.Write();
+        DxilFiniteLegacyMulReport report{};
+        SX_CHECK(SimplifyFiniteLegacyMuls(mod, &report) == 0u);
+        SX_CHECK(report.values_proven_finite == 1u);
+        SX_CHECK(mod.Write() == before);
+    }
+
+    // ---- 9. Lifter integration: store-provenance switch ----
+    {
+        const blackwall::rdna2::NativeProgram prog = DoubleStoreComputeProgram();
+        blackwall::rdna2::LiftOptions options{};
+        options.optimize = true;
+        std::vector<uint8_t> dxbc_off;
+        std::vector<uint8_t> dxbc_zero;
+        std::vector<uint8_t> dxbc_on;
+        blackwall::rdna2::LiftReport report_on{};
+        SX_CHECK(SetTestEnv(kDxilStoreProvenanceEnv, nullptr));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_off, options).ok());
+        SX_CHECK(SetTestEnv(kDxilStoreProvenanceEnv, "0"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_zero, options).ok());
+        SX_CHECK(SetTestEnv(kDxilStoreProvenanceEnv, "1"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc_on, options, &report_on).ok());
+        const blackwall::rdna2::LiftKey key_on =
+            blackwall::rdna2::MakeLiftKey(prog, options, 0u);
+        SX_CHECK(SetTestEnv(kDxilStoreProvenanceEnv, nullptr));
+        const blackwall::rdna2::LiftKey key_off =
+            blackwall::rdna2::MakeLiftKey(prog, options, 0u);
+        SX_CHECK(dxbc_off == dxbc_zero);
+        SX_CHECK(dxbc_off != dxbc_on);
+        SX_CHECK(report_on.dxil_stores_elided >= 1u);
+        SX_CHECK(report_on.dxil_uav_barriers_elided == 0u);
+        SX_CHECK(key_off.options_digest != key_on.options_digest);
+        SX_CHECK(ValidateIfAvailable(dxbc_off, "store-provenance switch-off container"));
+        SX_CHECK(ValidateIfAvailable(dxbc_on, "store-provenance switch-on container"));
+    }
+
+    // ---- 10. Lifter integration: finite legacy-multiply switch ----
+    {
+        blackwall::rdna2::LiftOptions options{};
+        options.optimize = true;
+        const blackwall::rdna2::NativeProgram unknown_prog = LegacyMulUnknownPixelProgram();
+        std::vector<uint8_t> dxbc_off;
+        std::vector<uint8_t> dxbc_zero;
+        std::vector<uint8_t> dxbc_on;
+        blackwall::rdna2::LiftReport report_on{};
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, nullptr));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(unknown_prog, dxbc_off, options).ok());
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, "0"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(unknown_prog, dxbc_zero, options).ok());
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, "1"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(unknown_prog, dxbc_on, options, &report_on)
+                     .ok());
+        const blackwall::rdna2::LiftKey key_on =
+            blackwall::rdna2::MakeLiftKey(unknown_prog, options, 0u);
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, nullptr));
+        const blackwall::rdna2::LiftKey key_off =
+            blackwall::rdna2::MakeLiftKey(unknown_prog, options, 0u);
+        SX_CHECK(dxbc_off == dxbc_zero);
+        SX_CHECK(dxbc_off != dxbc_on);
+        SX_CHECK(report_on.dxil_legacy_muls_simplified == 0u);
+        SX_CHECK(key_off.options_digest != key_on.options_digest);
+        SX_CHECK(ValidateIfAvailable(dxbc_off, "finite legacy-mul unknown switch-off container"));
+        SX_CHECK(ValidateIfAvailable(dxbc_on, "finite legacy-mul unknown switch-on container"));
+    }
+    {
+        blackwall::rdna2::LiftOptions options{};
+        options.optimize = true;
+        const blackwall::rdna2::NativeProgram saturated_prog = LegacyMulSaturatedPixelProgram();
+        std::vector<uint8_t> dxbc_off;
+        std::vector<uint8_t> dxbc_on;
+        blackwall::rdna2::LiftReport report_on{};
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, nullptr));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(saturated_prog, dxbc_off, options).ok());
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, "1"));
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(saturated_prog, dxbc_on, options, &report_on)
+                     .ok());
+        SX_CHECK(SetTestEnv(kDxilFiniteLegacyMulEnv, nullptr));
+        SX_CHECK(report_on.dxil_legacy_muls_simplified >= 1u);
+        SX_CHECK(ValidateIfAvailable(dxbc_off, "finite legacy-mul saturated switch-off container"));
+        SX_CHECK(ValidateIfAvailable(dxbc_on, "finite legacy-mul saturated switch-on container"));
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1538,7 +1973,12 @@ int main() {
     // broadcast hoisting, wave-exchange fusion and serial-LDS clear tests.
     if (RunBarrierLdsPassTests() != 0) return 1;
 
+    // Issue #1075: the opt-in DXIL store-provenance and finite legacy-multiply
+    // pass tests.
+    if (RunStoreProvenanceAndFiniteMulTests() != 0) return 1;
+
     std::cout << "[PASS] test_rdna2_dxil_opt_mesh (optimizer passes, optimized shaders, mesh "
-                 "PSV0 parity, register-pressure passes, DXIL barrier/LDS passes)\n";
+                 "PSV0 parity, register-pressure passes, DXIL barrier/LDS passes, "
+                 "store-provenance and finite legacy-mul passes)\n";
     return 0;
 }

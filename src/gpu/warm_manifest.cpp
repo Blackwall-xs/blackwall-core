@@ -613,10 +613,16 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compute module bytes and are folded into the lift key.
         {"BLACKWALL_DXIL_BARRIER_LDS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1075: the finite legacy-multiply pass changes the emitted
+        // module bytes and is folded into the lift key.
+        {"BLACKWALL_DXIL_FINITE_LEGACY_MUL", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
         // Issue #993: the register-pressure and wave-uniform passes change the
         // translated module bytes and are folded into the lift key.
         {"BLACKWALL_DXIL_REG_PRESSURE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #1075: the store-provenance passes change the emitted module
+        // bytes and are folded into the lift key.
+        {"BLACKWALL_DXIL_STORE_PROVENANCE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", WarmEnvCacheClass::kRuntimeOnly},

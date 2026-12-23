@@ -2205,6 +2205,858 @@ size_t RunDxilBarrierLdsPasses(Mod& mod, DxilBarrierLdsReport* report) {
     return changes;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1075: store-provenance analysis and finite legacy-multiply lowering.
+// ---------------------------------------------------------------------------
+
+bool DxilStoreProvenanceEnabled(const char* env_value) noexcept {
+    return env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+bool DxilStoreProvenanceEnabled() noexcept {
+    return DxilStoreProvenanceEnabled(std::getenv(kDxilStoreProvenanceEnv));
+}
+
+bool DxilFiniteLegacyMulEnabled(const char* env_value) noexcept {
+    return env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+bool DxilFiniteLegacyMulEnabled() noexcept {
+    return DxilFiniteLegacyMulEnabled(std::getenv(kDxilFiniteLegacyMulEnv));
+}
+
+dxil::V EmitLegacyMulGuard(dxil::BitcodeModule& mod, size_t block, dxil::V a,
+                           dxil::V b) {
+    const dxil::Ty i32_t = mod.Int(32);
+    const dxil::V product = mod.EmitBin(block, dxil::Bin::Mul, a, b);
+    const dxil::V abs_bits_a = mod.EmitBin(
+        block, dxil::Bin::And, mod.EmitCast(block, dxil::Cast::Bitcast, a, i32_t),
+        mod.I32(0x7FFFFFFFu));
+    const dxil::V abs_bits_b = mod.EmitBin(
+        block, dxil::Bin::And, mod.EmitCast(block, dxil::Cast::Bitcast, b, i32_t),
+        mod.I32(0x7FFFFFFFu));
+    const dxil::V a_zero = mod.EmitCmp(block, dxil::pred::kEq, abs_bits_a, mod.I32(0u));
+    const dxil::V b_zero = mod.EmitCmp(block, dxil::pred::kEq, abs_bits_b, mod.I32(0u));
+    const dxil::V a_inf =
+        mod.EmitCmp(block, dxil::pred::kEq, abs_bits_a, mod.I32(0x7F800000u));
+    const dxil::V b_inf =
+        mod.EmitCmp(block, dxil::pred::kEq, abs_bits_b, mod.I32(0x7F800000u));
+    const dxil::V zero_times_inf = mod.EmitBin(
+        block, dxil::Bin::Or, mod.EmitBin(block, dxil::Bin::And, a_zero, b_inf),
+        mod.EmitBin(block, dxil::Bin::And, b_zero, a_inf));
+    return mod.EmitSelect(block, zero_times_inf, mod.F32Bits(0u), product);
+}
+
+namespace {
+
+using Access = DxilBarrierLdsAccess;
+using UInst = Access::InstDef;
+using UType = Access::TypeDef;
+using UConst = Access::ConstDef;
+
+bool NameStarts(const std::string& text, const char* prefix) {
+    const size_t n = std::char_traits<char>::length(prefix);
+    return text.size() >= n && text.compare(0, n, prefix) == 0;
+}
+
+bool IsFloat32Type(const Mod& mod, Ty t) {
+    if (t.id >= Access::Types(mod).size()) return false;
+    return Access::Types(mod)[t.id].kind == UType::Kind::Float;
+}
+
+bool IsInt32Type(const Mod& mod, Ty t) {
+    if (t.id >= Access::Types(mod).size()) return false;
+    const auto& td = Access::Types(mod)[t.id];
+    return td.kind == UType::Kind::Int && td.a == 32u;
+}
+
+uint64_t TypeSizeBytes(const Mod& mod, Ty t) {
+    if (t.id >= Access::Types(mod).size()) return 4u;
+    const auto& td = Access::Types(mod)[t.id];
+    switch (td.kind) {
+        case UType::Kind::Int:
+            return td.a == 0u ? 4u : static_cast<uint64_t>((td.a + 7u) / 8u);
+        case UType::Kind::Float:
+            return 4u;
+        case UType::Kind::Double:
+            return 8u;
+        case UType::Kind::Ptr:
+            return 8u;
+        case UType::Kind::Array:
+            return static_cast<uint64_t>(td.a) * TypeSizeBytes(mod, Ty{td.b});
+        case UType::Kind::Struct: {
+            uint64_t sum = 0;
+            for (Ty field : td.elems) sum += TypeSizeBytes(mod, field);
+            return sum;
+        }
+        default:
+            return 4u;
+    }
+}
+
+// Evaluates a value to a constant integer when it is a constant or a bounded
+// arithmetic expression over constants.
+bool EvalConstInt(const Mod& mod, V v, uint64_t& out, int depth = 0) {
+    if (depth > 8) return false;
+    if (v.kind == V::Kind::Const) return Access::ConstInt(mod, v, out);
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size()) return false;
+    const UInst& inst = Access::Insts(mod)[v.id];
+    if (inst.kind == UInst::Kind::Cast && inst.args.size() == 1u) {
+        const auto cast = static_cast<dx::Cast>(inst.sub);
+        if (cast != dx::Cast::Trunc && cast != dx::Cast::ZExt && cast != dx::Cast::SExt &&
+            cast != dx::Cast::Bitcast) {
+            return false;
+        }
+        uint64_t a = 0;
+        if (!EvalConstInt(mod, inst.args[0], a, depth + 1)) return false;
+        out = a;
+        return true;
+    }
+    if (inst.kind != UInst::Kind::Bin || inst.args.size() != 2u) return false;
+    uint64_t a = 0;
+    uint64_t b = 0;
+    if (!EvalConstInt(mod, inst.args[0], a, depth + 1)) return false;
+    if (!EvalConstInt(mod, inst.args[1], b, depth + 1)) return false;
+    switch (static_cast<dx::Bin>(inst.sub)) {
+        case dx::Bin::Add:
+            out = a + b;
+            return true;
+        case dx::Bin::Sub:
+            out = a - b;
+            return true;
+        case dx::Bin::Mul:
+            out = a * b;
+            return true;
+        case dx::Bin::And:
+            out = a & b;
+            return true;
+        case dx::Bin::Or:
+            out = a | b;
+            return true;
+        case dx::Bin::Xor:
+            out = a ^ b;
+            return true;
+        case dx::Bin::Shl:
+            if (b >= 64u) return false;
+            out = a << b;
+            return true;
+        case dx::Bin::LShr:
+            if (b >= 64u) return false;
+            out = a >> b;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A structural key for a value expression, so two resources or offsets built
+// by different instructions with the same shape name the same provenance.
+std::string ExprKey(const Mod& mod, V v, int depth = 0) {
+    if (v.kind == V::Kind::Const) {
+        if (v.id < Access::Consts(mod).size()) {
+            const UConst& c = Access::Consts(mod)[v.id];
+            return "k" + std::to_string(static_cast<long long>(c.iv)) + "." +
+                   std::to_string(c.fv);
+        }
+        return "k?";
+    }
+    if (v.kind == V::Kind::Global) return "g" + std::to_string(v.id);
+    if (v.kind == V::Kind::Func) return "f" + std::to_string(v.id);
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size() || depth > 10) {
+        return "?" + std::to_string(static_cast<int>(v.kind)) + "." +
+               std::to_string(v.id);
+    }
+    const UInst& inst = Access::Insts(mod)[v.id];
+    std::string key = "i" + std::to_string(static_cast<int>(inst.kind)) + ":" +
+                      std::to_string(static_cast<unsigned>(inst.sub));
+    if (inst.kind == UInst::Kind::Call && inst.u32 < Access::Funcs(mod).size()) {
+        key += Access::Funcs(mod)[inst.u32].name;
+    }
+    key += "(";
+    for (const V& a : inst.args) {
+        key += ExprKey(mod, a, depth + 1);
+        key += ",";
+    }
+    key += ")";
+    return key;
+}
+
+// A resource expression whose handle names one fixed binding: constants and
+// createHandle/annotateHandle chains over them.
+bool IsStableResourceExpr(const Mod& mod, V v, int depth = 0) {
+    if (depth > 8) return false;
+    if (v.kind == V::Kind::Const) return true;
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size()) return false;
+    const UInst& inst = Access::Insts(mod)[v.id];
+    if (inst.kind != UInst::Kind::Call) return false;
+    const std::string& name = Access::CallName(mod, inst);
+    if (name != "dx.op.createHandle" && name != "dx.op.createHandleFromBinding" &&
+        name != "dx.op.annotateHandle") {
+        return false;
+    }
+    for (const V& a : inst.args) {
+        if (!IsStableResourceExpr(mod, a, depth + 1)) return false;
+    }
+    return true;
+}
+
+struct MemFootprint {
+    bool lds = false;
+    bool stable_base = true;
+    std::string base;
+    bool bounded = false;
+    uint64_t offset = 0;
+    uint64_t bytes = 4;
+    std::string dynamic;
+};
+
+bool HasZeroElementOffset(const Mod& mod, V v, bool& zero) {
+    zero = false;
+    if (v.kind != V::Kind::Const || v.id >= Access::Consts(mod).size()) return false;
+    const UConst& c = Access::Consts(mod)[v.id];
+    if (c.kind == UConst::Kind::Undef) {
+        zero = true;
+        return true;
+    }
+    if (c.kind == UConst::Kind::Int && c.iv == 0) {
+        zero = true;
+        return true;
+    }
+    return false;
+}
+
+bool RawBufferFootprint(const Mod& mod, const UInst& inst, bool is_store,
+                        MemFootprint& out) {
+    const char* wanted =
+        is_store ? "dx.op.rawBufferStore.i32" : "dx.op.rawBufferLoad.i32";
+    if (!Access::CallNamed(mod, inst, wanted)) return false;
+    const size_t mask_idx = is_store ? 8u : 4u;
+    const size_t min_args = is_store ? 10u : 6u;
+    if (inst.args.size() < min_args) return false;
+    uint64_t mask = 0;
+    if (!Access::ConstInt(mod, inst.args[mask_idx], mask)) return false;
+    uint64_t lanes = 0;
+    for (int bit = 0; bit < 8; ++bit) {
+        if (((mask >> bit) & 1u) != 0u) ++lanes;
+    }
+    if (lanes == 0u) return false;
+    out = MemFootprint{};
+    out.lds = false;
+    out.base = "uav:" + ExprKey(mod, inst.args[1]);
+    out.stable_base = IsStableResourceExpr(mod, inst.args[1]);
+    out.bytes = lanes * 4u;
+    bool elem_zero = false;
+    const bool elem_ok = HasZeroElementOffset(mod, inst.args[3], elem_zero) && elem_zero;
+    uint64_t index = 0;
+    if (elem_ok && EvalConstInt(mod, inst.args[2], index)) {
+        out.bounded = true;
+        out.offset = index;
+    } else {
+        out.bounded = false;
+        out.dynamic = ExprKey(mod, inst.args[2]) + "|" + ExprKey(mod, inst.args[3]);
+    }
+    return true;
+}
+
+bool LdsFootprint(const Mod& mod, const UInst& inst, MemFootprint& out) {
+    bool is_read = false;
+    bool is_write = false;
+    if (!Access::IsLdsAccess(mod, inst, is_read, is_write)) return false;
+    if (inst.args.empty()) return false;
+    const V ptr = inst.args[0];
+    std::vector<V> indices;
+    V root = ptr;
+    for (int depth = 0; depth < 16; ++depth) {
+        if (root.kind != V::Kind::Inst || root.id >= Access::Insts(mod).size()) break;
+        const UInst& gep = Access::Insts(mod)[root.id];
+        if (gep.kind != UInst::Kind::Gep || gep.args.empty()) break;
+        if (gep.args.size() >= 2u) indices.push_back(gep.args.back());
+        root = gep.args[0];
+    }
+    uint64_t stride = 4u;
+    if (root.kind == V::Kind::Global && root.id < Access::Globals(mod).size()) {
+        const auto& g = Access::Globals(mod)[root.id];
+        if (g.ty.id < Access::Types(mod).size() &&
+            Access::Types(mod)[g.ty.id].kind == UType::Kind::Array) {
+            const uint64_t elem = TypeSizeBytes(mod, Ty{Access::Types(mod)[g.ty.id].b});
+            if (elem != 0u) stride = elem;
+        }
+    }
+    bool bounded = indices.size() <= 1u;
+    uint64_t total = 0;
+    if (bounded && !indices.empty()) {
+        uint64_t idx = 0;
+        if (EvalConstInt(mod, indices[0], idx)) {
+            total = idx * stride;
+        } else {
+            bounded = false;
+        }
+    }
+    out = MemFootprint{};
+    out.lds = true;
+    out.stable_base = true;
+    out.base = "lds:" + ExprKey(mod, root);
+    uint64_t bytes = 4u;
+    if (is_write) {
+        if (inst.args.size() >= 2u) bytes = TypeSizeBytes(mod, mod.TypeOf(inst.args[1]));
+    } else {
+        bytes = TypeSizeBytes(mod, inst.ty);
+    }
+    out.bytes = bytes == 0u ? 4u : bytes;
+    out.bounded = bounded;
+    out.offset = bounded ? total : 0u;
+    if (!bounded) out.dynamic = ExprKey(mod, ptr);
+    return true;
+}
+
+bool SameFootprintBase(const MemFootprint& x, const MemFootprint& y) {
+    return x.lds == y.lds && x.base == y.base;
+}
+
+// May the two footprints name the same bytes? Only two fixed resources with
+// different bases, or two bounded intervals that do not intersect, are
+// provably disjoint.
+bool FootprintsOverlap(const MemFootprint& x, const MemFootprint& y) {
+    if (!SameFootprintBase(x, y)) return !(x.stable_base && y.stable_base);
+    if (x.bounded && y.bounded) {
+        return x.offset < y.offset + y.bytes && y.offset < x.offset + x.bytes;
+    }
+    return true;
+}
+
+bool StoreCovers(const MemFootprint& later, const MemFootprint& first) {
+    if (!SameFootprintBase(later, first)) return false;
+    if (later.bounded && first.bounded) {
+        return later.offset <= first.offset &&
+               first.offset + first.bytes <= later.offset + later.bytes;
+    }
+    if (!later.bounded && !first.bounded) {
+        return later.dynamic == first.dynamic && later.bytes >= first.bytes;
+    }
+    return false;
+}
+
+enum class MemKind : uint8_t { kNone, kWrite, kRead, kReadWrite, kBarrier, kUnknown };
+
+struct MemAccess {
+    MemKind kind = MemKind::kNone;
+    bool has_fp = false;
+    MemFootprint fp{};
+};
+
+bool IsPureDxOpName(const std::string& name) {
+    static constexpr const char* kPurePrefixes[] = {
+        "dx.op.unary",        "dx.op.binary",         "dx.op.tertiary",
+        "dx.op.dot",          "dx.op.wave",           "dx.op.quad",
+        "dx.op.threadId",     "dx.op.groupId",        "dx.op.flattenedThreadIdInGroup",
+        "dx.op.cbufferLoadLegacy",                  "dx.op.loadInput",
+        "dx.op.createHandle", "dx.op.annotateHandle", "dx.op.legacyF32ToF16",
+        "dx.op.legacyF16ToF32",                     "dx.op.bitcast",
+        "dx.op.makeDouble",   "dx.op.splitDouble",    "dx.op.viewID",
+        "dx.op.coverage",     "dx.op.sampleIndex",
+    };
+    for (const char* prefix : kPurePrefixes) {
+        if (NameStarts(name, prefix)) return true;
+    }
+    return false;
+}
+
+MemAccess ClassifyAccess(const Mod& mod, const UInst& inst) {
+    MemAccess access{};
+    if (inst.kind == UInst::Kind::Load || inst.kind == UInst::Kind::Store ||
+        inst.kind == UInst::Kind::AtomicRmw || inst.kind == UInst::Kind::CmpXchg) {
+        bool is_read = false;
+        bool is_write = false;
+        if (Access::IsLdsAccess(mod, inst, is_read, is_write)) {
+            access.kind = (is_read && is_write)
+                              ? MemKind::kReadWrite
+                              : (is_write ? MemKind::kWrite : MemKind::kRead);
+            access.has_fp = LdsFootprint(mod, inst, access.fp);
+            if (!access.has_fp) access.kind = MemKind::kUnknown;
+        }
+        return access;
+    }
+    if (inst.kind != UInst::Kind::Call) return access;
+    const std::string& name = Access::CallName(mod, inst);
+    if (name == "dx.op.barrier") {
+        access.kind = MemKind::kBarrier;
+        return access;
+    }
+    if (name == "dx.op.rawBufferStore.i32") {
+        access.kind = MemKind::kWrite;
+        access.has_fp = RawBufferFootprint(mod, inst, true, access.fp);
+        if (!access.has_fp) access.kind = MemKind::kUnknown;
+        return access;
+    }
+    if (name == "dx.op.rawBufferLoad.i32") {
+        access.kind = MemKind::kRead;
+        access.has_fp = RawBufferFootprint(mod, inst, false, access.fp);
+        if (!access.has_fp) access.kind = MemKind::kUnknown;
+        return access;
+    }
+    if (!IsPureDxOpName(name)) access.kind = MemKind::kUnknown;
+    return access;
+}
+
+bool GuardBitcastSource(const Mod& mod, V v, V& f32_src) {
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size()) return false;
+    const UInst& inst = Access::Insts(mod)[v.id];
+    if (inst.kind != UInst::Kind::Cast || inst.args.size() != 1u) return false;
+    if (static_cast<dx::Cast>(inst.sub) != dx::Cast::Bitcast) return false;
+    if (!IsFloat32Type(mod, mod.TypeOf(inst.args[0]))) return false;
+    f32_src = inst.args[0];
+    return true;
+}
+
+bool GuardSignMask(const Mod& mod, V v, V& f32_src) {
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size()) return false;
+    const UInst& inst = Access::Insts(mod)[v.id];
+    if (inst.kind != UInst::Kind::Bin || static_cast<dx::Bin>(inst.sub) != dx::Bin::And ||
+        inst.args.size() != 2u) {
+        return false;
+    }
+    uint64_t mask = 0;
+    if (!Access::ConstInt(mod, inst.args[1], mask)) return false;
+    if ((mask & 0xFFFFFFFFu) != 0x7FFFFFFFu) return false;
+    return GuardBitcastSource(mod, inst.args[0], f32_src);
+}
+
+bool GuardCompare(const Mod& mod, V v, uint32_t value, V& f32_src) {
+    if (v.kind != V::Kind::Inst || v.id >= Access::Insts(mod).size()) return false;
+    const UInst& inst = Access::Insts(mod)[v.id];
+    if (inst.kind != UInst::Kind::Cmp || inst.sub != dx::pred::kEq ||
+        inst.args.size() != 2u) {
+        return false;
+    }
+    uint64_t rhs = 0;
+    if (!Access::ConstInt(mod, inst.args[1], rhs)) return false;
+    if ((rhs & 0xFFFFFFFFu) != value) return false;
+    return GuardSignMask(mod, inst.args[0], f32_src);
+}
+
+// Matches the select scaffolding EmitLegacyMulGuard emits:
+// select((zero(a) & inf(b)) | (zero(b) & inf(a)), 0.0f, a * b).
+bool MatchLegacyMulGuard(const Mod& mod, const UInst& sel, uint32_t& mul_id, V& a,
+                         V& b) {
+    if (sel.kind != UInst::Kind::Select || sel.args.size() != 3u) return false;
+    const V tval = sel.args[1];
+    const V fval = sel.args[2];
+    if (tval.kind != V::Kind::Const || tval.id >= Access::Consts(mod).size()) {
+        return false;
+    }
+    const UConst& tc = Access::Consts(mod)[tval.id];
+    if (tc.kind != UConst::Kind::Float || (tc.fv & 0x7FFFFFFFu) != 0u) return false;
+    if (fval.kind != V::Kind::Inst || fval.id >= Access::Insts(mod).size()) return false;
+    const UInst& mul = Access::Insts(mod)[fval.id];
+    if (mul.kind != UInst::Kind::Bin || static_cast<dx::Bin>(mul.sub) != dx::Bin::Mul ||
+        mul.args.size() != 2u) {
+        return false;
+    }
+    if (!IsFloat32Type(mod, mul.ty)) return false;
+    const V cond = sel.args[0];
+    if (cond.kind != V::Kind::Inst || cond.id >= Access::Insts(mod).size()) return false;
+    const UInst& or_inst = Access::Insts(mod)[cond.id];
+    if (or_inst.kind != UInst::Kind::Bin ||
+        static_cast<dx::Bin>(or_inst.sub) != dx::Bin::Or || or_inst.args.size() != 2u) {
+        return false;
+    }
+    auto pair_operands = [&](V and_val, V& zero_src, V& inf_src) -> bool {
+        if (and_val.kind != V::Kind::Inst || and_val.id >= Access::Insts(mod).size()) {
+            return false;
+        }
+        const UInst& and_inst = Access::Insts(mod)[and_val.id];
+        if (and_inst.kind != UInst::Kind::Bin ||
+            static_cast<dx::Bin>(and_inst.sub) != dx::Bin::And ||
+            and_inst.args.size() != 2u) {
+            return false;
+        }
+        V s0{};
+        V s1{};
+        if (GuardCompare(mod, and_inst.args[0], 0u, s0) &&
+            GuardCompare(mod, and_inst.args[1], 0x7F800000u, s1)) {
+            zero_src = s0;
+            inf_src = s1;
+            return true;
+        }
+        if (GuardCompare(mod, and_inst.args[1], 0u, s0) &&
+            GuardCompare(mod, and_inst.args[0], 0x7F800000u, s1)) {
+            zero_src = s0;
+            inf_src = s1;
+            return true;
+        }
+        return false;
+    };
+    V z0{};
+    V i0{};
+    V z1{};
+    V i1{};
+    if (!pair_operands(or_inst.args[0], z0, i0)) return false;
+    if (!pair_operands(or_inst.args[1], z1, i1)) return false;
+    const V ma = mul.args[0];
+    const V mb = mul.args[1];
+    const bool ok = (z0 == ma && i0 == mb && z1 == mb && i1 == ma) ||
+                    (z0 == mb && i0 == ma && z1 == ma && i1 == mb);
+    if (!ok) return false;
+    mul_id = fval.id;
+    a = ma;
+    b = mb;
+    return true;
+}
+
+bool IsFiniteF32Const(const Mod& mod, V v) {
+    if (v.kind != V::Kind::Const || v.id >= Access::Consts(mod).size()) return false;
+    const UConst& c = Access::Consts(mod)[v.id];
+    if (c.kind != UConst::Kind::Float) return false;
+    if (!IsFloat32Type(mod, c.ty)) return false;
+    return (c.fv & 0x7F800000u) != 0x7F800000u;
+}
+
+// The finite-operand facts: finite f32 constants, the saturate clamp, safe
+// unary and binary float forms over finite operands, integer-to-float
+// conversions, selects and phis over finite arms. Plain float arithmetic is
+// not listed because it can overflow to infinity.
+std::vector<uint8_t> ComputeFiniteValues(const Mod& mod) {
+    const size_t n = Access::Insts(mod).size();
+    std::vector<uint8_t> finite(n, 0u);
+    if (n == 0u) return finite;
+    auto val_finite = [&](V v) -> bool {
+        if (v.kind == V::Kind::Inst) return v.id < n && finite[v.id] != 0u;
+        if (v.kind == V::Kind::Const) return IsFiniteF32Const(mod, v);
+        return false;
+    };
+    for (int round = 0; round < 64; ++round) {
+        bool changed = false;
+        for (size_t b = 0; b < Access::Blocks(mod).size(); ++b) {
+            if (!Access::Live(mod, b)) continue;
+            const auto& blk = Access::Blocks(mod)[b];
+            for (uint32_t id : blk.body) {
+                if (id >= n || !Access::LiveInst(mod, id) || finite[id] != 0u) continue;
+                const UInst& inst = Access::Insts(mod)[id];
+                bool f = false;
+                if (inst.kind == UInst::Kind::Cast) {
+                    const auto cast = static_cast<dx::Cast>(inst.sub);
+                    if (cast == dx::Cast::SiToFp || cast == dx::Cast::UiToFp) {
+                        f = IsFloat32Type(mod, inst.ty);
+                    } else if (cast == dx::Cast::Bitcast && inst.args.size() == 1u) {
+                        // A finite f32 bit pattern survives the bitcast to i32
+                        // and back, which is how register values round-trip.
+                        const Ty src_ty = mod.TypeOf(inst.args[0]);
+                        const bool f32_to_i32 =
+                            IsFloat32Type(mod, src_ty) && IsInt32Type(mod, inst.ty);
+                        const bool i32_to_f32 =
+                            IsInt32Type(mod, src_ty) && IsFloat32Type(mod, inst.ty);
+                        f = (f32_to_i32 || i32_to_f32) && val_finite(inst.args[0]);
+                    }
+                } else if (inst.kind == UInst::Kind::Select) {
+                    f = inst.args.size() >= 3u && val_finite(inst.args[1]) &&
+                        val_finite(inst.args[2]);
+                } else if (inst.kind == UInst::Kind::Call) {
+                    const std::string& name = Access::CallName(mod, inst);
+                    if (name == "dx.op.unary.f32" && inst.args.size() >= 2u) {
+                        uint64_t op = 0;
+                        if (Access::ConstInt(mod, inst.args[0], op)) {
+                            switch (op) {
+                                case 7u:  // Saturate: [0, 1], NaN gives 0
+                                    f = true;
+                                    break;
+                                case 6u:   // FAbs
+                                case 12u:  // Cos
+                                case 13u:  // Sin
+                                case 22u:  // Frac
+                                case 26u:  // RoundNE
+                                case 27u:  // RoundNI
+                                case 28u:  // RoundPI
+                                case 29u:  // RoundZ
+                                    f = val_finite(inst.args[1]);
+                                    break;
+                                default:
+                                    break;
+                            }
+                        }
+                    } else if (name == "dx.op.binary.f32" && inst.args.size() >= 3u) {
+                        uint64_t op = 0;
+                        if (Access::ConstInt(mod, inst.args[0], op) &&
+                            (op == 35u || op == 36u)) {
+                            f = val_finite(inst.args[1]) && val_finite(inst.args[2]);
+                        }
+                    }
+                }
+                if (f) {
+                    finite[id] = 1u;
+                    changed = true;
+                }
+            }
+            for (uint32_t phi : blk.phis) {
+                if (phi >= n || !Access::LiveInst(mod, phi) || finite[phi] != 0u) continue;
+                const UInst& inst = Access::Insts(mod)[phi];
+                if (!IsFloat32Type(mod, inst.ty) || inst.phi_in.empty()) continue;
+                bool all = true;
+                for (const auto& [v, pred] : inst.phi_in) {
+                    (void)pred;
+                    if (!val_finite(v)) {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all) {
+                    finite[phi] = 1u;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    return finite;
+}
+
+}  // namespace
+
+size_t ElideRedundantStores(Mod& mod, DxilStoreProvenanceReport* report) {
+    size_t analyzed = 0;
+    size_t elided = 0;
+    for (size_t b = 0; b < Access::Blocks(mod).size(); ++b) {
+        if (!Access::Live(mod, b)) continue;
+        const auto& blk = Access::Blocks(mod)[b];
+        std::vector<uint32_t> dead;
+        for (size_t pos = 0; pos < blk.body.size(); ++pos) {
+            const uint32_t id = blk.body[pos];
+            if (!Access::LiveInst(mod, id)) continue;
+            const MemAccess self = ClassifyAccess(mod, Access::Insts(mod)[id]);
+            if (self.kind != MemKind::kWrite || !self.has_fp) continue;
+            ++analyzed;
+            bool overwritten = false;
+            for (size_t j = pos + 1u; j < blk.body.size(); ++j) {
+                const uint32_t xid = blk.body[j];
+                if (!Access::LiveInst(mod, xid)) continue;
+                const MemAccess other = ClassifyAccess(mod, Access::Insts(mod)[xid]);
+                if (other.kind == MemKind::kNone) continue;
+                if (other.kind == MemKind::kBarrier || other.kind == MemKind::kUnknown) break;
+                if (other.kind == MemKind::kWrite) {
+                    if (!other.has_fp) break;
+                    if (StoreCovers(other.fp, self.fp)) {
+                        overwritten = true;
+                        break;
+                    }
+                    if (FootprintsOverlap(other.fp, self.fp)) break;
+                    continue;
+                }
+                // A read or read-modify-write observes the store when it may
+                // alias the footprint.
+                if (!other.has_fp || FootprintsOverlap(other.fp, self.fp)) break;
+            }
+            if (overwritten) dead.push_back(id);
+        }
+        for (uint32_t id : dead) {
+            if (Access::RemoveFromBody(mod, b, id)) ++elided;
+        }
+    }
+    if (report != nullptr) {
+        report->stores_analyzed += static_cast<uint32_t>(analyzed);
+        report->stores_elided += static_cast<uint32_t>(elided);
+    }
+    return elided;
+}
+
+size_t ElideDisjointUavBarriers(Mod& mod, DxilStoreProvenanceReport* report) {
+    size_t live_blocks = 0;
+    for (size_t b = 0; b < Access::Blocks(mod).size(); ++b) {
+        if (Access::Live(mod, b)) ++live_blocks;
+    }
+    // The whole shader must be the one block the footprint scan sees, so a
+    // barrier is only elided when no access in another block can alias it.
+    if (live_blocks != 1u) return 0u;
+    size_t elided = 0;
+    for (size_t b = 0; b < Access::Blocks(mod).size(); ++b) {
+        if (!Access::Live(mod, b)) continue;
+        const auto& blk = Access::Blocks(mod)[b];
+        std::vector<uint32_t> candidates;
+        for (size_t pos = 0; pos < blk.body.size(); ++pos) {
+            const uint32_t id = blk.body[pos];
+            if (!Access::LiveInst(mod, id)) continue;
+            const UInst& inst = Access::Insts(mod)[id];
+            if (!Access::CallNamed(mod, inst, "dx.op.barrier")) continue;
+            if (inst.args.size() < 2u) continue;
+            uint64_t flags = 0;
+            if (!Access::ConstInt(mod, inst.args[1], flags)) continue;
+            // Only a barrier that fences UAV memory and does not synchronise
+            // the thread group or group-shared memory can be proven redundant
+            // from UAV footprints alone.
+            if (flags == 0u || (flags & ~0x6ull) != 0u) continue;
+            std::vector<MemFootprint> before;
+            std::vector<MemFootprint> after;
+            bool ok = true;
+            for (size_t k = pos; k > 0u && ok; --k) {
+                const uint32_t xid = blk.body[k - 1u];
+                if (!Access::LiveInst(mod, xid)) continue;
+                const MemAccess access = ClassifyAccess(mod, Access::Insts(mod)[xid]);
+                if (access.kind == MemKind::kNone) continue;
+                if (access.kind == MemKind::kBarrier || access.kind == MemKind::kUnknown ||
+                    !access.has_fp) {
+                    ok = false;
+                    break;
+                }
+                before.push_back(access.fp);
+            }
+            for (size_t k = pos + 1u; k < blk.body.size() && ok; ++k) {
+                const uint32_t xid = blk.body[k];
+                if (!Access::LiveInst(mod, xid)) continue;
+                const MemAccess access = ClassifyAccess(mod, Access::Insts(mod)[xid]);
+                if (access.kind == MemKind::kNone) continue;
+                if (access.kind == MemKind::kBarrier || access.kind == MemKind::kUnknown ||
+                    !access.has_fp) {
+                    ok = false;
+                    break;
+                }
+                after.push_back(access.fp);
+            }
+            if (!ok || before.empty() || after.empty()) continue;
+            bool disjoint = true;
+            for (const MemFootprint& x : before) {
+                for (const MemFootprint& y : after) {
+                    if (FootprintsOverlap(x, y)) {
+                        disjoint = false;
+                        break;
+                    }
+                }
+                if (!disjoint) break;
+            }
+            if (disjoint) candidates.push_back(id);
+        }
+        for (uint32_t id : candidates) {
+            if (Access::RemoveFromBody(mod, b, id)) ++elided;
+        }
+    }
+    if (report != nullptr) {
+        report->uav_barriers_elided += static_cast<uint32_t>(elided);
+    }
+    return elided;
+}
+
+size_t RunDxilStoreProvenancePasses(Mod& mod, DxilStoreProvenanceReport* report) {
+    DxilStoreProvenanceReport local{};
+    DxilStoreProvenanceReport* out = report != nullptr ? report : &local;
+    const size_t changes =
+        ElideRedundantStores(mod, out) + ElideDisjointUavBarriers(mod, out);
+    if (changes != 0u) (void)mod.SweepUnusedDeclarations();
+    return changes;
+}
+
+size_t SimplifyFiniteLegacyMuls(Mod& mod, DxilFiniteLegacyMulReport* report) {
+    const size_t n = Access::Insts(mod).size();
+    const size_t blocks = Access::Blocks(mod).size();
+    if (n == 0u || blocks == 0u) return 0u;
+    const std::vector<uint8_t> finite = ComputeFiniteValues(mod);
+    uint32_t proven = 0;
+    for (size_t id = 0; id < n; ++id) {
+        if (!Access::LiveInst(mod, static_cast<uint32_t>(id))) continue;
+        if (finite[id] == 0u) continue;
+        if (!IsFloat32Type(mod, Access::Insts(mod)[id].ty)) continue;
+        ++proven;
+    }
+    auto val_finite = [&](V v) -> bool {
+        if (v.kind == V::Kind::Inst) return v.id < n && finite[v.id] != 0u;
+        if (v.kind == V::Kind::Const) return IsFiniteF32Const(mod, v);
+        return false;
+    };
+    size_t folded = 0;
+    for (size_t b = 0; b < blocks; ++b) {
+        if (!Access::Live(mod, b)) continue;
+        const auto& blk = Access::Blocks(mod)[b];
+        for (size_t pos = 0; pos < blk.body.size(); ++pos) {
+            const uint32_t id = blk.body[pos];
+            if (!Access::LiveInst(mod, id)) continue;
+            const UInst& sel = Access::Insts(mod)[id];
+            uint32_t mul_id = 0;
+            V a{};
+            V c{};
+            if (!MatchLegacyMulGuard(mod, sel, mul_id, a, c)) continue;
+            if (!val_finite(a) || !val_finite(c)) continue;
+            // Both operands are finite, so the zero-beside-infinite select
+            // condition is false and the select is the native product.
+            auto rewrite = [&](V& v) {
+                if (v == V::Inst(id)) v = V::Inst(mul_id);
+            };
+            for (size_t rb = 0; rb < blocks; ++rb) {
+                if (!Access::Live(mod, rb)) continue;
+                auto& rblk = Access::Blocks(mod)[rb];
+                for (uint32_t uid : rblk.body) {
+                    if (uid == id) continue;
+                    for (V& arg : Access::Insts(mod)[uid].args) rewrite(arg);
+                }
+                for (uint32_t phi : rblk.phis) {
+                    for (auto& [v, pred] : Access::Insts(mod)[phi].phi_in) {
+                        (void)pred;
+                        rewrite(v);
+                    }
+                }
+                if (rblk.term.has_value() && rblk.term->kind == dx::Term::Kind::CondBr) {
+                    rewrite(rblk.term->cond);
+                }
+            }
+            ++folded;
+        }
+    }
+    if (report != nullptr) {
+        report->values_proven_finite = proven;
+        report->legacy_muls_simplified += static_cast<uint32_t>(folded);
+    }
+    if (folded == 0u) return 0u;
+    // Drop the pure guard scaffolding that no longer has a use: the folded
+    // select, the bit tests and bitcasts, and any product left dead.
+    for (int round = 0; round < 64; ++round) {
+        std::vector<uint32_t> uses(n, 0u);
+        for (size_t b = 0; b < blocks; ++b) {
+            if (!Access::Live(mod, b)) continue;
+            auto& blk = Access::Blocks(mod)[b];
+            for (uint32_t uid : blk.body) {
+                const UInst& inst = Access::Insts(mod)[uid];
+                for (const V& a : inst.args) {
+                    if (a.kind == V::Kind::Inst && a.id < n) ++uses[a.id];
+                }
+            }
+            for (uint32_t phi : blk.phis) {
+                for (const auto& [v, pred] : Access::Insts(mod)[phi].phi_in) {
+                    (void)pred;
+                    if (v.kind == V::Kind::Inst && v.id < n) ++uses[v.id];
+                }
+            }
+            if (blk.term.has_value() && blk.term->kind == dx::Term::Kind::CondBr &&
+                blk.term->cond.kind == V::Kind::Inst && blk.term->cond.id < n) {
+                ++uses[blk.term->cond.id];
+            }
+        }
+        bool removed_any = false;
+        for (size_t b = 0; b < blocks; ++b) {
+            if (!Access::Live(mod, b)) continue;
+            auto& blk = Access::Blocks(mod)[b];
+            std::vector<uint32_t> dead;
+            for (uint32_t uid : blk.body) {
+                if (!Access::LiveInst(mod, uid) || uid >= n) continue;
+                if (uses[uid] != 0u) continue;
+                const UInst& inst = Access::Insts(mod)[uid];
+                if (inst.kind == UInst::Kind::Bin || inst.kind == UInst::Kind::Cast ||
+                    inst.kind == UInst::Kind::Cmp || inst.kind == UInst::Kind::Select ||
+                    inst.kind == UInst::Kind::Extract) {
+                    dead.push_back(uid);
+                }
+            }
+            for (uint32_t uid : dead) {
+                if (Access::RemoveFromBody(mod, b, uid)) removed_any = true;
+            }
+        }
+        if (!removed_any) break;
+    }
+    return folded;
+}
+
+size_t RunDxilFiniteLegacyMulPasses(Mod& mod, DxilFiniteLegacyMulReport* report) {
+    DxilFiniteLegacyMulReport local{};
+    DxilFiniteLegacyMulReport* out = report != nullptr ? report : &local;
+    const size_t changes = SimplifyFiniteLegacyMuls(mod, out);
+    if (changes != 0u) (void)mod.SweepUnusedDeclarations();
+    return changes;
+}
+
 }  // namespace blackwall::gpu
 
 // ---------------------------------------------------------------------------

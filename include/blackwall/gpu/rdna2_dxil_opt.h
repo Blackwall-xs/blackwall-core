@@ -158,6 +158,75 @@ size_t ParallelizeSerialLdsClears(dxil::BitcodeModule& mod, DxilBarrierLdsReport
 // Runs every pass in a fixed order and sweeps unused declarations.
 size_t RunDxilBarrierLdsPasses(dxil::BitcodeModule& mod, DxilBarrierLdsReport* report);
 
+// Issue #1075: opt-in DXIL store-provenance and finite legacy-multiply passes.
+// Both sit behind class B switches (exact "1", off by default, read fresh on
+// each lift and folded into the lift key), so with a switch off no pass runs
+// and the emitted container is byte for byte the one the lift produced before.
+//
+// The store-provenance analysis tracks a per-shader footprint for every UAV
+// store (dx.op.rawBufferStore.i32) and group-shared store: the resource or LDS
+// root the write names, its byte size and its byte offset when the offset is a
+// constant expression. A write that a later write to the same proven footprint
+// overwrites before any read can observe it is dead and is removed; a UAV-only
+// barrier whose adjacent accesses name disjoint footprints fences nothing and
+// is removed too. Anything the analysis cannot bound (an unknown handle, a
+// symbolic offset, an unrecognised memory call) keeps the store or barrier.
+//
+// The finite legacy-multiply pass propagates finite-operand facts through the
+// module (finite f32 constants, saturate and rounding results, integer to
+// float conversions, selects and phis over finite arms and the safe unary and
+// binary float forms) and folds the guard scaffolding EmitLegacyMulGuard
+// emits for v_mul_legacy_f32 (0 * Inf = 0) back to the native fmul when both
+// operands of the multiply are proven finite.
+inline constexpr const char* kDxilStoreProvenanceEnv =
+    "BLACKWALL_DXIL_STORE_PROVENANCE";
+inline constexpr const char* kDxilFiniteLegacyMulEnv =
+    "BLACKWALL_DXIL_FINITE_LEGACY_MUL";
+
+// Pure parsers: exact "1" arms the pass; unset, empty or any other value
+// leaves it off.
+bool DxilStoreProvenanceEnabled(const char* env_value) noexcept;
+bool DxilFiniteLegacyMulEnabled(const char* env_value) noexcept;
+// Read their switches fresh on every call.
+bool DxilStoreProvenanceEnabled() noexcept;
+bool DxilFiniteLegacyMulEnabled() noexcept;
+
+struct DxilStoreProvenanceReport {
+    uint32_t stores_analyzed = 0;
+    uint32_t stores_elided = 0;
+    uint32_t uav_barriers_elided = 0;
+};
+
+struct DxilFiniteLegacyMulReport {
+    uint32_t values_proven_finite = 0;
+    uint32_t legacy_muls_simplified = 0;
+};
+
+// Emits the legacy-multiply guard scaffolding for the f32 multiply of `a` and
+// `b` in `block`: the product, the bit tests that recognise a zero operand
+// beside an infinite one, and the select that answers zero for that pair, as
+// v_mul_legacy_f32 defines 0 * Inf = 0. Returns the guarded f32 result.
+dxil::V EmitLegacyMulGuard(dxil::BitcodeModule& mod, size_t block, dxil::V a,
+                           dxil::V b);
+
+// Removes stores a later store to the same proven footprint overwrites before
+// any read can observe them.
+size_t ElideRedundantStores(dxil::BitcodeModule& mod, DxilStoreProvenanceReport* report);
+// Removes UAV-only barriers whose adjacent accesses are proven disjoint.
+size_t ElideDisjointUavBarriers(dxil::BitcodeModule& mod,
+                                DxilStoreProvenanceReport* report);
+// Runs both store-provenance passes in a fixed order and sweeps unused
+// declarations.
+size_t RunDxilStoreProvenancePasses(dxil::BitcodeModule& mod,
+                                    DxilStoreProvenanceReport* report);
+
+// Propagates finite-operand facts and folds the legacy-multiply guard
+// scaffolding to a native fmul when both operands are proven finite.
+size_t SimplifyFiniteLegacyMuls(dxil::BitcodeModule& mod,
+                                DxilFiniteLegacyMulReport* report);
+size_t RunDxilFiniteLegacyMulPasses(dxil::BitcodeModule& mod,
+                                    DxilFiniteLegacyMulReport* report);
+
 // Issue #1008: opt-in compute wave-plan uniform split.  A 64-lane compute
 // program that touches neither the other half of its wave, group-shared
 // memory, nor a scalar register is independent across the two 32-lane halves

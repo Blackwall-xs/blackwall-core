@@ -318,6 +318,13 @@ struct LiftReport {
     uint32_t dxil_cbv_rows_fused = 0;
     uint32_t dxil_integers_rematerialized = 0;
     uint32_t dxil_wave_uniform_promoted = 0;
+    // Issue #1075: what the opt-in DXIL store-provenance and finite
+    // legacy-multiply passes did, behind `BLACKWALL_DXIL_STORE_PROVENANCE` and
+    // `BLACKWALL_DXIL_FINITE_LEGACY_MUL`. All three are zero with the switches
+    // off.
+    uint32_t dxil_stores_elided = 0;
+    uint32_t dxil_uav_barriers_elided = 0;
+    uint32_t dxil_legacy_muls_simplified = 0;
     // Issue #1008: whether the compute wave-plan analysis selected the uniform
     // 32-lane split and what it found when it kept the paired mapping.
     bool compute_wave_plan_uniform_split = false;
