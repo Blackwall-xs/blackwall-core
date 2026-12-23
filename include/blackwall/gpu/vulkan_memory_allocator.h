@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -97,7 +98,9 @@ struct VulkanSlabTrim {
 
 // First-fit, coalescing sub-allocator over fixed-size slabs. The heap itself
 // never calls Vulkan: the backend allocates a slab memory object, adds it with
-// AddSlab, and frees the handles Trim or DrainAll returns.
+// AddSlab, and frees the handles Trim or DrainAll returns. Every public method
+// holds the heap's own mutex (issue #1061), so concurrent allocate, free, trim
+// and stats calls cannot corrupt the slab list or the counters.
 class VulkanSlabHeap {
 public:
     VulkanSlabHeap() = default;
@@ -106,6 +109,7 @@ public:
     }
 
     void Configure(uint64_t slab_bytes, uint64_t min_alignment) {
+        std::lock_guard<std::mutex> lock(mutex_);
         slabs_.clear();
         slab_bytes_ = slab_bytes;
         min_alignment_ = min_alignment > 0 ? min_alignment : 1;
@@ -116,6 +120,7 @@ public:
     uint64_t MinAlignment() const noexcept { return min_alignment_; }
 
     bool AddSlab(void* handle, uint64_t capacity, uint32_t* out_index) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (capacity == 0 || out_index == nullptr) return false;
         uint32_t index = static_cast<uint32_t>(slabs_.size());
         for (uint32_t i = 0; i < slabs_.size(); ++i) {
@@ -138,6 +143,7 @@ public:
     }
 
     bool Allocate(uint64_t size, uint64_t alignment, VulkanSlabAllocation* out) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (out == nullptr || size == 0) return false;
         const uint64_t align = alignment == 0 ? min_alignment_
                                               : (alignment < min_alignment_ ? min_alignment_
@@ -181,6 +187,7 @@ public:
     }
 
     bool Free(const VulkanSlabAllocation& allocation) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (allocation.slab_index >= slabs_.size()) return false;
         Slab& slab = slabs_[allocation.slab_index];
         if (!slab.active) return false;
@@ -197,12 +204,14 @@ public:
     }
 
     bool IsSlabEmpty(uint32_t slab_index) const {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (slab_index >= slabs_.size()) return false;
         const Slab& slab = slabs_[slab_index];
         return slab.active && slab.live.empty();
     }
 
     void* SlabHandle(uint32_t slab_index) const {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (slab_index >= slabs_.size() || !slabs_[slab_index].active) return nullptr;
         return slabs_[slab_index].handle;
     }
@@ -211,6 +220,7 @@ public:
     // at or below target_bytes, or every idle slab is gone when target_bytes is
     // zero. The returned handles are the memory objects the caller must free.
     VulkanSlabTrim Trim(uint64_t target_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
         VulkanSlabTrim result;
         uint64_t total_bytes = stats_.slab_bytes;
         for (uint32_t i = static_cast<uint32_t>(slabs_.size()); i > 0; --i) {
@@ -236,6 +246,7 @@ public:
     // Reports every live slab handle without touching free blocks. Used at
     // device shutdown before the device is destroyed.
     VulkanSlabTrim DrainAll() {
+        std::lock_guard<std::mutex> lock(mutex_);
         VulkanSlabTrim result;
         for (uint32_t i = 0; i < slabs_.size(); ++i) {
             Slab& slab = slabs_[i];
@@ -250,7 +261,10 @@ public:
         return result;
     }
 
-    const VulkanSlabHeapStats& Stats() const noexcept { return stats_; }
+    VulkanSlabHeapStats Stats() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stats_;
+    }
 
 private:
     struct FreeExtent {
@@ -312,6 +326,7 @@ private:
         SortAndCoalesce(extents);
     }
 
+    mutable std::mutex mutex_;
     std::vector<Slab> slabs_;
     uint64_t slab_bytes_ = 0;
     uint64_t min_alignment_ = 1;

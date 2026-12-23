@@ -8,8 +8,10 @@
 
 #include "sx_check.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/vulkan_memory_allocator.h"
@@ -23,6 +25,7 @@ using blackwall::gpu::vk::VulkanMemorySlabsEnabledValue;
 using blackwall::gpu::vk::VulkanMemoryTier;
 using blackwall::gpu::vk::VulkanSlabAllocation;
 using blackwall::gpu::vk::VulkanSlabHeap;
+using blackwall::gpu::vk::VulkanSlabHeapStats;
 using blackwall::gpu::vk::VulkanSlabTrim;
 using blackwall::gpu::vk::VulkanSparseBinding;
 using blackwall::gpu::vk::VulkanSparseVirtualArena;
@@ -35,6 +38,11 @@ void TestSwitchAndTierPlan() {
     SX_REQUIRE(!VulkanMemorySlabsEnabledValue("1 "));
     SX_REQUIRE(!VulkanMemorySlabsEnabledValue(""));
     SX_REQUIRE(!VulkanMemorySlabsEnabledValue("on"));
+    SX_REQUIRE(!VulkanMemorySlabsEnabledValue("true"));
+    SX_REQUIRE(!VulkanMemorySlabsEnabledValue("false"));
+    SX_REQUIRE(!VulkanMemorySlabsEnabledValue("off"));
+    SX_REQUIRE(!VulkanMemorySlabsEnabledValue("no"));
+    SX_REQUIRE(!VulkanMemorySlabsEnabledValue("11"));
 
     const VulkanMemoryPlan off = PlanVulkanMemory(false, true, 4096);
     SX_REQUIRE(!off.use_slab);
@@ -245,12 +253,86 @@ void TestSparseVirtualArena() {
     SX_REQUIRE(!invalid.Bind(0, 4096, 1, 0));
 }
 
+// Issue #1061: concurrent allocate, free, trim and stats calls on one shared
+// slab heap must not corrupt its slab list, live block map or counters.
+void TestConcurrentSlabStress() {
+    VulkanSlabHeap heap(64ull * 1024ull, 256ull);
+    std::atomic<uint64_t> allocated{0};
+    std::atomic<uint64_t> freed{0};
+    std::atomic<uint64_t> add_slabs{0};
+
+    auto worker = [&](int seed) {
+        const uint64_t base = static_cast<uint64_t>(seed + 1) * 0x100000ull;
+        uint64_t next_handle = 1;
+        std::vector<VulkanSlabAllocation> live;
+        live.reserve(512);
+        for (int round = 0; round < 400; ++round) {
+            if (heap.Stats().slab_count < 2) {
+                uint32_t index = 0;
+                void* handle = reinterpret_cast<void*>(base + (next_handle++) * 0x10ull);
+                if (heap.AddSlab(handle, heap.SlabBytes(), &index)) {
+                    ++add_slabs;
+                }
+            }
+            VulkanSlabAllocation allocation;
+            const uint64_t size = 256ull + static_cast<uint64_t>((round + seed) % 8) * 64ull;
+            if (heap.Allocate(size, 256ull, &allocation)) {
+                live.push_back(allocation);
+                ++allocated;
+            }
+            if ((round % 5) == 4 && !live.empty()) {
+                const VulkanSlabAllocation block = live.back();
+                live.pop_back();
+                if (heap.Free(block)) ++freed;
+            }
+            if ((round % 11) == 10) {
+                const VulkanSlabTrim trim = heap.Trim(heap.SlabBytes());
+                SX_REQUIRE(trim.slab_count == trim.handles.size());
+                SX_REQUIRE(trim.bytes == trim.slab_count * heap.SlabBytes());
+            }
+            if ((round % 7) == 6) {
+                const VulkanSlabHeapStats stats = heap.Stats();
+                SX_REQUIRE(stats.live_blocks <= stats.allocations);
+                SX_REQUIRE(stats.used_bytes <= stats.slab_bytes);
+                SX_REQUIRE(stats.slab_bytes == stats.slab_count * heap.SlabBytes());
+                SX_REQUIRE(stats.frees <= stats.allocations);
+            }
+        }
+        for (const VulkanSlabAllocation& block : live) {
+            if (heap.Free(block)) ++freed;
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) threads.emplace_back(worker, i);
+    for (std::thread& thread : threads) thread.join();
+
+    const VulkanSlabHeapStats before_trim = heap.Stats();
+    SX_REQUIRE(before_trim.live_blocks == 0);
+    SX_REQUIRE(before_trim.used_bytes == 0);
+    SX_REQUIRE(before_trim.allocations == allocated.load());
+    SX_REQUIRE(before_trim.frees == freed.load());
+    SX_REQUIRE(before_trim.allocations == before_trim.frees);
+    SX_REQUIRE(before_trim.allocations + before_trim.failed_allocations == 4u * 400u);
+    SX_REQUIRE(add_slabs.load() > 0);
+
+    const VulkanSlabTrim trimmed = heap.Trim(0);
+    SX_REQUIRE(trimmed.slab_count > 0);
+    const VulkanSlabHeapStats after_trim = heap.Stats();
+    SX_REQUIRE(after_trim.slab_count == 0);
+    SX_REQUIRE(after_trim.slab_bytes == 0);
+    SX_REQUIRE(after_trim.live_blocks == 0);
+    SX_REQUIRE(after_trim.used_bytes == 0);
+    SX_REQUIRE(after_trim.trimmed_slabs > 0);
+}
+
 }  // namespace
 
 int main() {
     TestSwitchAndTierPlan();
     TestSlabSuballocationAndTrim();
     TestSparseVirtualArena();
+    TestConcurrentSlabStress();
     std::puts("test_vulkan_memory: all checks passed");
     return 0;
 }
