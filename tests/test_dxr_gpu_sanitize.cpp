@@ -25,6 +25,7 @@
 // to say so honestly rather than pretend the round trip ran.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdio>
 #include <cstring>
@@ -1320,11 +1321,13 @@ int main() {
     RunLargeDispatch(gpu, sanitizer);
 
     // 3. The live structure round trip, where the device has DXR.
+    unsigned skipped_parts = 0;
     if (has_dxr) {
         RunStructureRoundTrip(gpu, sanitized.vertices, sanitized.indices32);
     } else {
-        std::printf(
-            "[test_dxr_gpu_sanitize] SKIP the structure round trip: the device reports no DXR\n");
+        blackwall::test::ReportSkippedPart("test_dxr_gpu_sanitize", "structure-round-trip",
+                                           "the device reports no DXR");
+        ++skipped_parts;
     }
 
     // 4. The shim's own entry, driven with the geometry both review blockers
@@ -1337,8 +1340,13 @@ int main() {
         //     DEFAULT-heap geometry.
         RunBatchedRehydrateRoundTrip(gpu, index16_buffer, vertex_buffer, index32_buffer);
     } else {
-        std::printf(
-            "[test_dxr_gpu_sanitize] SKIP the shim build: the device reports no DXR\n");
+        blackwall::test::ReportSkippedPart("test_dxr_gpu_sanitize", "shim-build",
+                                           "the device reports no DXR");
+        ++skipped_parts;
+    }
+    if (skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary("test_dxr_gpu_sanitize", 5u - skipped_parts,
+                                           skipped_parts);
     }
 
     bvh_gpu::Geometry().Clear();
@@ -1369,8 +1377,7 @@ int main() {
 #else
 
 int main() {
-    std::printf("[test_dxr_gpu_sanitize] SKIPPED: not a Windows host\n");
-    return 0;
+    return blackwall::test::ReportSkip("test_dxr_gpu_sanitize", "not a Windows host");
 }
 
 #endif  // _WIN32

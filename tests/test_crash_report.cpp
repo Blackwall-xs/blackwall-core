@@ -54,6 +54,7 @@
 #include <windows.h>
 #endif
 
+#include "skip_report.h"
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
@@ -1194,7 +1195,9 @@ int main(int argc, char** argv) {
     TestEvidenceAvTraceLockHeld();
     TestCrashReportLogAppends();
 #else
-    std::printf("[crash-report] Windows-only child report skipped on this host\n");
+    blackwall::test::ReportSkippedPart("test_crash_report", "windows-child-report",
+                                       "Windows-only child report skipped on this host");
+    blackwall::test::ReportSkipSummary("test_crash_report", 2u, 1u);
 #endif
 
     if (g_failures != 0) {

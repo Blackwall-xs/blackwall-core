@@ -2777,10 +2777,12 @@ void TestCpuFlightRecorderGapTriggerAndCooldown() {
         clock_us->fetch_add(16667, std::memory_order_relaxed);
         recorder.RecordFrame(frame, 16667, 1000);
     }
-    // Exactly at the threshold does not trigger: a gap must exceed it.
+    // Exactly at the threshold does not trigger: a gap must exceed it. The
+    // trigger decision is synchronous on the recording thread, so nothing is
+    // queued to the mailbox; the first snapshot below being frame 71 proves no
+    // snapshot was published for this frame.
     clock_us->fetch_add(16667, std::memory_order_relaxed);
     recorder.RecordFrame(70, 33500, 1000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     CHECK(capture.Count() == 0);
     CHECK(recorder.suppressed_count() == 0);
 
@@ -2798,10 +2800,12 @@ void TestCpuFlightRecorderGapTriggerAndCooldown() {
     CHECK(first.find("\nframe=71 ") != std::string::npos);
     CHECK(first.find("\nframe=7 ") == std::string::npos);
 
-    // Cooldown: a second big gap inside 1000 ms is suppressed, not queued.
+    // Cooldown: a second big gap inside 1000 ms is suppressed, not queued. The
+    // suppression counter moves on the recording thread, so the check is
+    // immediate and the second snapshot being frame 73 proves nothing was
+    // queued for frame 72.
     clock_us->fetch_add(20000, std::memory_order_relaxed);
     recorder.RecordFrame(72, 40000, 1000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     CHECK(capture.Count() == 1);
     CHECK(recorder.suppressed_count() == 1);
 
@@ -2817,10 +2821,11 @@ void TestCpuFlightRecorderGapTriggerAndCooldown() {
     CHECK(second.find("\nframe=10 ") != std::string::npos);
     CHECK(second.find("\nframe=73 ") != std::string::npos);
 
-    // Exactly at the pre-submit threshold does not trigger either.
+    // Exactly at the pre-submit threshold does not trigger either. The explicit
+    // arm below is snapshot 3 and the only armed snapshot, which proves frame 74
+    // published nothing.
     clock_us->fetch_add(2000000, std::memory_order_relaxed);
     recorder.RecordFrame(74, 16667, 20000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     CHECK(capture.Count() == 2);
 
     // An explicit arm snapshots without a gap and marks the snapshot armed.

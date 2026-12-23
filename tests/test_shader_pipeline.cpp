@@ -9,6 +9,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "skip_report.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -26,6 +27,14 @@
 #include <vector>
 
 namespace {
+
+constexpr const char* kTestName = "test_shader_pipeline";
+constexpr unsigned kTrackedParts = 30;
+
+// dxil.dll is optional: without it the containers are still lifted and checked
+// by inspection, and the two unvalidated parts are recorded through the CTest
+// skip contract and counted for the closing summary.
+unsigned g_skipped_parts = 0;
 
 void AppendLe32(std::vector<uint8_t>& buf, uint32_t v) {
     buf.push_back(static_cast<uint8_t>(v & 0xFFu));
@@ -774,7 +783,9 @@ int main() {
         // Validate with dxil.dll if available.
         DxilValidationResult vr = ValidateDxbcContainer(lifted.pc_bytecode);
         if (!vr.available) {
-            std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+            blackwall::test::ReportSkippedPart(kTestName, "lifted-dxil-validation",
+                                               "dxil.dll not found (" + vr.error + ")");
+            ++g_skipped_parts;
         } else {
             if (!vr.passed) {
                 std::cerr << "[FAIL] DXIL validation error: " << vr.error << "\n";
@@ -1805,7 +1816,9 @@ int main() {
         blackwall::dxil::DxilValidationResult vr =
             blackwall::dxil::ValidateDxbcContainer(lifted.pc_bytecode);
         if (!vr.available) {
-            std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+            blackwall::test::ReportSkippedPart(kTestName, "xdat-lifted-dxil-validation",
+                                               "dxil.dll not found (" + vr.error + ")");
+            ++g_skipped_parts;
         } else {
             if (!vr.passed) {
                 std::cerr << "[FAIL] XDAT-lifted DXIL validation error: " << vr.error << "\n";
@@ -2566,6 +2579,11 @@ int main() {
         validate(split_dxbc, "split-width table ranges");
     }
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(
+            kTestName, g_skipped_parts < kTrackedParts ? kTrackedParts - g_skipped_parts : 0u,
+            g_skipped_parts);
+    }
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }

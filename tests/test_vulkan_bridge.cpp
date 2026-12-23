@@ -16,6 +16,7 @@
 //     what a CI runner without a GPU is.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -1001,7 +1002,11 @@ int main() {
     blackwall::VulkanBackend vk;
     const blackwall::Status status = vk.Initialize();
     if (!status.ok()) {
-        std::cout << "[SKIP] translated frame on the device (" << status.message << ")\n";
+        // The ten device-free checks ran; only the live translated frame was
+        // skipped because this host offers no Vulkan device.
+        blackwall::test::ReportSkippedPart("test_vulkan_bridge", "live-translated-frame",
+                                           status.message);
+        blackwall::test::ReportSkipSummary("test_vulkan_bridge", 10u, 1u);
     } else {
         RunLiveTranslatedFrame(vk);
         vk.Shutdown();

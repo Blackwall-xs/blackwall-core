@@ -44,12 +44,21 @@
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 namespace {
 
 #undef SX_CHECK
 #undef SX_CHECK_EQ
+
+constexpr const char* kTestName = "test_d3d12_bindless_root_sig";
+constexpr unsigned kTrackedParts = 8;
+
+// The plan and live table checks always run. The optional dxil.dll validation
+// and the SM 6.6 compute state are recorded as skipped parts through the CTest
+// skip contract and counted for the closing summary.
+unsigned g_skipped_parts = 0;
 
 #define SX_CHECK(cond)                                                         \
     do {                                                                       \
@@ -1224,7 +1233,9 @@ int TestTableIndirectionMetadataBind() {
             }
             SX_CHECK(verdict.passed);
         } else {
-            std::cout << "[SKIP] dxil.dll not found (" << verdict.error << ")\n";
+            blackwall::test::ReportSkippedPart(kTestName, "dxil-validation",
+                                               "dxil.dll not found (" + verdict.error + ")");
+            ++g_skipped_parts;
         }
         D3D12XBOX_COMPUTE_PSO_DESC dxil_desc{};
         dxil_desc.RootSignatureHandle = rs;
@@ -1243,7 +1254,10 @@ int TestTableIndirectionMetadataBind() {
             }
             SX_CHECK_EQ(D3D12XboxDestroyPipelineState(live.handle, dxil_pso), 0);
         } else {
-            std::cout << "[SKIP] the host refused a cs_6_6 compute state for the metadata shader\n";
+            blackwall::test::ReportSkippedPart(kTestName, "cs-6-6-compute-state",
+                                               "the host refused a cs_6_6 compute state for the "
+                                               "metadata shader");
+            ++g_skipped_parts;
         }
     }
 
@@ -1319,6 +1333,11 @@ int main() {
     if (TestGuestComFlush() != 0) return 1;
     if (TestTableIndirectionMetadataBind() != 0) return 1;
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(
+            kTestName, g_skipped_parts < kTrackedParts ? kTrackedParts - g_skipped_parts : 0u,
+            g_skipped_parts);
+    }
     std::cout << "[PASS] test_d3d12_bindless_root_sig\n";
     return 0;
 }

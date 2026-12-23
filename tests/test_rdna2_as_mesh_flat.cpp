@@ -19,6 +19,7 @@
 // the same addresses routed to the global memory buffer when the instruction's
 // `lds` bit is clear, and to the group's shared memory when it is set.
 
+#include "skip_report.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -260,6 +261,7 @@ blackwall::rdna2::NativeProgram FlatProgram(bool lds_aperture) {
 }  // namespace
 
 int main() {
+    constexpr const char* kTestName = "test_rdna2_as_mesh_flat";
     bool dxil_available = false;
 
     // ------------------------------------------------------------------
@@ -430,7 +432,10 @@ int main() {
     }
 
     if (!dxil_available) {
-        std::cout << "[SKIP] dxil.dll is not available; the containers were built only\n";
+        blackwall::test::ReportSkippedPart(kTestName, "dxil-validation",
+                                           "dxil.dll is not available; the containers were built "
+                                           "only");
+        blackwall::test::ReportSkipSummary(kTestName, 3u, 1u);
     }
     std::cout << "[PASS] test_rdna2_as_mesh_flat\n";
     return 0;

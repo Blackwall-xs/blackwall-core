@@ -41,6 +41,7 @@
 #include <cstring>
 
 #include "blackwall/runtime/bringup_watchdog.h"
+#include "skip_report.h"
 
 namespace {
 
@@ -60,17 +61,23 @@ CRITICAL_SECTION g_lock_b;
 HANDLE g_a_entered = nullptr;
 HANDLE g_b_entered = nullptr;
 HANDLE g_stop_holding = nullptr;
-volatile LONG g_phase = 0;  // 0: each holds one lock; 1: both want the peer's
+// Manual-reset latch: the workers park on it while each holds one lock and the
+// main thread releases both into the cycle at once, so no scheduling delay is
+// guessed with a sleep.
+HANDLE g_phase_event = nullptr;
+// Each worker latches that it is about to take the peer's lock, so the scan
+// starts after both have issued the blocking acquire.
+HANDLE g_a_wanting = nullptr;
+HANDLE g_b_wanting = nullptr;
 
-// Two threads, opposite order. While g_phase is 0 they each hold their own
-// lock (a no-cycle control state); flipping the phase sends each one into the
-// lock the other holds, which is the cycle.
+// Two threads, opposite order. Before the phase latch is set they each hold
+// their own lock (a no-cycle control state); releasing the latch sends each one
+// into the lock the other holds, which is the cycle.
 DWORD WINAPI DeadlockWorkerA(void* /*parameter*/) {
     EnterCriticalSection(&g_lock_a);
     SetEvent(g_a_entered);
-    while (!g_phase) {
-        Sleep(5);
-    }
+    WaitForSingleObject(g_phase_event, INFINITE);
+    SetEvent(g_a_wanting);
     EnterCriticalSection(&g_lock_b);  // blocks: B holds it
     LeaveCriticalSection(&g_lock_b);
     LeaveCriticalSection(&g_lock_a);
@@ -81,9 +88,8 @@ DWORD WINAPI DeadlockWorkerA(void* /*parameter*/) {
 DWORD WINAPI DeadlockWorkerB(void* /*parameter*/) {
     EnterCriticalSection(&g_lock_b);
     SetEvent(g_b_entered);
-    while (!g_phase) {
-        Sleep(5);
-    }
+    WaitForSingleObject(g_phase_event, INFINITE);
+    SetEvent(g_b_wanting);
     EnterCriticalSection(&g_lock_a);  // blocks: A holds it
     LeaveCriticalSection(&g_lock_a);
     LeaveCriticalSection(&g_lock_b);
@@ -92,24 +98,29 @@ DWORD WINAPI DeadlockWorkerB(void* /*parameter*/) {
 }
 
 // The control pair: the same opposite order, but each leaves its own lock
-// before taking the peer's, so no cycle can form.
+// before taking the peer's, so no cycle can form. Both latch that they hold
+// their own lock and then park on the release event, so the scan runs while
+// both are live without a wall-clock delay inside the workers.
 CRITICAL_SECTION g_free_a;
 CRITICAL_SECTION g_free_b;
-volatile LONG g_control_done = 0;
+HANDLE g_free_a_entered = nullptr;
+HANDLE g_free_b_entered = nullptr;
+HANDLE g_free_release = nullptr;
 
 DWORD WINAPI ControlWorkerA(void* /*parameter*/) {
     EnterCriticalSection(&g_free_a);
-    Sleep(50);
+    SetEvent(g_free_a_entered);
+    WaitForSingleObject(g_free_release, INFINITE);
     LeaveCriticalSection(&g_free_a);
     EnterCriticalSection(&g_free_b);
     LeaveCriticalSection(&g_free_b);
-    InterlockedExchange(&g_control_done, 1);
     return 0;
 }
 
 DWORD WINAPI ControlWorkerB(void* /*parameter*/) {
     EnterCriticalSection(&g_free_b);
-    Sleep(50);
+    SetEvent(g_free_b_entered);
+    WaitForSingleObject(g_free_release, INFINITE);
     LeaveCriticalSection(&g_free_b);
     EnterCriticalSection(&g_free_a);
     LeaveCriticalSection(&g_free_a);
@@ -183,7 +194,6 @@ bool WctCycleDetectionWorks(unsigned* query_count, DWORD* last_error) {
     if (session) {
         WaitForSingleObject(g_probe_owned1, 5000);
         WaitForSingleObject(g_probe_owned2, 5000);
-        Sleep(200);
         const uint32_t id1 = GetThreadId(t1);
         const uint32_t id2 = GetThreadId(t2);
         for (int attempt = 0; attempt < 12 && !seen; ++attempt) {
@@ -265,6 +275,10 @@ int main() {
     }
     _putenv("BLACKWALL_WATCHDOG=0");
 
+    // Set when this host's WCT answers no cycles at all; the whole test then
+    // reports a CTest skip (77) unless a check already failed.
+    std::string skip_reason;
+
     InitializeCriticalSectionAndSpinCount(&g_lock_a, 0);
     InitializeCriticalSectionAndSpinCount(&g_lock_b, 0);
     InitializeCriticalSectionAndSpinCount(&g_free_a, 0);
@@ -272,6 +286,14 @@ int main() {
     g_a_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_b_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_stop_holding = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_phase_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_a_wanting = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_b_wanting = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_free_a_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_free_b_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_free_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(g_phase_event && g_a_wanting && g_b_wanting && g_free_a_entered &&
+          g_free_b_entered && g_free_release);
 
     HANDLE a = CreateThread(nullptr, 0, &DeadlockWorkerA, nullptr, 0, nullptr);
     HANDLE b = CreateThread(nullptr, 0, &DeadlockWorkerB, nullptr, 0, nullptr);
@@ -284,11 +306,12 @@ int main() {
     const unsigned control_found = ScanForDeadlocks(0, reports, 4);
     CHECK(control_found == 0);
 
-    // The cycle: both threads now want the lock the other holds.
-    InterlockedExchange(&g_phase, 1);
-    // Give the pair time to actually block inside EnterCriticalSection; the
-    // wait chain only shows the cycle once both waits are live.
-    Sleep(400);
+    // The cycle: both threads now want the lock the other holds. Release the
+    // latch and wait until both have issued the peer acquire, then retry the
+    // scan while the wait chain turns the two waits into a cycle.
+    SetEvent(g_phase_event);
+    CHECK(WaitForSingleObject(g_a_wanting, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(g_b_wanting, 5000) == WAIT_OBJECT_0);
     unsigned found = 0;
     for (int attempt = 0; attempt < 10 && found == 0; ++attempt) {
         found = ScanForDeadlocks(0, reports, 4);
@@ -323,12 +346,13 @@ int main() {
         unsigned probe_queries = 0;
         DWORD probe_error = 0;
         if (!WctCycleDetectionWorks(&probe_queries, &probe_error)) {
-            std::fprintf(stderr,
-                         "[f73-watchdog] SKIP: WCT reported no cycle for the "
-                         "critical-section pair in %d scans, and the mutex "
-                         "probe (%u queries, last error %lu) found none "
-                         "either; this host's WCT answers no cycles\n",
-                         10, probe_queries, (unsigned long)probe_error);
+            char reason[256] = {};
+            std::snprintf(reason, sizeof(reason),
+                          "WCT reported no cycle for the critical-section pair in %d scans, and "
+                          "the mutex probe (%u queries, last error %lu) found none either; this "
+                          "host's WCT answers no cycles",
+                          10, probe_queries, (unsigned long)probe_error);
+            skip_reason = reason;
         } else {
             CHECK(found >= 1);
         }
@@ -354,10 +378,13 @@ int main() {
         CHECK(std::strstr(line, id_text) != nullptr);
     }
 
-    // The control pair, run after the deadlock scan, reports no cycle.
+    // The control pair, run after the deadlock scan, reports no cycle. Wait
+    // until both hold their own lock before the scan, then release them.
     HANDLE ca = CreateThread(nullptr, 0, &ControlWorkerA, nullptr, 0, nullptr);
     HANDLE cb = CreateThread(nullptr, 0, &ControlWorkerB, nullptr, 0, nullptr);
     CHECK(ca && cb);
+    CHECK(WaitForSingleObject(g_free_a_entered, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(g_free_b_entered, 5000) == WAIT_OBJECT_0);
     const unsigned control_after = ScanForDeadlocks(0, reports, 4);
     // The deadlocked pair is still there, so any report found names only the
     // two known cycle threads - the control pair must never appear.
@@ -368,9 +395,11 @@ int main() {
             CHECK(id != GetThreadId(cb));
         }
     }
-    while (!g_control_done) {
-        Sleep(20);
-    }
+    SetEvent(g_free_release);
+    CHECK(WaitForSingleObject(ca, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(cb, 5000) == WAIT_OBJECT_0);
+    CloseHandle(ca);
+    CloseHandle(cb);
 
     // A threshold filters: with a threshold no stuck cycle has reached yet,
     // the same scan reports nothing.
@@ -385,12 +414,18 @@ int main() {
     std::fflush(stdout);
     // The deadlocked workers can never be joined; leave the way a stuck run
     // would, with the report already on stderr.
-    const int code = g_failures != 0 ? 1 : 0;
+    int code = g_failures != 0 ? 1 : 0;
     if (g_failures != 0) {
         std::fprintf(stderr, "[f73-watchdog] %d failure(s)\n", g_failures);
+    } else if (!skip_reason.empty()) {
+        // A failure always wins over the skip; with no failure the blind WCT
+        // host is reported through the CTest skip contract as exit code 77.
+        std::fprintf(stderr, "[f73-watchdog] skip: %s\n", skip_reason.c_str());
+        std::fflush(stderr);
+        code = blackwall::test::ReportSkip("test_f73_watchdog", skip_reason);
     } else {
         std::fprintf(stderr, "[f73-watchdog] ok\n");
     }
     std::fflush(stderr);
-    ExitProcess(code);
+    ExitProcess(static_cast<UINT>(code));
 }

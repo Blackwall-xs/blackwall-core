@@ -63,6 +63,7 @@
 #include <thread>
 #include <vector>
 
+#include "skip_report.h"
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/deferred_cmdlist.h"
@@ -77,6 +78,13 @@
 namespace gpu = blackwall::gpu;
 
 namespace {
+
+constexpr const char* kTestName = "test_d3d12_async_submit";
+constexpr unsigned kTrackedParts = 15;
+
+// Parts this host could not run (no adapters / no host D3D12) are recorded
+// through the CTest skip contract and counted for the closing summary.
+unsigned g_skipped_parts = 0;
 
 #define CHECK(cond)                                                          \
     do {                                                                     \
@@ -1338,8 +1346,9 @@ int TestLive(bool use_warp, const char* adapter_name) {
             std::cerr << "[test_d3d12_async_submit] WARP device creation failed\n";
             return 1;
         }
-        std::cout << "[test_d3d12_async_submit] no adapter for " << adapter_name
-                  << ", that half is skipped\n";
+        blackwall::test::ReportSkippedPart(kTestName, "live-discrete-adapter",
+                                           std::string("no adapter for ") + adapter_name);
+        ++g_skipped_parts;
         return 0;
     }
 
@@ -1458,9 +1467,15 @@ int main() {
     if (TestLive(true, "WARP") != 0) return 1;
     if (!prefer_warp && TestLive(false, "the discrete adapter") != 0) return 1;
 #else
-    std::cout << "[test_d3d12_async_submit] no host D3D12 on this platform, the live half is "
-                 "skipped\n";
+    blackwall::test::ReportSkippedPart(kTestName, "live-half",
+                                       "no host D3D12 on this platform, the live half is skipped");
+    ++g_skipped_parts;
 #endif
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(
+            kTestName, g_skipped_parts < kTrackedParts ? kTrackedParts - g_skipped_parts : 0u,
+            g_skipped_parts);
+    }
     std::cout << "[test_d3d12_async_submit] PASSED\n";
     return 0;
 }

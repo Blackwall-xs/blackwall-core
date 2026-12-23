@@ -511,9 +511,10 @@ jobs:
   # Issue #570: the portable Vulkan tests built standalone on a non-Windows
   # host with no display and no GPU. The quirks table, the descriptor-heap gate
   # and the udmabuf plan pass with no device; the bridge translation half runs
-  # with no device and its live half records a named skip reason in the log
-  # ("[SKIP] translated frame on the device (...) ") when the host has no
-  # Vulkan device. --verbose keeps that line in the log on a passing run.
+  # with no device and its live half records a named skip part and summary in
+  # the log ("[blackwall-skip-part] test=test_vulkan_bridge
+  # part=live-translated-frame reason=...") when the host has no Vulkan device.
+  # --verbose keeps those lines in the log on a passing run.
   vulkan-portable-linux:
     name: Vulkan portable (Linux)
     runs-on: ubuntu-latest

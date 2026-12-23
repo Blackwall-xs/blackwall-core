@@ -22,6 +22,7 @@
 #include <malloc.h>
 #include <windows.h>
 
+#include "skip_report.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/dstorage_scheduler.h"
@@ -1687,8 +1688,7 @@ int main() {
 #else
 
 int main() {
-    std::cout << "[SKIP] test_dstorage_guest (Windows only)\n";
-    return 0;
+    return blackwall::test::ReportSkip("test_dstorage_guest", "Windows only");
 }
 
 #endif

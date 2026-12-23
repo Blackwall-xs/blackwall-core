@@ -23,6 +23,7 @@
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/runtime/frame_log.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -185,6 +186,7 @@ void TestLiveFrameGpuTickSource() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    unsigned g_skipped_parts = 0;
     if (argc >= 3 && std::strcmp(argv[1], "--frame-gpu-live-child") == 0) {
         return RunFrameGpuLiveChild(argv[2]);
     }
@@ -376,8 +378,10 @@ int main(int argc, char** argv) {
         SX_REQUIRE(vblank_elapsed >= 3 * 16667 - 2000);
         SX_REQUIRE(vblank_elapsed + 2000 >=
                    static_cast<int64_t>(3 + vblank_stats.MissedFrames) * 16667);
-        std::printf("[test_d3d12_present_pacing] [SKIP] this host's output answers no "
-                    "WaitForVBlank, so the timer held the frames\n");
+        blackwall::test::ReportSkippedPart("test_d3d12_present_pacing", "vblank-path",
+                                           "this host's output answers no WaitForVBlank, so the "
+                                           "timer held the frames");
+        ++g_skipped_parts;
     }
 
     // -----------------------------------------------------------------------
@@ -522,6 +526,9 @@ int main(int argc, char** argv) {
     // fresh child process so the class B switch is read once there.
     TestLiveFrameGpuTickSource();
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary("test_d3d12_present_pacing", 5u, g_skipped_parts);
+    }
     std::printf("[test_d3d12_present_pacing] OK\n");
     return 0;
 }

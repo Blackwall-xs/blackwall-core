@@ -43,6 +43,7 @@
 
 #include <d3d12.h>
 
+#include "skip_report.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -359,9 +360,11 @@ int main() {
     // The counters are the process's, so each run is judged by how far it moved
     // them.
     if (!HostCanRunTheArena()) {
-        std::cout << "[PASS] test_d3d12_spill_arena (SKIP the live half: this host answers no "
-                     "32-lane wave, so it refuses a console compute program; the lowering half "
-                     "passed)\n";
+        blackwall::test::ReportSkippedPart("test_d3d12_spill_arena", "live-arena",
+                                           "this host answers no 32-lane wave, so it refuses a "
+                                           "console compute program; the lowering half passed");
+        blackwall::test::ReportSkipSummary("test_d3d12_spill_arena", 1u, 1u);
+        std::cout << "[PASS] test_d3d12_spill_arena (lowering half)\n";
         return 0;
     }
 

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "blackwall/gpu/diagnostic_hud_feed.h"
+#include "skip_report.h"
 #include "sx_check.h"
 
 #if defined(_WIN32)
@@ -542,7 +543,10 @@ int main() {
     if (TestShimPresentPath() != 0) return 1;
     std::cout << "[test_diagnostic_hud_feed] switch, feed, image and the shim present path passed\n";
 #else
-    std::cout << "[test_diagnostic_hud_feed] switch, feed and image cases passed; shim case skipped\n";
+    blackwall::test::ReportSkippedPart("test_diagnostic_hud_feed", "shim-present-path",
+                                       "no host D3D12 on this platform");
+    blackwall::test::ReportSkipSummary("test_diagnostic_hud_feed", 3u, 1u);
+    std::cout << "[test_diagnostic_hud_feed] switch, feed and image cases passed\n";
 #endif
     return 0;
 }

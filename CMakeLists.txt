@@ -2597,8 +2597,17 @@ set_tests_properties(
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
     test_golden_frame_corpus
+    test_vulkan_backend
+    test_dxr_gpu_sanitize
+    test_dstorage_guest
+    test_rdna2_ref_oracle
     PROPERTIES SKIP_RETURN_CODE 77
 )
+if(WIN32)
+    # test_f73_watchdog is registered only on Windows, so its skip return code
+    # is set here instead of in the cross-platform block above.
+    set_tests_properties(test_f73_watchdog PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
 # codecs a DirectStorage or audio request decodes. Device-free: structured
 # programs lifted and validated by dxil.dll with the re-lift required to be

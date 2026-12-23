@@ -10,6 +10,7 @@
 // dispatched on VulkanBackend and its storage-buffer readback is checked.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -1574,7 +1575,12 @@ constexpr uint32_t kBufferUsageStorage = 0x00000020u;
 constexpr uint32_t kDescriptorTypeStorageBuffer = 7u;
 constexpr uint32_t kShaderStageCompute = 0x00000020u;
 
-void TestLiveComputeDispatch() {
+[[maybe_unused]] constexpr const char* kTestName = "test_rdna2_spirv";
+
+// The live dispatch is one part of a test whose emitter checks are device-free;
+// a host with no Vulkan device records the skipped part and the run closes with
+// the summary line.
+bool TestLiveComputeDispatch() {
     const IrProgram program = BuildIr(ComputeScaledAddProgram());
     SpirvEmitOptions options;
     options.stage = SpirvStage::kCompute;
@@ -1592,8 +1598,8 @@ void TestLiveComputeDispatch() {
     blackwall::VulkanBackend vk;
     const Status init = vk.Initialize();
     if (!init.ok()) {
-        std::cout << "[SKIP] live compute dispatch (" << init.message << ")\n";
-        return;
+        blackwall::test::ReportSkippedPart(kTestName, "live-compute-dispatch", init.message);
+        return false;
     }
 
     constexpr uint32_t kElementCount = 256u;
@@ -1648,10 +1654,10 @@ void TestLiveComputeDispatch() {
     const Status pipe_status =
         vk.CreateComputePipeline(pipeline_desc, set_layout, pipeline);
     if (!pipe_status.ok()) {
-        std::cout << "[SKIP] live compute dispatch pipeline: "
-                  << pipe_status.message << "\n";
+        blackwall::test::ReportSkippedPart(kTestName, "live-compute-dispatch-pipeline",
+                                           pipe_status.message);
         vk.Shutdown();
-        return;
+        return false;
     }
 
     // The structured diamond and loop modules are also accepted by the device
@@ -1672,10 +1678,10 @@ void TestLiveComputeDispatch() {
         const Status cfg_status =
             vk.CreateComputePipeline(cfg_desc, set_layout, cfg_pipeline);
         if (!cfg_status.ok()) {
-            std::cout << "[SKIP] live " << name << " pipeline: "
-                      << cfg_status.message << "\n";
+            blackwall::test::ReportSkippedPart(kTestName, std::string("live-") + name + "-pipeline",
+                                               cfg_status.message);
             vk.Shutdown();
-            return;
+            return false;
         }
     }
 
@@ -1701,12 +1707,14 @@ void TestLiveComputeDispatch() {
     vk.Shutdown();
     std::cout << "[PASS] live compute dispatch: " << kElementCount
               << " elements read back from the emitted SPIR-V module\n";
+    return true;
 }
 #endif
 
 }  // namespace
 
 int main() {
+    // The emitter checks below are device-free and always run.
     TestWordEmissionAndComputeModule();
     TestAluAndSubgroupModule();
     TestCfgModules();
@@ -1718,7 +1726,9 @@ int main() {
     TestRayQueryLowering();
     TestRefusals();
 #if defined(_WIN32)
-    TestLiveComputeDispatch();
+    if (!TestLiveComputeDispatch()) {
+        blackwall::test::ReportSkipSummary(kTestName, 10u, 1u);
+    }
 #endif
     std::puts("test_rdna2_spirv: all checks passed");
     return 0;

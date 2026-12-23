@@ -504,8 +504,9 @@ configures with `-DCMAKE_BUILD_TYPE=Release` alone. The `sanitizers-linux` job
 `test_placed_shadow_slab_allocator_host`, in a separate `build-sanitize` tree
 with the address and undefined sanitizers; its configure flags and runtime
 options are listed in [docs/TESTING.md](docs/TESTING.md). The portable Vulkan tests
-pass with no display and no Vulkan device; `test_vulkan_bridge_host` prints a
-named `[SKIP]` reason in the log for its live half when no device is present.
+pass with no display and no Vulkan device; `test_vulkan_bridge_host` records a
+named `[blackwall-skip-part]` reason and skip summary in the log for its live
+half when no device is present.
 None of these targets exists on a Windows checkout, so on Windows they run only
 in CI. The gates in [§9](#9-records-where-a-decision-a-number-and-a-finding-go)
 run before every pull request whatever hardware you have.

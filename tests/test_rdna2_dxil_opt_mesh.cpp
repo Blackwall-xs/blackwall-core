@@ -28,6 +28,7 @@
 #include "blackwall/gpu/rdna2_dxil_opt.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "skip_report.h"
 #include "rdna2_soft_oracle.h"
 
 #include <algorithm>
@@ -42,6 +43,14 @@
 #include <vector>
 
 namespace {
+
+constexpr const char* kTestName = "test_rdna2_dxil_opt_mesh";
+constexpr unsigned kTrackedParts = 8;
+
+// dxil.dll is an optional validator: a host without it still builds and checks
+// the containers, and the unvalidated parts are recorded through the CTest
+// skip contract and counted for the closing summary.
+unsigned g_skipped_parts = 0;
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -1588,7 +1597,10 @@ int main() {
             }
         }
         if (validated == 0u) {
-            std::cout << "[SKIP] dxil.dll is not available; the containers were built only\n";
+            blackwall::test::ReportSkippedPart(kTestName, "optimized-dxil-validation",
+                                               "dxil.dll is not available; the containers were "
+                                               "built only");
+            ++g_skipped_parts;
         }
 
         // A program with no optimizer requested keeps its translator stream:
@@ -1681,8 +1693,10 @@ int main() {
         const blackwall::dxil::DxilValidationResult vr =
             blackwall::dxil::ValidateDxbcContainer(lifted.dxbc);
         if (!vr.available) {
-            std::cout << "[SKIP] dxil.dll is not available; mesh PSV0 parity could not be "
-                         "validated\n";
+            blackwall::test::ReportSkippedPart(kTestName, "mesh-psv0-parity",
+                                               "dxil.dll is not available; mesh PSV0 parity could "
+                                               "not be validated");
+            ++g_skipped_parts;
         } else {
             if (!vr.passed) {
                 std::cerr << "[FAIL] mesh shader with per-primitive outputs: " << vr.error
@@ -1977,6 +1991,11 @@ int main() {
     // pass tests.
     if (RunStoreProvenanceAndFiniteMulTests() != 0) return 1;
 
+    if (g_skipped_parts != 0) {
+        blackwall::test::ReportSkipSummary(
+            kTestName, g_skipped_parts < kTrackedParts ? kTrackedParts - g_skipped_parts : 0u,
+            g_skipped_parts);
+    }
     std::cout << "[PASS] test_rdna2_dxil_opt_mesh (optimizer passes, optimized shaders, mesh "
                  "PSV0 parity, register-pressure passes, DXIL barrier/LDS passes, "
                  "store-provenance and finite legacy-mul passes)\n";

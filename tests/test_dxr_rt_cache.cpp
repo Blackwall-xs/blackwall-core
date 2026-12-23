@@ -34,6 +34,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <algorithm>
 #include <atomic>
@@ -921,6 +922,9 @@ struct FenceWaitThreadState {
     ID3D12Device5* device = nullptr;
     ID3D12Fence* fence = nullptr;
     HANDLE event = nullptr;
+    // Signaled once the worker thread has started, so the test never polls for
+    // thread startup with a wall-clock delay.
+    HANDLE started_event = nullptr;
     blackwall::gpu::FenceWaitReport report{};
     uint64_t completed_at_return = 0;
     std::atomic<bool> started{false};
@@ -929,6 +933,7 @@ struct FenceWaitThreadState {
 DWORD WINAPI FenceWaitThreadProc(void* param) {
     auto* state = static_cast<FenceWaitThreadState*>(param);
     state->started.store(true);
+    SetEvent(state->started_event);
     state->report = blackwall::gpu::WaitGpuFenceSliced(state->device, state->fence, 1u,
                                                       state->event);
     state->completed_at_return = state->fence->GetCompletedValue();
@@ -949,11 +954,21 @@ void RunFenceWaitEventChecks(ID3D12Device5* device) {
     state.device = device;
     state.fence = fence;
     state.event = event;
+    state.started_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SX_REQUIRE(state.started_event != nullptr);
     HANDLE worker = CreateThread(nullptr, 0, &FenceWaitThreadProc, &state, 0, nullptr);
     SX_REQUIRE(worker != nullptr);
-    for (int i = 0; i < 5000 && !state.started.load(); ++i) Sleep(1);
+    SX_REQUIRE(WaitForSingleObject(state.started_event, 5000) == WAIT_OBJECT_0);
     SX_REQUIRE(state.started.load());
-    Sleep(100);
+    // The wait resets the stale signal before it arms the completion event.
+    // Wait for that reset to happen instead of guessing how long arming takes,
+    // then signal the fence while the worker is blocked on the event.
+    const ULONGLONG arm_deadline_ms = GetTickCount64() + 10000;
+    while (WaitForSingleObject(event, 0) == WAIT_OBJECT_0 &&
+           GetTickCount64() < arm_deadline_ms) {
+        Sleep(0);
+    }
+    SX_REQUIRE(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
     SX_REQUIRE(fence->Signal(1u) == S_OK);
     const DWORD joined = WaitForSingleObject(worker, 15000);
     CloseHandle(worker);
@@ -961,6 +976,7 @@ void RunFenceWaitEventChecks(ID3D12Device5* device) {
     SX_REQUIRE(state.report.outcome == blackwall::gpu::FenceWaitOutcome::Signalled);
     SX_REQUIRE(state.completed_at_return >= 1u);
 
+    CloseHandle(state.started_event);
     CloseHandle(event);
     fence->Release();
     std::printf("[test_dxr_rt_cache] fence wait: a stale completion signal did not "
@@ -1253,7 +1269,9 @@ int main() {
         RunShimDedupChecks(device);
         RunShimBatchAndCopyChecks(device);
     } else {
-        std::printf("[test_dxr_rt_cache] SKIP the shim dedup: the device reports no DXR\n");
+        blackwall::test::ReportSkippedPart("test_dxr_rt_cache", "live-dxr",
+                                           "the device reports no DXR");
+        blackwall::test::ReportSkipSummary("test_dxr_rt_cache", 6u, 1u);
     }
     device->Release();
 #endif
@@ -1269,6 +1287,8 @@ int main() {
     RunPoolChecks();
     RunGenerationChecks();
     RunBarrierPlanChecks();
+    blackwall::test::ReportSkippedPart("test_dxr_rt_cache", "live-dxr", "not a Windows host");
+    blackwall::test::ReportSkipSummary("test_dxr_rt_cache", 4u, 1u);
     std::printf("[test_dxr_rt_cache] PASSED (logic only, non-Windows)\n");
     return 0;
 }
