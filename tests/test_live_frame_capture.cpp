@@ -17,6 +17,7 @@
 // framebuffer and storage hash as a reference capture built from the same
 // vertices, indices, pipeline digests and calls.
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -710,6 +711,88 @@ int TestGpuFlightRecorder() {
     SX_CHECK(after.frame_count == 4);
     SX_CHECK(after.frames[0].frame == burst.frames[0].frame);
     SX_CHECK(triggered.burst_count() == 1);
+
+    // Issue #1064: an anomaly burst with the switch armed is still delivered,
+    // and the recorder stays live while the switch stays armed.
+    {
+        GpuBurstFlightRecorder armed_burst;
+        std::vector<std::string> burst_blocks;
+        armed_burst.SetSink(
+            [&burst_blocks](const std::string& text) { burst_blocks.push_back(text); });
+        armed_burst.SetSwitchArmed(true);
+        armed_burst.NoteAnomaly(capture::kGpuFlightAnomalyPresentRefused);
+        for (std::uint64_t frame = 0; frame < 4; ++frame) {
+            armed_burst.NotePass(1, 3000 + frame);
+            armed_burst.NoteCommand(static_cast<std::uint32_t>(frame), 50 + frame);
+            armed_burst.FinishFrame();
+        }
+        SX_CHECK(armed_burst.burst_count() == 1);
+        SX_CHECK(burst_blocks.size() == 1);
+        SX_CHECK(armed_burst.active());
+        SX_CHECK(burst_blocks[0].find("switch_armed=1 ") != std::string::npos);
+        SX_CHECK(burst_blocks[0].find("anomaly=2 ") != std::string::npos);
+        SX_CHECK(burst_blocks[0].find("frames=4") != std::string::npos);
+        armed_burst.SetSwitchArmed(false);
+        SX_CHECK(!armed_burst.active());
+    }
+
+    // Issue #1064: concurrent writers on the armed recorder and a snapshot
+    // reader running beside them. Every copied frame stays within the fixed
+    // bounds and every node kind stays inside the enum; a torn copy fails.
+    {
+        GpuBurstFlightRecorder concurrent;
+        concurrent.SetSwitchArmed(true);
+        constexpr int kWriterThreads = 4;
+        constexpr int kIterations = 600;
+        std::atomic<bool> done{false};
+        std::atomic<std::uint64_t> bad_snapshots{0};
+        std::thread reader([&] {
+            while (!done.load(std::memory_order_acquire)) {
+                const capture::GpuBurstSnapshot snapshot = concurrent.Snapshot();
+                if (snapshot.frame_count > capture::kGpuFlightBurstFrames) {
+                    bad_snapshots.fetch_add(1, std::memory_order_relaxed);
+                }
+                for (std::uint32_t f = 0; f < snapshot.frame_count; ++f) {
+                    const capture::GpuFlightFrame& frame = snapshot.frames[f];
+                    if (frame.node_count > capture::kGpuFlightBurstMaxNodes ||
+                        frame.pass_count > 1000000) {
+                        bad_snapshots.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    for (std::uint32_t n = 0; n < frame.node_count; ++n) {
+                        const std::uint8_t kind = static_cast<std::uint8_t>(frame.nodes[n].kind);
+                        if (kind > static_cast<std::uint8_t>(capture::GpuFlightOpKind::Pass)) {
+                            bad_snapshots.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        });
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kWriterThreads; ++t) {
+            threads.emplace_back([&concurrent, t] {
+                for (int i = 0; i < kIterations; ++i) {
+                    concurrent.NotePass(1, static_cast<std::uint64_t>(i));
+                    concurrent.NoteCommand(static_cast<std::uint32_t>(t),
+                                           static_cast<std::uint64_t>(i));
+                    concurrent.NoteBarrier(2, static_cast<std::uint64_t>(i));
+                    concurrent.FinishFrame();
+                }
+            });
+        }
+        for (std::thread& thread : threads) thread.join();
+        done.store(true, std::memory_order_release);
+        reader.join();
+        SX_CHECK(bad_snapshots.load() == 0);
+        const capture::GpuBurstSnapshot settled = concurrent.Snapshot();
+        SX_CHECK(settled.switch_armed);
+        SX_CHECK(settled.frame_count == capture::kGpuFlightBurstFrames);
+        for (std::uint32_t f = 0; f < settled.frame_count; ++f) {
+            const capture::GpuFlightFrame& frame = settled.frames[f];
+            SX_CHECK(frame.node_count <= capture::kGpuFlightBurstMaxNodes);
+        }
+        concurrent.SetSwitchArmed(false);
+        SX_CHECK(!concurrent.active());
+    }
     return 0;
 }
 

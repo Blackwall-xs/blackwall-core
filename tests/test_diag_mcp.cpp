@@ -15,13 +15,30 @@
 
 #include "sx_check.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -654,6 +671,118 @@ bool WaitControlIpcStopped() {
     return !blackwall::diag::DiagControlIpcRunning();
 }
 
+// A raw client that connects to the control endpoint and then stays idle,
+// holding the one connection the server is parked on.
+class IdleControlClient {
+public:
+    ~IdleControlClient() { Close(); }
+    IdleControlClient() = default;
+    IdleControlClient(const IdleControlClient&) = delete;
+    IdleControlClient& operator=(const IdleControlClient&) = delete;
+
+    bool Open(const std::string& endpoint) {
+#if defined(_WIN32)
+        const std::string prefix = "\\\\.\\pipe\\";
+        const std::string path =
+            endpoint.rfind(prefix, 0) == 0 ? endpoint : prefix + endpoint;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            handle_ = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+            if (handle_ != INVALID_HANDLE_VALUE) return true;
+            if (GetLastError() != ERROR_PIPE_BUSY) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+                WaitNamedPipeA(path.c_str(), 50);
+            }
+        }
+        return false;
+#else
+        const std::string path =
+            !endpoint.empty() && endpoint.front() == '/' ? endpoint
+                                                         : "/tmp/" + endpoint + ".sock";
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0) return false;
+            sockaddr_un address{};
+            address.sun_family = AF_UNIX;
+            if (path.size() >= sizeof(address.sun_path)) {
+                close(fd);
+                return false;
+            }
+            std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
+            if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+                fd_ = fd;
+                return true;
+            }
+            close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+#endif
+    }
+
+    void Close() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+void TestStopWithIdleClientConnected() {
+    EnvVarGuard endpoint("BLACKWALL_DIAG_IPC_ENDPOINT");
+    const std::string endpoint_name =
+        "blackwall-test-diag-idle-" + std::to_string(blackwall::runtime::WaitHolderProcessId());
+    endpoint.Set(endpoint_name);
+    blackwall::diag::SetControlIpcArmed(true);
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == true);
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == true);
+    IdleControlClient client;
+    SX_REQUIRE(client.Open(endpoint_name));
+
+    std::atomic<bool> stopped{false};
+    const auto started_at = std::chrono::steady_clock::now();
+    std::thread stopper([&] {
+        blackwall::diag::StopDiagControlIpc();
+        stopped.store(true, std::memory_order_release);
+    });
+    for (int attempt = 0;
+         attempt < 600 && !stopped.load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool returned = stopped.load(std::memory_order_acquire);
+    if (returned) {
+        stopper.join();
+    } else {
+        stopper.detach();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
+    client.Close();
+    SX_REQUIRE(returned);
+    SX_REQUIRE(elapsed < std::chrono::seconds(3));
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == false);
+    // A fresh start after the forced stop serves without waiting on the old
+    // endpoint's teardown.
+    SX_REQUIRE(blackwall::diag::StartDiagControlIpc() == true);
+    blackwall::diag::StopDiagControlIpc();
+    SX_REQUIRE(blackwall::diag::DiagControlIpcRunning() == false);
+    blackwall::diag::SetControlIpcArmed(false);
+}
+
 void TestLiveControlEndpoint() {
     EnvVarGuard endpoint("BLACKWALL_DIAG_IPC_ENDPOINT");
     EnvVarGuard control_switch("BLACKWALL_DIAG_IPC_CONTROL");
@@ -946,6 +1075,119 @@ void TestWaitHolderProbe() {
     SX_REQUIRE(SharedWaitHolderRing().Recorded() == before);
 }
 
+// Issue #1064: many producers writing one shared ring while a reader copies
+// snapshots, attributes waiters and lists a holder's waiters. Every row a
+// reader sees must come from a single record: a torn field mix fails the
+// encoded consistency checks below.
+void TestWaitHolderRingConcurrentProducers() {
+    using blackwall::runtime::WaitEdge;
+    using blackwall::runtime::WaitEdgeKind;
+    using blackwall::runtime::WaitHolderAttribution;
+    using blackwall::runtime::WaitHolderProcessId;
+    using blackwall::runtime::WaitHolderRing;
+    using blackwall::runtime::kWaitEdgeKindCount;
+
+    constexpr uint32_t kSlots = 8;
+    constexpr int kWriters = 8;
+    constexpr uint64_t kPerWriter = 800;
+    WaitHolderRing writer;
+    WaitHolderRing reader;
+    const std::string ring_name =
+        "blackwall-wait-holder-stress-" + std::to_string(WaitHolderProcessId());
+    SX_REQUIRE(writer.Open(ring_name, kSlots));
+    SX_REQUIRE(reader.Open(ring_name, kSlots));
+
+    auto valid_edge = [](const WaitEdge& edge) {
+        if (edge.waiter_tid < 100 || edge.sequence == 0) return false;
+        const uint64_t expected_lock =
+            (static_cast<uint64_t>(edge.waiter_tid) << 32) | 0x5A5AULL;
+        return edge.lock_id == expected_lock && edge.holder_tid == edge.waiter_tid + 1 &&
+               edge.held == 1 &&
+               edge.kind == edge.waiter_tid % kWaitEdgeKindCount &&
+               edge.waiter_rva == static_cast<uint64_t>(edge.waiter_tid) * 5 &&
+               edge.holder_rva == static_cast<uint64_t>(edge.waiter_tid) * 3 &&
+               edge.waited_us == static_cast<uint64_t>(edge.waiter_tid);
+    };
+    auto valid_attribution = [](const WaitHolderAttribution& row) {
+        if (row.waiter_tid < 100 || row.sequence == 0) return false;
+        const uint64_t expected_lock =
+            (static_cast<uint64_t>(row.waiter_tid) << 32) | 0x5A5AULL;
+        return row.lock_id == expected_lock && row.holder_tid == row.waiter_tid + 1 &&
+               row.kind == static_cast<WaitEdgeKind>(row.waiter_tid % kWaitEdgeKindCount) &&
+               row.waiter_rva == static_cast<uint64_t>(row.waiter_tid) * 5 &&
+               row.holder_rva == static_cast<uint64_t>(row.waiter_tid) * 3 &&
+               row.waited_us == static_cast<uint64_t>(row.waiter_tid);
+    };
+
+    std::atomic<bool> done{false};
+    std::atomic<uint64_t> torn{0};
+    std::atomic<uint64_t> snapshots{0};
+    std::thread reader_thread([&] {
+        WaitEdge edges[16];
+        WaitHolderAttribution attribution;
+        WaitHolderAttribution rows[16];
+        uint64_t spin = 0;
+        while (!done.load(std::memory_order_acquire)) {
+            const size_t count = reader.Snapshot(edges, 16);
+            if (count > 0) snapshots.fetch_add(1, std::memory_order_relaxed);
+            for (size_t i = 0; i < count; ++i) {
+                if (!valid_edge(edges[i])) torn.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint32_t probe_waiter = static_cast<uint32_t>(
+                100 + (spin % kWriters) * 100000 + (spin % kPerWriter));
+            if (reader.Attribute(probe_waiter, &attribution)) {
+                if (attribution.waiter_tid != probe_waiter ||
+                    !valid_attribution(attribution)) {
+                    torn.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            const uint32_t probe_holder = static_cast<uint32_t>(
+                100 + ((spin / 3) % kWriters) * 100000 + ((spin / 7) % kPerWriter) + 1);
+            const size_t row_count = reader.WaitersOf(probe_holder, rows, 16);
+            for (size_t i = 0; i < row_count; ++i) {
+                if (rows[i].holder_tid != probe_holder || !valid_attribution(rows[i])) {
+                    torn.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            ++spin;
+        }
+    });
+
+    std::vector<std::thread> producers;
+    for (int w = 0; w < kWriters; ++w) {
+        producers.emplace_back([&writer, w] {
+            const uint32_t base = static_cast<uint32_t>(100 + w * 100000);
+            for (uint64_t i = 0; i < kPerWriter; ++i) {
+                const uint32_t waiter = base + static_cast<uint32_t>(i);
+                const WaitEdgeKind kind =
+                    static_cast<WaitEdgeKind>(waiter % kWaitEdgeKindCount);
+                writer.Record(kind, waiter,
+                              (static_cast<uint64_t>(waiter) << 32) | 0x5A5AULL, waiter + 1,
+                              static_cast<uint64_t>(waiter) * 3,
+                              static_cast<uint64_t>(waiter) * 5,
+                              static_cast<uint64_t>(waiter));
+            }
+        });
+    }
+    for (std::thread& producer : producers) producer.join();
+    done.store(true, std::memory_order_release);
+    reader_thread.join();
+
+    SX_REQUIRE(torn.load() == 0);
+    SX_REQUIRE(snapshots.load() > 0);
+    const uint64_t total = static_cast<uint64_t>(kWriters) * kPerWriter;
+    SX_REQUIRE(writer.Recorded() == total);
+    SX_REQUIRE(writer.Dropped() == total - kSlots);
+    WaitEdge final_edges[kSlots];
+    SX_REQUIRE(writer.Snapshot(final_edges, kSlots) == kSlots);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        SX_REQUIRE(final_edges[i].sequence == total - kSlots + 1 + i);
+        SX_REQUIRE(valid_edge(final_edges[i]));
+    }
+    reader.Close();
+    writer.Close();
+}
+
 }  // namespace
 
 int main() {
@@ -960,7 +1202,9 @@ int main() {
     TestCallToolDirect();
     TestControlCommands();
     TestLiveControlEndpoint();
+    TestStopWithIdleClientConnected();
     TestWaitHolderProbe();
+    TestWaitHolderRingConcurrentProducers();
     std::puts("test_diag_mcp: all checks passed");
     return 0;
 }

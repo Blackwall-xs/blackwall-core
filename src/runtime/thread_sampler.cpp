@@ -5,6 +5,7 @@
 
 #include "blackwall/runtime/thread_sampler.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -12,9 +13,12 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/thread_dump.h"
+
+#include "diag_process_state.h"
 
 #if defined(_WIN32)
 
@@ -313,6 +317,9 @@ constexpr size_t kWaitRingHeaderBytes = 64;
 constexpr uint32_t kMinWaitRingSlots = 2;
 constexpr uint32_t kMaxWaitRingSlots = 4096;
 constexpr size_t kMaxAttributedWaiters = 128;
+// Set in a slot's sequence word while a producer is writing that slot, so a
+// reader never mistakes a half-written row for the record it expects.
+constexpr uint64_t kWaitEdgeWritingBit = 1ull << 63;
 
 template <typename T>
 std::atomic_ref<T> Ref(T& value) {
@@ -334,6 +341,42 @@ struct WaitHolderRing::Header {
 };
 static_assert(sizeof(WaitHolderRing::Header) == kWaitRingHeaderBytes,
               "the shared region header must stay 64 bytes");
+
+namespace {
+
+// Reads one slot only when every field came from the record named by
+// `expected`: the slot's sequence word is checked before and after the field
+// loads, so a write that starts or a wrap that overwrites the slot in between
+// rejects the copy. Answers false when the slot holds a newer record or stayed
+// busy through the bounded retry.
+bool ReadWaitEdgeStable(WaitEdge& slot, uint64_t expected, WaitEdge* out) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint64_t before = Ref(slot.sequence).load(std::memory_order_acquire);
+        if (before != expected) {
+            if ((before & kWaitEdgeWritingBit) == 0 && before > expected) return false;
+            std::this_thread::yield();
+            continue;
+        }
+        WaitEdge copy;
+        copy.sequence = expected;
+        copy.waiter_tid = Ref(slot.waiter_tid).load(std::memory_order_relaxed);
+        copy.holder_tid = Ref(slot.holder_tid).load(std::memory_order_relaxed);
+        copy.kind = Ref(slot.kind).load(std::memory_order_relaxed);
+        copy.held = Ref(slot.held).load(std::memory_order_relaxed);
+        copy.lock_id = Ref(slot.lock_id).load(std::memory_order_relaxed);
+        copy.waiter_rva = Ref(slot.waiter_rva).load(std::memory_order_relaxed);
+        copy.holder_rva = Ref(slot.holder_rva).load(std::memory_order_relaxed);
+        copy.waited_us = Ref(slot.waited_us).load(std::memory_order_relaxed);
+        const uint64_t after = Ref(slot.sequence).load(std::memory_order_acquire);
+        if (after == expected) {
+            *out = copy;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 WaitHolderRing::~WaitHolderRing() { Close(); }
 
@@ -444,38 +487,87 @@ void WaitHolderRing::Record(WaitEdgeKind kind, uint32_t waiter_tid, uint64_t loc
                             uint64_t waited_us) {
     if (!region_ || !header_ || !edges_) return;
     const uint32_t capacity = header_->slots;
-    auto head = Ref(header_->head);
-    auto rotated = Ref(header_->rotated);
-    const uint64_t sequence = head.load(std::memory_order_relaxed) + 1;
-    WaitEdge edge;
-    edge.sequence = sequence;
-    edge.waiter_tid = waiter_tid;
-    edge.holder_tid = holder_tid;
-    edge.kind = static_cast<uint32_t>(kind);
-    edge.held = holder_tid != 0 ? 1u : 0u;
-    edge.lock_id = lock_id;
-    edge.waiter_rva = waiter_rva;
-    edge.holder_rva = holder_tid != 0 ? holder_rva : 0;
-    edge.waited_us = waited_us;
-    edges_[static_cast<size_t>((sequence - 1) % capacity)] = edge;
-    head.store(sequence, std::memory_order_release);
-    if (sequence > capacity) rotated.store(sequence - capacity, std::memory_order_relaxed);
+    // Multi-producer safe: fetch_add hands every producer a unique sequence
+    // number and therefore a unique slot tenant. The slot itself is claimed
+    // with a CAS on its sequence word, so a producer one wrap later waits until
+    // the previous tenant published and a reader can reject the in-progress
+    // marker.
+    const uint64_t sequence =
+        Ref(header_->head).fetch_add(1, std::memory_order_acq_rel) + 1;
+    WaitEdge& slot = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+    const uint64_t previous = sequence > capacity ? sequence - capacity : 0;
+    uint64_t expected = previous;
+    for (;;) {
+        if (Ref(slot.sequence)
+                .compare_exchange_weak(expected, sequence | kWaitEdgeWritingBit,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+            break;
+        }
+        expected = previous;
+        std::this_thread::yield();
+    }
+    Ref(slot.waiter_tid).store(waiter_tid, std::memory_order_relaxed);
+    Ref(slot.holder_tid).store(holder_tid, std::memory_order_relaxed);
+    Ref(slot.kind).store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
+    Ref(slot.held).store(holder_tid != 0 ? 1u : 0u, std::memory_order_relaxed);
+    Ref(slot.lock_id).store(lock_id, std::memory_order_relaxed);
+    Ref(slot.waiter_rva).store(waiter_rva, std::memory_order_relaxed);
+    Ref(slot.holder_rva).store(holder_tid != 0 ? holder_rva : 0,
+                               std::memory_order_relaxed);
+    Ref(slot.waited_us).store(waited_us, std::memory_order_relaxed);
+    Ref(slot.sequence).store(sequence, std::memory_order_release);
+    if (sequence > capacity) {
+        const uint64_t candidate = sequence - capacity;
+        auto rotated = Ref(header_->rotated);
+        uint64_t current = rotated.load(std::memory_order_relaxed);
+        while (current < candidate &&
+               !rotated.compare_exchange_weak(current, candidate,
+                                              std::memory_order_relaxed)) {
+        }
+    }
 }
 
 size_t WaitHolderRing::Snapshot(WaitEdge* out, size_t cap) const {
     if (!out || cap == 0 || !header_ || !edges_) return 0;
     auto head = Ref(header_->head);
-    const uint64_t published = head.load(std::memory_order_acquire);
     const uint32_t capacity = header_->slots;
-    const uint64_t available = published < capacity ? published : capacity;
-    size_t count = static_cast<size_t>(available);
-    if (count > cap) count = cap;
-    const uint64_t first = published - count;
-    for (size_t i = 0; i < count; ++i) {
-        const uint64_t sequence = first + static_cast<uint64_t>(i) + 1;
-        out[i] = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+    // Read the published window with before+after validation. If a producer
+    // reserved a tail that is not published yet, or a wrap overwrote a slot
+    // while it was copied, retry from a fresh head.
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint64_t published = head.load(std::memory_order_acquire);
+        const uint64_t available = published < capacity ? published : capacity;
+        size_t count = static_cast<size_t>(available);
+        if (count > cap) count = cap;
+        if (count == 0) return 0;
+        const uint64_t first = published - count;
+        bool complete = true;
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t sequence = first + static_cast<uint64_t>(i) + 1;
+            WaitEdge& slot = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+            if (!ReadWaitEdgeStable(slot, sequence, &out[i])) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) return count;
+        std::this_thread::yield();
     }
-    return count;
+    // Under continuous overwrite return the newest rows that still validate,
+    // oldest first, rather than a torn window.
+    const uint64_t published = head.load(std::memory_order_acquire);
+    const uint64_t available = published < capacity ? published : capacity;
+    size_t got = 0;
+    for (uint64_t back = 0; back < available && got < cap; ++back) {
+        const uint64_t sequence = published - back;
+        WaitEdge& slot = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+        WaitEdge edge;
+        if (!ReadWaitEdgeStable(slot, sequence, &edge)) break;
+        out[got++] = edge;
+    }
+    std::reverse(out, out + got);
+    return got;
 }
 
 bool WaitHolderRing::Attribute(uint32_t waiter_tid, WaitHolderAttribution* out) const {
@@ -486,8 +578,9 @@ bool WaitHolderRing::Attribute(uint32_t waiter_tid, WaitHolderAttribution* out) 
     const uint64_t limit = published < capacity ? published : capacity;
     for (uint64_t back = 0; back < limit; ++back) {
         const uint64_t sequence = published - back;
-        const WaitEdge& edge = edges_[static_cast<size_t>((sequence - 1) % capacity)];
-        if (edge.sequence != sequence) continue;
+        WaitEdge& slot = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+        WaitEdge edge;
+        if (!ReadWaitEdgeStable(slot, sequence, &edge)) continue;
         if (edge.waiter_tid != waiter_tid || edge.held == 0) continue;
         if (out != nullptr) {
             out->sequence = edge.sequence;
@@ -516,8 +609,9 @@ size_t WaitHolderRing::WaitersOf(uint32_t holder_tid, WaitHolderAttribution* out
     size_t written = 0;
     for (uint64_t back = 0; back < limit && written < cap; ++back) {
         const uint64_t sequence = published - back;
-        const WaitEdge& edge = edges_[static_cast<size_t>((sequence - 1) % capacity)];
-        if (edge.sequence != sequence) continue;
+        WaitEdge& slot = edges_[static_cast<size_t>((sequence - 1) % capacity)];
+        WaitEdge edge;
+        if (!ReadWaitEdgeStable(slot, sequence, &edge)) continue;
         if (edge.waiter_tid == 0 || edge.held == 0) continue;
         bool already = false;
         for (size_t i = 0; i < seen_count; ++i) {
@@ -584,10 +678,12 @@ uint32_t WaitHolderProcessId() {
 
 namespace {
 
-// One atomic flag gates the hot path: with the probe off every record call is
-// a relaxed load and a return, and no shared region is ever mapped.
-std::atomic<bool> g_wait_probe_armed{false};
-std::atomic<bool> g_wait_probe_resolved{false};
+// The arming state lives in the process-shared diagnostics page, so arming the
+// probe through the live IPC in blackwall.exe arms d3d12_xs.dll and every other
+// shim loaded into the process. Bit 0 is the armed flag and bit 1 records that
+// the environment was resolved.
+constexpr uint32_t kWaitProbeArmedBit = 1u << 0;
+constexpr uint32_t kWaitProbeResolvedBit = 1u << 1;
 std::mutex g_wait_ring_mutex;
 
 bool ReadWaitProbeSwitch() {
@@ -598,22 +694,34 @@ bool ReadWaitProbeSwitch() {
 }  // namespace
 
 bool WaitHolderProbeEnabled() {
-    if (!g_wait_probe_resolved.load(std::memory_order_acquire)) {
-        g_wait_probe_armed.store(ReadWaitProbeSwitch(), std::memory_order_relaxed);
-        g_wait_probe_resolved.store(true, std::memory_order_release);
+    auto& shared = diag_process::SharedDiagState();
+    uint32_t state = shared.wait_probe_state.load(std::memory_order_acquire);
+    if ((state & kWaitProbeResolvedBit) == 0) {
+        const uint32_t chosen = (ReadWaitProbeSwitch() ? kWaitProbeArmedBit : 0u) |
+                                kWaitProbeResolvedBit;
+        uint32_t expected = state;
+        if (shared.wait_probe_state.compare_exchange_strong(
+                expected, chosen, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            state = chosen;
+        } else {
+            state = expected;
+        }
     }
-    return g_wait_probe_armed.load(std::memory_order_relaxed);
+    return (state & kWaitProbeArmedBit) != 0;
 }
 
 void SetWaitHolderProbeArmed(bool armed) {
-    g_wait_probe_armed.store(armed, std::memory_order_relaxed);
-    g_wait_probe_resolved.store(true, std::memory_order_release);
+    auto& shared = diag_process::SharedDiagState();
+    shared.wait_probe_state.store((armed ? kWaitProbeArmedBit : 0u) |
+                                      kWaitProbeResolvedBit,
+                                  std::memory_order_release);
 }
 
 WaitHolderRing& SharedWaitHolderRing() {
     static WaitHolderRing ring;
     if (ring.valid()) return ring;
-    if (!g_wait_probe_armed.load(std::memory_order_relaxed)) return ring;
+    if (!WaitHolderProbeEnabled()) return ring;
     std::lock_guard<std::mutex> lock(g_wait_ring_mutex);
     if (!ring.valid()) {
         char name[96];
@@ -627,7 +735,9 @@ WaitHolderRing& SharedWaitHolderRing() {
 void RecordWaitEdge(WaitEdgeKind kind, uint32_t waiter_tid, uint64_t lock_id,
                     uint32_t holder_tid, uint64_t holder_rva, uint64_t waiter_rva,
                     uint64_t waited_us) {
-    if (!g_wait_probe_armed.load(std::memory_order_relaxed)) return;
+    const uint32_t state =
+        diag_process::SharedDiagState().wait_probe_state.load(std::memory_order_relaxed);
+    if ((state & kWaitProbeArmedBit) == 0) return;
     SharedWaitHolderRing().Record(kind, waiter_tid, lock_id, holder_tid, holder_rva,
                                   waiter_rva, waited_us);
 }
