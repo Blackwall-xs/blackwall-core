@@ -1251,6 +1251,222 @@ int RunEffectChainExecution() {
 }
 
 // ---------------------------------------------------------------------------
+// #1114: when the host engine refuses a voice's effect chain the proxy keeps
+// the bounded 8-slot chain guest-side and runs the title's effect objects over
+// each 10 ms pass in slot order, with passthrough on any effect failure. The
+// test hook makes the proxy act as a host that refuses every chain (the chain
+// is never forwarded), so no host effect call exists on this path; the guest
+// pass and failure counters are read back from BlackwallXAudio2EffectStats.
+// ---------------------------------------------------------------------------
+int RunGuestEffectChainFallback() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_REFUSE_CHAIN", "1");
+
+    // 1. A healthy guest-side chain on a source voice and on the mastering
+    //    voice runs once per pass, honours disable/enable and parameters, keeps
+    //    the 8-slot cap, and moves the guest-side pass counter.
+    {
+        XAUDIO2_EFFECT_STATS before{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&before) == 0);
+
+        const uint32_t kBlockFrames = 480;  // 10 ms at 48000 Hz
+        SyntheticEffect fx;
+        SyntheticEffect second;
+        SyntheticEffect master_fx;
+        fx.expected_frames = kBlockFrames;
+        second.expected_frames = kBlockFrames;
+        master_fx.expected_frames = kBlockFrames;
+
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+        const EffectDescriptorLocal master_desc{&master_fx, 1, 2};
+        const EffectChainLocal master_chain{1, const_cast<EffectDescriptorLocal*>(&master_desc)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(mastering, 2, &master_chain) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};  // PCM16 stereo
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+
+        // Slot 0 starts enabled and slot 1 starts disabled, kept guest-side.
+        const EffectDescriptorLocal descs[2] = {{&fx, 1, 2}, {&second, 0, 2}};
+        const EffectChainLocal chain{2, const_cast<EffectDescriptorLocal*>(descs)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+        int32_t state = -1;
+        VCall<void, uint32_t, int32_t*>(source, 5, 0u, &state);
+        SX_CHECK(state == 1);
+        VCall<void, uint32_t, int32_t*>(source, 5, 1u, &state);
+        SX_CHECK(state == 0);
+
+        // A chain wider than the console ceiling is still refused and leaves
+        // the installed chain alone.
+        EffectDescriptorLocal wide_descs[9];
+        for (EffectDescriptorLocal& descriptor : wide_descs) descriptor = EffectDescriptorLocal{&fx, 1, 2};
+        const EffectChainLocal wide = {9, wide_descs};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &wide) == static_cast<int32_t>(0x80070057u));
+        VCall<void, uint32_t, int32_t*>(source, 5, 0u, &state);
+        SX_CHECK(state == 1);
+
+        // Parameters reach the effect object's own IXAPOParameters interface,
+        // and the disabled slot's object is not touched at all.
+        const uint8_t params[6] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
+        SX_CHECK(VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(source, 6, 0u, params, 6u, 0u) == 0);
+        SX_CHECK(fx.set_parameters_calls.load() == 1);
+        SX_CHECK(fx.param_bytes.load() == 6u);
+        for (int i = 0; i < 6; ++i) SX_CHECK(fx.observed_parameters[i] == params[i]);
+        SX_CHECK(second.lock_calls.load() == 0 && second.process_calls.load() == 0);
+        SX_CHECK(second.set_parameters_calls.load() == 0);
+
+        // 100 ms of PCM16 stereo: the voice plays it in 10 ms passes and the
+        // guest-side chain runs once per pass with the pass's block shape.
+        const std::vector<uint8_t> pcm(4800 * 4, 0);
+        Buffer buffer{};
+        buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+        buffer.audio_data = pcm.data();
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        const int passes_before = cb.pass_start.load();
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return cb.buffer_end >= 1; }));
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+        const int passes = cb.pass_start.load() - passes_before;
+        SX_CHECK(passes > 5);
+        // The first pass may slip in before the proxy records Start or after
+        // Stop returns; every other pass calls the effect exactly once.
+        SX_CHECK(fx.process_calls.load() >= passes - 1);
+        SX_CHECK(fx.process_calls.load() <= passes + 1);
+        SX_CHECK(fx.lock_calls.load() == 1);
+        SX_CHECK(fx.locked_tag.load() == 1u);  // WAVE_FORMAT_PCM
+        SX_CHECK(fx.locked_bits.load() == 16u);
+        SX_CHECK(fx.locked_rate.load() == 48000u);
+        SX_CHECK(fx.locked_in_channels.load() == 2u);
+        SX_CHECK(fx.locked_out_channels.load() == 2u);
+        SX_CHECK(fx.locked_max_frames.load() == kBlockFrames);
+        SX_CHECK(fx.last_frames.load() == kBlockFrames);
+        SX_CHECK(fx.last_flags.load() == 1u);  // XAPO_BUFFER_VALID input block
+        SX_CHECK(fx.last_enabled.load() == 1u);
+        SX_CHECK(fx.frames_ok.load() == 1);
+        SX_CHECK(second.process_calls.load() == 0);
+
+        // A mastering voice's guest-side chain runs every pass, locked as
+        // 32-bit float.
+        SX_CHECK(WaitFor([&] { return master_fx.process_calls.load() >= 2; }));
+        SX_CHECK(master_fx.locked_tag.load() == 3u);  // WAVE_FORMAT_IEEE_FLOAT
+        SX_CHECK(master_fx.locked_bits.load() == 32u);
+        SX_CHECK(master_fx.locked_rate.load() == 48000u);
+        SX_CHECK(master_fx.last_frames.load() == kBlockFrames);
+        SX_CHECK(master_fx.frames_ok.load() == 1);
+
+        // Disabling slot 0 stops its calls; enabling slot 1 starts its calls.
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 4, 0u, 0u) == 0);  // DisableEffect(0)
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 3, 1u, 0u) == 0);  // EnableEffect(1)
+        buffer.context = reinterpret_cast<void*>(uintptr_t{0x1114});
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return second.process_calls.load() >= 3; }));
+        const int fx_frozen = fx.process_calls.load();
+        SX_CHECK(WaitFor([&] { return second.process_calls.load() >= fx_frozen + 3; }));
+        SX_CHECK(fx.process_calls.load() == fx_frozen);
+        SX_CHECK(second.lock_calls.load() == 1);
+        SX_CHECK(second.frames_ok.load() == 1);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+
+        VCall<void>(source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+        XAUDIO2_EFFECT_STATS after{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&after) == 0);
+        // Every guest-side pass ran one enabled healthy slot: the pass counter
+        // equals the objects' own Process totals.
+        SX_CHECK(after.GuestPasses - before.GuestPasses ==
+                 static_cast<uint64_t>(fx.process_calls.load() + second.process_calls.load() +
+                                       master_fx.process_calls.load()));
+        SX_CHECK(after.GuestFailures == before.GuestFailures);
+        // No host effect call was made: the host engine never saw a chain and
+        // its own silent-output counters did not move.
+        SX_CHECK(after.EffectsRun == before.EffectsRun);
+        SX_CHECK(after.EffectsRefused == before.EffectsRefused);
+        SX_CHECK(after.EffectsCrashed == before.EffectsCrashed);
+    }
+
+    // 2. A faulting, throwing or refusing effect passes the block through
+    //    unchanged and is counted in GuestFailures; the rest of the chain keeps
+    //    running every pass and the guest-side pass counter matches.
+    {
+        XAUDIO2_EFFECT_STATS before{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&before) == 0);
+
+        SyntheticEffect faulting;
+        SyntheticEffect refusing;
+        SyntheticEffect throwing;
+        SyntheticEffect good;
+        faulting.fault_process = 1;
+        refusing.fail_lock = 1;
+        throwing.throw_process = 1;
+        good.expected_frames = 480;
+
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+        const EffectDescriptorLocal descs[4] = {
+            {&faulting, 1, 2}, {&refusing, 1, 2}, {&throwing, 1, 2}, {&good, 1, 2}};
+        const EffectChainLocal chain{4, const_cast<EffectDescriptorLocal*>(descs)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+
+        const std::vector<uint8_t> pcm(4800 * 4, 0);
+        Buffer buffer{};
+        buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+        buffer.audio_data = pcm.data();
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return good.process_calls.load() >= 5; }));
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+
+        // Each broken slot was called once, fell back to passthrough and is out
+        // of the chain from then on; the last slot kept running every pass over
+        // the full, unmodified block.
+        SX_CHECK(faulting.process_calls.load() == 1);
+        SX_CHECK(refusing.lock_calls.load() == 1);
+        SX_CHECK(refusing.process_calls.load() == 0);
+        SX_CHECK(throwing.process_calls.load() == 1);
+        SX_CHECK(good.process_calls.load() >= 5);
+        SX_CHECK(good.locked_in_channels.load() == 2u);
+        SX_CHECK(good.locked_out_channels.load() == 2u);
+        SX_CHECK(good.last_frames.load() == 480u);
+        SX_CHECK(good.frames_ok.load() == 1);
+        SX_CHECK(good.last_flags.load() == 1u);
+
+        VCall<void>(source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+        XAUDIO2_EFFECT_STATS after{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&after) == 0);
+        SX_CHECK(after.GuestPasses - before.GuestPasses == static_cast<uint64_t>(good.process_calls.load()));
+        SX_CHECK(after.GuestFailures - before.GuestFailures == 3u);
+        SX_CHECK(after.EffectsRun == before.EffectsRun);
+        SX_CHECK(after.EffectsRefused == before.EffectsRefused);
+        SX_CHECK(after.EffectsCrashed == before.EffectsCrashed);
+    }
+
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_REFUSE_CHAIN", "");
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // #627 review findings: async completion is serialized with flush and destroy,
 // and every accepted async buffer reports exactly one OnBufferEnd in submit
 // order, including decode failure, the completion ceiling and host refusal.
@@ -1863,6 +2079,7 @@ int main() {
     if (RunSpatialFallback() != 0) return 1;
     if (RunEffectChainForwarding() != 0) return 1;
     if (RunEffectChainExecution() != 0) return 1;
+    if (RunGuestEffectChainFallback() != 0) return 1;
     std::cout << "[test_xaudio2_guest] All guest-facing XAudio2 checks passed.\n";
     return 0;
 }
