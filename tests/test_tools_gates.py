@@ -2016,12 +2016,11 @@ class TestSanitizerCiLane(unittest.TestCase):
             self.assertIn(needle, cpu)
         xmem = self._workflow_block("xmem-mapping-linux")
         for needle in (
-            "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release\n",
+            "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON\n",
             "cmake --build build --target test_xmem_mapping_host",
             "ctest --test-dir build -R test_xmem_mapping_host --output-on-failure",
         ):
             self.assertIn(needle, xmem)
-        self.assertNotIn("WARNINGS_AS_ERRORS", xmem)
         vulkan = self._workflow_block("vulkan-portable-linux")
         for needle in (
             "test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host test_vulkan_present_ext_host",
