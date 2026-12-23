@@ -141,6 +141,21 @@ bool FrameCapArmedInEnvironment() {
     const unsigned long long parsed = std::strtoull(value, &end, 10);
     return end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull;
 }
+
+// Issue #1070: release every device the run left open (and the COM-held shim
+// state that hangs off it) while d3d10warp.dll and the rest of the host
+// graphics stack are still loaded and the Windows loader lock is not held.
+// The shim's DLL_PROCESS_DETACH leaks anything still left rather than releasing
+// D3D12 COM objects under the loader lock, where the host WARP driver's own
+// teardown can fault. No module loaded leaves this a no-op.
+void ShutdownD3D12Shim() {
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return;
+    using ShutdownD3D12ShimFn = void(BLACKWALL_GDK_CALLBACK*)();
+    const ShutdownD3D12ShimFn shutdown = reinterpret_cast<ShutdownD3D12ShimFn>(
+        GetProcAddress(shim, "BlackwallShutdownD3D12Shim"));
+    if (shutdown != nullptr) shutdown();
+}
 #endif
 
 #if defined(_WIN32)
@@ -1762,6 +1777,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 last_boot_report_.device_lost_reason = "removed";
             }
         }
+        // Issue #1070: the guest call is over and the host graphics stack is
+        // still loaded, so tear down any device the run left open before this
+        // boot returns to a process exit that would unload d3d12_xs.dll.
+        ShutdownD3D12Shim();
         if (!call_st.ok()) {
             last_boot_report_.exit_class = runtime::BootExitClass::BootError;
             publish_evidence_exit_class(kRunEvidenceExitBootError);

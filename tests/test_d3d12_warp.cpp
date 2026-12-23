@@ -6,6 +6,7 @@
 #include <iostream>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/shader_ir.h"
 
 int main() {
@@ -60,6 +61,32 @@ int main() {
     SX_REQUIRE(blackwall::InspectShaderContainer(fake_dxil, sh_info).ok());
     SX_REQUIRE(sh_info.kind == blackwall::ShaderContainerKind::Dxil);
     SX_REQUIRE(sh_info.has_raytracing_exports);
+
+#if defined(_WIN32)
+    // Issue #1070: an open shim device must be torn down by
+    // BlackwallShutdownD3D12Shim while the host graphics stack is still
+    // loaded, not from DLL_PROCESS_DETACH under the Windows loader lock.
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS shim_params{};
+    shim_params.Version = 1;
+    shim_params.PreferWarp = 1;
+    uint64_t shim_device = 0;
+    SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&shim_params, &shim_device) == 0);
+    SX_REQUIRE(shim_device != 0);
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS plane{};
+    plane.Width = 64;
+    plane.Height = 64;
+    for (int frame = 0; frame < 2; ++frame) {
+        uint64_t token = 0;
+        SX_REQUIRE(D3D12XboxWaitFrameEventX(shim_device, &token) == 0);
+        plane.Token = token;
+        SX_REQUIRE(D3D12XboxPresentX(shim_device, &plane) == 0);
+    }
+    BlackwallShutdownD3D12Shim();
+    // A second shutdown is a no-op.
+    BlackwallShutdownD3D12Shim();
+    // The device was released, so destroying its handle now reports it unknown.
+    SX_REQUIRE(D3D12XboxDestroyDevice(shim_device) == -2);
+#endif
 
     std::cout << "[test_d3d12_warp] PASSED (hash=0x" << std::hex << h1 << std::dec << ")\n";
     return 0;
