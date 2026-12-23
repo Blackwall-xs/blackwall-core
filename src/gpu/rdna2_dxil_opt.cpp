@@ -4,6 +4,7 @@
 #include "blackwall/gpu/rdna2_dxil_opt.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
@@ -2340,6 +2341,112 @@ uint32_t RayNodes::SanitizeNodeCount(uint64_t tlas_address,
     if (tlas_address == 0) return 0;
     if (declared_nodes == 0 || declared_nodes > kMaxNodes) return 0;
     return declared_nodes;
+}
+
+RayNodes::WalkResult RayNodes::SoftwareWalk(uint32_t node_count,
+                                           const float* origin, const float* dir,
+                                           float tmax, const uint32_t* tlas,
+                                           uint32_t tlas_words) noexcept {
+    // Issue #1059: the result starts as the miss the empty-TLAS edge reports,
+    // and a zero node count leaves it there without a single node read.
+    WalkResult out{};
+    out.status = 0;
+    out.best = tmax;
+    out.bary_u = 0.0f;
+    out.bary_v = 0.0f;
+    if (node_count == 0) return out;
+    const float zero_f = 0.0f;
+    const float one_f = 1.0f;
+    const float eps_f = 1e-8f;
+    const float tiny_f = 1e-20f;
+    const float t_min_f = 0.001f;
+    auto word = [&](uint32_t node, uint32_t byte_off) -> uint32_t {
+        const uint32_t at = kHeaderBytes + node * kNodeStrideBytes + byte_off;
+        const uint32_t index = at / 4u;
+        if (tlas == nullptr || index >= tlas_words) {
+            ++out.out_of_bounds_reads;
+            return 0u;
+        }
+        ++out.node_dwords_read;
+        return tlas[index];
+    };
+    auto fbits = [](uint32_t bits) -> float {
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    uint32_t status = 0;
+    float best = tmax;
+    float bary_u = 0.0f;
+    float bary_v = 0.0f;
+    for (uint32_t index = 0; index < node_count; ++index) {
+        float tmin = t_min_f;
+        float tmax_local = best;
+        for (uint32_t axis = 0; axis < 3u; ++axis) {
+            const float bmin = fbits(word(index, 4u * axis));
+            const float bmax = fbits(word(index, 12u + 4u * axis));
+            float d = dir[axis];
+            const bool near_zero = std::fabs(d) < eps_f;
+            const bool negative = d < zero_f;
+            const float signed_tiny = negative ? (zero_f - tiny_f) : tiny_f;
+            if (near_zero) d = signed_tiny;
+            const float t0 = (bmin - origin[axis]) / d;
+            const float t1 = (bmax - origin[axis]) / d;
+            const bool swap = t0 > t1;
+            const float lo = swap ? t1 : t0;
+            const float hi = swap ? t0 : t1;
+            tmin = (tmin < lo) ? lo : tmin;
+            tmax_local = (tmax_local < hi) ? tmax_local : hi;
+        }
+        const bool box_hit = (tmax_local >= tmin) && (tmax_local >= zero_f);
+        const uint32_t kind = word(index, kKindWordOffset);
+        const bool is_triangle = kind == 1u;
+        auto tri_word = [&](uint32_t k) -> float {
+            return fbits(word(index, kTriangleWordOffset + 4u * k));
+        };
+        const float v0[3] = {tri_word(0u), tri_word(1u), tri_word(2u)};
+        const float v1[3] = {tri_word(3u), tri_word(4u), tri_word(5u)};
+        const float v2[3] = {tri_word(6u), tri_word(7u), tri_word(8u)};
+        auto cross = [&](const float* a, const float* b, float* dst) {
+            dst[0] = a[1] * b[2] - a[2] * b[1];
+            dst[1] = a[2] * b[0] - a[0] * b[2];
+            dst[2] = a[0] * b[1] - a[1] * b[0];
+        };
+        auto dot = [&](const float* a, const float* b) {
+            return (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2];
+        };
+        const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+        const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+        float pvec[3];
+        cross(dir, e2, pvec);
+        const float det = dot(e1, pvec);
+        const bool nonparallel = std::fabs(det) > eps_f;
+        const float det_safe = nonparallel ? det : one_f;
+        const float inv_det = one_f / det_safe;
+        const float tvec[3] = {origin[0] - v0[0], origin[1] - v0[1], origin[2] - v0[2]};
+        const float u = dot(tvec, pvec) * inv_det;
+        const bool u_ok = (u >= zero_f) && (u <= one_f);
+        float qvec[3];
+        cross(tvec, e1, qvec);
+        const float v = dot(dir, qvec) * inv_det;
+        const bool uv_ok = (v >= zero_f) && ((u + v) <= one_f);
+        const float t = dot(e2, qvec) * inv_det;
+        const bool t_ok = (t >= t_min_f) && (t < best);
+        const bool hit = box_hit && is_triangle && nonparallel && u_ok && uv_ok && t_ok;
+        // Issue #1059: the post-iteration values the loop-exit edge hands the
+        // exit block, so the final node's hit is not lost.
+        if (hit) {
+            status = 1;
+            best = t;
+            bary_u = u;
+            bary_v = v;
+        }
+    }
+    out.status = status;
+    out.best = best;
+    out.bary_u = bary_u;
+    out.bary_v = bary_v;
+    return out;
 }
 
 }  // namespace blackwall::gpu

@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -675,6 +676,158 @@ void RunRayNodesChecks() {
     }
     std::printf("[test_dxr_rt_cache] RayNodes: software-lowered BVH traversal uses raw "
                 "buffer node reads and sanitizes a null TLAS\n");
+
+    // Issue #1059: the software walk's exit contract.  `RayNodes::SoftwareWalk`
+    // is the host reference rule the lifted DXIL repeats, so these cases pin
+    // the empty-TLAS bypass (no node word read, miss reported) and the
+    // post-iteration exit values (a hit on the final node, and on a single-node
+    // TLAS, is kept).
+    const RayNodes::WalkResult empty_walk = RayNodes::SoftwareWalk(
+        0u, nullptr, nullptr, 1e6f, nullptr, 0u);
+    SX_REQUIRE(empty_walk.status == 0u);
+    SX_REQUIRE(empty_walk.node_dwords_read == 0u);
+    SX_REQUIRE(empty_walk.out_of_bounds_reads == 0u);
+    std::printf("[test_dxr_rt_cache] RayNodes: empty TLAS returns a miss with no node "
+                "read\n");
+
+    const uint32_t kHeaderWords = RayNodes::kHeaderBytes / 4u;
+    const uint32_t kNodeWords = RayNodes::kNodeStrideBytes / 4u;
+    auto put_f32 = [](std::vector<uint32_t>& words, uint32_t at, float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        words[at] = bits;
+    };
+    auto make_tlas = [&](uint32_t nodes) {
+        std::vector<uint32_t> words(kHeaderWords + nodes * kNodeWords, 0u);
+        words[0] = nodes;
+        return words;
+    };
+    auto put_triangle_node = [&](std::vector<uint32_t>& words, uint32_t node,
+                                 const float bmin[3], const float bmax[3],
+                                 const float v0[3], const float v1[3],
+                                 const float v2[3]) {
+        const uint32_t base = kHeaderWords + node * kNodeWords;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            put_f32(words, base + i, bmin[i]);
+            put_f32(words, base + 3u + i, bmax[i]);
+        }
+        words[base + 6u] = 1u;  // kind word: triangle
+        for (uint32_t i = 0; i < 3u; ++i) {
+            put_f32(words, base + 8u + i, v0[i]);
+            put_f32(words, base + 11u + i, v1[i]);
+            put_f32(words, base + 14u + i, v2[i]);
+        }
+    };
+    // A ray down +z from (0.5, 0.5, 0).  The hit triangle sits at z = 2 and
+    // covers that point with barycentrics u = 0.125, v = 0.25.
+    const float origin[3] = {0.5f, 0.5f, 0.0f};
+    const float dir[3] = {0.0f, 0.0f, 1.0f};
+    const float ray_tmax = 1e6f;
+    const float hit_bmin[3] = {0.0f, 0.0f, 1.5f};
+    const float hit_bmax[3] = {4.0f, 2.0f, 2.5f};
+    const float hit_v0[3] = {0.0f, 0.0f, 2.0f};
+    const float hit_v1[3] = {4.0f, 0.0f, 2.0f};
+    const float hit_v2[3] = {0.0f, 2.0f, 2.0f};
+    // A node the ray never reaches: its box starts past the ray origin on x.
+    const float miss_bmin[3] = {10.0f, 10.0f, 10.0f};
+    const float miss_bmax[3] = {12.0f, 12.0f, 12.0f};
+    const float miss_v0[3] = {10.0f, 10.0f, 10.0f};
+    const float miss_v1[3] = {12.0f, 10.0f, 10.0f};
+    const float miss_v2[3] = {10.0f, 12.0f, 10.0f};
+    auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+
+    // 1) Empty TLAS: the sanitized zero count reports a miss and reads no node
+    //    word, even when a node table follows the header.
+    {
+        const std::vector<uint32_t> tlas = make_tlas(1u);
+        SX_REQUIRE(RayNodes::SanitizeNodeCount(0u, 1u) == 0u);
+        const RayNodes::WalkResult walk = RayNodes::SoftwareWalk(
+            0u, origin, dir, ray_tmax, tlas.data(),
+            static_cast<uint32_t>(tlas.size()));
+        SX_REQUIRE(walk.status == 0u);
+        SX_REQUIRE(walk.best == ray_tmax);
+        SX_REQUIRE(walk.bary_u == 0.0f);
+        SX_REQUIRE(walk.bary_v == 0.0f);
+        SX_REQUIRE(walk.node_dwords_read == 0u);
+        SX_REQUIRE(walk.out_of_bounds_reads == 0u);
+    }
+
+    // 2) Single-node TLAS hit: status, best and both barycentrics come out.
+    {
+        std::vector<uint32_t> tlas = make_tlas(1u);
+        put_triangle_node(tlas, 0u, hit_bmin, hit_bmax, hit_v0, hit_v1, hit_v2);
+        const RayNodes::WalkResult walk = RayNodes::SoftwareWalk(
+            1u, origin, dir, ray_tmax, tlas.data(),
+            static_cast<uint32_t>(tlas.size()));
+        SX_REQUIRE(walk.status == 1u);
+        SX_REQUIRE(near(walk.best, 2.0f));
+        SX_REQUIRE(near(walk.bary_u, 0.125f));
+        SX_REQUIRE(near(walk.bary_v, 0.25f));
+        SX_REQUIRE(walk.out_of_bounds_reads == 0u);
+        // A single-node TLAS the ray misses stays a miss with the ray tmax.
+        std::vector<uint32_t> miss_tlas = make_tlas(1u);
+        put_triangle_node(miss_tlas, 0u, miss_bmin, miss_bmax, miss_v0, miss_v1,
+                          miss_v2);
+        const RayNodes::WalkResult miss = RayNodes::SoftwareWalk(
+            1u, origin, dir, ray_tmax, miss_tlas.data(),
+            static_cast<uint32_t>(miss_tlas.size()));
+        SX_REQUIRE(miss.status == 0u);
+        SX_REQUIRE(miss.best == ray_tmax);
+    }
+
+    // 3) Multi-node TLAS: a hit on the final node is reported, not lost on the
+    //    way out.  This is the case the pre-iteration exit wiring dropped.
+    {
+        std::vector<uint32_t> tlas = make_tlas(3u);
+        put_triangle_node(tlas, 0u, miss_bmin, miss_bmax, miss_v0, miss_v1, miss_v2);
+        put_triangle_node(tlas, 1u, miss_bmin, miss_bmax, miss_v0, miss_v1, miss_v2);
+        put_triangle_node(tlas, 2u, hit_bmin, hit_bmax, hit_v0, hit_v1, hit_v2);
+        const RayNodes::WalkResult walk = RayNodes::SoftwareWalk(
+            3u, origin, dir, ray_tmax, tlas.data(),
+            static_cast<uint32_t>(tlas.size()));
+        SX_REQUIRE(walk.status == 1u);
+        SX_REQUIRE(near(walk.best, 2.0f));
+        SX_REQUIRE(near(walk.bary_u, 0.125f));
+        SX_REQUIRE(near(walk.bary_v, 0.25f));
+        SX_REQUIRE(walk.out_of_bounds_reads == 0u);
+    }
+
+    // 4) Multi-node TLAS: an earlier hit survives trailing miss nodes, and a
+    //    farther hit on the final node does not replace a nearer one.
+    {
+        std::vector<uint32_t> tlas = make_tlas(3u);
+        put_triangle_node(tlas, 0u, hit_bmin, hit_bmax, hit_v0, hit_v1, hit_v2);
+        put_triangle_node(tlas, 1u, miss_bmin, miss_bmax, miss_v0, miss_v1, miss_v2);
+        put_triangle_node(tlas, 2u, miss_bmin, miss_bmax, miss_v0, miss_v1, miss_v2);
+        const RayNodes::WalkResult first = RayNodes::SoftwareWalk(
+            3u, origin, dir, ray_tmax, tlas.data(),
+            static_cast<uint32_t>(tlas.size()));
+        SX_REQUIRE(first.status == 1u);
+        SX_REQUIRE(near(first.best, 2.0f));
+        SX_REQUIRE(near(first.bary_u, 0.125f));
+        SX_REQUIRE(near(first.bary_v, 0.25f));
+
+        // The nearer hit is on node 0, the farther triangle at z = 4 on node 2.
+        const float far_bmin[3] = {0.0f, 0.0f, 3.5f};
+        const float far_bmax[3] = {4.0f, 2.0f, 4.5f};
+        const float far_v0[3] = {0.0f, 0.0f, 4.0f};
+        const float far_v1[3] = {4.0f, 0.0f, 4.0f};
+        const float far_v2[3] = {0.0f, 2.0f, 4.0f};
+        std::vector<uint32_t> nearer = make_tlas(3u);
+        put_triangle_node(nearer, 0u, hit_bmin, hit_bmax, hit_v0, hit_v1, hit_v2);
+        put_triangle_node(nearer, 1u, miss_bmin, miss_bmax, miss_v0, miss_v1,
+                          miss_v2);
+        put_triangle_node(nearer, 2u, far_bmin, far_bmax, far_v0, far_v1, far_v2);
+        const RayNodes::WalkResult kept = RayNodes::SoftwareWalk(
+            3u, origin, dir, ray_tmax, nearer.data(),
+            static_cast<uint32_t>(nearer.size()));
+        SX_REQUIRE(kept.status == 1u);
+        SX_REQUIRE(near(kept.best, 2.0f));
+        SX_REQUIRE(near(kept.bary_u, 0.125f));
+        SX_REQUIRE(near(kept.bary_v, 0.25f));
+    }
+    std::printf("[test_dxr_rt_cache] RayNodes: empty bypass, single-node hit and "
+                "final-node hit exit values\n");
 }
 
 }  // namespace
