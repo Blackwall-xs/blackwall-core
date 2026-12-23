@@ -605,6 +605,30 @@ inline void ApplyPresentTimingSample(VulkanPresentTelemetry& telemetry,
     }
 }
 
+// Issue #1061: runner on/off switches arm only on the exact value "1", so
+// "false", "off", "no", "0" and an unset variable all leave them disabled.
+inline bool EnvSwitchExactOneValue(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+// Issue #1061: what happens to the fence and the acquire/render semaphores of
+// a swapchain submit once the submit/wait pair returns. A submit that never
+// reached the queue can be destroyed at once; a completed wait hands the
+// render semaphore to the swapchain; a timed-out or failed wait might still be
+// in flight on the GPU, so the objects must be retired, never destroyed.
+enum class SwapchainSyncAction : uint8_t {
+    DestroyNow = 0,
+    RetireDeferred = 1,
+    AdoptRendered = 2,
+};
+
+inline SwapchainSyncAction DecideSwapchainSyncAction(bool submitted,
+                                                     bool wait_succeeded) {
+    if (!submitted) return SwapchainSyncAction::DestroyNow;
+    return wait_succeeded ? SwapchainSyncAction::AdoptRendered
+                          : SwapchainSyncAction::RetireDeferred;
+}
+
 }  // namespace vk
 }  // namespace gpu
 

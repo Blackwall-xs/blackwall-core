@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -2015,6 +2016,23 @@ struct VulkanBackend::Impl {
     uint64_t trimmed_slabs = 0;
     uint64_t trimmed_bytes = 0;
     uint64_t sparse_bound_bytes = 0;
+    // Issue #1061: one mutex guards both slab heaps and their allocation and
+    // trim counters across concurrent allocate, free, trim and stats calls.
+    mutable std::mutex heap_mutex;
+    // Cached at Initialize so the hot path never calls std::getenv.
+    bool slabs_enabled_cached = false;
+
+    // Issue #1061: swapchain sync objects whose submit reached the queue but
+    // whose fence wait timed out or failed. They may still be referenced by
+    // the GPU, so they are destroyed only after a later wait sees the fence
+    // signal, or at device teardown.
+    struct RetiredSwapchainSync {
+        VkFence fence = nullptr;
+        VkSemaphore acquired = nullptr;
+        VkSemaphore rendered = nullptr;
+    };
+    std::mutex retired_sync_mutex;
+    std::vector<RetiredSwapchainSync> retired_sync;
 
     struct MemoryAllocation {
         void* memory = nullptr;
@@ -2024,9 +2042,12 @@ struct VulkanBackend::Impl {
         uint8_t pool = 0;
     };
 
-    bool SlabsEnabled() const {
+    bool SlabsEnabled() const { return slabs_enabled_cached; }
+
+    void RefreshSlabsEnabled() {
         const char* value = std::getenv(gpu::vk::kVulkanMemorySlabsEnvVar);
-        return value != nullptr && gpu::vk::VulkanMemorySlabsEnabledValue(value);
+        slabs_enabled_cached =
+            value != nullptr && gpu::vk::VulkanMemorySlabsEnabledValue(value);
     }
 
     bool AllocateResourceMemory(bool host_visible, bool device_local,
@@ -2036,6 +2057,7 @@ struct VulkanBackend::Impl {
         const gpu::vk::VulkanMemoryPlan plan =
             gpu::vk::PlanVulkanMemory(SlabsEnabled(), host_visible, reqs.size);
         if (plan.use_slab && alloc_mem && free_mem) {
+            std::lock_guard<std::mutex> heap_lock(heap_mutex);
             gpu::vk::VulkanSlabHeap* heap = nullptr;
             uint32_t type = 0xFFFFFFFFu;
             bool type_valid = false;
@@ -2118,7 +2140,10 @@ struct VulkanBackend::Impl {
         out->size = reqs.size;
         out->slab_index = 0;
         out->pool = 0;
-        direct_allocations++;
+        {
+            std::lock_guard<std::mutex> heap_lock(heap_mutex);
+            direct_allocations++;
+        }
         return true;
     }
 
@@ -2135,10 +2160,49 @@ struct VulkanBackend::Impl {
         allocation.slab_index = slab_index;
         allocation.offset = offset;
         allocation.size = size;
+        std::lock_guard<std::mutex> heap_lock(heap_mutex);
         if (pool == 2) {
             rebar_heap.Free(allocation);
         } else {
             card_heap.Free(allocation);
+        }
+    }
+
+    // Issue #1061: defer destruction of sync objects that may still be in
+    // flight on the GPU after a timed-out or failed fence wait.
+    void RetireSwapchainSync(VkFence fence, VkSemaphore acquired, VkSemaphore rendered) {
+        std::lock_guard<std::mutex> lock(retired_sync_mutex);
+        retired_sync.push_back(RetiredSwapchainSync{fence, acquired, rendered});
+    }
+
+    // Destroys retired sync objects whose fence has signaled. Entries still in
+    // flight stay retired unless destroy_unsignaled is set (device teardown).
+    void ReapRetiredSwapchainSync(uint64_t timeout_ns, bool destroy_unsignaled) {
+        std::vector<RetiredSwapchainSync> pending;
+        {
+            std::lock_guard<std::mutex> lock(retired_sync_mutex);
+            pending.swap(retired_sync);
+        }
+        for (const RetiredSwapchainSync& entry : pending) {
+            bool signaled = true;
+            if (entry.fence != nullptr && device != nullptr && wait_for_fences != nullptr) {
+                signaled =
+                    wait_for_fences(device, 1, &entry.fence, 1u, timeout_ns) == VK_SUCCESS;
+            }
+            if (!signaled && !destroy_unsignaled) {
+                std::lock_guard<std::mutex> lock(retired_sync_mutex);
+                retired_sync.push_back(entry);
+                continue;
+            }
+            if (entry.fence != nullptr && destroy_fence != nullptr) {
+                destroy_fence(device, entry.fence, nullptr);
+            }
+            if (entry.acquired != nullptr && destroy_semaphore != nullptr) {
+                destroy_semaphore(device, entry.acquired, nullptr);
+            }
+            if (entry.rendered != nullptr && destroy_semaphore != nullptr) {
+                destroy_semaphore(device, entry.rendered, nullptr);
+            }
         }
     }
     // Issue #1006: HDR metadata and present wait/timing entry points.
@@ -2356,11 +2420,11 @@ int32_t FindMemoryType(VkPhysicalDevice physical_device,
     return fallback;
 }
 
-// Issue #1006: an on/off runner switch: any non-empty value that does not
-// start with '0' arms it, matching BLACKWALL_HDR10.
+// Issue #1006: an on/off runner switch. Issue #1061: only the exact value "1"
+// arms it, so "false", "off", "no" and other non-"1" values stay disabled.
 bool EnvSwitchEnabled(const char* name) {
     const char* value = name != nullptr ? std::getenv(name) : nullptr;
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
+    return gpu::vk::EnvSwitchExactOneValue(value);
 }
 
 // A monotonic nanosecond clock for the present wait telemetry.
@@ -3681,6 +3745,8 @@ Status VulkanBackend::Initialize() {
     // Issue #1005: configure the two slab tiers and choose their memory types.
     // Card memory must be device local and not host visible; ReBAR/upload
     // memory is host visible and coherent, preferring a device-local heap.
+    // Issue #1061: the slab switch is read once here and cached on Impl.
+    impl_->RefreshSlabsEnabled();
     impl_->card_heap.Configure(gpu::vk::kVulkanDeviceLocalSlabBytes, 256u);
     impl_->rebar_heap.Configure(gpu::vk::kVulkanReBarSlabBytes, gpu::vk::kVulkanSparsePage64K);
     impl_->card_memory_type = 0xFFFFFFFFu;
@@ -3718,10 +3784,13 @@ Status VulkanBackend::Initialize() {
             impl_->rebar_memory_type_valid = true;
         }
     }
-    impl_->suballocated_allocations = 0;
-    impl_->direct_allocations = 0;
-    impl_->trimmed_slabs = 0;
-    impl_->trimmed_bytes = 0;
+    {
+        std::lock_guard<std::mutex> heap_lock(impl_->heap_mutex);
+        impl_->suballocated_allocations = 0;
+        impl_->direct_allocations = 0;
+        impl_->trimmed_slabs = 0;
+        impl_->trimmed_bytes = 0;
+    }
     impl_->sparse_bound_bytes = 0;
 
     // Issue #1003: one monotonic timeline semaphore per queue. It starts at 0
@@ -3757,12 +3826,23 @@ void VulkanBackend::Shutdown() {
     }
     impl_->queue_timeline = nullptr;
     impl_->queue_timeline_value = 0;
+    if (impl_->device) {
+        // Issue #1061: retired swapchain sync objects are waited on and
+        // destroyed before the device itself goes away.
+        impl_->ReapRetiredSwapchainSync(5000000000ull, true);
+    }
     if (impl_->device && impl_->free_mem) {
-        for (gpu::vk::VulkanSlabHeap* heap : {&impl_->card_heap, &impl_->rebar_heap}) {
-            const gpu::vk::VulkanSlabTrim drained = heap->DrainAll();
-            for (void* handle : drained.handles) {
-                impl_->free_mem(impl_->device, static_cast<VkDeviceMemory>(handle), nullptr);
+        std::vector<void*> drained_handles;
+        {
+            std::lock_guard<std::mutex> heap_lock(impl_->heap_mutex);
+            for (gpu::vk::VulkanSlabHeap* heap : {&impl_->card_heap, &impl_->rebar_heap}) {
+                const gpu::vk::VulkanSlabTrim drained = heap->DrainAll();
+                drained_handles.insert(drained_handles.end(), drained.handles.begin(),
+                                       drained.handles.end());
             }
+        }
+        for (void* handle : drained_handles) {
+            impl_->free_mem(impl_->device, static_cast<VkDeviceMemory>(handle), nullptr);
         }
     }
     if (impl_->device && impl_->destroy_device) {
@@ -5959,17 +6039,20 @@ Status VulkanBackend::ReadTimeline(uint64_t* out_value) {
 VulkanBackend::MemoryStats VulkanBackend::GetMemoryStats() const noexcept {
     MemoryStats stats;
     if (!impl_) return stats;
-    const auto& card = impl_->card_heap.Stats();
-    const auto& rebar = impl_->rebar_heap.Stats();
-    stats.slab_count = card.slab_count + rebar.slab_count;
-    stats.slab_bytes = card.slab_bytes + rebar.slab_bytes;
-    stats.used_bytes = card.used_bytes + rebar.used_bytes;
-    stats.suballocated_allocations = impl_->suballocated_allocations;
-    stats.direct_allocations = impl_->direct_allocations;
-    stats.trimmed_slabs = impl_->trimmed_slabs;
-    stats.trimmed_bytes = impl_->trimmed_bytes;
-    stats.sparse_bound_bytes = impl_->sparse_bound_bytes;
-    stats.slabs_enabled = impl_->SlabsEnabled();
+    {
+        std::lock_guard<std::mutex> heap_lock(impl_->heap_mutex);
+        const gpu::vk::VulkanSlabHeapStats card = impl_->card_heap.Stats();
+        const gpu::vk::VulkanSlabHeapStats rebar = impl_->rebar_heap.Stats();
+        stats.slab_count = card.slab_count + rebar.slab_count;
+        stats.slab_bytes = card.slab_bytes + rebar.slab_bytes;
+        stats.used_bytes = card.used_bytes + rebar.used_bytes;
+        stats.suballocated_allocations = impl_->suballocated_allocations;
+        stats.direct_allocations = impl_->direct_allocations;
+        stats.trimmed_slabs = impl_->trimmed_slabs;
+        stats.trimmed_bytes = impl_->trimmed_bytes;
+        stats.sparse_bound_bytes = impl_->sparse_bound_bytes;
+        stats.slabs_enabled = impl_->SlabsEnabled();
+    }
     stats.sparse_binding_enabled = adapter_info_.sparse_binding_enabled;
     return stats;
 }
@@ -5982,27 +6065,35 @@ Status VulkanBackend::TrimMemory(uint64_t target_bytes) {
     if (!impl.free_mem) {
         return Status::Error(StatusCode::DeviceError, "Missing Vulkan free function");
     }
-    auto apply = [&](gpu::vk::VulkanSlabHeap& heap, uint64_t heap_target) {
-        const gpu::vk::VulkanSlabTrim trim = heap.Trim(heap_target);
-        for (void* handle : trim.handles) {
-            impl.free_mem(impl.device, static_cast<VkDeviceMemory>(handle), nullptr);
+    std::vector<void*> trimmed_handles;
+    {
+        std::lock_guard<std::mutex> heap_lock(impl.heap_mutex);
+        auto apply = [&](gpu::vk::VulkanSlabHeap& heap, uint64_t heap_target) {
+            const gpu::vk::VulkanSlabTrim trim = heap.Trim(heap_target);
+            trimmed_handles.insert(trimmed_handles.end(), trim.handles.begin(),
+                                   trim.handles.end());
+            impl.trimmed_slabs += trim.slab_count;
+            impl.trimmed_bytes += trim.bytes;
+        };
+        if (target_bytes == 0) {
+            apply(impl.rebar_heap, 0);
+            apply(impl.card_heap, 0);
+        } else {
+            const uint64_t total = impl.rebar_heap.Stats().slab_bytes +
+                                   impl.card_heap.Stats().slab_bytes;
+            if (total > target_bytes) {
+                apply(impl.rebar_heap, target_bytes);
+                const uint64_t rebar_now = impl.rebar_heap.Stats().slab_bytes;
+                const uint64_t card_target =
+                    target_bytes > rebar_now ? target_bytes - rebar_now : 0;
+                apply(impl.card_heap, card_target);
+            }
         }
-        impl.trimmed_slabs += trim.slab_count;
-        impl.trimmed_bytes += trim.bytes;
-    };
-    if (target_bytes == 0) {
-        apply(impl.rebar_heap, 0);
-        apply(impl.card_heap, 0);
-    } else {
-        const uint64_t total = impl.rebar_heap.Stats().slab_bytes +
-                               impl.card_heap.Stats().slab_bytes;
-        if (total > target_bytes) {
-            apply(impl.rebar_heap, target_bytes);
-            const uint64_t rebar_now = impl.rebar_heap.Stats().slab_bytes;
-            const uint64_t card_target =
-                target_bytes > rebar_now ? target_bytes - rebar_now : 0;
-            apply(impl.card_heap, card_target);
-        }
+    }
+    // The trimmed slabs are already detached from both heaps, so the backend
+    // memory objects can be released without holding the heap mutex.
+    for (void* handle : trimmed_handles) {
+        impl.free_mem(impl.device, static_cast<VkDeviceMemory>(handle), nullptr);
     }
     return Status::Ok();
 }
@@ -7517,27 +7608,45 @@ Status VulkanBackend::SubmitAndWaitForSwapchain(CommandList& list, Swapchain& ch
         impl.destroy_semaphore(impl.device, rendered, nullptr);
         return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
     }
+    // Issue #1061: reap any previously retired sync objects that have since
+    // completed, then submit and wait.
+    impl.ReapRetiredSwapchainSync(0ull, false);
     const VkSemaphore acquired = static_cast<VkSemaphore>(chain.semaphore_);
     const VkCommandBuffer cmd = static_cast<VkCommandBuffer>(list.handle_);
     VkResult vr = impl.SubmitSwapchain(cmd, acquired, rendered, fence);
-    if (vr == VK_SUCCESS) {
+    const bool submitted = vr == VK_SUCCESS;
+    if (submitted) {
         vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
     }
-    impl.destroy_fence(impl.device, fence, nullptr);
-    // The acquire semaphore has been waited on and the render finished
-    // semaphore is what the next present waits for.
-    impl.destroy_semaphore(impl.device, acquired, nullptr);
+    const gpu::vk::SwapchainSyncAction sync_action =
+        gpu::vk::DecideSwapchainSyncAction(submitted, vr == VK_SUCCESS);
     chain.semaphore_ = nullptr;
-    if (vr != VK_SUCCESS) {
+    if (sync_action == gpu::vk::SwapchainSyncAction::AdoptRendered) {
+        impl.destroy_fence(impl.device, fence, nullptr);
+        // The acquire semaphore has been waited on and the render finished
+        // semaphore is what the next present waits for.
+        impl.destroy_semaphore(impl.device, acquired, nullptr);
+        if (chain.render_finished_) {
+            impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.render_finished_),
+                                   nullptr);
+        }
+        chain.render_finished_ = rendered;
+        return Status::Ok();
+    }
+    if (sync_action == gpu::vk::SwapchainSyncAction::DestroyNow) {
+        // The submit never reached the queue, so no GPU work references the
+        // fence or the semaphores and destroying them now is safe.
+        impl.destroy_fence(impl.device, fence, nullptr);
+        impl.destroy_semaphore(impl.device, acquired, nullptr);
         impl.destroy_semaphore(impl.device, rendered, nullptr);
         return Status::Error(StatusCode::DeviceError, "the Vulkan submit failed");
     }
-    if (chain.render_finished_) {
-        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.render_finished_),
-                               nullptr);
-    }
-    chain.render_finished_ = rendered;
-    return Status::Ok();
+    // Issue #1061: the submit was queued but the fence wait timed out or
+    // failed. The command buffer may still be in flight, so the fence and
+    // both semaphores are retired and only destroyed once a later wait sees
+    // the fence signal (or at device teardown).
+    impl.RetireSwapchainSync(fence, acquired, rendered);
+    return Status::Error(StatusCode::DeviceError, "the Vulkan submit failed");
 }
 
 Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {

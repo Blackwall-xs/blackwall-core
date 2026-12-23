@@ -10,8 +10,10 @@
 
 #include "sx_check.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #include "blackwall/gpu/vulkan_backend.h"
 
@@ -20,7 +22,9 @@ namespace {
 using blackwall::VulkanPresentTelemetry;
 using blackwall::gpu::vk::ApplyPresentTimingSample;
 using blackwall::gpu::vk::ApplyPresentWaitResult;
+using blackwall::gpu::vk::DecideSwapchainSyncAction;
 using blackwall::gpu::vk::DefaultHdr10Metadata;
+using blackwall::gpu::vk::EnvSwitchExactOneValue;
 using blackwall::gpu::vk::HdrMasteringMetadata;
 using blackwall::gpu::vk::HdrSwapchainCaps;
 using blackwall::gpu::vk::HdrSwapchainPlan;
@@ -36,6 +40,7 @@ using blackwall::gpu::vk::PlanPresentTiming;
 using blackwall::gpu::vk::PresentTimingCaps;
 using blackwall::gpu::vk::PresentTimingPlan;
 using blackwall::gpu::vk::PresentWaitOutcome;
+using blackwall::gpu::vk::SwapchainSyncAction;
 using blackwall::gpu::vk::SwapchainSurfaceFormat;
 
 void TestHdrSurfaceNegotiationAndFallback() {
@@ -328,6 +333,94 @@ void TestPresentTelemetryHelpers() {
     SX_REQUIRE(telemetry.last_present_time_ns == 2000000000u);
 }
 
+const char* ReadSwitchEnv(const char* name, char** owned) {
+#if defined(_WIN32)
+    *owned = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(owned, &length, name) != 0) return nullptr;
+    return *owned;
+#else
+    (void)owned;
+    return std::getenv(name);
+#endif
+}
+
+void FreeSwitchEnv(char* owned) {
+#if defined(_WIN32)
+    std::free(owned);
+#else
+    (void)owned;
+#endif
+}
+
+// Issue #1061: the present timing switch arms only on the exact value "1";
+// "false", "off", "no" and other non-"1" values leave it disabled.
+void TestPresentTimingSwitchExactOne() {
+    SX_REQUIRE(EnvSwitchExactOneValue("1"));
+    SX_REQUIRE(!EnvSwitchExactOneValue(nullptr));
+    SX_REQUIRE(!EnvSwitchExactOneValue(""));
+    SX_REQUIRE(!EnvSwitchExactOneValue("0"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("false"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("off"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("no"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("true"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("on"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("1 "));
+    SX_REQUIRE(!EnvSwitchExactOneValue(" 1"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("01"));
+    SX_REQUIRE(!EnvSwitchExactOneValue("10"));
+
+    auto set_switch = [](const char* value) {
+#if defined(_WIN32)
+        _putenv_s("BLACKWALL_VULKAN_PRESENT_TIMING", value);
+#else
+        setenv("BLACKWALL_VULKAN_PRESENT_TIMING", value, 1);
+#endif
+    };
+    const char* const disabled_values[] = {"false", "off", "no",
+                                           "0",     "true", "on", ""};
+    for (const char* value : disabled_values) {
+        set_switch(value);
+        char* owned = nullptr;
+        const char* env = ReadSwitchEnv("BLACKWALL_VULKAN_PRESENT_TIMING", &owned);
+        SX_REQUIRE(!EnvSwitchExactOneValue(env));
+        PresentTimingCaps caps = AllPresentTimingCaps();
+        caps.timing_switch_enabled = EnvSwitchExactOneValue(env);
+        const PresentTimingPlan plan = PlanPresentTiming(caps);
+        SX_REQUIRE(!plan.enable_present_wait);
+        SX_REQUIRE(!plan.enable_present_timing);
+        SX_REQUIRE(!plan.record_telemetry);
+        FreeSwitchEnv(owned);
+    }
+    set_switch("1");
+    {
+        char* owned = nullptr;
+        const char* armed = ReadSwitchEnv("BLACKWALL_VULKAN_PRESENT_TIMING", &owned);
+        SX_REQUIRE(EnvSwitchExactOneValue(armed));
+        PresentTimingCaps armed_caps = AllPresentTimingCaps();
+        armed_caps.timing_switch_enabled = EnvSwitchExactOneValue(armed);
+        const PresentTimingPlan armed_plan = PlanPresentTiming(armed_caps);
+        SX_REQUIRE(armed_plan.enable_present_wait);
+        SX_REQUIRE(armed_plan.enable_present_timing);
+        SX_REQUIRE(armed_plan.record_telemetry);
+        FreeSwitchEnv(owned);
+    }
+    set_switch("");
+    {
+        char* owned = nullptr;
+        const char* env = ReadSwitchEnv("BLACKWALL_VULKAN_PRESENT_TIMING", &owned);
+        SX_REQUIRE(!EnvSwitchExactOneValue(env));
+        FreeSwitchEnv(owned);
+    }
+
+    // Issue #1061: only a completed fence wait hands the render semaphore to
+    // the swapchain; a timed-out wait retires the sync objects instead of
+    // destroying them while the command buffer may still be in flight.
+    SX_REQUIRE(DecideSwapchainSyncAction(true, true) == SwapchainSyncAction::AdoptRendered);
+    SX_REQUIRE(DecideSwapchainSyncAction(true, false) == SwapchainSyncAction::RetireDeferred);
+    SX_REQUIRE(DecideSwapchainSyncAction(false, false) == SwapchainSyncAction::DestroyNow);
+}
+
 }  // namespace
 
 int main() {
@@ -335,6 +428,7 @@ int main() {
     TestHdr10MasteringMetadata();
     TestPresentTimingPlanAndFallback();
     TestPresentTelemetryHelpers();
+    TestPresentTimingSwitchExactOne();
     std::puts("test_vulkan_present_ext: all checks passed");
     return 0;
 }
