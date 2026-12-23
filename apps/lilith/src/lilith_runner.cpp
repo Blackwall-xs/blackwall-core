@@ -519,8 +519,11 @@ bool ChildProcessRunner::Start(
         return false;
     }
 
+    const bool is_safe_mode_cmd =
+        std::find(cmd.args.begin(), cmd.args.end(), "--safe-mode") != cmd.args.end();
     log_path_ = effective_logs_dir /
-                ("lilith-" + std::string(LaunchStageName(cmd.stage)) + "-" +
+                ("lilith-" + std::string(LaunchStageName(cmd.stage)) +
+                 (is_safe_mode_cmd ? "-safemode-" : "-") +
                  CurrentUtcTimestampCompact() + ".log");
     stage_ = cmd.stage;
     dry_run_warmup_ = dry_run_warmup;

@@ -618,6 +618,7 @@ add_library(lilith_core STATIC
     apps/lilith/src/lilith_config.cpp
     apps/lilith/src/lilith_env.cpp
     apps/lilith/src/lilith_runner.cpp
+    apps/lilith/src/lilith_diag.cpp
 )
 target_include_directories(lilith_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/apps/lilith/src

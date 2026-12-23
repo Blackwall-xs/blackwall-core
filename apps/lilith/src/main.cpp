@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "lilith_config.hpp"
+#include "lilith_diag.hpp"
 #include "lilith_env.hpp"
 #include "lilith_runner.hpp"
 #include "lilith_scaffold.hpp"
@@ -325,6 +326,22 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // PKG-7: Refuse to run elevated.
+    if (lilith::IsProcessElevated()) {
+        std::fprintf(stderr, "lilith: refusing to run elevated (PKG-7).\n");
+        return 1;
+    }
+
+    // PKG-6: Single-instance guard.
+    lilith::SingleInstanceGuard instance_guard;
+    {
+        std::string guard_err;
+        if (!instance_guard.Acquire(std::filesystem::path(cfg.data_root), guard_err)) {
+            std::fprintf(stderr, "lilith: %s\n", guard_err.c_str());
+            return 1;
+        }
+    }
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "lilith: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -424,6 +441,27 @@ int main(int argc, char** argv) {
 
     FolderDialogState folder_dialog;
     lilith::ChildProcessRunner child_runner;
+    lilith::SafeModeRetryState safe_retry_state;
+    bool active_run_is_play = false;
+    bool unclean_prev_banner = false;
+    lilith::CrashClassificationResult crash_banner;
+    std::string retry_logs_banner;
+    std::mutex win_events_mutex;
+    std::vector<lilith::WindowsEventRecord> last_win_events;
+    std::thread win_events_thread;
+
+    {
+        const std::filesystem::path startup_logs_dir = std::filesystem::path(cfg.data_root) / "logs";
+        const lilith::UncleanEndMarkerInfo prev_marker = lilith::ReadUncleanEndMarker(startup_logs_dir);
+        if (prev_marker.present) {
+            unclean_prev_banner = true;
+            lilith::ClearUncleanEndMarker(startup_logs_dir);
+            log_buffer.Push(lilith::LogSignal::kWarn, "crash",
+                            "Previous session ended uncleanly (boot_id=" + prev_marker.boot_id +
+                            "). Safe Mode is recommended.");
+        }
+    }
+
     float progress_fraction = 0.0f;
     std::string progress_label = "Idle";
     bool show_log_drawer = false;
@@ -486,23 +524,116 @@ int main(int argc, char** argv) {
         // Poll child runner completion.
         if (!child_runner.IsRunning()) {
             lilith::RunResult run_res;
-            if (child_runner.PollResult(run_res) && run_res.finished && progress_label == "Running...") {
-                if (run_res.outcome == lilith::RunOutcome::kClean) {
-                    progress_fraction = 1.0f;
-                    progress_label = "Complete (100%)";
-                } else if (run_res.outcome == lilith::RunOutcome::kStoppedByUser) {
-                    progress_fraction = 0.0f;
-                    progress_label = "Stopped";
+            if (child_runner.PollResult(run_res) && run_res.finished &&
+                (progress_label == "Running..." || progress_label == "Running (Safe Mode)...")) {
+                const std::filesystem::path logs_dir = std::filesystem::path(cfg.data_root) / "logs";
+                if (active_run_is_play) {
+                    lilith::ClearUncleanEndMarker(logs_dir);
+                    bool should_retry_safe_mode = false;
+                    safe_retry_state.OnPlayExited(run_res, should_retry_safe_mode);
+
+                    if (should_retry_safe_mode) {
+                        log_buffer.Push(lilith::LogSignal::kWarn, "safe-mode",
+                                        "Play exited non-zero (exit " + std::to_string(run_res.exit_code) +
+                                        "); retrying once with Safe Mode...");
+                        lilith::LauncherConfig retry_cfg = cfg;
+                        retry_cfg.safe_mode = true;
+                        std::string marker_err;
+                        lilith::WriteUncleanEndMarker(
+                            logs_dir, lilith::CurrentUtcTimestampCompact(), true, marker_err);
+                        const lilith::EnvBuildResult retry_env =
+                            lilith::BuildChildEnvironment(retry_cfg, lilith::CaptureProcessEnvironment(), logs_dir);
+                        const lilith::StageCommand retry_cmd =
+                            lilith::BuildStageCommand(lilith::LaunchStage::kPlay, retry_cfg);
+                        std::string spawn_err;
+                        if (child_runner.Start(retry_cmd, retry_env, logs_dir, log_buffer, false, spawn_err)) {
+                            progress_fraction = 0.25f;
+                            progress_label = "Running (Safe Mode)...";
+                        } else {
+                            active_run_is_play = false;
+                            progress_fraction = 1.0f;
+                            progress_label = "Safe-mode retry failed to start";
+                            log_buffer.Push(lilith::LogSignal::kFail, "safe-mode", spawn_err);
+                        }
+                    } else {
+                        active_run_is_play = false;
+                        lilith::CrashEvidenceRecord ev_rec;
+                        lilith::BootReportSummary br_sum;
+                        lilith::CollectLatestCrashEvidence(logs_dir, ev_rec, br_sum);
+
+                        lilith::CrashClassificationInput cls_in;
+                        cls_in.record_present = ev_rec.present;
+                        cls_in.record_phase = ev_rec.phase;
+                        cls_in.record_address_class = ev_rec.address_class;
+                        cls_in.record_exception_code = ev_rec.exc_code;
+                        cls_in.boot_exit_class = br_sum.exit_class;
+                        cls_in.fault_class = br_sum.fault_class;
+                        cls_in.fault_code = br_sum.fault_code;
+                        cls_in.exit_code = run_res.exit_code >= 0
+                                               ? static_cast<std::uint64_t>(run_res.exit_code)
+                                               : 0ULL;
+                        cls_in.memory_class = br_sum.memory_class;
+                        cls_in.device_lost = br_sum.device_lost;
+                        cls_in.device_lost_reason = br_sum.device_lost_reason;
+                        cls_in.unclean_previous_end = safe_retry_state.UncleanPreviousEnd();
+
+                        const lilith::CrashClassificationResult cls = lilith::ClassifyCrashEvidence(cls_in);
+                        if (lilith::ApplyDredPolicy(cfg, cls, run_res.outcome)) {
+                            std::vector<std::string> save_errs;
+                            lilith::SaveConfigToFile(config_path, cfg, val_opts, save_errs);
+                        }
+
+                        if (run_res.outcome == lilith::RunOutcome::kClean) {
+                            progress_fraction = 1.0f;
+                            progress_label = safe_retry_state.RetryAttempted()
+                                                 ? "Complete (Safe Mode)"
+                                                 : "Complete (100%)";
+                            crash_banner = {};
+                            retry_logs_banner.clear();
+                        } else if (run_res.outcome == lilith::RunOutcome::kStoppedByUser) {
+                            progress_fraction = 0.0f;
+                            progress_label = "Stopped";
+                        } else {
+                            progress_fraction = 1.0f;
+                            progress_label = run_res.named_failure.empty()
+                                                 ? ("Failed (exit " + std::to_string(run_res.exit_code) + ")")
+                                                 : run_res.named_failure;
+                            crash_banner = cls;
+                            retry_logs_banner = safe_retry_state.FormatFailureSummary();
+                            log_buffer.Push(lilith::LogSignal::kFail, "crash", retry_logs_banner);
+                            if (!cls.actionable_warning.empty()) {
+                                log_buffer.Push(lilith::LogSignal::kWarn, "crash", cls.actionable_warning);
+                            }
+                            if (win_events_thread.joinable()) {
+                                win_events_thread.join();
+                            }
+                            win_events_thread = std::thread([&]() {
+                                auto evs = lilith::QueryRecentDisplayEventsBounded(1500);
+                                std::lock_guard<std::mutex> lock(win_events_mutex);
+                                last_win_events = std::move(evs);
+                            });
+                        }
+                    }
                 } else {
-                    progress_fraction = 1.0f;
-                    progress_label = run_res.named_failure.empty()
-                                         ? ("Failed (exit " + std::to_string(run_res.exit_code) + ")")
-                                         : run_res.named_failure;
+                    if (run_res.outcome == lilith::RunOutcome::kClean) {
+                        progress_fraction = 1.0f;
+                        progress_label = "Complete (100%)";
+                    } else if (run_res.outcome == lilith::RunOutcome::kStoppedByUser) {
+                        progress_fraction = 0.0f;
+                        progress_label = "Stopped";
+                    } else {
+                        progress_fraction = 1.0f;
+                        progress_label = run_res.named_failure.empty()
+                                             ? ("Failed (exit " + std::to_string(run_res.exit_code) + ")")
+                                             : run_res.named_failure;
+                    }
                 }
             }
         } else {
             progress_fraction = 0.5f + 0.45f * (0.5f + 0.5f * std::sin(static_cast<float>(SDL_GetTicks()) * 0.003f));
-            progress_label = "Running...";
+            if (progress_label != "Running (Safe Mode)...") {
+                progress_label = "Running...";
+            }
         }
 
         ImGui_ImplSDLRenderer3_NewFrame();
@@ -658,15 +789,28 @@ int main(int argc, char** argv) {
                     progress_label = "Validation failed";
                 } else {
                     const std::filesystem::path logs_dir = std::filesystem::path(cfg.data_root) / "logs";
+                    crash_banner = {};
+                    retry_logs_banner.clear();
+                    {
+                        std::lock_guard<std::mutex> lock(win_events_mutex);
+                        last_win_events.clear();
+                    }
+                    safe_retry_state.BeginPlaySession(cfg.safe_mode, cfg.auto_safe_mode_retry, unclean_prev_banner);
+                    unclean_prev_banner = false;
+                    std::string marker_err;
+                    lilith::WriteUncleanEndMarker(
+                        logs_dir, lilith::CurrentUtcTimestampCompact(), cfg.safe_mode, marker_err);
                     const lilith::EnvBuildResult env_res =
                         lilith::BuildChildEnvironment(cfg, lilith::CaptureProcessEnvironment(), logs_dir);
                     const lilith::StageCommand cmd =
                         lilith::BuildStageCommand(lilith::LaunchStage::kPlay, cfg);
                     std::string spawn_err;
                     if (child_runner.Start(cmd, env_res, logs_dir, log_buffer, false, spawn_err)) {
+                        active_run_is_play = true;
                         progress_fraction = 0.25f;
-                        progress_label = "Running...";
+                        progress_label = cfg.safe_mode ? "Running (Safe Mode)..." : "Running...";
                     } else {
+                        lilith::ClearUncleanEndMarker(logs_dir);
                         log_buffer.Push(lilith::LogSignal::kFail, "play", spawn_err);
                     }
                 }
@@ -689,11 +833,69 @@ int main(int argc, char** argv) {
         }
 
         ImGui::Spacing();
+        // Safe-Mode toggles (SAFE-1..SAFE-4, CRASH-3)
+        ImGui::BeginDisabled(is_running);
+        bool cfg_toggled = false;
+        if (ImGui::Checkbox("Safe Mode", &cfg.safe_mode)) {
+            cfg_toggled = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Auto-Retry Safe Mode", &cfg.auto_safe_mode_retry)) {
+            cfg_toggled = true;
+        }
+        if (cfg.dred_enabled) {
+            ImGui::SameLine();
+            ImGui::TextColored(ToImVec4(lilith::Palette::kSignalWarn),
+                               "[DRED ARMED: %d]", cfg.dred_countdown);
+        }
+        if (cfg_toggled) {
+            std::vector<std::string> save_errs;
+            lilith::SaveConfigToFile(config_path, cfg, val_opts, save_errs);
+        }
+        ImGui::EndDisabled();
+
+        // Crash / Unclean-End Status Banner (CRASH-1, CRASH-5, CRASH-6, SAFE-2)
+        if (unclean_prev_banner) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ToImVec4(lilith::Palette::kSurfaceElevated));
+            ImGui::BeginChild("CrashBanner", ImVec2(card_max.x - card_min.x - 48.0f * active_scale, 46.0f * active_scale), true);
+            ImGui::TextColored(ToImVec4(lilith::Palette::kSignalWarn),
+                               "[UNCLEAN END] Previous session ended uncleanly. Safe Mode is recommended.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Enable Safe Mode")) {
+                cfg.safe_mode = true;
+                unclean_prev_banner = false;
+                std::vector<std::string> save_errs;
+                lilith::SaveConfigToFile(config_path, cfg, val_opts, save_errs);
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (crash_banner.matched && crash_banner.crash_class != "clean-exit") {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ToImVec4(lilith::Palette::kSurfaceElevated));
+            ImGui::BeginChild("CrashBanner", ImVec2(card_max.x - card_min.x - 48.0f * active_scale, 76.0f * active_scale), true);
+            ImGui::TextColored(ToImVec4(lilith::Palette::kSignalFail),
+                               "[CRASH: %s (%s)] %s",
+                               crash_banner.crash_class.c_str(),
+                               crash_banner.confidence.c_str(),
+                               crash_banner.evidence_line.c_str());
+            if (!crash_banner.actionable_warning.empty()) {
+                ImGui::TextColored(ToImVec4(lilith::Palette::kSignalWarn), "%s",
+                                   crash_banner.actionable_warning.c_str());
+            }
+            if (!retry_logs_banner.empty()) {
+                ImGui::TextColored(ToImVec4(lilith::Palette::kTextSecondary), "%s",
+                                   retry_logs_banner.c_str());
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::Spacing();
         if (ImGui::Button(show_log_drawer ? "Hide Log Drawer" : "Show Log Drawer")) {
             show_log_drawer = !show_log_drawer;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Export Diagnostics Bundle")) {
+        if (ImGui::Button("Export Support Zip")) {
+            std::filesystem::path zip_path;
             std::filesystem::path bundle_dir;
             std::string export_err;
             std::string doc_raw;
@@ -701,9 +903,17 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lock(doctor_state.mutex);
                 doc_raw = doctor_state.raw_json;
             }
-            if (lilith::ExportDiagnosticsBundle(cfg.data_root, cfg, log_buffer.Snapshot(), doc_raw, bundle_dir, export_err)) {
+            std::vector<lilith::WindowsEventRecord> win_evs;
+            {
+                std::lock_guard<std::mutex> lock(win_events_mutex);
+                win_evs = last_win_events;
+            }
+            if (lilith::ExportSupportBundleZip(
+                    cfg.data_root, cfg, log_buffer.Snapshot(), doc_raw, win_evs,
+                    zip_path, bundle_dir, export_err)) {
                 log_buffer.Push(lilith::LogSignal::kPass, "diagnostics",
-                                "Exported local diagnostics bundle: " + bundle_dir.string());
+                                "Exported local support zip: " + zip_path.string() +
+                                " (manifest: " + (bundle_dir / "manifest.json").string() + ")");
             } else {
                 log_buffer.Push(lilith::LogSignal::kFail, "diagnostics", export_err);
             }
@@ -737,6 +947,9 @@ int main(int argc, char** argv) {
 
     if (doctor_thread.joinable()) {
         doctor_thread.join();
+    }
+    if (win_events_thread.joinable()) {
+        win_events_thread.join();
     }
     if (motif_texture != nullptr) {
         SDL_DestroyTexture(motif_texture);

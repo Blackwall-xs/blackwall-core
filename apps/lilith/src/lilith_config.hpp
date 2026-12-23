@@ -48,7 +48,9 @@ struct LauncherConfig {
     int frame_cap = -1;
     int pipeline_workers = 0;
     bool safe_mode = false;
+    bool auto_safe_mode_retry = true;
     bool dred_enabled = false;
+    int dred_countdown = 0;
     std::string last_warmup_env_hash;
     std::string last_warmup_utc;
 

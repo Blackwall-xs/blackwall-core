@@ -144,7 +144,9 @@ const std::vector<ConfigFieldDesc>& GetConfigSchemaTable() {
         {"frame_cap", ConfigFieldType::kInt, "-1", -1, 1000, nullptr, "integer in [-1, 1000]"},
         {"pipeline_workers", ConfigFieldType::kInt, "0", 0, 128, nullptr, "integer in [0, 128]"},
         {"safe_mode", ConfigFieldType::kBool, "false", 0, 1, nullptr, "boolean"},
+        {"auto_safe_mode_retry", ConfigFieldType::kBool, "true", 0, 1, nullptr, "boolean"},
         {"dred_enabled", ConfigFieldType::kBool, "false", 0, 1, nullptr, "boolean"},
+        {"dred_countdown", ConfigFieldType::kInt, "0", 0, 10, nullptr, "integer in [0, 10]"},
         {"last_warmup_env_hash", ConfigFieldType::kString, "", 0, 0, nullptr, "hex string"},
         {"last_warmup_utc", ConfigFieldType::kString, "", 0, 0, nullptr, "ISO-8601 UTC timestamp"},
     };
@@ -341,7 +343,9 @@ ConfigLoadResult LoadConfigFromString(std::string_view json_text) {
     read_clamped_int("frame_cap", -1, -1, 1000, cfg.frame_cap);
     read_clamped_int("pipeline_workers", 0, 0, 128, cfg.pipeline_workers);
     read_bool("safe_mode", false, cfg.safe_mode);
+    read_bool("auto_safe_mode_retry", true, cfg.auto_safe_mode_retry);
     read_bool("dred_enabled", false, cfg.dred_enabled);
+    read_clamped_int("dred_countdown", 0, 0, 10, cfg.dred_countdown);
     read_string("last_warmup_env_hash", cfg.last_warmup_env_hash);
     read_string("last_warmup_utc", cfg.last_warmup_utc);
 
@@ -369,7 +373,9 @@ std::string SerializeConfig(const LauncherConfig& cfg) {
     obj.Set("frame_cap", json::Value::MakeInt(cfg.frame_cap));
     obj.Set("pipeline_workers", json::Value::MakeInt(cfg.pipeline_workers));
     obj.Set("safe_mode", json::Value::MakeBool(cfg.safe_mode));
+    obj.Set("auto_safe_mode_retry", json::Value::MakeBool(cfg.auto_safe_mode_retry));
     obj.Set("dred_enabled", json::Value::MakeBool(cfg.dred_enabled));
+    obj.Set("dred_countdown", json::Value::MakeInt(cfg.dred_countdown));
     obj.Set("last_warmup_env_hash", json::Value::MakeString(cfg.last_warmup_env_hash));
     obj.Set("last_warmup_utc", json::Value::MakeString(cfg.last_warmup_utc));
     for (const auto& kv : cfg.unknown_fields) {
