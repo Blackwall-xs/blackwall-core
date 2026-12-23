@@ -1228,12 +1228,14 @@ int TestDx12DispatchAbi() {
     }
 
     // The upscale is the only thing on the list: the copy out is recorded after
-    // it, and the whole list is one submission.
+    // it, and the whole list is one submission. The dispatch transitions the
+    // output back to the COMMON state it was declared in, so the copy out starts
+    // from COMMON and not from an open UAV state.
     D3D12_RESOURCE_BARRIER to_src{};
     to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     to_src.Transition.pResource = output_buffer;
     to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     list->ResourceBarrier(1, &to_src);
     list->CopyBufferRegion(readback, 0, output_buffer, 0, dst_bytes);
@@ -1308,7 +1310,10 @@ int TestDx12DispatchAbi() {
     device->Release();
     ffxUpscalerDestroyContext(&owned);
     ffxUpscalerDestroyContext(&context);
-    return (read_ok && cpu_hr == FFX_API_RETURN_OK && differing == 0) ? 0 : 1;
+    return (read_ok && cpu_hr == FFX_API_RETURN_OK && differing == 0 && counts.errors == 0 &&
+            counts.corruptions == 0)
+               ? 0
+               : 1;
 #else
     ffxUpscalerDestroyContext(&context);
     return 0;
@@ -1567,12 +1572,13 @@ int TestDx12TextureDispatch() {
     }
 
     // The upscale is the only thing on the list: the copy out is recorded after
-    // it, and the whole list is one submission.
+    // it, and the whole list is one submission. The dispatch transitions the
+    // output texture back to the COMMON state it was declared in.
     D3D12_RESOURCE_BARRIER to_src{};
     to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     to_src.Transition.pResource = output_texture;
     to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     list->ResourceBarrier(1, &to_src);
     D3D12_TEXTURE_COPY_LOCATION rb_dst{};

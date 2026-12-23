@@ -393,6 +393,10 @@ void PerformCall(HC_CALL& call) {
                     reinterpret_cast<const char*>(rule.body.data()), rule.body.size());
                 call.resp_headers["Content-Type"] = rule.content_type;
                 call.resp_headers["X-Blackwall-Offline"] = "1";
+                call.resp_headers_ordered = {
+                    {"Content-Type", rule.content_type},
+                    {"X-Blackwall-Offline", "1"},
+                };
                 matched = true;
                 break;
             }

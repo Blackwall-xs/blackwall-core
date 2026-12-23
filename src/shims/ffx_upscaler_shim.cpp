@@ -780,6 +780,14 @@ bool RecordDx12Spatial(ID3D12Device* dev, ID3D12GraphicsCommandList* list,
         // SRV, the output through an RWTexture2D UAV. Both views are written
         // into the ring's next slot so a dispatch already recorded into a
         // caller's list keeps the descriptors it was recorded with.
+        //
+        // A descriptor table only resolves against the heap the list has bound,
+        // and D3D12 has no getter for the heaps already bound to a caller's
+        // list, so this binds the upscaler's own shader-visible heap for the
+        // dispatch. The byte-addressed buffer path above never touches
+        // descriptor heaps; a caller that records a texture dispatch and then
+        // uses its own descriptor tables on the same list must rebind its heap
+        // afterwards (see ffxDispatchDescUpscaleDx12::commandList).
         GpuDescriptorRing& ring = device_pipelines.texture_descriptors;
         const uint32_t slot = ring.next_slot % kTextureDescriptorSlots;
         ring.next_slot = (slot + 1u) % kTextureDescriptorSlots;
@@ -826,8 +834,11 @@ bool RecordDx12Spatial(ID3D12Device* dev, ID3D12GraphicsCommandList* list,
         ++end_count;
     }
     if (output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        end[end_count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        end[end_count].UAV.pResource = output;
+        end[end_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        end[end_count].Transition.pResource = output;
+        end[end_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        end[end_count].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        end[end_count].Transition.StateAfter = static_cast<D3D12_RESOURCE_STATES>(output_state);
         ++end_count;
     }
     if (end_count != 0) list->ResourceBarrier(end_count, end);

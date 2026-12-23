@@ -127,7 +127,13 @@ typedef struct ffxDispatchDescUpscaleDx12 {
     ffxApiHeader header;
     struct ID3D12Resource* color;               // render-resolution RGBA8 buffer
     struct ID3D12Resource* output;              // upscale-resolution RGBA8 buffer
-    struct ID3D12GraphicsCommandList* commandList;  // the title's list, or null
+    // The title's list, or null. A TEXTURE2D dispatch binds the upscaler's own
+    // shader-visible CBV/SRV/UAV descriptor heap on this list for the dispatch;
+    // D3D12 cannot query the heaps already bound to a list, so the caller must
+    // rebind its own descriptor heap before using its own descriptor tables on
+    // the list afterwards. The byte-addressed buffer path leaves the bound
+    // descriptor heaps untouched.
+    struct ID3D12GraphicsCommandList* commandList;
     uint32_t colorState;    // D3D12_RESOURCE_STATES `color` is in
     uint32_t outputState;   // D3D12_RESOURCE_STATES `output` is in
     uint32_t colorOffset;   // byte offset of the render image inside `color`

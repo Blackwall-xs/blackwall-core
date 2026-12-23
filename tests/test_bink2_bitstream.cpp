@@ -2477,6 +2477,61 @@ int TestCopyToBufferPitchBounds(const std::filesystem::path& dir) {
     return 0;
 }
 
+// A copy whose declared frame is larger than the picture the decoder holds (a
+// stream whose picture was never decoded at that size, or whose last decode
+// failed) has no source rows for the extra part: it is refused instead of
+// reading past the end of frame_rgba. The frame width in the public descriptor
+// is widened to stand in for a picture that does not cover the declared frame.
+int TestCopyToBufferSourceBounds(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_copy_source_bounds.bk2";
+    WriteFile(path, BuildTwoFrameStream(false));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(bnk->Width, 32u);
+    SX_CHECK_EQ(bnk->Height, 32u);
+    std::vector<uint8_t> dest(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, dest.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+    // The decoder holds a 32x32 picture (4096 bytes). Reading it as a 64-wide
+    // frame asks for 8192 source bytes; the copy must be refused and write
+    // nothing rather than read past the stored picture.
+    bnk->Width = 64u;
+    std::vector<uint8_t> wider(64u * 32u * 4u, 0x5A);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, wider.data(), 64 * 4, 32, 0, 0, BINKSURFACE32RGBA), -1);
+    bool untouched = true;
+    for (uint8_t b : wider) {
+        if (b != 0x5A) untouched = false;
+    }
+    SX_CHECK(untouched);
+    bnk->Width = 32u;
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, dest.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    BinkClose(bnk);
+
+    // The same refusal after a frame that failed to decode.
+    ContainerSpec container;
+    container.frames = {{{'B', '2', 'B', 'S', 1u}}};
+    const fs::path corrupt = dir / "bink2_copy_after_failed_decode.bk2";
+    WriteFile(corrupt, BuildContainer(container));
+    BINK* failed = BinkOpen(corrupt.string().c_str(), 0);
+    SX_CHECK(failed != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(failed), -1);
+    failed->Width = 64u;
+    std::fill(wider.begin(), wider.end(), static_cast<uint8_t>(0xCD));
+    SX_CHECK_EQ(BinkCopyToBuffer(failed, wider.data(), 64 * 4, 32, 0, 0, BINKSURFACE32RGBA), -1);
+    untouched = true;
+    for (uint8_t b : wider) {
+        if (b != 0xCD) untouched = false;
+    }
+    SX_CHECK(untouched);
+    BinkClose(failed);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    fs::remove(corrupt, ec);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3184,6 +3239,7 @@ int main() {
     if (TestSkipBinkSwitch(dir) != 0) return 1;
     if (TestChromaMacroblockFrame(dir) != 0) return 1;
     if (TestCopyToBufferPitchBounds(dir) != 0) return 1;
+    if (TestCopyToBufferSourceBounds(dir) != 0) return 1;
 
     // 28-35. Issue #215: slice-coded frames with skip macroblocks and the
     // deblocking filter, the KB2 header revisions and their track format

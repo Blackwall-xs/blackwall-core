@@ -2770,6 +2770,11 @@ int32_t BinkCopyToBuffer(
     // over the next one, and past the end of the caller's buffer on the last.
     const uint64_t row_end = (static_cast<uint64_t>(dest_x) + static_cast<uint64_t>(s.pub.Width)) * 4ull;
     if (row_end > static_cast<uint64_t>(dest_pitch)) return -1;
+    // The stored picture has to cover every source row the copy reads: before a
+    // picture exists at the stream's declared size, or after a decode that left
+    // no full frame behind, refuse rather than read past the end of frame_rgba.
+    const uint64_t src_bytes = static_cast<uint64_t>(copy_h) * static_cast<uint64_t>(s.pub.Width) * 4ull;
+    if (static_cast<uint64_t>(s.frame_rgba.size()) < src_bytes) return -1;
     auto* dst_base = static_cast<uint8_t*>(dest);
 
     for (uint32_t y = 0; y < copy_h; ++y) {
