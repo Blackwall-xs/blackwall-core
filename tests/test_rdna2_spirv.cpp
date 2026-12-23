@@ -35,8 +35,11 @@
 namespace {
 
 using blackwall::Status;
+using blackwall::rdna2::BufferFields;
 using blackwall::rdna2::DecodedFields;
+using blackwall::rdna2::DsFields;
 using blackwall::rdna2::Exit;
+using blackwall::rdna2::ImageFields;
 using blackwall::rdna2::Instruction;
 using blackwall::rdna2::IrBlock;
 using blackwall::rdna2::IrInst;
@@ -55,6 +58,7 @@ using blackwall::rdna2::ValuFields;
 using blackwall::rdna2::EmitRdna2Spirv;
 
 constexpr uint32_t OpName = 5;
+constexpr uint32_t OpExtension = 10;
 constexpr uint32_t OpMemoryModel = 14;
 constexpr uint32_t OpEntryPoint = 15;
 constexpr uint32_t OpExecutionMode = 16;
@@ -64,6 +68,10 @@ constexpr uint32_t OpTypeBool = 20;
 constexpr uint32_t OpTypeInt = 21;
 constexpr uint32_t OpTypeFloat = 22;
 constexpr uint32_t OpTypeVector = 23;
+constexpr uint32_t OpTypeImage = 25;
+constexpr uint32_t OpTypeSampler = 26;
+constexpr uint32_t OpTypeSampledImage = 27;
+constexpr uint32_t OpTypeArray = 28;
 constexpr uint32_t OpTypeRuntimeArray = 29;
 constexpr uint32_t OpTypeStruct = 30;
 constexpr uint32_t OpTypePointer = 32;
@@ -79,8 +87,15 @@ constexpr uint32_t OpStore = 62;
 constexpr uint32_t OpAccessChain = 65;
 constexpr uint32_t OpDecorate = 71;
 constexpr uint32_t OpMemberDecorate = 72;
+constexpr uint32_t OpImageTexelPointer = 60;
+constexpr uint32_t OpCompositeConstruct = 80;
 constexpr uint32_t OpCompositeExtract = 81;
 constexpr uint32_t OpCopyObject = 83;
+constexpr uint32_t OpSampledImage = 86;
+constexpr uint32_t OpImageSampleImplicitLod = 87;
+constexpr uint32_t OpImageFetch = 95;
+constexpr uint32_t OpImageRead = 98;
+constexpr uint32_t OpImageWrite = 99;
 constexpr uint32_t OpConvertFToU = 109;
 constexpr uint32_t OpConvertFToS = 110;
 constexpr uint32_t OpConvertSToF = 111;
@@ -124,6 +139,18 @@ constexpr uint32_t OpLabel = 248;
 constexpr uint32_t OpBranch = 249;
 constexpr uint32_t OpBranchConditional = 250;
 constexpr uint32_t OpReturn = 253;
+constexpr uint32_t OpControlBarrier = 224;
+constexpr uint32_t OpMemoryBarrier = 225;
+constexpr uint32_t OpAtomicCompareExchange = 230;
+constexpr uint32_t OpAtomicIAdd = 234;
+constexpr uint32_t OpAtomicISub = 235;
+constexpr uint32_t OpAtomicSMin = 236;
+constexpr uint32_t OpAtomicUMin = 237;
+constexpr uint32_t OpTypeRayQueryKHR = 4472;
+constexpr uint32_t OpRayQueryInitializeKHR = 4473;
+constexpr uint32_t OpRayQueryProceedKHR = 4477;
+constexpr uint32_t OpRayQueryGetIntersectionTypeKHR = 4479;
+constexpr uint32_t OpTypeAccelerationStructureKHR = 5341;
 constexpr uint32_t OpGroupNonUniformBallot = 339;
 constexpr uint32_t OpGroupNonUniformShuffle = 345;
 
@@ -277,6 +304,7 @@ OpInfo InfoForOp(uint32_t opcode, const std::vector<uint32_t>& args) {
 int ResultIndexForGlobal(uint32_t opcode) {
     switch (opcode) {
         case OpCapability:
+        case OpExtension:
         case OpMemoryModel:
         case OpEntryPoint:
         case OpExecutionMode:
@@ -291,6 +319,10 @@ int ResultIndexForGlobal(uint32_t opcode) {
         case OpSelectionMerge:
         case OpBranch:
         case OpBranchConditional:
+        case OpControlBarrier:
+        case OpMemoryBarrier:
+        case OpImageWrite:
+        case OpRayQueryInitializeKHR:
             return -1;
         case OpConstant:
         case OpConstantTrue:
@@ -303,10 +335,16 @@ int ResultIndexForGlobal(uint32_t opcode) {
         case OpTypeInt:
         case OpTypeFloat:
         case OpTypeVector:
+        case OpTypeImage:
+        case OpTypeSampler:
+        case OpTypeSampledImage:
+        case OpTypeArray:
         case OpTypeRuntimeArray:
         case OpTypeStruct:
         case OpTypePointer:
         case OpTypeFunction:
+        case OpTypeAccelerationStructureKHR:
+        case OpTypeRayQueryKHR:
         case OpLabel:
             return 0;
         default:
@@ -559,6 +597,32 @@ bool ModuleHasCapability(const std::vector<uint32_t>& words, uint32_t cap) {
     return false;
 }
 
+bool ModuleHasExtension(const std::vector<uint32_t>& words,
+                        std::string_view name) {
+    for (const ParsedOp& op : ParseOps(words)) {
+        if (op.opcode != OpExtension || op.args.empty()) continue;
+        std::string decoded;
+        for (uint32_t word : op.args) {
+            for (int i = 0; i < 4; ++i) {
+                const char c = static_cast<char>((word >> (i * 8)) & 0xFFu);
+                if (c == '\0') break;
+                decoded.push_back(c);
+            }
+        }
+        if (decoded == name) return true;
+    }
+    return false;
+}
+
+bool ModuleHasStorageClassVariable(const std::vector<uint32_t>& words,
+                                   uint32_t storage_class) {
+    for (const ParsedOp& op : ParseOps(words)) {
+        if (op.opcode != OpVariable) continue;
+        if (op.args.size() >= 3u && op.args[2] == storage_class) return true;
+    }
+    return false;
+}
+
 // GFX10 machine code helpers for programs built through BuildSsaIr.
 struct Asm {
     std::vector<uint8_t> code;
@@ -713,6 +777,39 @@ IrInst MakeBranchInst(const char* name, Value condition) {
     fields.dst = Operand::Scalar(0);
     inst.fields = std::move(fields);
     inst.reads.emplace_back(Reg::Scc(), condition);
+    return inst;
+}
+
+IrInst MakeDsInst(const char* name, DsFields fields,
+                  std::vector<std::pair<Reg, Value>> reads,
+                  std::vector<std::pair<Reg, Value>> writes) {
+    IrInst inst;
+    inst.machine.name = name;
+    inst.fields = std::move(fields);
+    inst.reads = std::move(reads);
+    inst.writes = std::move(writes);
+    return inst;
+}
+
+IrInst MakeBufferInst(const char* name, BufferFields fields,
+                      std::vector<std::pair<Reg, Value>> reads,
+                      std::vector<std::pair<Reg, Value>> writes) {
+    IrInst inst;
+    inst.machine.name = name;
+    inst.fields = std::move(fields);
+    inst.reads = std::move(reads);
+    inst.writes = std::move(writes);
+    return inst;
+}
+
+IrInst MakeImageInst(const char* name, ImageFields fields,
+                     std::vector<std::pair<Reg, Value>> reads,
+                     std::vector<std::pair<Reg, Value>> writes) {
+    IrInst inst;
+    inst.machine.name = name;
+    inst.fields = std::move(fields);
+    inst.reads = std::move(reads);
+    inst.writes = std::move(writes);
     return inst;
 }
 
@@ -1230,6 +1327,225 @@ void TestDriverQuirkFlags() {
     SX_REQUIRE(ModuleHasOpcode(select_words, OpSelect));
 }
 
+void TestLdsBufferImageOps() {
+    SpirvEmitOptions options;
+    options.resources.lds_dwords = 256u;
+
+    // ds_* LDS operations: workgroup variable, loads/stores, atomic and both
+    // barrier forms.
+    std::vector<IrInst> lds_insts;
+    DsFields write_fields;
+    write_fields.addr = Operand::Vector(0);
+    write_fields.data = {Operand::Vector(1)};
+    lds_insts.push_back(MakeDsInst(
+        "ds_write_b32", write_fields,
+        {{Reg::V(0), 0u}, {Reg::V(1), 1u}}, {}));
+    DsFields read_fields;
+    read_fields.addr = Operand::Vector(0);
+    read_fields.dst = Operand::Vector(2);
+    lds_insts.push_back(MakeDsInst(
+        "ds_read_b32", read_fields, {{Reg::V(0), 0u}},
+        {{Reg::V(2), 2u}}));
+    DsFields atomic_fields;
+    atomic_fields.addr = Operand::Vector(0);
+    atomic_fields.data = {Operand::Vector(1)};
+    atomic_fields.dst = Operand::Vector(3);
+    lds_insts.push_back(MakeDsInst(
+        "ds_add_rtn_u32", atomic_fields,
+        {{Reg::V(0), 0u}, {Reg::V(1), 1u}}, {{Reg::V(3), 3u}}));
+    IrInst barrier;
+    barrier.machine.name = "s_barrier";
+    barrier.fields = SopFields{};
+    lds_insts.push_back(barrier);
+    IrProgram lds_program = ManualProgram(
+        std::move(lds_insts), {{Reg::V(0), 0u}, {Reg::V(1), 1u}});
+    std::vector<uint32_t> lds_words;
+    SX_REQUIRE(EmitRdna2Spirv(lds_program, options, lds_words).ok());
+    ValidateModule(lds_words, 5u, false);
+    SX_REQUIRE(ModuleHasStorageClassVariable(lds_words, 4u));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpTypeArray));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpAccessChain));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpLoad));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpStore));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpAtomicIAdd));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpMemoryBarrier));
+    SX_REQUIRE(ModuleHasOpcode(lds_words, OpControlBarrier));
+
+    // buffer_load/store/atomic over a storage buffer.
+    std::vector<IrInst> buffer_insts;
+    BufferFields load_fields;
+    load_fields.data = Operand::Vector(1);
+    load_fields.addr = Operand::Vector(0);
+    load_fields.rsrc = Operand::Scalar(8);
+    load_fields.soffset = Operand::Scalar(12);
+    load_fields.offen = true;
+    buffer_insts.push_back(MakeBufferInst(
+        "buffer_load_dword", load_fields,
+        {{Reg::V(0), 0u}, {Reg::S(8), 2u}, {Reg::S(12), 3u}},
+        {{Reg::V(1), 4u}}));
+    BufferFields store_fields;
+    store_fields.data = Operand::Vector(1);
+    store_fields.addr = Operand::Vector(0);
+    store_fields.rsrc = Operand::Scalar(8);
+    store_fields.soffset = Operand::Scalar(12);
+    store_fields.offen = true;
+    buffer_insts.push_back(MakeBufferInst(
+        "buffer_store_dword", store_fields,
+        {{Reg::V(0), 0u}, {Reg::V(1), 1u}, {Reg::S(8), 2u},
+         {Reg::S(12), 3u}},
+        {}));
+    BufferFields atomic_buf_fields;
+    atomic_buf_fields.data = Operand::Vector(1);
+    atomic_buf_fields.addr = Operand::Vector(0);
+    atomic_buf_fields.rsrc = Operand::Scalar(8);
+    atomic_buf_fields.soffset = Operand::Scalar(12);
+    atomic_buf_fields.offen = true;
+    buffer_insts.push_back(MakeBufferInst(
+        "buffer_atomic_add", atomic_buf_fields,
+        {{Reg::V(0), 0u}, {Reg::V(1), 1u}, {Reg::S(8), 2u},
+         {Reg::S(12), 3u}},
+        {{Reg::V(2), 5u}}));
+    IrProgram buffer_program = ManualProgram(
+        std::move(buffer_insts),
+        {{Reg::V(0), 0u}, {Reg::V(1), 1u}, {Reg::S(8), 2u},
+         {Reg::S(12), 3u}});
+    std::vector<uint32_t> buffer_words;
+    SX_REQUIRE(EmitRdna2Spirv(buffer_program, options, buffer_words).ok());
+    ValidateModule(buffer_words, 5u, false);
+    SX_REQUIRE(ModuleHasStorageClassVariable(buffer_words, 12u));
+    SX_REQUIRE(ModuleHasOpcode(buffer_words, OpLoad));
+    SX_REQUIRE(ModuleHasOpcode(buffer_words, OpStore));
+    SX_REQUIRE(ModuleHasOpcode(buffer_words, OpAtomicIAdd));
+
+    // image_load/store/sample/gather: OpImageRead, OpImageWrite,
+    // OpImageSampleImplicitLod and OpImageFetch.
+    std::vector<IrInst> image_insts;
+    ImageFields image_load_fields;
+    image_load_fields.data = Operand::Vector(1);
+    image_load_fields.addr = {Operand::Vector(0), Operand::Vector(5)};
+    image_load_fields.rsrc = Operand::Scalar(8);
+    image_insts.push_back(MakeImageInst(
+        "image_load", image_load_fields,
+        {{Reg::V(0), 0u}, {Reg::V(5), 1u}, {Reg::S(8), 2u}},
+        {{Reg::V(1), 10u}}));
+    ImageFields image_store_fields;
+    image_store_fields.data = Operand::Vector(1);
+    image_store_fields.addr = {Operand::Vector(0), Operand::Vector(5)};
+    image_store_fields.rsrc = Operand::Scalar(8);
+    image_insts.push_back(MakeImageInst(
+        "image_store", image_store_fields,
+        {{Reg::V(0), 0u}, {Reg::V(5), 1u}, {Reg::V(1), 4u},
+         {Reg::S(8), 2u}},
+        {}));
+    ImageFields image_sample_fields;
+    image_sample_fields.data = Operand::Vector(2);
+    image_sample_fields.addr = {Operand::Vector(0), Operand::Vector(5)};
+    image_sample_fields.rsrc = Operand::Scalar(8);
+    image_sample_fields.sampler = Operand::Scalar(10);
+    image_insts.push_back(MakeImageInst(
+        "image_sample", image_sample_fields,
+        {{Reg::V(0), 0u}, {Reg::V(5), 1u}, {Reg::S(8), 2u},
+         {Reg::S(10), 3u}},
+        {{Reg::V(2), 11u}}));
+    ImageFields image_gather_fields;
+    image_gather_fields.data = Operand::Vector(3);
+    image_gather_fields.addr = {Operand::Vector(0), Operand::Vector(5)};
+    image_gather_fields.rsrc = Operand::Scalar(8);
+    image_insts.push_back(MakeImageInst(
+        "image_gather4", image_gather_fields,
+        {{Reg::V(0), 0u}, {Reg::V(5), 1u}, {Reg::S(8), 2u}},
+        {{Reg::V(3), 12u}}));
+    IrProgram image_program = ManualProgram(
+        std::move(image_insts),
+        {{Reg::V(0), 0u}, {Reg::V(5), 1u}, {Reg::S(8), 2u},
+         {Reg::S(10), 3u}, {Reg::V(1), 4u}, {Reg::V(2), 5u},
+         {Reg::V(3), 6u}});
+    std::vector<uint32_t> image_words;
+    SX_REQUIRE(EmitRdna2Spirv(image_program, options, image_words).ok());
+    ValidateModule(image_words, 5u, false);
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpTypeImage));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpTypeSampler));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpTypeSampledImage));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpSampledImage));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpImageRead));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpImageWrite));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpImageSampleImplicitLod));
+    SX_REQUIRE(ModuleHasOpcode(image_words, OpImageFetch));
+}
+
+void TestExtendedStages() {
+    const IrProgram program = BuildIr(ComputeScaledAddProgram());
+    struct StageCase {
+        SpirvStage stage;
+        uint32_t model;
+        uint32_t capability;
+    };
+    const StageCase cases[] = {
+        {SpirvStage::kHull, 1u, 3u},
+        {SpirvStage::kDomain, 2u, 3u},
+        {SpirvStage::kGeometry, 3u, 2u},
+        {SpirvStage::kMesh, 5365u, 5283u},
+        {SpirvStage::kTask, 5364u, 5283u},
+    };
+    for (const StageCase& test_case : cases) {
+        SpirvEmitOptions options;
+        options.stage = test_case.stage;
+        options.local_size_x = 32u;
+        std::vector<uint32_t> words;
+        SX_REQUIRE(EmitRdna2Spirv(program, options, words).ok());
+        ValidateModule(words, test_case.model, false);
+        SX_REQUIRE(ModuleHasCapability(words, test_case.capability));
+        if (test_case.stage == SpirvStage::kMesh ||
+            test_case.stage == SpirvStage::kTask) {
+            SX_REQUIRE(ModuleHasExtension(words, "SPV_EXT_mesh_shader"));
+            SX_REQUIRE(ModuleHasExecutionMode(words, 17u, 32u));
+        }
+        if (test_case.stage == SpirvStage::kMesh) {
+            SX_REQUIRE(ModuleHasExecutionModeOnly(words, 26u));
+            SX_REQUIRE(ModuleHasExecutionModeOnly(words, 5270u));
+        }
+    }
+}
+
+void TestRayQueryLowering() {
+    std::vector<std::pair<Reg, Value>> reads;
+    for (uint32_t i = 0; i < 9u; ++i) {
+        reads.emplace_back(Reg::V(static_cast<uint8_t>(i)), i);
+    }
+    reads.emplace_back(Reg::S(8), 9u);
+    ImageFields fields;
+    fields.data = Operand::Vector(4);
+    fields.rsrc = Operand::Scalar(8);
+    for (uint32_t i = 0; i < 9u; ++i) {
+        fields.addr.push_back(Operand::Vector(static_cast<uint8_t>(i)));
+    }
+    std::vector<std::pair<Reg, Value>> writes;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        writes.emplace_back(Reg::V(static_cast<uint8_t>(4u + i)), 20u + i);
+    }
+    std::vector<IrInst> insts;
+    insts.push_back(MakeImageInst("image_bvh_intersect_ray", fields,
+                                  std::move(reads), std::move(writes)));
+    IrProgram program = ManualProgram(std::move(insts), {{Reg::S(8), 9u}});
+
+    SpirvEmitOptions options;
+    options.ray_query = true;
+    std::vector<uint32_t> words;
+    SX_REQUIRE(EmitRdna2Spirv(program, options, words).ok());
+    ValidateModule(words, 5u, false);
+    SX_REQUIRE(ModuleHasCapability(words, 4472u));
+    SX_REQUIRE(ModuleHasExtension(words, "SPV_KHR_ray_query"));
+    SX_REQUIRE(ModuleHasOpcode(words, OpTypeRayQueryKHR));
+    SX_REQUIRE(ModuleHasOpcode(words, OpTypeAccelerationStructureKHR));
+    SX_REQUIRE(ModuleHasOpcode(words, OpRayQueryInitializeKHR));
+    SX_REQUIRE(ModuleHasOpcode(words, OpRayQueryProceedKHR));
+    SX_REQUIRE(ModuleHasOpcode(words, OpRayQueryGetIntersectionTypeKHR));
+
+    SpirvEmitOptions disabled;
+    std::vector<uint32_t> refused;
+    SX_REQUIRE(!EmitRdna2Spirv(program, disabled, refused).ok());
+}
+
 void TestRefusals() {
     IrProgram empty;
     std::vector<uint32_t> words;
@@ -1397,6 +1713,9 @@ int main() {
     TestMixedPhiCoercion();
     TestLoopBackedgePhiCoercion();
     TestDriverQuirkFlags();
+    TestLdsBufferImageOps();
+    TestExtendedStages();
+    TestRayQueryLowering();
     TestRefusals();
 #if defined(_WIN32)
     TestLiveComputeDispatch();

@@ -25,6 +25,7 @@ constexpr uint32_t kSpirvVersion15 = 0x00010500u;
 
 // SPIR-V opcodes used by the emitter.
 constexpr uint32_t OpName = 5;
+constexpr uint32_t OpExtension = 10;
 constexpr uint32_t OpMemoryModel = 14;
 constexpr uint32_t OpEntryPoint = 15;
 constexpr uint32_t OpExecutionMode = 16;
@@ -34,6 +35,10 @@ constexpr uint32_t OpTypeBool = 20;
 constexpr uint32_t OpTypeInt = 21;
 constexpr uint32_t OpTypeFloat = 22;
 constexpr uint32_t OpTypeVector = 23;
+constexpr uint32_t OpTypeImage = 25;
+constexpr uint32_t OpTypeSampler = 26;
+constexpr uint32_t OpTypeSampledImage = 27;
+constexpr uint32_t OpTypeArray = 28;
 constexpr uint32_t OpTypeRuntimeArray = 29;
 constexpr uint32_t OpTypeStruct = 30;
 constexpr uint32_t OpTypePointer = 32;
@@ -49,8 +54,15 @@ constexpr uint32_t OpStore = 62;
 constexpr uint32_t OpAccessChain = 65;
 constexpr uint32_t OpDecorate = 71;
 constexpr uint32_t OpMemberDecorate = 72;
+constexpr uint32_t OpImageTexelPointer = 60;
+constexpr uint32_t OpCompositeConstruct = 80;
 constexpr uint32_t OpCompositeExtract = 81;
 constexpr uint32_t OpCopyObject = 83;
+constexpr uint32_t OpSampledImage = 86;
+constexpr uint32_t OpImageSampleImplicitLod = 87;
+constexpr uint32_t OpImageFetch = 95;
+constexpr uint32_t OpImageRead = 98;
+constexpr uint32_t OpImageWrite = 99;
 constexpr uint32_t OpConvertFToU = 109;
 constexpr uint32_t OpConvertFToS = 110;
 constexpr uint32_t OpConvertSToF = 111;
@@ -93,14 +105,36 @@ constexpr uint32_t OpLabel = 248;
 constexpr uint32_t OpBranch = 249;
 constexpr uint32_t OpBranchConditional = 250;
 constexpr uint32_t OpReturn = 253;
+constexpr uint32_t OpControlBarrier = 224;
+constexpr uint32_t OpMemoryBarrier = 225;
+constexpr uint32_t OpAtomicExchange = 229;
+constexpr uint32_t OpAtomicCompareExchange = 230;
+constexpr uint32_t OpAtomicIAdd = 234;
+constexpr uint32_t OpAtomicISub = 235;
+constexpr uint32_t OpAtomicSMin = 236;
+constexpr uint32_t OpAtomicUMin = 237;
+constexpr uint32_t OpAtomicSMax = 238;
+constexpr uint32_t OpAtomicUMax = 239;
+constexpr uint32_t OpAtomicAnd = 240;
+constexpr uint32_t OpAtomicOr = 241;
+constexpr uint32_t OpAtomicXor = 242;
+constexpr uint32_t OpTypeAccelerationStructureKHR = 5341;
+constexpr uint32_t OpTypeRayQueryKHR = 4472;
+constexpr uint32_t OpRayQueryInitializeKHR = 4473;
+constexpr uint32_t OpRayQueryProceedKHR = 4477;
+constexpr uint32_t OpRayQueryGetIntersectionTypeKHR = 4479;
 constexpr uint32_t OpGroupNonUniformBallot = 339;
 constexpr uint32_t OpPhi = 245;
 constexpr uint32_t OpGroupNonUniformShuffle = 345;
 
 constexpr uint32_t CapShader = 1;
+constexpr uint32_t CapGeometry = 2;
+constexpr uint32_t CapTessellation = 3;
 constexpr uint32_t CapFloat16 = 9;
 constexpr uint32_t CapGroupNonUniformBallot = 64;
 constexpr uint32_t CapGroupNonUniformShuffle = 65;
+constexpr uint32_t CapRayQueryKHR = 4472;
+constexpr uint32_t CapMeshShadingEXT = 5283;
 
 constexpr uint32_t DecBlock = 2;
 constexpr uint32_t DecArrayStride = 6;
@@ -110,18 +144,33 @@ constexpr uint32_t DecDescriptorSet = 34;
 constexpr uint32_t DecOffset = 35;
 
 constexpr uint32_t BuiltInGlobalInvocationId = 28;
+constexpr uint32_t StorageClassUniformConstant = 0;
 constexpr uint32_t StorageClassInput = 1;
+constexpr uint32_t StorageClassWorkgroup = 4;
+constexpr uint32_t StorageClassFunction = 7;
 constexpr uint32_t StorageClassStorageBuffer = 12;
 
 constexpr uint32_t ExecutionModelVertex = 0;
+constexpr uint32_t ExecutionModelTessellationControl = 1;
+constexpr uint32_t ExecutionModelTessellationEvaluation = 2;
+constexpr uint32_t ExecutionModelGeometry = 3;
 constexpr uint32_t ExecutionModelFragment = 4;
 constexpr uint32_t ExecutionModelGLCompute = 5;
+constexpr uint32_t ExecutionModelTaskEXT = 5364;
+constexpr uint32_t ExecutionModelMeshEXT = 5365;
 constexpr uint32_t ModeOriginUpperLeft = 7;
 constexpr uint32_t ModeLocalSize = 17;
+constexpr uint32_t ModeOutputVertices = 26;
+constexpr uint32_t ModeOutputPrimitivesEXT = 5270;
 constexpr uint32_t ModeDenormPreserve = 4459;
 constexpr uint32_t ModeDenormFlushToZero = 4460;
 constexpr uint32_t ModeSignedZeroInfNanPreserve = 4462;
 constexpr uint32_t ModeRoundingModeRTZ = 4464;
+
+constexpr uint32_t ScopeWorkgroup = 2;
+constexpr uint32_t ScopeDevice = 1;
+constexpr uint32_t MemorySemanticsAcquireRelease = 2;
+constexpr uint32_t MemorySemanticsWorkgroupMemory = 256;
 
 enum class SpvType : uint8_t { kInt32, kFloat32, kBool };
 
@@ -183,6 +232,7 @@ bool IsStopName(std::string_view name) {
 struct SpirvWriter {
     uint32_t next_id = 1;
     std::vector<uint32_t> capabilities;
+    std::vector<std::string> extension_names;
     std::vector<uint32_t> entry_points;
     std::vector<uint32_t> execution_modes;
     std::vector<uint32_t> debug;
@@ -196,6 +246,12 @@ struct SpirvWriter {
         if (std::find(capabilities.begin(), capabilities.end(), capability) ==
             capabilities.end()) {
             capabilities.push_back(capability);
+        }
+    }
+    void AddExtension(std::string_view name) {
+        if (std::find(extension_names.begin(), extension_names.end(),
+                      std::string(name)) == extension_names.end()) {
+            extension_names.emplace_back(name);
         }
     }
     void Name(uint32_t id, std::string_view text) {
@@ -222,6 +278,11 @@ struct SpirvWriter {
         out.push_back(0u);
         for (uint32_t capability : capabilities) {
             EmitWords(out, OpCapability, {capability});
+        }
+        for (const std::string& extension_name : extension_names) {
+            std::vector<uint32_t> ops;
+            AppendString(ops, extension_name);
+            EmitWords(out, OpExtension, ops);
         }
         EmitWords(out, OpMemoryModel, {0u, 1u});
         out.insert(out.end(), entry_points.begin(), entry_points.end());
@@ -255,6 +316,18 @@ public:
         }
         Status st = AnalyzeControlFlow(program_, flow_);
         if (!st.ok()) return st;
+        PrepareResourceNeeds();
+        if (options_.ray_query && needs_ray_query_) {
+            std::vector<RtTraversalSite> sites;
+            if (DeriveRtTraversalSites(program_, flow_, sites).ok()) {
+                for (const RtTraversalSite& site : sites) {
+                    if (site.intersect_block >= program_.blocks.size()) continue;
+                    const IrBlock& block = program_.blocks[site.intersect_block];
+                    if (site.intersect_inst >= block.insts.size()) continue;
+                    rt_sites_[&block.insts[site.intersect_inst]] = site;
+                }
+            }
+        }
         st = PrepareValues();
         if (!st.ok()) return st;
         PrepareTypesAndIo();
@@ -314,6 +387,168 @@ private:
         return ConstUint(0u);
     }
 
+    void PrepareResourceNeeds() {
+        for (const IrBlock& block : program_.blocks) {
+            for (const IrInst& inst : block.insts) {
+                const std::string_view name =
+                    inst.machine.name ? std::string_view(inst.machine.name)
+                                      : std::string_view{};
+                if (StartsWith(name, "ds_") && name != "ds_nop" &&
+                    name != "ds_gws_barrier") {
+                    needs_lds_ = true;
+                }
+                if (StartsWith(name, "buffer_")) needs_buffer_ = true;
+                if (StartsWith(name, "image_")) {
+                    if (StartsWith(name, "image_sample") ||
+                        StartsWith(name, "image_gather")) {
+                        needs_sampled_image_ = true;
+                    } else if (name == "image_bvh_intersect_ray" ||
+                               name == "image_bvh64_intersect_ray") {
+                        if (options_.ray_query) needs_ray_query_ = true;
+                    } else {
+                        needs_storage_image_ = true;
+                    }
+                }
+            }
+        }
+    }
+
+    void DeclareLds() {
+        const uint32_t length =
+            ConstUint(std::max<uint32_t>(1u, options_.resources.lds_dwords));
+        lds_array_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeArray,
+                  {lds_array_type_, uint_type_, length});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {lds_array_type_, DecArrayStride, 4u});
+        ptr_lds_array_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_lds_array_, StorageClassWorkgroup, lds_array_type_});
+        ptr_uint_workgroup_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_uint_workgroup_, StorageClassWorkgroup, uint_type_});
+        lds_var_ = writer_.NewId();
+        EmitWords(writer_.globals, OpVariable,
+                  {ptr_lds_array_, lds_var_, StorageClassWorkgroup});
+    }
+
+    void DeclareBuffer() {
+        const uint32_t runtime_array = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeRuntimeArray,
+                  {runtime_array, uint_type_});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {runtime_array, DecArrayStride, 4u});
+        const uint32_t struct_type = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeStruct, {struct_type, runtime_array});
+        EmitWords(writer_.annotations, OpMemberDecorate,
+                  {struct_type, 0u, DecOffset, 0u});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {struct_type, DecBlock});
+        const uint32_t ptr_struct = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_struct, StorageClassStorageBuffer, struct_type});
+        ptr_uint_buffer_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_uint_buffer_, StorageClassStorageBuffer, uint_type_});
+        buffer_var_ = writer_.NewId();
+        EmitWords(writer_.globals, OpVariable,
+                  {ptr_struct, buffer_var_, StorageClassStorageBuffer});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {buffer_var_, DecDescriptorSet, options_.resources.descriptor_set});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {buffer_var_, DecBinding, options_.resources.buffer_binding});
+    }
+
+    void DeclareImages() {
+        vec2_int_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeVector,
+                  {vec2_int_type_, uint_type_, 2u});
+        vec2_float_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeVector,
+                  {vec2_float_type_, float_type_, 2u});
+        vec4_float_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeVector,
+                  {vec4_float_type_, float_type_, 4u});
+        if (needs_storage_image_) {
+            image_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeImage,
+                      {image_type_, float_type_, 1u, 0u, 0u, 0u, 2u, 1u});
+            ptr_image_storage_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_image_storage_, StorageClassUniformConstant, image_type_});
+            ptr_uint_image_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_uint_image_, StorageClassUniformConstant, uint_type_});
+            image_var_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_image_storage_, image_var_, StorageClassUniformConstant});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {image_var_, DecDescriptorSet, options_.resources.descriptor_set});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {image_var_, DecBinding, options_.resources.image_binding});
+        }
+        if (needs_sampled_image_) {
+            sampled_image_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeImage,
+                      {sampled_image_type_, float_type_, 1u, 0u, 0u, 0u, 1u, 0u});
+            ptr_sampled_image_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_sampled_image_, StorageClassUniformConstant,
+                       sampled_image_type_});
+            sampled_image_var_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_sampled_image_, sampled_image_var_,
+                       StorageClassUniformConstant});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {sampled_image_var_, DecDescriptorSet,
+                       options_.resources.descriptor_set});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {sampled_image_var_, DecBinding,
+                       options_.resources.sampled_image_binding});
+            sampler_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeSampler, {sampler_type_});
+            ptr_sampler_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypePointer,
+                      {ptr_sampler_, StorageClassUniformConstant, sampler_type_});
+            sampler_var_ = writer_.NewId();
+            EmitWords(writer_.globals, OpVariable,
+                      {ptr_sampler_, sampler_var_, StorageClassUniformConstant});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {sampler_var_, DecDescriptorSet, options_.resources.descriptor_set});
+            EmitWords(writer_.annotations, OpDecorate,
+                      {sampler_var_, DecBinding, options_.resources.sampler_binding});
+            combined_image_type_ = writer_.NewId();
+            EmitWords(writer_.globals, OpTypeSampledImage,
+                      {combined_image_type_, sampled_image_type_});
+        }
+    }
+
+    void DeclareRayQuery() {
+        writer_.AddCapability(CapRayQueryKHR);
+        writer_.AddExtension("SPV_KHR_ray_query");
+        vec3_float_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeVector,
+                  {vec3_float_type_, float_type_, 3u});
+        accel_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeAccelerationStructureKHR, {accel_type_});
+        ptr_accel_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_accel_, StorageClassUniformConstant, accel_type_});
+        accel_var_ = writer_.NewId();
+        EmitWords(writer_.globals, OpVariable,
+                  {ptr_accel_, accel_var_, StorageClassUniformConstant});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {accel_var_, DecDescriptorSet, options_.resources.descriptor_set});
+        EmitWords(writer_.annotations, OpDecorate,
+                  {accel_var_, DecBinding,
+                   options_.resources.acceleration_structure_binding});
+        ray_query_type_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypeRayQueryKHR, {ray_query_type_});
+        ptr_ray_query_ = writer_.NewId();
+        EmitWords(writer_.globals, OpTypePointer,
+                  {ptr_ray_query_, StorageClassFunction, ray_query_type_});
+    }
+
     void PrepareTypesAndIo() {
         writer_.AddCapability(CapShader);
         void_type_ = writer_.NewId();
@@ -341,6 +576,11 @@ private:
             EmitWords(writer_.globals, OpTypeVector,
                       {vec4_uint_type_, uint_type_, 4u});
         }
+
+        if (needs_lds_) DeclareLds();
+        if (needs_buffer_) DeclareBuffer();
+        if (needs_storage_image_ || needs_sampled_image_) DeclareImages();
+        if (needs_ray_query_) DeclareRayQuery();
 
         if (options_.storage_io.enabled) {
             vec3_uint_type_ = writer_.NewId();
@@ -938,15 +1178,412 @@ private:
         return spec;
     }
 
+    uint32_t ByteWordIndex(SpvValue address, uint32_t byte_offset) {
+        uint32_t byte = address.id;
+        if (byte_offset != 0u) {
+            byte = writer_.NewId();
+            EmitWords(writer_.code, OpIAdd,
+                      {uint_type_, byte, address.id, ConstUint(byte_offset)});
+        }
+        const uint32_t index = writer_.NewId();
+        EmitWords(writer_.code, OpShiftRightLogical,
+                  {uint_type_, index, byte, ConstUint(2u)});
+        return index;
+    }
+
+    uint32_t AddWordOffset(uint32_t index, uint32_t delta) {
+        if (delta == 0u) return index;
+        const uint32_t shifted = writer_.NewId();
+        EmitWords(writer_.code, OpIAdd,
+                  {uint_type_, shifted, index, ConstUint(delta)});
+        return shifted;
+    }
+
+    uint32_t LdsPointer(uint32_t word_index) {
+        const uint32_t ptr = writer_.NewId();
+        EmitWords(writer_.code, OpAccessChain,
+                  {ptr_uint_workgroup_, ptr, lds_var_, word_index});
+        return ptr;
+    }
+
+    uint32_t BufferPointer(uint32_t word_index) {
+        const uint32_t ptr = writer_.NewId();
+        EmitWords(writer_.code, OpAccessChain,
+                  {ptr_uint_buffer_, ptr, buffer_var_, ConstUint(0u), word_index});
+        return ptr;
+    }
+
+    void EmitWorkgroupBarrier() {
+        const uint32_t scope = ConstUint(ScopeWorkgroup);
+        const uint32_t semantics =
+            ConstUint(MemorySemanticsAcquireRelease | MemorySemanticsWorkgroupMemory);
+        EmitWords(writer_.code, OpControlBarrier, {scope, scope, semantics});
+    }
+
+    void EmitWorkgroupMemoryBarrier() {
+        const uint32_t scope = ConstUint(ScopeWorkgroup);
+        const uint32_t semantics =
+            ConstUint(MemorySemanticsAcquireRelease | MemorySemanticsWorkgroupMemory);
+        EmitWords(writer_.code, OpMemoryBarrier, {scope, semantics});
+    }
+
+    static uint32_t AtomicOpcodeFor(std::string_view name) {
+        if (Contains(name, "cmpswap") || Contains(name, "cmpst")) {
+            return OpAtomicCompareExchange;
+        }
+        if (Contains(name, "swap") || Contains(name, "wrxchg") ||
+            Contains(name, "mskor")) {
+            return OpAtomicExchange;
+        }
+        if (Contains(name, "xor")) return OpAtomicXor;
+        if (Contains(name, "_or_") || Contains(name, "_or") ||
+            Contains(name, "or_src2")) {
+            return OpAtomicOr;
+        }
+        if (Contains(name, "and")) return OpAtomicAnd;
+        if (Contains(name, "smin") || Contains(name, "min_i") ||
+            Contains(name, "min_src2_i")) {
+            return OpAtomicSMin;
+        }
+        if (Contains(name, "umin") || Contains(name, "min_u") ||
+            Contains(name, "min_src2_u")) {
+            return OpAtomicUMin;
+        }
+        if (Contains(name, "smax") || Contains(name, "max_i") ||
+            Contains(name, "max_src2_i")) {
+            return OpAtomicSMax;
+        }
+        if (Contains(name, "umax") || Contains(name, "max_u") ||
+            Contains(name, "max_src2_u")) {
+            return OpAtomicUMax;
+        }
+        if (Contains(name, "min")) return OpAtomicSMin;
+        if (Contains(name, "max")) return OpAtomicSMax;
+        if (Contains(name, "sub") || Contains(name, "dec")) {
+            return OpAtomicISub;
+        }
+        return OpAtomicIAdd;
+    }
+
+    Status EmitDs(const IrInst& inst, std::string_view name) {
+        const auto* ds = std::get_if<DsFields>(&inst.fields);
+        if (ds == nullptr) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "SPIR-V: ds_* instruction has no DS fields");
+        }
+        SpvValue address = ZeroOfValue(SpvType::kInt32);
+        if (ds->addr.has_value()) {
+            address = ResolveOperand(inst, *ds->addr, SpvType::kInt32);
+        }
+        const uint32_t base_index = ByteWordIndex(address, ds->offset0);
+        if (Contains(name, "read")) {
+            const size_t count = std::max<size_t>(1u, inst.writes.size());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t ptr =
+                    LdsPointer(AddWordOffset(base_index, static_cast<uint32_t>(i)));
+                auto write = WriteValue(inst, i);
+                const uint32_t result = write.has_value() ? write->id : writer_.NewId();
+                EmitWords(writer_.code, OpLoad, {uint_type_, result, ptr});
+            }
+            EmitWorkgroupMemoryBarrier();
+            return Status::Ok();
+        }
+        if (Contains(name, "write")) {
+            size_t i = 0;
+            for (const Operand& operand : ds->data) {
+                SpvValue value = ResolveOperand(inst, operand, SpvType::kInt32);
+                const uint32_t ptr =
+                    LdsPointer(AddWordOffset(base_index, static_cast<uint32_t>(i)));
+                EmitWords(writer_.code, OpStore, {ptr, value.id});
+                ++i;
+            }
+            EmitWorkgroupMemoryBarrier();
+            return Status::Ok();
+        }
+        const uint32_t opcode = AtomicOpcodeFor(name);
+        SpvValue value = ZeroOfValue(SpvType::kInt32);
+        if (!ds->data.empty()) {
+            value = ResolveOperand(inst, ds->data[0], SpvType::kInt32);
+        }
+        const uint32_t ptr = LdsPointer(base_index);
+        const uint32_t scope = ConstUint(ScopeWorkgroup);
+        const uint32_t semantics = ConstUint(0u);
+        auto write = WriteValue(inst, 0u);
+        const uint32_t result = write.has_value() ? write->id : writer_.NewId();
+        if (opcode == OpAtomicCompareExchange) {
+            SpvValue compare = ZeroOfValue(SpvType::kInt32);
+            if (ds->data.size() > 1u) {
+                compare = ResolveOperand(inst, ds->data[1], SpvType::kInt32);
+            }
+            EmitWords(writer_.code, OpAtomicCompareExchange,
+                      {uint_type_, result, ptr, scope, semantics, semantics,
+                       value.id, compare.id});
+        } else {
+            EmitWords(writer_.code, opcode,
+                      {uint_type_, result, ptr, scope, semantics, value.id});
+        }
+        EmitWorkgroupMemoryBarrier();
+        return Status::Ok();
+    }
+
+    Status EmitBuffer(const IrInst& inst, std::string_view name) {
+        const auto* buf = std::get_if<BufferFields>(&inst.fields);
+        if (buf == nullptr) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "SPIR-V: buffer_* instruction has no buffer fields");
+        }
+        SpvValue byte = ZeroOfValue(SpvType::kInt32);
+        const bool has_address = buf->offen || buf->idxen;
+        if (has_address) {
+            byte = ResolveOperand(inst, buf->addr, SpvType::kInt32);
+        }
+        SpvValue soffset = ResolveOperand(inst, buf->soffset, SpvType::kInt32);
+        if (!has_address) {
+            byte = soffset;
+        } else {
+            const uint32_t sum = writer_.NewId();
+            EmitWords(writer_.code, OpIAdd,
+                      {uint_type_, sum, byte.id, soffset.id});
+            byte.id = sum;
+        }
+        const uint32_t base_index = ByteWordIndex(byte, buf->offset);
+        if (Contains(name, "_load_")) {
+            const size_t count = std::max<size_t>(1u, inst.writes.size());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t ptr =
+                    BufferPointer(AddWordOffset(base_index, static_cast<uint32_t>(i)));
+                auto write = WriteValue(inst, i);
+                const uint32_t result = write.has_value() ? write->id : writer_.NewId();
+                EmitWords(writer_.code, OpLoad, {uint_type_, result, ptr});
+            }
+            return Status::Ok();
+        }
+        if (Contains(name, "_store_")) {
+            if (!buf->data.has_value()) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "SPIR-V: buffer_store has no data operand");
+            }
+            SpvValue value = ResolveOperand(inst, *buf->data, SpvType::kInt32);
+            const uint32_t ptr = BufferPointer(base_index);
+            EmitWords(writer_.code, OpStore, {ptr, value.id});
+            return Status::Ok();
+        }
+        const uint32_t opcode = AtomicOpcodeFor(name);
+        SpvValue value = ZeroOfValue(SpvType::kInt32);
+        if (buf->data.has_value()) {
+            value = ResolveOperand(inst, *buf->data, SpvType::kInt32);
+        }
+        const uint32_t ptr = BufferPointer(base_index);
+        const uint32_t scope = ConstUint(ScopeDevice);
+        const uint32_t semantics = ConstUint(0u);
+        auto write = WriteValue(inst, 0u);
+        const uint32_t result = write.has_value() ? write->id : writer_.NewId();
+        if (opcode == OpAtomicCompareExchange) {
+            EmitWords(writer_.code, OpAtomicCompareExchange,
+                      {uint_type_, result, ptr, scope, semantics, semantics,
+                       value.id, ConstUint(0u)});
+        } else {
+            EmitWords(writer_.code, opcode,
+                      {uint_type_, result, ptr, scope, semantics, value.id});
+        }
+        return Status::Ok();
+    }
+
+    SpvValue ImageCoordinate(const IrInst& inst, const ImageFields& img,
+                             bool float_coord) {
+        const SpvType want = float_coord ? SpvType::kFloat32 : SpvType::kInt32;
+        SpvValue x = ZeroOfValue(want);
+        SpvValue y = ZeroOfValue(want);
+        if (!img.addr.empty()) {
+            x = ResolveOperand(inst, img.addr[0], want);
+        }
+        if (img.addr.size() > 1u) {
+            y = ResolveOperand(inst, img.addr[1], want);
+        }
+        const uint32_t coord = writer_.NewId();
+        EmitWords(writer_.code, OpCompositeConstruct,
+                  {float_coord ? vec2_float_type_ : vec2_int_type_, coord, x.id,
+                   y.id});
+        return SpvValue{coord, want};
+    }
+
+    void WriteVec4Components(const std::vector<uint32_t>& writes,
+                             uint32_t vec4_id) {
+        for (size_t i = 0; i < writes.size() && i < 4u; ++i) {
+            const uint32_t component = writer_.NewId();
+            EmitWords(writer_.code, OpCompositeExtract,
+                      {float_type_, component, vec4_id,
+                       static_cast<uint32_t>(i)});
+            EmitWords(writer_.code, OpBitcast,
+                      {uint_type_, writes[i], component});
+        }
+    }
+
+    std::vector<uint32_t> WriteIds(const IrInst& inst) {
+        std::vector<uint32_t> ids;
+        ids.reserve(inst.writes.size());
+        for (size_t i = 0; i < inst.writes.size(); ++i) {
+            auto write = WriteValue(inst, i);
+            ids.push_back(write.has_value() ? write->id : 0u);
+        }
+        return ids;
+    }
+
+    Status EmitRayQuery(const IrInst& inst) {
+        if (!options_.ray_query || ray_query_var_ == 0u) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "SPIR-V: inline BVH traversal needs ray query lowering");
+        }
+        const RtTraversalSite* site = nullptr;
+        auto site_it = rt_sites_.find(&inst);
+        if (site_it != rt_sites_.end()) site = &site_it->second;
+        auto role_value = [&](RtRayParameterRole role, SpvType want) {
+            if (site != nullptr) {
+                for (const RtRayParameter& parameter : site->ray_parameters) {
+                    if (parameter.role != role) continue;
+                    auto found = ReadRegister(inst, parameter.reg);
+                    if (found.has_value()) return Coerce(*found, want);
+                }
+            }
+            return ZeroOfValue(want);
+        };
+        SpvValue flags = site != nullptr && site->ray_flags.has_value()
+                             ? SpvValue{ConstUint(*site->ray_flags), SpvType::kInt32}
+                             : role_value(RtRayParameterRole::kRayFlags,
+                                          SpvType::kInt32);
+        SpvValue mask = site != nullptr && site->ray_mask.has_value()
+                            ? SpvValue{ConstUint(*site->ray_mask), SpvType::kInt32}
+                            : role_value(RtRayParameterRole::kRayMask,
+                                         SpvType::kInt32);
+        const SpvValue ox = role_value(RtRayParameterRole::kOriginX, SpvType::kFloat32);
+        const SpvValue oy = role_value(RtRayParameterRole::kOriginY, SpvType::kFloat32);
+        const SpvValue oz = role_value(RtRayParameterRole::kOriginZ, SpvType::kFloat32);
+        const uint32_t origin = writer_.NewId();
+        EmitWords(writer_.code, OpCompositeConstruct,
+                  {vec3_float_type_, origin, ox.id, oy.id, oz.id});
+        const SpvValue dx = role_value(RtRayParameterRole::kDirectionX, SpvType::kFloat32);
+        const SpvValue dy = role_value(RtRayParameterRole::kDirectionY, SpvType::kFloat32);
+        const SpvValue dz = role_value(RtRayParameterRole::kDirectionZ, SpvType::kFloat32);
+        const uint32_t direction = writer_.NewId();
+        EmitWords(writer_.code, OpCompositeConstruct,
+                  {vec3_float_type_, direction, dx.id, dy.id, dz.id});
+        SpvValue tmax = role_value(RtRayParameterRole::kTMax, SpvType::kFloat32);
+        if (tmax.id == ZeroOf(tmax.type)) {
+            tmax.id = ConstFloat(1.0e30f);
+        }
+        const uint32_t tmin = ConstFloat(0.0f);
+        EmitWords(writer_.code, OpRayQueryInitializeKHR,
+                  {ray_query_var_, accel_var_, flags.id, mask.id, origin, tmin,
+                   direction, tmax.id});
+        const uint32_t proceed = writer_.NewId();
+        EmitWords(writer_.code, OpRayQueryProceedKHR,
+                  {bool_type_, proceed, ray_query_var_});
+        const std::vector<uint32_t> writes = WriteIds(inst);
+        const uint32_t type_result =
+            writes.empty() || writes[0] == 0u ? writer_.NewId() : writes[0];
+        EmitWords(writer_.code, OpRayQueryGetIntersectionTypeKHR,
+                  {uint_type_, type_result, ray_query_var_, ConstUint(0u)});
+        for (size_t i = 1u; i < writes.size(); ++i) {
+            if (writes[i] == 0u) continue;
+            EmitWords(writer_.code, OpCopyObject,
+                      {uint_type_, writes[i], ConstUint(0u)});
+        }
+        return Status::Ok();
+    }
+
+    Status EmitImage(const IrInst& inst, std::string_view name) {
+        if (name == "image_bvh_intersect_ray" ||
+            name == "image_bvh64_intersect_ray") {
+            return EmitRayQuery(inst);
+        }
+        const auto* img = std::get_if<ImageFields>(&inst.fields);
+        if (img == nullptr) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "SPIR-V: image_* instruction has no image fields");
+        }
+        if (StartsWith(name, "image_sample")) {
+            const SpvValue coord = ImageCoordinate(inst, *img, true);
+            const uint32_t sampled = writer_.NewId();
+            EmitWords(writer_.code, OpSampledImage,
+                      {combined_image_type_, sampled, sampled_image_var_,
+                       sampler_var_});
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpImageSampleImplicitLod,
+                      {vec4_float_type_, result, sampled, coord.id});
+            WriteVec4Components(WriteIds(inst), result);
+            return Status::Ok();
+        }
+        if (StartsWith(name, "image_gather")) {
+            const SpvValue coord = ImageCoordinate(inst, *img, false);
+            const uint32_t result = writer_.NewId();
+            EmitWords(writer_.code, OpImageFetch,
+                      {vec4_float_type_, result, sampled_image_var_, coord.id});
+            WriteVec4Components(WriteIds(inst), result);
+            return Status::Ok();
+        }
+        if (Contains(name, "_store")) {
+            const SpvValue coord = ImageCoordinate(inst, *img, false);
+            std::vector<uint32_t> channels;
+            SpvValue source = ResolveOperand(inst, img->data, SpvType::kFloat32);
+            channels.push_back(source.id);
+            for (size_t i = 1u; i < 4u; ++i) {
+                channels.push_back(ConstFloatBits(0u));
+            }
+            const uint32_t texel = writer_.NewId();
+            EmitWords(writer_.code, OpCompositeConstruct,
+                      {vec4_float_type_, texel, channels[0], channels[1],
+                       channels[2], channels[3]});
+            EmitWords(writer_.code, OpImageWrite,
+                      {image_var_, coord.id, texel});
+            return Status::Ok();
+        }
+        const SpvValue coord = ImageCoordinate(inst, *img, false);
+        if (Contains(name, "_atomic_")) {
+            const uint32_t texel_ptr = writer_.NewId();
+            EmitWords(writer_.code, OpImageTexelPointer,
+                      {ptr_uint_image_, texel_ptr, image_var_, coord.id,
+                       ConstUint(0u)});
+            const uint32_t opcode = AtomicOpcodeFor(name);
+            SpvValue value = ResolveOperand(inst, img->data, SpvType::kInt32);
+            auto write = WriteValue(inst, 0u);
+            const uint32_t result = write.has_value() ? write->id : writer_.NewId();
+            const uint32_t scope = ConstUint(ScopeDevice);
+            const uint32_t semantics = ConstUint(0u);
+            if (opcode == OpAtomicCompareExchange) {
+                EmitWords(writer_.code, OpAtomicCompareExchange,
+                          {uint_type_, result, texel_ptr, scope, semantics,
+                           semantics, value.id, ConstUint(0u)});
+            } else {
+                EmitWords(writer_.code, opcode,
+                          {uint_type_, result, texel_ptr, scope, semantics,
+                           value.id});
+            }
+            return Status::Ok();
+        }
+        const uint32_t result = writer_.NewId();
+        EmitWords(writer_.code, OpImageRead,
+                  {vec4_float_type_, result, image_var_, coord.id});
+        WriteVec4Components(WriteIds(inst), result);
+        return Status::Ok();
+    }
+
     Status EmitInstruction(const IrInst& inst) {
         const std::string_view name =
             inst.machine.name ? std::string_view(inst.machine.name)
                               : std::string_view{};
         if (name.empty()) return Status::Ok();
         if (IsBranchName(name) || IsStopName(name)) return Status::Ok();
-        if (name == "s_nop" || name == "s_waitcnt" || name == "v_nop") {
+        if (name == "s_nop" || name == "s_waitcnt" || name == "v_nop" ||
+            name == "ds_nop") {
             return Status::Ok();
         }
+        if (name == "s_barrier" || name == "ds_gws_barrier") {
+            EmitWorkgroupBarrier();
+            return Status::Ok();
+        }
+        if (StartsWith(name, "ds_")) return EmitDs(inst, name);
+        if (StartsWith(name, "buffer_")) return EmitBuffer(inst, name);
+        if (StartsWith(name, "image_")) return EmitImage(inst, name);
 
         const std::vector<Operand> sources = Sources(inst);
         auto write = WriteValue(inst);
@@ -1234,6 +1871,11 @@ private:
             }
             EmitWords(writer_.code, OpPhi, ops);
         }
+        if (block_index == 0u && needs_ray_query_ && ray_query_var_ == 0u) {
+            ray_query_var_ = writer_.NewId();
+            EmitWords(writer_.code, OpVariable,
+                      {ptr_ray_query_, ray_query_var_, StorageClassFunction});
+        }
         if (block_index == 0u && options_.storage_io.enabled) {
             EmitStoragePrologue();
         }
@@ -1349,22 +1991,74 @@ private:
         entry_function_ = writer_.NewId();
         writer_.Name(entry_function_, "main");
         uint32_t model = ExecutionModelGLCompute;
-        if (options_.stage == SpirvStage::kVertex) model = ExecutionModelVertex;
-        else if (options_.stage == SpirvStage::kFragment) model = ExecutionModelFragment;
+        switch (options_.stage) {
+            case SpirvStage::kVertex:
+                model = ExecutionModelVertex;
+                break;
+            case SpirvStage::kFragment:
+                model = ExecutionModelFragment;
+                break;
+            case SpirvStage::kHull:
+                model = ExecutionModelTessellationControl;
+                AddCapability(CapTessellation);
+                break;
+            case SpirvStage::kDomain:
+                model = ExecutionModelTessellationEvaluation;
+                AddCapability(CapTessellation);
+                break;
+            case SpirvStage::kGeometry:
+                model = ExecutionModelGeometry;
+                AddCapability(CapGeometry);
+                break;
+            case SpirvStage::kMesh:
+                model = ExecutionModelMeshEXT;
+                AddCapability(CapMeshShadingEXT);
+                writer_.AddExtension("SPV_EXT_mesh_shader");
+                break;
+            case SpirvStage::kTask:
+                model = ExecutionModelTaskEXT;
+                AddCapability(CapMeshShadingEXT);
+                writer_.AddExtension("SPV_EXT_mesh_shader");
+                break;
+            case SpirvStage::kCompute:
+            default:
+                model = ExecutionModelGLCompute;
+                break;
+        }
         std::vector<uint32_t> interfaces;
         if (options_.storage_io.enabled) {
             interfaces.push_back(gl_invocation_id_);
             interfaces.push_back(input_buffer_);
             interfaces.push_back(output_buffer_);
         }
+        if (needs_lds_) interfaces.push_back(lds_var_);
+        if (needs_buffer_) interfaces.push_back(buffer_var_);
+        if (needs_storage_image_) interfaces.push_back(image_var_);
+        if (needs_sampled_image_) {
+            interfaces.push_back(sampled_image_var_);
+            interfaces.push_back(sampler_var_);
+        }
+        if (needs_ray_query_) interfaces.push_back(accel_var_);
         writer_.EntryPoint(model, entry_function_, "main", interfaces);
-        if (options_.stage == SpirvStage::kCompute) {
+        const bool uses_local_size = options_.stage == SpirvStage::kCompute ||
+                                     options_.stage == SpirvStage::kTask ||
+                                     options_.stage == SpirvStage::kMesh;
+        if (uses_local_size) {
             EmitWords(writer_.execution_modes, OpExecutionMode,
                       {entry_function_, ModeLocalSize, options_.local_size_x,
                        options_.local_size_y, options_.local_size_z});
-        } else if (options_.stage == SpirvStage::kFragment) {
+        }
+        if (options_.stage == SpirvStage::kFragment) {
             EmitWords(writer_.execution_modes, OpExecutionMode,
                       {entry_function_, ModeOriginUpperLeft});
+        }
+        if (options_.stage == SpirvStage::kMesh) {
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeOutputVertices,
+                       options_.mesh_output_vertices});
+            EmitWords(writer_.execution_modes, OpExecutionMode,
+                      {entry_function_, ModeOutputPrimitivesEXT,
+                       options_.mesh_output_primitives});
         }
         if (options_.target.flush_to_zero) {
             EmitWords(writer_.execution_modes, OpExecutionMode,
@@ -1421,6 +2115,39 @@ private:
     uint32_t vec3_uint_type_ = 0;
     uint32_t ptr_input_vec3_ = 0;
     uint32_t ptr_uint_storage_ = 0;
+    bool needs_lds_ = false;
+    bool needs_buffer_ = false;
+    bool needs_storage_image_ = false;
+    bool needs_sampled_image_ = false;
+    bool needs_ray_query_ = false;
+    uint32_t lds_array_type_ = 0;
+    uint32_t ptr_lds_array_ = 0;
+    uint32_t ptr_uint_workgroup_ = 0;
+    uint32_t lds_var_ = 0;
+    uint32_t ptr_uint_buffer_ = 0;
+    uint32_t buffer_var_ = 0;
+    uint32_t vec2_int_type_ = 0;
+    uint32_t vec2_float_type_ = 0;
+    uint32_t vec4_float_type_ = 0;
+    uint32_t image_type_ = 0;
+    uint32_t ptr_image_storage_ = 0;
+    uint32_t ptr_uint_image_ = 0;
+    uint32_t image_var_ = 0;
+    uint32_t sampled_image_type_ = 0;
+    uint32_t ptr_sampled_image_ = 0;
+    uint32_t sampled_image_var_ = 0;
+    uint32_t sampler_type_ = 0;
+    uint32_t ptr_sampler_ = 0;
+    uint32_t sampler_var_ = 0;
+    uint32_t combined_image_type_ = 0;
+    uint32_t vec3_float_type_ = 0;
+    uint32_t accel_type_ = 0;
+    uint32_t ptr_accel_ = 0;
+    uint32_t accel_var_ = 0;
+    uint32_t ray_query_type_ = 0;
+    uint32_t ptr_ray_query_ = 0;
+    uint32_t ray_query_var_ = 0;
+    std::unordered_map<const IrInst*, RtTraversalSite> rt_sites_;
 };
 
 }  // namespace
