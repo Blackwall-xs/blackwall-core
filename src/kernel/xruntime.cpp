@@ -184,9 +184,19 @@ int LinuxFutexWaitv(void* /*context*/, const XFutexWait* waits, uint32_t count,
         entries[i].flags = FUTEX_32;
         entries[i].reserved = 0;
     }
+    // SYS_futex_waitv takes an absolute CLOCK_MONOTONIC deadline, so add the
+    // relative timeout the caller supplied to the current monotonic time.
+    struct timespec now {};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        if (out_error != nullptr) *out_error = errno;
+        return -1;
+    }
+    const uint64_t deadline_ns =
+        static_cast<uint64_t>(now.tv_sec) * 1000000000ull +
+        static_cast<uint64_t>(now.tv_nsec) + timeout_ns;
     struct timespec timeout {};
-    timeout.tv_sec = static_cast<time_t>(timeout_ns / 1000000000ull);
-    timeout.tv_nsec = static_cast<long>(timeout_ns % 1000000000ull);
+    timeout.tv_sec = static_cast<time_t>(deadline_ns / 1000000000ull);
+    timeout.tv_nsec = static_cast<long>(deadline_ns % 1000000000ull);
     errno = 0;
     const long result = syscall(SYS_futex_waitv, entries.data(), static_cast<unsigned int>(count),
                                 0u, &timeout, CLOCK_MONOTONIC);
