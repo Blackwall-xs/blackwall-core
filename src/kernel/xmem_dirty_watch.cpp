@@ -2245,7 +2245,11 @@ bool XMemDirtyPageWatch::IsWatched(const void* address) const {
 #if defined(_WIN32) || defined(__linux__)
     const uintptr_t page = PageBase(reinterpret_cast<uintptr_t>(address));
     WatchShard& shard = WatchShards()[ShardIndexOf(page)];
+#if defined(_WIN32)
     std::lock_guard<std::mutex> lock(shard.mutex);
+#else
+    ShardLockGuard lock(shard);
+#endif
     return shard.pages.find(page) != shard.pages.end();
 #else
     (void)address;

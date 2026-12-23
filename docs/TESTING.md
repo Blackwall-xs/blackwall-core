@@ -66,7 +66,7 @@ Gate G4 also recomputes the registered CTest target count from `CMakeLists.txt`
 without a CMake configure. The accounting rule is one target per unique
 `blackwall_add_test(<name> ...)` name plus every literal `add_test(NAME <name> ...)`
 line, indented or not, that does not carry the `linux-safe` label. The helper's own
-`add_test(NAME ${name} ...)` template line is not a target, and the eight
+`add_test(NAME ${name} ...)` template line is not a target, and the fourteen
 `linux-safe` host targets are managed separately by the label contract above.
 When the count differs from the generated baseline block in
 [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), G4 fails with both numbers and names
@@ -94,8 +94,9 @@ A test whose live half cannot run on the host reports it through
 line `[blackwall-skip] test=<name> reason=<reason>`. Every target that can
 skip sets `SKIP_RETURN_CODE 77` in `CMakeLists.txt` (`test_bcpack_gpu`,
 `test_f70_validation_matrix`, `test_f70_torture_harness`,
-`test_rdna2_gpu_conformance`, `test_d3d12_pipeline_library`,
-`test_d3d12_xs_linkage`, `test_golden_frame_corpus`), so `ctest` lists it as
+`test_rdna2_gpu_conformance`, `test_warp_shader_compile`,
+`test_d3d12_pipeline_library`, `test_d3d12_xs_linkage`,
+`test_golden_frame_corpus`), so `ctest` lists it as
 Skipped, not Passed, and the suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
@@ -286,7 +287,7 @@ pull request:
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (also a `linux-safe;cpu` CTest target since issue #1023). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
-| `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
+| `vulkan-portable-linux` | `ubuntu-latest` | The eight portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 | `sanitizers-linux` (display name `Linux ASan and UBSan (portable host targets)`) | `ubuntu-latest` | Issue #775: the same portable Linux host targets in a separate `build-sanitize` tree configured with the address and undefined sanitizers, run with the documented sanitizer options and the log uploaded as `linux-sanitizers-log`. Not a required check. |
 
 ### Per-job `timeout-minutes`
@@ -301,9 +302,9 @@ Every job in `.github/workflows/ci.yml` sets `timeout-minutes` sized from observ
 | `cpu-shader-linux` | `20` | Configure, four host targets, one directly-run host test; small Linux build. |
 | `xmem-mapping-linux` | `15` | Single mapping-engine target build and run on `ubuntu-latest`. |
 | `vulkan-portable-linux` | `15` | Four portable Vulkan host targets with no device; quick Linux build. |
-| `sanitizers-linux` | `30` | ASan/UBSan build of eight host targets in a separate tree plus two runs under sanitizer instrumentation; keeps the existing `30`. |
+| `sanitizers-linux` | `30` | ASan/UBSan build of fourteen host targets in a separate tree plus two runs under sanitizer instrumentation; keeps the existing `30`. |
 | `live-gpu-windows` | `30` | Manual hardware GPU lane; doctor, gpu CTest set, Stage 4 bench at 30 fps and frame-log probe on a self-hosted runner. |
-| `live-vulkan-linux` | `30` | Manual Vulkan lane; four portable Vulkan host targets run against the host device on a self-hosted runner. |
+| `live-vulkan-linux` | `30` | Manual Vulkan lane; eight portable Vulkan host targets run against the host device on a self-hosted runner. |
 
 ### Sanitizer lane (issue #775)
 
@@ -380,7 +381,7 @@ run on a push or a pull request. Trigger one by hand with
 | Job | Runner requirements | What it runs | Evidence artifact |
 | :--- | :--- | :--- | :--- |
 | `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and full tree build, `blackwall --doctor --json`, `ctest -L gpu --output-on-failure`, then the Stage 4 benchmark on the hardware adapter (issue #743), the armed frame log probe boot with `BLACKWALL_FRAME_LOG_GPU_US=1` and the report-only performance gate. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`, `stage4-hw-30fps.json`, `stage4-hw-bench.log`, `stage4-hw-frame-log.log`, `stage4-hw-gate.log`, `stage4-hw-gate-summary.json`. |
-| `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the four portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
+| `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the eight portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
 
 No runner with those labels is registered today, so a manual dispatch waits in
 the queue until one exists. The evidence artifacts are uploaded with
