@@ -403,12 +403,44 @@ void TestClzeroLoopUnalignedStart() {
     VirtualFree(arena, 0, MEM_RELEASE);
 }
 
+// Issue #1073: the executable CLZERO-loop stub pool is registered as a dynamic
+// function table so RtlLookupFunctionEntry finds a function entry for the stub
+// the patched site jumps to.
+void TestClzeroStubFunctionTable() {
+    uint8_t* page = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    SX_REQUIRE(page != nullptr);
+    const uint8_t loop[12] = {0x0Fu, 0x01u, 0xFCu, 0x48u, 0x83u, 0xC0u,
+                              0x40u, 0x48u, 0x39u, 0xD0u, 0x72u, 0xF4u};
+    size_t offset = 0;
+    while (((reinterpret_cast<uintptr_t>(page + offset) & 15u) + 5u) > 16u) {
+        ++offset;
+    }
+    std::memcpy(page + offset, loop, sizeof(loop));
+    FlushInstructionCache(GetCurrentProcess(), page + offset, sizeof(loop));
+    const uintptr_t site = reinterpret_cast<uintptr_t>(page + offset);
+    SX_REQUIRE(ci::PatchClzeroLoopForTest(site, page + offset));
+    SX_REQUIRE(page[offset] == 0xE9u);
+    int32_t rel = 0;
+    std::memcpy(&rel, page + offset + 1, sizeof(rel));
+    const uintptr_t stub = site + 5 + static_cast<intptr_t>(rel);
+    DWORD64 base = 0;
+    SX_REQUIRE(RtlLookupFunctionEntry(static_cast<DWORD64>(stub), &base, nullptr) != nullptr);
+    SX_REQUIRE(base != 0 && base <= stub && stub < base + 0x10000u);
+    DWORD64 inner_base = 0;
+    SX_REQUIRE(RtlLookupFunctionEntry(static_cast<DWORD64>(stub + 4), &inner_base, nullptr) !=
+               nullptr);
+    SX_REQUIRE(inner_base == base);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
 }  // namespace
 
 int main() {
     TestFlushTargetSibIndex();
 
     SX_REQUIRE(ci::InstallVectoredHandler());
+    TestClzeroStubFunctionTable();
     TestWriteCopyViewsAreWritable();
     TestWatchedReadOnlyPage();
     TestClzeroReadOnlyUnwatchedFaultOrigin();

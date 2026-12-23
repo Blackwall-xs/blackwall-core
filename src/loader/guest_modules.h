@@ -32,7 +32,8 @@ struct TlsBinding {
 // variable is patched, so the page holding it must still be writable.
 // is_exe: also point TLS slot 0 of every thread at the image block, because
 // executables are compiled to read slot 0 without consulting _tls_index.
-Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, TlsBinding* out);
+Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, TlsBinding* out,
+                 uint32_t image_size = 0);
 // Lets new and exiting threads run the image's TLS callbacks. Call once the
 // image is executable and its process-attach callbacks have run.
 void EnableTlsCallbacks(TlsBinding* binding);
@@ -121,6 +122,11 @@ int GuestVirtualFreeShape(void* lpAddress, size_t dwSize, uint32_t dwFreeType);
 // TLS array at all; the array is built once per thread and thread and remains
 // valid until the thread exits.
 void* GuestTlsArrayForCurrentThread();
+// The same view for the guest module containing `guest_rip`. Executables that
+// take over slot 0 each keep their own slot-0 block, so the array is replayed
+// per module range instead of letting one global slot-0 block answer for all
+// of them. An unknown or zero RIP uses the shared fallback array.
+void* GuestTlsArrayForCurrentThread(uintptr_t guest_rip);
 // Issue #1066 test seam: fills the calling thread's guest TLS array from
 // `host_array` as if `committed_slots` entries of it were committed, without
 // querying the TEB. Used to drive the late-growing host TLS array path.

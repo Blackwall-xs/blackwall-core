@@ -46,10 +46,37 @@ struct TlsCodeRange {
     size_t size = 0;
 };
 
+// Decodes a mapped PE32+ image's `.pdata` exception directory
+// (IMAGE_DIRECTORY_ENTRY_EXCEPTION) into its RUNTIME_FUNCTION ranges. Entries
+// with an empty range or a range outside [image, image + image_size) are
+// skipped. Returns the number of ranges decoded; `out` may be null to count.
+size_t DecodeRuntimeFunctionRanges(const uint8_t* image, size_t image_size,
+                                   std::vector<TlsCodeRange>* out);
+
+// Finds every `mov r64, gs:[0x58]` inside the given function ranges of `image`,
+// rather than in every byte of a section. Each site offset is relative to
+// `image`. Ranges outside the image are skipped.
+size_t FindTlsArrayLoadsInFunctions(const uint8_t* image, size_t image_size,
+                                    const std::vector<TlsCodeRange>& functions,
+                                    std::vector<TlsArrayLoadSite>* out);
+
+// How one image's redirection scans and rewrites its code.
+struct TlsSlot0Options {
+    // Restrict the scan to decoded `.pdata` RUNTIME_FUNCTION ranges when the
+    // image has them, so inline data and jump tables are never mistaken for a
+    // code boundary.
+    bool use_pdata = true;
+    // Elide a `gs:[0x58]` load whose target register already holds the thread's
+    // guest TLS array pointer along the function's straight-line dominance.
+    bool elide_redundant_loads = false;
+};
+
 // What one image's redirection found and changed.
 struct TlsSlot0Stats {
     size_t sites_found = 0;
     size_t sites_patched = 0;
+    size_t sites_elided = 0;
+    size_t functions_scanned = 0;
     bool thunks_allocated = false;
 };
 
@@ -69,7 +96,8 @@ public:
     // instructions. Fails with Unsupported when no thunk page can be placed near
     // the image; a range that contains no `gs:[0x58]` load is not an error.
     Status Install(uint8_t* image_base, uint32_t image_size,
-                   const std::vector<TlsCodeRange>& ranges);
+                   const std::vector<TlsCodeRange>& ranges,
+                   const TlsSlot0Options& options = TlsSlot0Options{});
 
     void Remove();
 
@@ -86,6 +114,7 @@ private:
     };
 
     void* thunks_ = nullptr;
+    void* thunk_table_ = nullptr;
     std::vector<PatchedSite> patched_;
     TlsSlot0Stats stats_;
 };

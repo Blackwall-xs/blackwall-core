@@ -61,6 +61,7 @@ constexpr uint32_t kMaxTlsBytes = 64u * 1024u * 1024u;
 struct TlsSlot {
     std::atomic<void*> helper{nullptr};
     std::atomic<uint8_t*> guest_base{nullptr};
+    std::atomic<uintptr_t> guest_end{0};  // exclusive end of the module range; 0 when unknown
     std::atomic<const PIMAGE_TLS_CALLBACK*> callbacks{nullptr};
     // Off until the mapper has made the image executable and run its
     // process-attach callbacks; stays off if the mapper was told not to run them.
@@ -353,7 +354,8 @@ std::vector<uint8_t> BuildTlsCarrier(const uint8_t* tls_template, uint32_t raw_s
 
 }  // namespace
 
-Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, TlsBinding* out) {
+Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, TlsBinding* out,
+                 uint32_t image_size) {
     const auto* dir = static_cast<const IMAGE_TLS_DIRECTORY64*>(tls_directory);
     if (!image_base || !dir || !out || dir->AddressOfIndex == 0 ||
         dir->EndAddressOfRawData < dir->StartAddressOfRawData ||
@@ -454,6 +456,10 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
     TlsSlot& slot = g_tls_slots[slot_index];
     slot.used = true;
     ++g_tls_generation;
+    const uintptr_t range_end =
+        image_size != 0 ? reinterpret_cast<uintptr_t>(image_base) + image_size
+                        : reinterpret_cast<uintptr_t>(image_base);
+    slot.guest_end.store(range_end, std::memory_order_release);
     slot.guest_base.store(image_base, std::memory_order_release);
     slot.callbacks.store(reinterpret_cast<const PIMAGE_TLS_CALLBACK*>(dir->AddressOfCallBacks),
                          std::memory_order_release);
@@ -534,6 +540,7 @@ void DetachTls(TlsBinding* binding) {
             slot.helper.store(nullptr, std::memory_order_release);
             slot.callbacks.store(nullptr, std::memory_order_release);
             slot.guest_base.store(nullptr, std::memory_order_release);
+            slot.guest_end.store(0, std::memory_order_release);
             slot.used = false;
             ++g_tls_generation;
         }
@@ -556,30 +563,76 @@ void DetachTls(TlsBinding* binding) {
 // ---------------------------------------------------------------------------
 namespace {
 
-// The array is per thread and only rebuilt when the set of attached images
-// changes; it is freed when the thread exits.
-struct GuestTlsArray {
+// The arrays are per thread and only rebuilt when the set of attached images
+// changes; they are freed when the thread exits. Each slot-0 executable gets
+// its own array so two modules that both claim slot 0 cannot overwrite each
+// other's replay.
+constexpr uint32_t kGuestTlsSlots = 64;  // TEB::TlsSlots
+constexpr uint32_t kGuestTlsKeyedModules = 8;
+
+struct GuestTlsArrayBlock {
     void** slots = nullptr;
     uint32_t capacity = 0;
     uint32_t generation = 0;
+};
 
-    ~GuestTlsArray() { std::free(slots); }
+struct GuestTlsArray {
+    GuestTlsArrayBlock fallback;
+    struct KeyedBlock {
+        uintptr_t module_base = 0;
+        GuestTlsArrayBlock block;
+    };
+    KeyedBlock keyed[kGuestTlsKeyedModules];
+
+    ~GuestTlsArray() {
+        std::free(fallback.slots);
+        for (auto& entry : keyed) {
+            std::free(entry.block.slots);
+        }
+    }
 };
 
 thread_local GuestTlsArray g_thread_tls_array;
 
-constexpr uint32_t kGuestTlsSlots = 64;  // TEB::TlsSlots
+void** EnsureGuestTlsSlots(GuestTlsArrayBlock& block) {
+    if (block.slots == nullptr) {
+        block.slots = static_cast<void**>(std::calloc(kGuestTlsSlots, sizeof(void*)));
+        if (block.slots == nullptr) {
+            return nullptr;
+        }
+        block.capacity = kGuestTlsSlots;
+        block.generation = 0;  // forces the fill below
+    }
+    return block.slots;
+}
+
+size_t HostCommittedTlsSlots(void** host_array) {
+    size_t host_slots = kGuestTlsSlots;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(host_array, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
+        const uintptr_t region_end =
+            reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const size_t available =
+            (region_end - reinterpret_cast<uintptr_t>(host_array)) / sizeof(void*);
+        host_slots = available < kGuestTlsSlots ? available : kGuestTlsSlots;
+    }
+    return host_slots;
+}
 
 // Copies the host TLS array into the thread's guest array, given how many
 // entries the host array actually has committed. Returns false when a used
 // guest slot lies past the committed part: the array still answers null for
 // it, but the caller must not mark the thread's generation current, so the
 // next call fills again once the host array has grown to cover that slot.
-bool FillGuestTlsArray(GuestTlsArray& mine, void** host_array, size_t host_slots) {
+// `slot0_module_base` selects which slot-0 executable owns slot 0; zero uses
+// the shared fallback selection.
+bool FillGuestTlsArray(GuestTlsArrayBlock& mine, void** host_array, size_t host_slots,
+                       uintptr_t slot0_module_base) {
     for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
         mine.slots[i] = i < host_slots ? host_array[i] : nullptr;
     }
     void* primary_block = nullptr;
+    void* module_block = nullptr;
     bool host_array_complete = true;
     for (const auto& slot : g_tls_slots) {
         if (!slot.used || slot.index >= kGuestTlsSlots) {
@@ -599,62 +652,108 @@ bool FillGuestTlsArray(GuestTlsArray& mine, void** host_array, size_t host_slots
         mine.slots[slot.index] = block;
         // The slot-0 image is the title's executable when there is one:
         // its own `_tls_index` is 0 on the console.
-        if (primary_block == nullptr || slot.takes_slot0) {
+        if (primary_block == nullptr || slot.takes_slot0.load(std::memory_order_acquire)) {
             primary_block = block;
         }
+        if (slot0_module_base != 0 && slot.takes_slot0.load(std::memory_order_acquire) &&
+            reinterpret_cast<uintptr_t>(slot.guest_base.load(std::memory_order_acquire)) ==
+                slot0_module_base) {
+            module_block = block;
+        }
     }
-    if (primary_block != nullptr) {
-        mine.slots[0] = primary_block;
+    void* chosen = module_block != nullptr ? module_block : primary_block;
+    if (chosen != nullptr) {
+        mine.slots[0] = chosen;
     }
     return host_array_complete;
 }
 
+// Lock-free range lookup over the attached slot-0 images. A guest return
+// address names its module, so the caller's slot 0 is replayed from the block
+// of that module rather than from whichever executable was attached last.
+uintptr_t Slot0ModuleBaseForRip(uintptr_t guest_rip) {
+    if (guest_rip == 0) {
+        return 0;
+    }
+    for (const auto& slot : g_tls_slots) {
+        if (!slot.takes_slot0.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const uint8_t* base = slot.guest_base.load(std::memory_order_acquire);
+        if (base == nullptr) {
+            continue;
+        }
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t end = slot.guest_end.load(std::memory_order_acquire);
+        if (guest_rip >= begin && guest_rip < end) {
+            return begin;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
-void* GuestTlsArrayForCurrentThread() {
+void* GuestTlsArrayForCurrentThread() { return GuestTlsArrayForCurrentThread(0); }
+
+void* GuestTlsArrayForCurrentThread(uintptr_t guest_rip) {
     void** host_array = TlsArrayOf(NtCurrentTeb());
     if (host_array == nullptr) {
         return nullptr;
     }
     GuestTlsArray& mine = g_thread_tls_array;
-    if (mine.slots == nullptr) {
-        mine.slots = static_cast<void**>(std::calloc(kGuestTlsSlots, sizeof(void*)));
-        if (mine.slots == nullptr) {
-            return nullptr;
+    const uint32_t generation = g_tls_generation.load(std::memory_order_acquire);
+    const uintptr_t module_base = Slot0ModuleBaseForRip(guest_rip);
+    GuestTlsArrayBlock* block = &mine.fallback;
+    if (module_base != 0) {
+        GuestTlsArray::KeyedBlock* chosen = nullptr;
+        int empty_index = -1;
+        for (uint32_t i = 0; i < kGuestTlsKeyedModules; ++i) {
+            if (mine.keyed[i].module_base == module_base) {
+                chosen = &mine.keyed[i];
+                break;
+            }
+            if (empty_index < 0 && mine.keyed[i].module_base == 0) {
+                empty_index = static_cast<int>(i);
+            }
         }
-        mine.capacity = kGuestTlsSlots;
-        mine.generation = 0;  // forces the fill below
+        if (chosen == nullptr) {
+            const uint32_t index = empty_index >= 0
+                                       ? static_cast<uint32_t>(empty_index)
+                                       : static_cast<uint32_t>((module_base >> 12) %
+                                                               kGuestTlsKeyedModules);
+            chosen = &mine.keyed[index];
+            if (chosen->module_base != module_base) {
+                chosen->module_base = module_base;
+                chosen->block.generation = 0;
+            }
+        }
+        block = &chosen->block;
+    }
+    if (EnsureGuestTlsSlots(*block) == nullptr) {
+        return nullptr;
     }
     // Fast path: the per-thread array is current, so no lock is taken. Every
     // TLS-array load site in the title lands here, so the steady state has to
     // be lock-free; the fill below runs once per thread (and once per
     // generation change) under the spinlock.
-    if (mine.generation == g_tls_generation.load(std::memory_order_acquire)) {
-        return mine.slots;
+    if (block->generation == generation) {
+        return block->slots;
     }
     {
         std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
-        if (mine.generation != g_tls_generation.load(std::memory_order_acquire)) {
+        if (block->generation != g_tls_generation.load(std::memory_order_acquire)) {
             // The host's per-thread TLS array (TEB+0x58) is sized on demand and
             // can hold fewer than the 64 slots guest code assumes. Copy only the
             // committed part; beyond it the guest array answers null, which is
             // what an unused slot reads back as.
-            size_t host_slots = kGuestTlsSlots;
-            MEMORY_BASIC_INFORMATION mbi = {};
-            if (VirtualQuery(host_array, &mbi, sizeof(mbi)) != 0 &&
-                mbi.State == MEM_COMMIT) {
-                const uintptr_t region_end =
-                    reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-                const size_t available =
-                    (region_end - reinterpret_cast<uintptr_t>(host_array)) / sizeof(void*);
-                host_slots = available < kGuestTlsSlots ? available : kGuestTlsSlots;
-            }
-            if (FillGuestTlsArray(mine, host_array, host_slots)) {
-                mine.generation = g_tls_generation.load(std::memory_order_relaxed);
+            const size_t host_slots = HostCommittedTlsSlots(host_array);
+            if (FillGuestTlsArray(*block, host_array, host_slots, module_base)) {
+                block->generation = g_tls_generation.load(std::memory_order_relaxed);
             }
         }
     }
-    return mine.slots;
+    return block->slots;
 }
 
 // Issue #1066 test seam: fills the calling thread's guest TLS array as if the
@@ -666,19 +765,14 @@ void* GuestTlsArrayFromHostArrayForTest(void** host_array, size_t committed_slot
         return nullptr;
     }
     GuestTlsArray& mine = g_thread_tls_array;
-    if (mine.slots == nullptr) {
-        mine.slots = static_cast<void**>(std::calloc(kGuestTlsSlots, sizeof(void*)));
-        if (mine.slots == nullptr) {
-            return nullptr;
-        }
-        mine.capacity = kGuestTlsSlots;
-        mine.generation = 0;
+    if (EnsureGuestTlsSlots(mine.fallback) == nullptr) {
+        return nullptr;
     }
     std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
-    if (FillGuestTlsArray(mine, host_array, committed_slots)) {
-        mine.generation = g_tls_generation.load(std::memory_order_relaxed);
+    if (FillGuestTlsArray(mine.fallback, host_array, committed_slots, 0)) {
+        mine.fallback.generation = g_tls_generation.load(std::memory_order_relaxed);
     }
-    return mine.slots;
+    return mine.fallback.slots;
 }
 
 // ---------------------------------------------------------------------------
@@ -1578,7 +1672,7 @@ void PatchHostModuleForGuests(void* host_module) {
 
 #else  // !_WIN32
 
-Status AttachTls(uint8_t*, const void*, bool, TlsBinding*) {
+Status AttachTls(uint8_t*, const void*, bool, TlsBinding*, uint32_t) {
     return Status::Error(StatusCode::NotImplemented, "Guest TLS requires Windows x64");
 }
 void EnableTlsCallbacks(TlsBinding*) {}
@@ -1593,6 +1687,7 @@ bool DescribeModule(const void*, ModuleDescription*) { return false; }
 bool DescribeModuleFixed(const void*, FixedModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
 void* GuestTlsArrayForCurrentThread() { return nullptr; }
+void* GuestTlsArrayForCurrentThread(uintptr_t) { return nullptr; }
 void* GuestTlsArrayFromHostArrayForTest(void**, size_t) { return nullptr; }
 void* FindExportInImage(const uint8_t*, size_t, const char*, uint16_t, bool) { return nullptr; }
 void* GuestGetProcAddress(void*, const char*) { return nullptr; }
