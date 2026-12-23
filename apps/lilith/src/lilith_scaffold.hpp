@@ -64,10 +64,20 @@ enum class CliAction {
     kRunGui,
     kPrintVersion,
     kPrintHelp,
+    kDryRunPlan,
     kError,
 };
 
+struct CliOptions {
+    CliAction action = CliAction::kRunGui;
+    std::string stage = "play";
+    std::string config_path;
+    std::string package_dir;
+    std::string runner_path;
+};
+
 CliAction ParseCliArgs(int argc, const char* const* argv, std::string& error_out);
+CliAction ParseCliArgs(int argc, const char* const* argv, CliOptions& opts_out, std::string& error_out);
 std::string FormatHelpText();
 float ClampDpiScale(float scale);
 void RgbaToFloat4(std::uint32_t rgba, float out[4]);
