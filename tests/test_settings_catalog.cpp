@@ -404,6 +404,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_INT3_SKIP", "bool"},
     {"BLACKWALL_KEPT_MIPS", "bool"},
     {"BLACKWALL_KEPT_MIPS_MB", "uint"},
+    {"BLACKWALL_LARGE_PAGES", "bool"},
     {"BLACKWALL_LDS_WAVE_FENCES", "enum"},
     {"BLACKWALL_LEARNED_FALLBACK", "path"},
     {"BLACKWALL_LIFT_CACHE_MAX_BYTES", "bytes"},

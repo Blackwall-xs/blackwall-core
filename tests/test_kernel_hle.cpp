@@ -6,13 +6,134 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <system_error>
 #include <vector>
 
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/kernel/xruntime.h"
 #include "blackwall/loader/package_vfs.h"
 
+namespace {
+
+void TestFutexWaitvBoundaryHandling() {
+    using namespace blackwall;
+    const auto errc = [](std::errc code) {
+        return static_cast<int>(std::make_error_code(code).value());
+    };
+    struct Fake {
+        uint32_t first = 0;
+        uint32_t second = 0;
+        int waitv_calls = 0;
+        int fallback_calls = 0;
+        int waitv_return = -1;
+        int waitv_error = 0;
+        int fallback_return = -1;
+        int fallback_error = 0;
+        uint32_t last_count = 0;
+        uint64_t last_timeout = 0;
+    } fake;
+    auto waitv = [](void* context, const XFutexWait* /*waits*/, uint32_t count,
+                    uint64_t timeout_ns, int* out_error) {
+        auto* state = static_cast<Fake*>(context);
+        ++state->waitv_calls;
+        state->last_count = count;
+        state->last_timeout = timeout_ns;
+        if (out_error != nullptr) *out_error = state->waitv_error;
+        return state->waitv_return;
+    };
+    auto fallback = [](void* context, const XFutexWait* /*waits*/, uint32_t count,
+                       uint64_t timeout_ns, int* out_error) {
+        auto* state = static_cast<Fake*>(context);
+        ++state->fallback_calls;
+        state->last_count = count;
+        state->last_timeout = timeout_ns;
+        if (out_error != nullptr) *out_error = state->fallback_error;
+        return state->fallback_return;
+    };
+    XFutexWaitvOps ops;
+    ops.context = &fake;
+    ops.waitv = waitv;
+    ops.fallback = fallback;
+    XFutexWait items[2]{{&fake.first, 0}, {&fake.second, 0}};
+
+    XFutexWaitResult result = FutexWaitMultiple(nullptr, 1, 1000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Error);
+    SX_REQUIRE(result.error == errc(std::errc::invalid_argument));
+    result = FutexWaitMultiple(items, 0, 1000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Error);
+    SX_REQUIRE(result.error == errc(std::errc::invalid_argument));
+    result = FutexWaitMultiple(items, kXFutexWaitvMax + 1, 1000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Error);
+    SX_REQUIRE(result.error == errc(std::errc::invalid_argument));
+    XFutexWait bad_item{nullptr, 0};
+    result = FutexWaitMultiple(&bad_item, 1, 1000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Error);
+    SX_REQUIRE(result.error == errc(std::errc::invalid_argument));
+    SX_REQUIRE(fake.waitv_calls == 0 && fake.fallback_calls == 0);
+
+    fake.second = 9;
+    result = FutexWaitMultiple(items, 2, 1000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::ValueChanged);
+    SX_REQUIRE(result.index == 1u);
+    SX_REQUIRE(result.error == errc(std::errc::resource_unavailable_try_again));
+    SX_REQUIRE(fake.waitv_calls == 0 && fake.fallback_calls == 0);
+    fake.second = 0;
+
+    result = FutexWaitMultiple(items, 2, 0, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::TimedOut);
+    SX_REQUIRE(result.error == errc(std::errc::timed_out));
+    SX_REQUIRE(fake.waitv_calls == 0);
+
+    fake.waitv_return = 1;
+    fake.waitv_error = 0;
+    result = FutexWaitMultiple(items, 2, 5000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Woken);
+    SX_REQUIRE(result.index == 1u);
+    SX_REQUIRE(!result.used_fallback);
+    SX_REQUIRE(fake.waitv_calls == 1);
+    SX_REQUIRE(fake.last_count == 2u);
+    SX_REQUIRE(fake.last_timeout == 5000u);
+
+    fake.waitv_return = -1;
+    fake.waitv_error = errc(std::errc::function_not_supported);
+    fake.fallback_return = 0;
+    fake.fallback_error = 0;
+    result = FutexWaitMultiple(items, 2, 7000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Woken);
+    SX_REQUIRE(result.index == 0u);
+    SX_REQUIRE(result.used_fallback);
+    SX_REQUIRE(fake.waitv_calls == 2);
+    SX_REQUIRE(fake.fallback_calls == 1);
+    SX_REQUIRE(fake.last_timeout == 7000u);
+
+    fake.waitv_return = -1;
+    fake.waitv_error = errc(std::errc::timed_out);
+    result = FutexWaitMultiple(items, 2, 9000, ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::TimedOut);
+    SX_REQUIRE(!result.used_fallback);
+    SX_REQUIRE(fake.fallback_calls == 1);
+
+    XFutexWaitvOps fallback_only;
+    fallback_only.context = &fake;
+    fallback_only.fallback = fallback;
+    fake.fallback_return = 1;
+    fake.fallback_error = 0;
+    result = FutexWaitMultiple(items, 2, 11000, fallback_only);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Woken);
+    SX_REQUIRE(result.index == 1u);
+    SX_REQUIRE(result.used_fallback);
+    SX_REQUIRE(fake.fallback_calls == 2);
+
+    const XFutexWaitvOps no_ops;
+    result = FutexWaitMultiple(items, 2, 11000, no_ops);
+    SX_REQUIRE(result.status == XFutexWaitStatus::Unsupported);
+    SX_REQUIRE(result.error == errc(std::errc::function_not_supported));
+}
+
+}  // namespace
+
 int main() {
+    TestFutexWaitvBoundaryHandling();
     // 1. Unified Memory Manager (64KB & 2MB pages)
     blackwall::UnifiedMemoryManager mem;
     blackwall::UnifiedMemoryBlock b1{};
@@ -32,6 +153,18 @@ int main() {
     SX_REQUIRE(st.ok());
     SX_REQUIRE(mem.ActiveAllocationCount() == 0);
     SX_REQUIRE(mem.TotalAllocatedBytes() == 0);
+
+    // Issue #1074: a 2 MB block keeps the standard aligned backing when the
+    // opt-in large-page switch is off, and frees cleanly through the same path.
+    blackwall::UnifiedMemoryBlock b2{};
+    st = mem.Allocate(2ull * 1024ull * 1024ull, blackwall::MemoryPageSize::Page2MB, false, false,
+                      b2);
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(b2.size == 2ull * 1024ull * 1024ull);
+    SX_REQUIRE((b2.gpu_va % (2ull * 1024ull * 1024ull)) == 0);
+    SX_REQUIRE(b2.host_ptr != nullptr);
+    SX_REQUIRE(mem.Free(b2.gpu_va).ok());
+    SX_REQUIRE(mem.ActiveAllocationCount() == 0);
 
     // 1b. Physical-virtual aliasing (64 KB & 4 MB pages, two VAs sharing one physical backing)
     {

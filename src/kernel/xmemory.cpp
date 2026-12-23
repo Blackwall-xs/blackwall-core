@@ -6,6 +6,7 @@
 #include "blackwall/kernel/xmem_release_queue.h"
 #include "blackwall/kernel/xmem_sections_detail.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/console_alloc.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -162,7 +163,15 @@ UnifiedMemoryManager::~UnifiedMemoryManager() {
             UnmapViewOfFile(block.host_ptr);
 #endif
         } else {
+#if defined(_WIN32)
+            if (block.host_virtual_alloc) {
+                VirtualFree(block.host_ptr, 0, MEM_RELEASE);
+            } else {
+                FreeAligned(block.host_ptr);
+            }
+#else
             FreeAligned(block.host_ptr);
+#endif
         }
     }
     for (auto& [pid, region] : physical) {
@@ -210,6 +219,28 @@ Status UnifiedMemoryManager::Allocate(size_t size,
     // the memory and back.
     void* mem = gpu_visible ? AllocWatched(aligned_size) : nullptr;
     const bool watched = mem != nullptr;
+    bool host_virtual_alloc = false;
+#if defined(_WIN32)
+    // Issue #1074: an opt-in 2 MiB physical block takes host MEM_LARGE_PAGES
+    // when the privilege is available. The switch is off by default and the
+    // helper's ordinary 64 KiB fallback is released before the aligned
+    // allocator path below, so unprivileged hosts keep the existing backing.
+    if (!mem && !gpu_visible && page_size == MemoryPageSize::Page2MB) {
+        const hle::LargePageSupport& support = hle::HostLargePageSupport();
+        if (support.available) {
+            const hle::ConsoleLargePageAllocation allocation =
+                hle::AllocateHostConsoleLargePage(nullptr, aligned_size,
+                                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, true,
+                                                  support);
+            if (allocation.used_large_pages) {
+                mem = allocation.address;
+                host_virtual_alloc = true;
+            } else if (allocation.address != nullptr) {
+                VirtualFree(allocation.address, 0, MEM_RELEASE);
+            }
+        }
+    }
+#endif
     if (!mem) {
         mem = AllocAligned(aligned_size, alignment);
     }
@@ -235,6 +266,7 @@ Status UnifiedMemoryManager::Allocate(size_t size,
         block.gpu_visible = gpu_visible;
         block.write_combined = write_combined;
         block.write_watched = watched;
+        block.host_virtual_alloc = host_virtual_alloc;
 
         blocks_[va] = block;
         total_allocated_bytes_ += aligned_size;
@@ -254,6 +286,7 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
     size_t size = 0;
     void* host = nullptr;
     bool watched = false;
+    bool host_virtual_alloc = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = blocks_.find(gpu_va);
@@ -267,6 +300,7 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
         size = it->second.size;
         host = it->second.host_ptr;
         watched = it->second.write_watched;
+        host_virtual_alloc = it->second.host_virtual_alloc;
         total_allocated_bytes_ -= size;
         blocks_.erase(it);
     }
@@ -276,7 +310,13 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
     // asks for more.
     if (host) {
         XMemReleaseQueue::Instance().Enqueue(
-            [host, watched]() {
+            [host, watched, host_virtual_alloc]() {
+#if defined(_WIN32)
+                if (host_virtual_alloc) {
+                    VirtualFree(host, 0, MEM_RELEASE);
+                    return;
+                }
+#endif
                 if (watched) {
                     FreeWatched(host);
                 } else {

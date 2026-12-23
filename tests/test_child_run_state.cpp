@@ -46,16 +46,31 @@
 #endif
 #include <windows.h>
 #include <process.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
-
-#if defined(_WIN32)
 
 using blackwall::runtime::ChildRunStatePage;
 using blackwall::runtime::ChildRunStateSnapshot;
 
 constexpr char kSaveKey[] = "redacted-save-key-0001";
+
+void SetChildRunStateEnvironment(const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, value.c_str());
+#else
+    if (value.empty()) {
+        unsetenv(blackwall::runtime::kChildRunStateSwitchName);
+    } else {
+        setenv(blackwall::runtime::kChildRunStateSwitchName, value.c_str(), 1);
+    }
+#endif
+}
 
 ChildRunStateSnapshot ReadSnapshot(const ChildRunStatePage& page) {
     return page.Read();
@@ -68,7 +83,7 @@ void TestChildRunStatePageRoundTrip() {
         std::getenv(blackwall::runtime::kChildRunStateSwitchName) != nullptr
             ? std::getenv(blackwall::runtime::kChildRunStateSwitchName)
             : "";
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, page.name().c_str());
+    SetChildRunStateEnvironment(page.name());
     blackwall::runtime::ChildRunStateResetForTest();
 
     // An unready page reads absent, never a zero measurement. Attaching the
@@ -99,7 +114,7 @@ void TestChildRunStatePageRoundTrip() {
     SX_REQUIRE(snapshot.save.bytes_written == 7u);
 
     blackwall::runtime::ChildRunStateResetForTest();
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, previous.c_str());
+    SetChildRunStateEnvironment(previous);
 }
 
 void TestChildRunStateConcurrentConsistency() {
@@ -109,7 +124,7 @@ void TestChildRunStateConcurrentConsistency() {
         std::getenv(blackwall::runtime::kChildRunStateSwitchName) != nullptr
             ? std::getenv(blackwall::runtime::kChildRunStateSwitchName)
             : "";
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, page.name().c_str());
+    SetChildRunStateEnvironment(page.name());
     blackwall::runtime::ChildRunStateResetForTest();
     SX_REQUIRE(blackwall::runtime::ChildRunStateAttached());
 
@@ -182,7 +197,7 @@ void TestChildRunStateConcurrentConsistency() {
     SX_REQUIRE(final_snapshot.save.key == kSaveKey);
 
     blackwall::runtime::ChildRunStateResetForTest();
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, previous.c_str());
+    SetChildRunStateEnvironment(previous);
 }
 
 // A mismatched layout version reads absent and a producer refuses to write it.
@@ -193,7 +208,7 @@ void TestChildRunStateVersionMismatch() {
         std::getenv(blackwall::runtime::kChildRunStateSwitchName) != nullptr
             ? std::getenv(blackwall::runtime::kChildRunStateSwitchName)
             : "";
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, page.name().c_str());
+    SetChildRunStateEnvironment(page.name());
     blackwall::runtime::ChildRunStateResetForTest();
     blackwall::runtime::ChildRunStateNotePresented();
     SX_REQUIRE(page.Read().present);
@@ -201,20 +216,39 @@ void TestChildRunStateVersionMismatch() {
     SX_REQUIRE(!page.Read().present);
     blackwall::runtime::ChildRunStateResetForTest();
     SX_REQUIRE(!blackwall::runtime::ChildRunStateAttached());
-    _putenv_s(blackwall::runtime::kChildRunStateSwitchName, previous.c_str());
+    SetChildRunStateEnvironment(previous);
 }
 
-#endif  // _WIN32
+#if !defined(_WIN32)
+void TestChildRunStatePosixCleanup() {
+    std::string name;
+    {
+        ChildRunStatePage page;
+        SX_REQUIRE(page.Create());
+        name = page.name();
+        SX_REQUIRE(!name.empty() && name[0] == '/');
+        SetChildRunStateEnvironment(name);
+        blackwall::runtime::ChildRunStateResetForTest();
+        blackwall::runtime::ChildRunStateNotePresented();
+        SX_REQUIRE(page.Read().present);
+        SX_REQUIRE(page.Read().frames_presented == 1u);
+        blackwall::runtime::ChildRunStateResetForTest();
+        SetChildRunStateEnvironment("");
+    }
+    const int fd = shm_open(name.c_str(), O_RDWR, 0600);
+    SX_REQUIRE(fd < 0);
+    if (fd >= 0) close(fd);
+}
+#endif
 
 }  // namespace
 
 int main() {
-#if defined(_WIN32)
     TestChildRunStatePageRoundTrip();
     TestChildRunStateConcurrentConsistency();
     TestChildRunStateVersionMismatch();
-#else
-    std::printf("[child-run-state] Windows page checks skipped on this host\n");
+#if !defined(_WIN32)
+    TestChildRunStatePosixCleanup();
 #endif
     std::printf("[child-run-state] all checks passed\n");
     return 0;

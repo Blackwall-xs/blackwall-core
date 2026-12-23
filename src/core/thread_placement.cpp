@@ -1,6 +1,10 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "blackwall/core/thread_placement.h"
 
 #include <algorithm>
@@ -25,6 +29,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
 #endif
 
 namespace blackwall {
@@ -1680,9 +1687,66 @@ bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle)
     return false;
 }
 
+#if defined(__linux__)
+
+pid_t LinuxThreadIdFromHandle(void* thread_handle) {
+    if (thread_handle == nullptr) return 0;
+    return static_cast<pid_t>(reinterpret_cast<intptr_t>(thread_handle));
+}
+
+bool HostQueryThreadCpuSets(void* /*context*/, void* thread_handle,
+                            std::vector<uint32_t>* out_sets) {
+    if (out_sets == nullptr) return false;
+    out_sets->clear();
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(LinuxThreadIdFromHandle(thread_handle), sizeof(mask), &mask) != 0) {
+        return false;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &mask)) {
+            out_sets->push_back(static_cast<uint32_t>(cpu));
+        }
+    }
+    return true;
+}
+
+bool HostSelectThreadCpuSets(void* /*context*/, void* thread_handle,
+                             const std::vector<uint32_t>& cpu_sets) {
+    if (cpu_sets.empty()) return false;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (uint32_t cpu : cpu_sets) {
+        if (cpu >= static_cast<uint32_t>(CPU_SETSIZE)) return false;
+        CPU_SET(static_cast<int>(cpu), &mask);
+    }
+    return sched_setaffinity(LinuxThreadIdFromHandle(thread_handle), sizeof(mask), &mask) == 0;
+}
+
+bool HostResolveProcessorCpuSet(void* /*context*/, const LogicalProcessor& processor,
+                                uint32_t* out_cpu_set) {
+    if (out_cpu_set == nullptr) return false;
+    if (processor.index >= static_cast<uint32_t>(CPU_SETSIZE)) return false;
+    *out_cpu_set = processor.index;
+    return true;
+}
+
+SoftCpuSetOps HostSoftCpuSetOps() {
+    SoftCpuSetOps ops;
+    ops.context = nullptr;
+    ops.query_thread_cpu_sets = &HostQueryThreadCpuSets;
+    ops.select_thread_cpu_sets = &HostSelectThreadCpuSets;
+    ops.resolve_processor_cpu_set = &HostResolveProcessorCpuSet;
+    return ops;
+}
+
+#else
+
 SoftCpuSetOps HostSoftCpuSetOps() {
     return SoftCpuSetOps{};
 }
+
+#endif
 
 #endif
 

@@ -942,10 +942,25 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
         SetLastError(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
+    // Issue #1074: MEM_LARGE_PAGES is opt-in only. HostLargePageSupport reads
+    // the class B switch once and probes SeLockMemoryPrivilege only when the
+    // switch is armed; with it off the translated host type carries no large
+    // page bit and the request takes the ordinary fallback commit.
+    const LargePageSupport& large_page_support = HostLargePageSupport();
     const ConsoleAllocation request = TranslateConsoleAllocation(
         reinterpret_cast<uint64_t>(address), static_cast<uint64_t>(size),
-        static_cast<uint32_t>(alloc_type), static_cast<uint32_t>(protect));
-    if (void* placed = host(address, size, request.host_alloc_type, request.host_protect)) {
+        static_cast<uint32_t>(alloc_type), static_cast<uint32_t>(protect),
+        large_page_support.armed);
+    void* placed = nullptr;
+    if (request.large_pages) {
+        const ConsoleLargePageAllocation allocated = AllocateHostConsoleLargePage(
+            address, size, request.host_alloc_type, request.host_protect, true,
+            large_page_support);
+        placed = allocated.address;
+    } else {
+        placed = host(address, size, request.host_alloc_type, request.host_protect);
+    }
+    if (placed != nullptr) {
         // F75 (#221): a fresh commit can make a region the VEH emulator's
         // thread-local permission cache still holds as reserved writable.
         blackwall::console_insn::InvalidatePermissionCache();
@@ -954,9 +969,11 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
     if (!request.low_4gib) {
         return nullptr;
     }
+    constexpr uint32_t kHostMemLargePages = 0x20000000u;
+    const uint32_t fallback_type = request.host_alloc_type & ~kHostMemLargePages;
     // The exact address is gone: place the same reservation below 4 GiB rather
     // than telling the title its memory does not exist.
-    if (void* placed = VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
+    if (void* placed = VirtualAllocBelow4GiB(size, fallback_type, request.host_protect)) {
         blackwall::console_insn::InvalidatePermissionCache();
         return placed;
     }
@@ -968,8 +985,7 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
         // released too, so the table and the cushion state agree.
         blackwall::runtime::NoteConsoleRangeReleased(
             blackwall::runtime::ConsoleReservationPurpose::Low4gCushion);
-        if (void* placed =
-                VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
+        if (void* placed = VirtualAllocBelow4GiB(size, fallback_type, request.host_protect)) {
             blackwall::console_insn::InvalidatePermissionCache();
             return placed;
         }

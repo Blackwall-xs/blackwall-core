@@ -1321,8 +1321,16 @@ void TestConsoleAllocation() {
     const auto large = TranslateConsoleAllocation(0, 0x100000,
                                                   0x20000000u | 0x00400000u | 0x2000u,
                                                   PAGE_READWRITE);
-    SX_REQUIRE((large.host_alloc_type & 0x20000000u) != 0);
+    SX_REQUIRE(large.large_pages);
+    SX_REQUIRE(!large.host_large_pages);
+    SX_REQUIRE((large.host_alloc_type & 0x20000000u) == 0);
     SX_REQUIRE((large.host_alloc_type & 0x00400000u) == 0);
+    const auto large_enabled = TranslateConsoleAllocation(
+        0, 0x100000, 0x20000000u | 0x00400000u | 0x2000u, PAGE_READWRITE, true);
+    SX_REQUIRE(large_enabled.large_pages);
+    SX_REQUIRE(large_enabled.host_large_pages);
+    SX_REQUIRE((large_enabled.host_alloc_type & 0x20000000u) != 0);
+    SX_REQUIRE((large_enabled.host_alloc_type & 0x00400000u) == 0);
     SX_REQUIRE(TranslateConsoleAllocation(0x40000000ull, 0x1000, 0x2000u, PAGE_NOACCESS).low_4gib);
     SX_REQUIRE(!TranslateConsoleAllocation(0x7FF000000000ull, 0x1000, 0x3000u, PAGE_NOACCESS)
                     .low_4gib);
@@ -1345,6 +1353,209 @@ void TestConsoleAllocation() {
     SX_REQUIRE(low != nullptr);
     SX_REQUIRE(reinterpret_cast<uintptr_t>(low) < 0x100000000ull);
     SX_REQUIRE(VirtualFree(low, 0, MEM_RELEASE) != FALSE);
+}
+
+void TestLargePageSupportAndFallback() {
+    using namespace blackwall::hle;
+    struct FakeProbe {
+        bool privilege_ok = false;
+        uint32_t error = 1300;
+        uint64_t minimum = 0x200000ull;
+        int acquire_calls = 0;
+        int minimum_calls = 0;
+    };
+    auto acquire = [](void* context, uint32_t* out_error) {
+        auto* probe = static_cast<FakeProbe*>(context);
+        ++probe->acquire_calls;
+        if (out_error != nullptr) *out_error = probe->error;
+        return probe->privilege_ok;
+    };
+    auto minimum = [](void* context) {
+        auto* probe = static_cast<FakeProbe*>(context);
+        ++probe->minimum_calls;
+        return probe->minimum;
+    };
+
+    FakeProbe off;
+    LargePageProbeOps off_ops;
+    off_ops.context = &off;
+    off_ops.acquire_lock_memory_privilege = acquire;
+    off_ops.large_page_minimum = minimum;
+    const LargePageSupport off_support = ProbeLargePageSupport(false, off_ops);
+    SX_REQUIRE(!off_support.armed);
+    SX_REQUIRE(!off_support.available);
+    SX_REQUIRE(off.acquire_calls == 0 && off.minimum_calls == 0);
+
+    FakeProbe denied;
+    denied.privilege_ok = false;
+    denied.error = 1300;
+    LargePageProbeOps denied_ops;
+    denied_ops.context = &denied;
+    denied_ops.acquire_lock_memory_privilege = acquire;
+    denied_ops.large_page_minimum = minimum;
+    const LargePageSupport denied_support = ProbeLargePageSupport(true, denied_ops);
+    SX_REQUIRE(denied_support.armed);
+    SX_REQUIRE(!denied_support.privilege_available);
+    SX_REQUIRE(!denied_support.available);
+    SX_REQUIRE(denied_support.privilege_error == 1300u);
+    SX_REQUIRE(denied.minimum_calls == 0);
+
+    FakeProbe granted;
+    granted.privilege_ok = true;
+    granted.error = 0;
+    LargePageProbeOps granted_ops;
+    granted_ops.context = &granted;
+    granted_ops.acquire_lock_memory_privilege = acquire;
+    granted_ops.large_page_minimum = minimum;
+    const LargePageSupport granted_support = ProbeLargePageSupport(true, granted_ops);
+    SX_REQUIRE(granted_support.available);
+    SX_REQUIRE(granted_support.privilege_available);
+    SX_REQUIRE(granted_support.large_page_minimum == 0x200000ull);
+    SX_REQUIRE(granted.minimum_calls == 1);
+
+    struct FakeAlloc {
+        void* large_result = nullptr;
+        void* standard_result = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000));
+        uint32_t large_error = 0;
+        uint32_t standard_error = 0;
+        int calls = 0;
+        bool saw_large = false;
+        bool saw_standard = false;
+        size_t large_size = 0;
+        size_t standard_size = 0;
+        uint32_t large_type = 0;
+        uint32_t standard_type = 0;
+        uint32_t protect = 0;
+        void* address = nullptr;
+    };
+    auto allocate = [](void* context, void* address, size_t size, uint32_t alloc_type,
+                       uint32_t protect, uint32_t* out_error) -> void* {
+        auto* allocation = static_cast<FakeAlloc*>(context);
+        ++allocation->calls;
+        allocation->address = address;
+        allocation->protect = protect;
+        if ((alloc_type & 0x20000000u) != 0) {
+            allocation->saw_large = true;
+            allocation->large_size = size;
+            allocation->large_type = alloc_type;
+            if (out_error != nullptr) *out_error = allocation->large_error;
+            return allocation->large_result;
+        }
+        allocation->saw_standard = true;
+        allocation->standard_size = size;
+        allocation->standard_type = alloc_type;
+        if (out_error != nullptr) *out_error = allocation->standard_error;
+        return allocation->standard_result;
+    };
+    ConsoleLargePageOps alloc_ops;
+    alloc_ops.allocate = allocate;
+
+    // Switch off: no token probe, no large allocation, ordinary fallback.
+    ResetLargePageTelemetryForTest();
+    FakeAlloc switched_off;
+    alloc_ops.context = &switched_off;
+    ConsoleLargePageAllocation fallback = AllocateConsoleLargePage(
+        nullptr, 0x300000, 0x3000u, PAGE_READWRITE, true, off_support, alloc_ops);
+    SX_REQUIRE(fallback.address == switched_off.standard_result);
+    SX_REQUIRE(!fallback.used_large_pages);
+    SX_REQUIRE(fallback.fell_back);
+    SX_REQUIRE(!fallback.large_attempted);
+    SX_REQUIRE(!switched_off.saw_large);
+    SX_REQUIRE(switched_off.saw_standard);
+    SX_REQUIRE(switched_off.standard_size == 0x300000u);
+    SX_REQUIRE((switched_off.standard_type & 0x20000000u) == 0);
+    LargePageTelemetry telemetry = LargePageTelemetrySnapshot();
+    SX_REQUIRE(telemetry.attempts == 1u);
+    SX_REQUIRE(telemetry.large_allocations == 0u);
+    SX_REQUIRE(telemetry.fallbacks == 1u);
+
+    // Privilege denied: fallback again, first_error keeps ERROR_NOT_ALL_ASSIGNED.
+    ResetLargePageTelemetryForTest();
+    FakeAlloc denied_alloc;
+    alloc_ops.context = &denied_alloc;
+    fallback = AllocateConsoleLargePage(nullptr, 0x1000, 0x3000u, PAGE_READWRITE, true,
+                                        denied_support, alloc_ops);
+    SX_REQUIRE(fallback.fell_back);
+    SX_REQUIRE(!fallback.used_large_pages);
+    SX_REQUIRE(fallback.first_error == 1300u);
+    SX_REQUIRE(denied_alloc.standard_size == 0x10000u);
+    SX_REQUIRE(LargePageTelemetrySnapshot().fallbacks == 1u);
+
+    // Privilege granted: one MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES call at
+    // the host large-page alignment.
+    ResetLargePageTelemetryForTest();
+    FakeAlloc large_ok;
+    large_ok.large_result = reinterpret_cast<void*>(static_cast<uintptr_t>(0x200000));
+    alloc_ops.context = &large_ok;
+    ConsoleLargePageAllocation allocated = AllocateConsoleLargePage(
+        nullptr, 0x300000, 0x3000u, PAGE_READWRITE, true, granted_support, alloc_ops);
+    SX_REQUIRE(allocated.address == large_ok.large_result);
+    SX_REQUIRE(allocated.used_large_pages);
+    SX_REQUIRE(!allocated.fell_back);
+    SX_REQUIRE(allocated.large_attempted);
+    SX_REQUIRE(allocated.size == 0x400000u);
+    SX_REQUIRE(large_ok.calls == 1);
+    SX_REQUIRE(large_ok.saw_large && !large_ok.saw_standard);
+    SX_REQUIRE(large_ok.large_size == 0x400000u);
+    SX_REQUIRE((large_ok.large_type & 0x20000000u) != 0);
+    SX_REQUIRE((large_ok.large_type & 0x00003000u) == 0x00003000u);
+    telemetry = LargePageTelemetrySnapshot();
+    SX_REQUIRE(telemetry.attempts == 1u);
+    SX_REQUIRE(telemetry.large_allocations == 1u);
+    SX_REQUIRE(telemetry.fallbacks == 0u);
+
+    // Large allocation refused: automatic 64 KiB fallback with the large bit
+    // stripped, and both errors recorded.
+    ResetLargePageTelemetryForTest();
+    FakeAlloc large_failed;
+    large_failed.large_result = nullptr;
+    large_failed.large_error = 1455u;
+    alloc_ops.context = &large_failed;
+    fallback = AllocateConsoleLargePage(nullptr, 0x1000, 0x3000u, PAGE_READWRITE, true,
+                                        granted_support, alloc_ops);
+    SX_REQUIRE(fallback.address == large_failed.standard_result);
+    SX_REQUIRE(!fallback.used_large_pages);
+    SX_REQUIRE(fallback.fell_back);
+    SX_REQUIRE(fallback.large_attempted);
+    SX_REQUIRE(fallback.first_error == 1455u);
+    SX_REQUIRE(large_failed.calls == 2);
+    SX_REQUIRE(large_failed.saw_large && large_failed.saw_standard);
+    SX_REQUIRE(large_failed.standard_size == 0x10000u);
+    SX_REQUIRE((large_failed.standard_type & 0x20000000u) == 0);
+    telemetry = LargePageTelemetrySnapshot();
+    SX_REQUIRE(telemetry.attempts == 1u);
+    SX_REQUIRE(telemetry.fallbacks == 1u);
+    SX_REQUIRE(telemetry.fallback_failures == 0u);
+
+    // Both the large call and the fallback refused: the failed fallback is
+    // counted and no address is returned.
+    ResetLargePageTelemetryForTest();
+    FakeAlloc both_failed;
+    both_failed.large_result = nullptr;
+    both_failed.large_error = 1455u;
+    both_failed.standard_result = nullptr;
+    both_failed.standard_error = 8u;
+    alloc_ops.context = &both_failed;
+    fallback = AllocateConsoleLargePage(nullptr, 0x1000, 0x3000u, PAGE_READWRITE, true,
+                                        granted_support, alloc_ops);
+    SX_REQUIRE(fallback.address == nullptr);
+    SX_REQUIRE(fallback.fell_back);
+    SX_REQUIRE(fallback.first_error == 1455u);
+    SX_REQUIRE(fallback.fallback_error == 8u);
+    telemetry = LargePageTelemetrySnapshot();
+    SX_REQUIRE(telemetry.fallbacks == 1u);
+    SX_REQUIRE(telemetry.fallback_failures == 1u);
+
+    // Switch parsing is exact-word and off by default.
+    const char* previous = std::getenv(kLargePagesSwitchName);
+    const std::string saved = previous != nullptr ? previous : "";
+    _putenv_s(kLargePagesSwitchName, "1");
+    SX_REQUIRE(LargePagesEnabledFromEnvironment());
+    _putenv_s(kLargePagesSwitchName, "true");
+    SX_REQUIRE(LargePagesEnabledFromEnvironment());
+    _putenv_s(kLargePagesSwitchName, "0");
+    SX_REQUIRE(!LargePagesEnabledFromEnvironment());
+    _putenv_s(kLargePagesSwitchName, saved.c_str());
 }
 
 }  // namespace
@@ -1371,6 +1582,7 @@ int main(int argc, char** argv) {
     TestLoadConfigPreparation();
     TestApiSetResolution();
     TestConsoleAllocation();
+    TestLargePageSupportAndFallback();
     TestTitleDllRouting();
     TestPackageDrive(argv[0]);
     TestWindowTitleOverrideLookup();
