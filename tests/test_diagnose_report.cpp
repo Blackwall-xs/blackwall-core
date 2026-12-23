@@ -721,6 +721,95 @@ void TestCrashClassificationRuleTable() {
     }
 }
 
+// Issue #1106: every distinct matched class is kept in the ordered events list
+// while the legacy members stay the first-match answer.
+void TestCrashClassificationMultipleEvents() {
+    // Device removal followed by a terminal guest access violation: the primary
+    // alias is the first match and the events list keeps both classes in table
+    // order.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC0000005u;
+        input.fault_class = "access-violation";
+        input.record_present = true;
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost flag (reason removed)");
+        SX_REQUIRE(result.events.size() == 2u);
+        SX_REQUIRE(result.events[0].row == 1u);
+        SX_REQUIRE(result.events[0].crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.events[0].confidence == CrashConfidence::High);
+        SX_REQUIRE(result.events[0].evidence == "device-lost flag (reason removed)");
+        SX_REQUIRE(result.events[1].row == 6u);
+        SX_REQUIRE(result.events[1].crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.events[1].confidence == CrashConfidence::High);
+        SX_REQUIRE(result.events[1].evidence == "code 0xc0000005");
+    }
+    // A single-signal input returns one event and keeps the legacy members; the
+    // catch-all row does not ride beside a named class.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC0000005u;
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "code 0xc0000005");
+        SX_REQUIRE(result.events.size() == 1u);
+        SX_REQUIRE(result.events[0].row == 6u);
+    }
+    // Same-class rows collapse to the first matching row.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.events.size() == 1u);
+        SX_REQUIRE(result.events[0].row == 1u);
+    }
+    // Several specific classes stay in table order and carry their row numbers.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "stall";
+        input.memory_class = "commit-limit";
+        input.fault_code = 0xC0000005u;
+        input.device_lost = true;
+        input.device_lost_reason = "hung";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.events.size() == 4u);
+        SX_REQUIRE(result.events[0].row == 1u);
+        SX_REQUIRE(result.events[0].crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.events[1].row == 4u);
+        SX_REQUIRE(result.events[1].crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.events[2].row == 6u);
+        SX_REQUIRE(result.events[2].crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.events[3].row == 8u);
+        SX_REQUIRE(result.events[3].crash_class == CrashClass::HangOrWatchdog);
+    }
+    // A fallback row still answers alone (clean exit), and no-evidence input has
+    // no events.
+    {
+        CrashClassificationInput clean;
+        clean.boot_exit_class = "clean";
+        clean.fault_class = "none";
+        const auto clean_result = ClassifyCrashEvidence(clean);
+        SX_REQUIRE(clean_result.events.size() == 1u);
+        SX_REQUIRE(clean_result.events[0].row == 12u);
+        SX_REQUIRE(clean_result.events[0].crash_class == CrashClass::CleanExit);
+
+        const auto empty = ClassifyCrashEvidence(CrashClassificationInput{});
+        SX_REQUIRE(!empty.matched);
+        SX_REQUIRE(empty.events.empty());
+    }
+}
+
 // Issue #758: the diagnose report carries the classification under the additive
 // `crash_classification` JSON member and prints the class beside the verdict.
 // A clean run and a malformed record emit nothing new.
@@ -742,9 +831,12 @@ void TestCrashClassificationInDiagnose() {
         SX_REQUIRE(report.crash_classification.matched);
         SX_REQUIRE(report.crash_classification.crash_class == CrashClass::AccessViolation);
         SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.events.size() == 1u);
         const std::string json = FormatDiagnoseJson(report);
         SX_REQUIRE(json.find("\"crash_classification\":{\"class\":\"access-violation\","
-                             "\"confidence\":\"high\",\"evidence\":\"code 0xc0000005\"}") !=
+                             "\"confidence\":\"high\",\"evidence\":\"code 0xc0000005\","
+                             "\"events\":[{\"row\":6,\"class\":\"access-violation\","
+                             "\"confidence\":\"high\",\"evidence\":\"code 0xc0000005\"}]}") !=
                    std::string::npos);
         const std::string markdown = FormatDiagnoseMarkdown(report);
         const size_t verdict_at = markdown.find("**Verdict.**");
@@ -754,6 +846,7 @@ void TestCrashClassificationInDiagnose() {
         SX_REQUIRE(class_at > verdict_at);
         SX_REQUIRE(markdown.find("**Crash class.** `access-violation` (confidence high): "
                                  "code 0xc0000005") != std::string::npos);
+        SX_REQUIRE(markdown.find("**Crash classes.**") == std::string::npos);
         SX_REQUIRE(markdown.find("\n## Ranked findings") > class_at);
     }
     // Device removed: a DXGI removal exit code.
@@ -848,6 +941,46 @@ void TestCrashClassificationInDiagnose() {
         SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
         SX_REQUIRE(FormatDiagnoseJson(report).find("\"class\":\"no-boot\"") !=
                    std::string::npos);
+    }
+    // Issue #1106: device removal and a terminal guest access violation keep
+    // both classes in JSON and print one secondary Markdown line in table order.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0x887A0005u);
+        outcome.wall_ms = 1200;
+        ArtifactSummary artifacts;
+        artifacts.crash_evidence =
+            "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+            "\"exception\":{\"code\":\"0xc0000005\",\"name\":\"ACCESS_VIOLATION\"},"
+            "\"fault\":{\"address_class\":\"guest\"},\"dump_written\":false,"
+            "\"frames\":[],\"switches\":[]}";
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, artifacts);
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "device-lost code 0x887a0005");
+        SX_REQUIRE(report.crash_classification.events.size() == 2u);
+        SX_REQUIRE(report.crash_classification.events[0].row == 1u);
+        SX_REQUIRE(report.crash_classification.events[1].row == 6u);
+        SX_REQUIRE(report.crash_classification.events[1].crash_class ==
+                   CrashClass::AccessViolation);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"class\":\"device-removed\",\"confidence\":\"high\","
+                             "\"evidence\":\"device-lost code 0x887a0005\",\"events\":["
+                             "{\"row\":1,\"class\":\"device-removed\",\"confidence\":\"high\","
+                             "\"evidence\":\"device-lost code 0x887a0005\"},"
+                             "{\"row\":6,\"class\":\"access-violation\",\"confidence\":\"high\","
+                             "\"evidence\":\"code 0xc0000005\"}]") != std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        const size_t secondary = markdown.find("**Crash classes.**");
+        SX_REQUIRE(secondary != std::string::npos);
+        SX_REQUIRE(markdown.find("**Crash classes.** 2 matched: [row 1] `device-removed` "
+                                 "(confidence high): device-lost code 0x887a0005; "
+                                 "[row 6] `access-violation` (confidence high): "
+                                 "code 0xc0000005") != std::string::npos);
+        SX_REQUIRE(markdown.find("\n## Ranked findings") > secondary);
     }
     // A run with no crash evidence emits nothing new: a clean boot and a
     // malformed record both leave the JSON and Markdown as they were.
@@ -1639,6 +1772,7 @@ int main() {
     TestStalledCompileLines();
     TestFrameStallExitCodeClassified();
     TestCrashClassificationRuleTable();
+    TestCrashClassificationMultipleEvents();
     TestCrashClassificationInDiagnose();
     TestSilentAudioFallbackFinding();
 

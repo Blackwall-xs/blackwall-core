@@ -286,8 +286,15 @@ constexpr Matcher kMatchers[] = {
     &MatchUncleanEnd,       &MatchCleanExit,        &MatchOtherFault,
 };
 
+// Rows 1..10 name a specific class. Rows 11..13 are the fallbacks (unclean
+// previous end, clean exit, catch-all other fault) and only answer when no
+// specific row matched, so a catch-all never rides beside a named fault.
+constexpr size_t kSpecificRowCount = 10;
+
 static_assert(sizeof(kRows) / sizeof(kRows[0]) == sizeof(kMatchers) / sizeof(kMatchers[0]),
               "every rule row needs one matcher");
+static_assert(kSpecificRowCount <= sizeof(kRows) / sizeof(kRows[0]),
+              "the specific row count exceeds the rule table");
 
 }  // namespace
 
@@ -321,22 +328,57 @@ const CrashRuleRow* CrashRuleTable(size_t* count) noexcept {
 
 CrashClassification ClassifyCrashEvidence(const CrashClassificationInput& input) {
     const size_t count = sizeof(kRows) / sizeof(kRows[0]);
-    for (size_t i = 0; i < count; ++i) {
+    CrashClassification result;
+
+    // Collect every distinct class a specific row matched, keeping the first
+    // (highest-ranked) matching row for each class and the table order.
+    bool seen[8] = {};
+    for (size_t i = 0; i < kSpecificRowCount; ++i) {
         std::string evidence;
         if (!kMatchers[i](input, &evidence)) continue;
-        CrashClassification result;
-        result.matched = true;
-        result.crash_class = kRows[i].crash_class;
-        result.confidence = kRows[i].confidence;
-        result.evidence = std::move(evidence);
+        const CrashClass crash_class = kRows[i].crash_class;
+        const size_t class_index = static_cast<size_t>(crash_class);
+        if (class_index < 8) {
+            if (seen[class_index]) continue;
+            seen[class_index] = true;
+        }
+        CrashClassificationEvent event;
+        event.row = i + 1;
+        event.crash_class = crash_class;
+        event.confidence = kRows[i].confidence;
+        event.evidence = std::move(evidence);
+        result.events.push_back(std::move(event));
+    }
+
+    // No specific row matched: the first matching fallback row is the only
+    // event, so the primary alias stays the documented first-match answer.
+    if (result.events.empty()) {
+        for (size_t i = kSpecificRowCount; i < count; ++i) {
+            std::string evidence;
+            if (!kMatchers[i](input, &evidence)) continue;
+            CrashClassificationEvent event;
+            event.row = i + 1;
+            event.crash_class = kRows[i].crash_class;
+            event.confidence = kRows[i].confidence;
+            event.evidence = std::move(evidence);
+            result.events.push_back(std::move(event));
+            break;
+        }
+    }
+
+    if (result.events.empty()) {
+        result.matched = false;
+        result.crash_class = CrashClass::None;
+        result.confidence = CrashConfidence::Low;
+        result.evidence = "no crash evidence";
         return result;
     }
-    CrashClassification unmatched;
-    unmatched.matched = false;
-    unmatched.crash_class = CrashClass::None;
-    unmatched.confidence = CrashConfidence::Low;
-    unmatched.evidence = "no crash evidence";
-    return unmatched;
+
+    result.matched = true;
+    result.crash_class = result.events.front().crash_class;
+    result.confidence = result.events.front().confidence;
+    result.evidence = result.events.front().evidence;
+    return result;
 }
 
 }  // namespace blackwall::runtime

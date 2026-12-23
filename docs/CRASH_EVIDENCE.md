@@ -65,8 +65,8 @@ one, so the order is part of the contract.
 | 8 | `hang-or-watchdog` | high | `boot_exit_class` is `stall` (the frame-stall watchdog ended the run). |
 | 9 | `hang-or-watchdog` | medium | `boot_exit_class` is `timeout` (the bounded boot outlived its limit). |
 | 10 | `no-boot` | high | `boot_exit_class` is `boot-error` (the boot did not reach the guest). |
-| 11 | `clean-exit` | high | `boot_exit_class` is `clean` with no record, fault class, code, device loss or memory class. |
-| 12 | `other-fault` | low | The diagnose run read an unclean-end marker from `BLACKWALL_UNCLEAN_END_DIR` that parsed as `blackwall.unclean-end/1`, and no more specific fault matched. |
+| 11 | `other-fault` | low | The diagnose run read an unclean-end marker from `BLACKWALL_UNCLEAN_END_DIR` that parsed as `blackwall.unclean-end/1`, and no more specific fault matched. |
+| 12 | `clean-exit` | high | `boot_exit_class` is `clean` with no record, fault class, code, device loss or memory class. |
 | 13 | `other-fault` | low | Any other crash evidence: a record, a fault code, a fault class or a non-clean exit class. |
 
 When no row matches, the answer is class `none` with `matched` false and
@@ -74,6 +74,29 @@ confidence low. That is a run that carries no crash evidence at all.
 
 A result carries the class, the confidence and one evidence line naming what
 matched, for example `device-lost code 0x887a0005` or `boot class stall`.
+
+## Every matched class (issue #1106)
+
+The first-match members (`matched`, `crash_class`, `confidence`, `evidence`)
+are unchanged: they answer the first matching row exactly as before. Beside
+them the result carries an additive `events` list of every distinct class the
+input matched, in table order. Each event carries `row` (the 1-based row
+number in the table above), `class`, `confidence` and `evidence`.
+
+Rules for the list:
+
+- One event per distinct class, using the first (highest-ranked) row that
+  matched that class. Rows 1 to 3 all name `device-removed`, so a device-lost
+  flag with a known reason gives one event at row 1, not two.
+- Rows 1 to 10 name the specific classes. Rows 11 to 13 are fallbacks and only
+  produce an event when no specific row matched, so `clean-exit` or the
+  catch-all `other-fault` never rides beside a named fault.
+- The order is deterministic: table row order, with the legacy alias equal to
+  the first event.
+
+For example, a run with device-lost evidence and a terminal guest access
+violation returns `crash_class` `device-removed` and two events: row 1
+`device-removed` then row 6 `access-violation`.
 
 ## The diagnose report
 
@@ -86,14 +109,24 @@ commit lines the run logged and the device-lost state, then calls
 "crash_classification": {
   "class": "access-violation",
   "confidence": "high",
-  "evidence": "code 0xc0000005"
+  "evidence": "code 0xc0000005",
+  "events": [
+    {"row": 6, "class": "access-violation", "confidence": "high", "evidence": "code 0xc0000005"}
+  ]
 }
 ```
 
-The Markdown prints the same value on the line after the verdict:
+The Markdown prints the same primary value on the line after the verdict:
 
 ```
 **Crash class.** `access-violation` (confidence high): code 0xc0000005
+```
+
+When more than one row matched, one secondary line lists every event in table
+order:
+
+```
+**Crash classes.** 2 matched: [row 1] `device-removed` (confidence high): device-lost code 0x887a0005; [row 6] `access-violation` (confidence high): code 0xc0000005
 ```
 
 The member and the Markdown line are emitted only when a rule matched. A run
