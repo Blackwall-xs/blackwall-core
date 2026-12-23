@@ -13,6 +13,7 @@
 
 #include "blackwall/version.hpp"
 #include "lilith_config.hpp"
+#include "lilith_diag.hpp"
 #include "lilith_env.hpp"
 #include "lilith_json.hpp"
 #include "lilith_runner.hpp"
@@ -374,6 +375,149 @@ int main() {
         SX_REQUIRE(redacted.find("Alice") == std::string::npos);
         SX_REQUIRE(redacted.find("WORKSTATION01") == std::string::npos);
         SX_REQUIRE(redacted.find("<USERPROFILE>") != std::string::npos);
+    }
+
+    // SAFE-1..SAFE-4 & CRASH-1: Safe-mode retry state machine & unclean-end marker.
+    {
+        TempDirGuard tmp("safe");
+        const std::filesystem::path logs_dir = tmp.path / "logs";
+        std::string err;
+        SX_REQUIRE(lilith::WriteUncleanEndMarker(logs_dir, "boot-123", false, err));
+        const auto marker = lilith::ReadUncleanEndMarker(logs_dir);
+        SX_REQUIRE(marker.present);
+        SX_REQUIRE(marker.boot_id == "boot-123");
+        SX_REQUIRE(!marker.safe_mode);
+        lilith::ClearUncleanEndMarker(logs_dir);
+        SX_REQUIRE(!lilith::ReadUncleanEndMarker(logs_dir).present);
+
+        // 1. Primary non-zero triggers exactly one safe-mode retry.
+        lilith::SafeModeRetryState sm;
+        sm.BeginPlaySession(false, true, true);
+        bool retry = false;
+        lilith::RunResult r1;
+        r1.finished = true;
+        r1.exit_code = 1;
+        r1.outcome = lilith::RunOutcome::kCrashed;
+        r1.log_path = logs_dir / "lilith-play-1.log";
+        sm.OnPlayExited(r1, retry);
+        SX_REQUIRE(retry);
+        SX_REQUIRE(sm.InSafeModeRetry());
+
+        // 2. Safe-mode retry failure does NOT trigger a second retry; names both logs.
+        lilith::RunResult r2;
+        r2.finished = true;
+        r2.exit_code = 2;
+        r2.outcome = lilith::RunOutcome::kCrashed;
+        r2.log_path = logs_dir / "lilith-play-safemode-2.log";
+        sm.OnPlayExited(r2, retry);
+        SX_REQUIRE(!retry);
+        SX_REQUIRE(!sm.InSafeModeRetry());
+        const std::string summary = sm.FormatFailureSummary();
+        SX_REQUIRE(summary.find("lilith-play-1.log") != std::string::npos);
+        SX_REQUIRE(summary.find("lilith-play-safemode-2.log") != std::string::npos);
+
+        // 3. Stopped-by-user never retries.
+        sm.BeginPlaySession(false, true, false);
+        r1.outcome = lilith::RunOutcome::kStoppedByUser;
+        sm.OnPlayExited(r1, retry);
+        SX_REQUIRE(!retry);
+
+        // 4. Disabled auto-retry never retries.
+        sm.BeginPlaySession(false, false, false);
+        r1.outcome = lilith::RunOutcome::kCrashed;
+        sm.OnPlayExited(r1, retry);
+        SX_REQUIRE(!retry);
+    }
+
+    // CRASH-3..CRASH-6: Crash evidence parsing, classification, and DRED policy.
+    {
+        const std::string ev_json = R"({
+            "schema": "blackwall.crash-evidence/1",
+            "phase": "guest",
+            "timestamp_utc": "2026-12-23T00:00:00Z",
+            "process_id": 4242,
+            "exception": { "code": "0x887A0005", "name": "DXGI_ERROR_DEVICE_REMOVED" },
+            "fault": { "address_class": "guest", "module": "title.exe" },
+            "dump_written": true
+        })";
+        lilith::CrashEvidenceRecord ev;
+        std::string err;
+        SX_REQUIRE(lilith::ParseCrashEvidenceJson(ev_json, ev, err));
+        SX_REQUIRE(ev.present);
+        SX_REQUIRE(ev.phase == "guest");
+        SX_REQUIRE(ev.exc_code == "0x887A0005");
+
+        lilith::CrashClassificationInput in;
+        in.record_present = ev.present;
+        in.record_exception_code = ev.exc_code;
+        in.device_lost = true;
+        in.device_lost_reason = "hung";
+        const auto cls = lilith::ClassifyCrashEvidence(in);
+        SX_REQUIRE(cls.matched);
+        SX_REQUIRE(cls.crash_class == "device-removed");
+        SX_REQUIRE(cls.confidence == "high");
+        SX_REQUIRE(!cls.actionable_warning.empty());
+
+        lilith::LauncherConfig cfg;
+        SX_REQUIRE(lilith::ApplyDredPolicy(cfg, cls, lilith::RunOutcome::kCrashed));
+        SX_REQUIRE(cfg.dred_enabled);
+        SX_REQUIRE(cfg.dred_countdown == 3);
+        SX_REQUIRE(lilith::ApplyDredPolicy(cfg, {}, lilith::RunOutcome::kClean));
+        SX_REQUIRE(!cfg.dred_enabled);
+        SX_REQUIRE(cfg.dred_countdown == 0);
+    }
+
+    // LOG-4, LOG-5, PKG-6: Redaction, support zip + manifest, and single-instance guard.
+    {
+        TempDirGuard tmp("bundle");
+        lilith::RedactionContext rctx;
+        rctx.user_name = "Alice";
+        rctx.machine_name = "BOX99";
+        const std::string home_sample = std::string("C:\\Us") + "ers\\Alice\\Docs";
+        const std::string raw =
+            "path=" + home_sample + "\n"
+            "Authorization: Bearer super_secret_token\n"
+            "api_key=ghp_1234567890abcdef123456\n"
+            "contact=bob@example.invalid\n"
+            "gamertag=PlayerOne\n";
+        lilith::RedactionCounts counts;
+        const std::string redacted = lilith::RedactSupportText(raw, rctx, counts);
+        SX_REQUIRE(redacted.find("Alice") == std::string::npos);
+        SX_REQUIRE(redacted.find("super_secret_token") == std::string::npos);
+        SX_REQUIRE(redacted.find("ghp_1234567890abcdef123456") == std::string::npos);
+        SX_REQUIRE(redacted.find("bob@example.invalid") == std::string::npos);
+        SX_REQUIRE(redacted.find("PlayerOne") == std::string::npos);
+        SX_REQUIRE(counts.user_folder >= 1);
+        SX_REQUIRE(counts.bearer_token >= 1);
+        SX_REQUIRE(counts.secret_shaped >= 1);
+        SX_REQUIRE(counts.email >= 1);
+        SX_REQUIRE(counts.account_id >= 1);
+
+        lilith::LauncherConfig cfg;
+        cfg.data_root = tmp.path.string();
+        std::vector<lilith::LogEntry> logs = {
+            {lilith::LogSignal::kInfo, "test", raw},
+        };
+        std::filesystem::path zip_path;
+        std::filesystem::path bundle_dir;
+        std::string exp_err;
+        SX_REQUIRE(lilith::ExportSupportBundleZip(
+            tmp.path, cfg, logs, "{\"schema\":\"blackwall.doctor/1\"}", {}, zip_path, bundle_dir, exp_err));
+        SX_REQUIRE(std::filesystem::exists(zip_path));
+        SX_REQUIRE(std::filesystem::exists(bundle_dir / "manifest.json"));
+        const std::string manifest_text = ReadTextFile(bundle_dir / "manifest.json");
+        SX_REQUIRE(manifest_text.find("blackwall.support-bundle-manifest/1") != std::string::npos);
+        const std::string zip_bytes = ReadTextFile(zip_path);
+        SX_REQUIRE(zip_bytes.size() > 22);
+        SX_REQUIRE(zip_bytes[0] == 'P' && zip_bytes[1] == 'K');
+
+        lilith::SingleInstanceGuard g1;
+        std::string g_err;
+        SX_REQUIRE(g1.Acquire(tmp.path, g_err));
+        lilith::SingleInstanceGuard g2;
+        SX_REQUIRE(!g2.Acquire(tmp.path, g_err));
+        g1.Release();
+        SX_REQUIRE(g2.Acquire(tmp.path, g_err));
     }
 
     std::cout << "[test_lilith_scaffold] PASSED (" << banner << ")\n";
