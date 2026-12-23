@@ -60,6 +60,9 @@ configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/include/blackwall/build_identity.hpp.in"
     "${CMAKE_BINARY_DIR}/generated/blackwall/build_identity.hpp"
     @ONLY)
+# Every target, including the portable host targets that do not link
+# blackwall_core, can include the generated build identity header.
+include_directories("${CMAKE_BINARY_DIR}/generated")
 
 # MASM (ml64) for the register-faithful QueryApiImpl entry shim: the title's
 # start-up calls QueryApiImpl and then reuses rdx/r8 without reloading them,
@@ -337,7 +340,6 @@ add_library(blackwall_core STATIC
 
 target_include_directories(blackwall_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_BINARY_DIR}/generated
 )
 
 # Version and licence identity, from project(... VERSION ...) above into
