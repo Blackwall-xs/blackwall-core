@@ -44,6 +44,10 @@ struct TitleProfile {
     std::optional<bool> prefer_warp;           // BLACKWALL_PREFER_WARP
     std::optional<std::string> gpu_backend;    // BLACKWALL_GPU_BACKEND
     std::optional<std::string> shader_override_dir;  // BLACKWALL_SHADER_OVERRIDE_DIR
+    // Issue #1155: the warm cache and pipeline book directory. Resolves the
+    // directory the shims read from BLACKWALL_PIPELINE_BOOK; the caller's
+    // environment value wins, then this key, then the run directory.
+    std::optional<std::string> cache_dir;  // BLACKWALL_PIPELINE_BOOK
     std::optional<bool> skip_bink;             // BLACKWALL_SKIP_BINK
     std::optional<int32_t> frame_rate;         // BLACKWALL_FCAP (frames/sec, 0 = uncapped)
     std::optional<bool> hdr10;                 // BLACKWALL_HDR10
@@ -173,6 +177,18 @@ Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out
 // so the CLI still wins. A class B key publishes "1" or "0" to its switch
 // (issue #750).
 void PublishProfileEnvironment(const TitleProfile& profile) noexcept;
+
+// Issue #1155: resolves the warm cache and pipeline book directory with the
+// documented precedence: an existing non-empty BLACKWALL_PIPELINE_BOOK value
+// wins, then the profile cache_dir key, then the run directory, else empty.
+std::string ResolveWarmCacheDirectory(const TitleProfile& profile,
+                                      const std::string& run_dir);
+
+// Issue #1155: publishes the resolved warm cache directory to
+// BLACKWALL_PIPELINE_BOOK only when the caller set no value and a directory
+// resolved. Answers true when it wrote the switch.
+bool PublishWarmCacheDirectory(const TitleProfile& profile,
+                               const std::string& run_dir) noexcept;
 
 // Resolves the four boot-mode switches with the documented precedence:
 // explicit EmulatorConfig override > existing BLACKWALL_* environment value >
