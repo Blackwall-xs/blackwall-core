@@ -208,3 +208,11 @@ same three prefixed IDs, so the two vocabularies cannot be confused.
 
 The current completion percentage of each phase is a measurement and lives in
 `docs/AAA_READINESS.md` in the core repo, which changes without a PR here.
+
+### 8.2 Launcher Planning (Lilith)
+
+The cross-platform Dear ImGui launcher plan is recorded in
+[`docs/LILITH_PLAN.md`](../LILITH_PLAN.md) and accepted in
+[ADR 0006](adr/0006-lilith-imgui-launcher-and-releases.md) (Refs #1045, living
+under `apps/lilith/` in `Blackwall-xs/blackwall-core` and shipping as the
+release of `blackwall-core`, superseding ADR 0003's distribution restriction).
