@@ -354,6 +354,10 @@ void WriteArm(JsonWriter& writer, const ArmMeasurement& arm, uint64_t dedicated_
 void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     writer.OpenObject();
     writer.Field("description", adapter.description);
+    // Issue #1158: additive host runtime identity, empty when not probed.
+    writer.Field("driver_version", adapter.driver_version);
+    writer.Field("d3d12_core_version", adapter.d3d12_core_version);
+    writer.Field("agility_sdk_version", adapter.agility_sdk_version);
     writer.Field("class", XMemAdapterClassName(adapter.adapter_class));
     writer.Field("heap_plan", adapter.heap_plan);
     writer.Field("needs_staging_copy", adapter.needs_staging_copy);
@@ -482,6 +486,18 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     writer.Field("title_id", measurement.title_id);
     writer.Field("build", measurement.build);
     writer.Field("host", measurement.host);
+    // Issue #1158: additive build identity object beside the existing build
+    // string, written only when present so older report shapes stay untouched.
+    if (measurement.build_identity.present) {
+        writer.Name("build_identity");
+        writer.OpenObject();
+        writer.Field("commit", measurement.build_identity.commit);
+        writer.Field("dirty", measurement.build_identity.dirty);
+        writer.Field("build_type", measurement.build_identity.build_type);
+        writer.Field("compiler", measurement.build_identity.compiler);
+        writer.Field("date", measurement.build_identity.date);
+        writer.CloseObject();
+    }
     writer.Name("arms");
     writer.OpenArray();
     for (const std::string& arm : measurement.arms) {

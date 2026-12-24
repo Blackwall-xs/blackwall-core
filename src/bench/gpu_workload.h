@@ -195,4 +195,19 @@ private:
 // as one that did.
 void AccumulateGpuFrame(GpuWorkloadReport& report, const GpuFrameResult& frame);
 
+// Issue #1158: the host runtime identity the Stage 4 report stamps on its
+// adapter row, from the existing device and module probes: the adapter's DXGI
+// UMD driver version, the D3D12Core.dll file version and the announced Agility
+// SDK version. A probe that cannot answer leaves its string empty.
+struct HostRuntimeIdentity {
+    std::string driver_version;
+    std::string d3d12_core_version;
+    std::string agility_sdk_version;
+};
+
+// Reads the driver and module probes for the adapter described by
+// `adapter_description`. Device-free: the driver version comes from DXGI and
+// the module versions from D3D12Core.dll's version resource.
+HostRuntimeIdentity ProbeHostRuntimeIdentity(const std::string& adapter_description);
+
 }  // namespace blackwall::bench::detail
