@@ -1648,6 +1648,80 @@ int TestPipelineVsDigestDiagnostics() {
     return 0;
 }
 
+#if defined(_WIN32)
+// Issue #1189: the root-signature serializer exports run under the PSO compiler
+// guard. A clean serialize still succeeds and leaves the contained serializer
+// fault count alone; an armed fault in the guarded body answers E_FAIL and
+// clears the out blob the caller held.
+int TestRootSignatureSerializeGuard() {
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    versioned.Desc_1_0.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    BlackwallResetRootSignatureSerializeFaultCount();
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{0});
+
+    void* blob = nullptr;
+    void* err = nullptr;
+    const int32_t hr = D3D12XsSerializeVersionedRootSignature(&versioned, &blob, &err);
+    SX_CHECK(SUCCEEDED(static_cast<HRESULT>(hr)));
+    SX_CHECK(blob != nullptr);
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{0});
+    if (err != nullptr) static_cast<ID3DBlob*>(err)->Release();
+    ID3DBlob* held = static_cast<ID3DBlob*>(blob);
+    SX_CHECK(held != nullptr);
+    SX_CHECK(held->GetBufferSize() != 0);
+
+    // The guarded fault path: E_FAIL, the published blob released and cleared,
+    // and the contained serializer fault counted.
+    BlackwallArmRootSignatureSerializeFault(1);
+    void* out_blob = held;
+    void* out_err = nullptr;
+    const int32_t fault_hr = D3D12XsSerializeVersionedRootSignature(&versioned, &out_blob, &out_err);
+    SX_CHECK_EQ(fault_hr, static_cast<int32_t>(E_FAIL));
+    SX_CHECK(out_blob == nullptr);
+    SX_CHECK(out_err == nullptr);
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{1});
+
+    // The unversioned serializer export has the same happy and fault paths.
+    D3D12_ROOT_SIGNATURE_DESC plain{};
+    plain.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* plain_blob = nullptr;
+    void* plain_err = nullptr;
+    const int32_t plain_hr = D3D12XsSerializeRootSignature(
+        &plain, D3D_ROOT_SIGNATURE_VERSION_1, &plain_blob, &plain_err);
+    SX_CHECK(SUCCEEDED(static_cast<HRESULT>(plain_hr)));
+    SX_CHECK(plain_blob != nullptr);
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{1});
+    if (plain_err != nullptr) static_cast<ID3DBlob*>(plain_err)->Release();
+    ID3DBlob* held_plain = static_cast<ID3DBlob*>(plain_blob);
+    SX_CHECK(held_plain != nullptr);
+    SX_CHECK(held_plain->GetBufferSize() != 0);
+
+    BlackwallArmRootSignatureSerializeFault(1);
+    void* plain_out = held_plain;
+    const int32_t plain_fault_hr = D3D12XsSerializeRootSignature(
+        &plain, D3D_ROOT_SIGNATURE_VERSION_1, &plain_out, nullptr);
+    SX_CHECK_EQ(plain_fault_hr, static_cast<int32_t>(E_FAIL));
+    SX_CHECK(plain_out == nullptr);
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{2});
+
+    // An unspent arm never leaks into a later call.
+    BlackwallArmRootSignatureSerializeFault(1);
+    BlackwallArmRootSignatureSerializeFault(0);
+    void* clean_blob = nullptr;
+    const int32_t clean_hr = D3D12XsSerializeVersionedRootSignature(&versioned, &clean_blob, nullptr);
+    SX_CHECK(SUCCEEDED(static_cast<HRESULT>(clean_hr)));
+    SX_CHECK(clean_blob != nullptr);
+    if (clean_blob != nullptr) static_cast<ID3DBlob*>(clean_blob)->Release();
+    SX_CHECK_EQ(BlackwallRootSignatureSerializeFaultCount(), uint64_t{2});
+
+    std::cout << "[test_title_bringup_tdr] issue #1189 root-signature serializer guard: happy "
+                 "path and guarded E_FAIL fault path\n";
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1658,6 +1732,7 @@ int main() {
     if (TestAmdAdapterClassification() != 0) return 1;
     if (TestPipelineVsDigestDiagnostics() != 0) return 1;
 #if defined(_WIN32)
+    if (TestRootSignatureSerializeGuard() != 0) return 1;
     if (TestValidatedStageReachesTheGpu() != 0) return 1;
     if (TestSyntheticFrameBringUp() != 0) return 1;
     if (TestVtableSlotTelemetry() != 0) return 1;

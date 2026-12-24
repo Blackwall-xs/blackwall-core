@@ -284,6 +284,15 @@ BLACKWALL_D3D12_API void BLACKWALL_GDK_CALLBACK BlackwallShutdownD3D12Shim(void)
 // one behind unreleased. The reset lets a test start from a known count.
 BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
 BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
+// Issue #1189 test harness probe (NOT retail Xbox ABI): arms a one-shot fault
+// in the next guarded root-signature serializer body so a device-free test can
+// drive the guard's E_FAIL refusal and out-blob clearing. Zero disarms an
+// unspent arm; a normal run never arms it.
+BLACKWALL_D3D12_API void BlackwallArmRootSignatureSerializeFault(int32_t armed);
+// How many guarded root-signature serializer faults the shim has contained in
+// this process, and a reset for a test that starts from a known count.
+BLACKWALL_D3D12_API uint64_t BlackwallRootSignatureSerializeFaultCount();
+BLACKWALL_D3D12_API void BlackwallResetRootSignatureSerializeFaultCount();
 // Issue #830: how many host exceptions the guest-call boundary has contained in
 // this process, a reset for a test that starts from a known count, and a probe
 // that runs a caller-supplied step (an intptr_t-returning body with a context)

@@ -6467,6 +6467,115 @@ long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
     return body(context);
 }
 
+// Issue #1189: the root-signature serializer calls made through the exports, the
+// runtime-coverage twin and the merged signature builder go through the same
+// guard as the pipeline compiles. The driver serializer faults on the same block
+// as the compiler, and an unguarded fault there reached an indirect call to an
+// invalid address instead of returning E_FAIL. The bodies own only scalars so
+// MSVC accepts the guard's __try frame under /EHsc, and the C++ state stays in
+// the caller. With the guard switch off each helper makes the bare call it
+// replaced.
+struct RootSigSerializeCall {
+    const void* desc = nullptr;
+    uint32_t version = 0;
+    ID3DBlob** blob = nullptr;
+    ID3DBlob** err = nullptr;
+    HRESULT hr = E_FAIL;
+};
+
+// Issue #1189 test harness probe (NOT retail Xbox ABI): when armed, the next
+// guarded serializer body raises the access-violation class the guard contains
+// instead of calling the system serializer. The arm is one-shot, and a normal
+// run never moves it, so the guarded call sees one relaxed atomic load.
+std::atomic<int32_t> g_root_sig_serialize_fault_arm{0};
+// How many guarded root-signature serializer faults the shim contained, read by
+// the device-free test through the probe export beside the arm below.
+std::atomic<uint64_t> g_root_sig_serialize_faults{0};
+
+bool RootSigSerializeFaultArmed() {
+    return g_root_sig_serialize_fault_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+extern "C" long BW_PSO_SEH_CALL SerializeVersionedRootSigBody(void* context) {
+    auto* call = static_cast<RootSigSerializeCall*>(context);
+    if (RootSigSerializeFaultArmed()) {
+        // A write through a null pointer the serializer cannot check: the shape
+        // of the driver fault this guard contains.
+        *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 1;
+    }
+    call->hr = CallSystemD3D12SerializeVersionedRootSignature(
+        static_cast<const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*>(call->desc), call->blob,
+        call->err);
+    return static_cast<long>(call->hr);
+}
+
+extern "C" long BW_PSO_SEH_CALL SerializeRootSigBody(void* context) {
+    auto* call = static_cast<RootSigSerializeCall*>(context);
+    if (RootSigSerializeFaultArmed()) {
+        *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 1;
+    }
+    call->hr = CallSystemD3D12SerializeRootSignature(
+        static_cast<const D3D12_ROOT_SIGNATURE_DESC*>(call->desc),
+        static_cast<D3D_ROOT_SIGNATURE_VERSION>(call->version), call->blob, call->err);
+    return static_cast<long>(call->hr);
+}
+
+// Releases the out blobs the serializer may have published before it faulted and
+// answers E_FAIL, so the caller sees the same refusal a failed serialize gives.
+HRESULT RootSigSerializeFaultRefusal(ID3DBlob** blob, ID3DBlob** err) {
+    if (blob != nullptr && *blob != nullptr) {
+        (*blob)->Release();
+        *blob = nullptr;
+    }
+    if (err != nullptr && *err != nullptr) {
+        (*err)->Release();
+        *err = nullptr;
+    }
+    return E_FAIL;
+}
+
+HRESULT GuardedSerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
+                                               ID3DBlob** blob, ID3DBlob** err,
+                                               const char* what) {
+    RootSigSerializeCall call;
+    call.desc = desc;
+    call.blob = blob;
+    call.err = err;
+    BwPsoCompileFault fault{};
+    const long answer = PsoCompilerGuardEnabled()
+                            ? BwPsoGuardedCompile(
+                                  &SerializeVersionedRootSigBody, &call,
+                                  what != nullptr ? what : "SerializeVersionedRootSignature", 0, 0,
+                                  &fault)
+                            : SerializeVersionedRootSigBody(&call);
+    if (fault.handled != 0) {
+        g_root_sig_serialize_faults.fetch_add(1, std::memory_order_relaxed);
+        return RootSigSerializeFaultRefusal(blob, err);
+    }
+    return static_cast<HRESULT>(answer);
+}
+
+HRESULT GuardedSerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC* desc,
+                                     D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob** blob,
+                                     ID3DBlob** err, const char* what) {
+    RootSigSerializeCall call;
+    call.desc = desc;
+    call.version = static_cast<uint32_t>(version);
+    call.blob = blob;
+    call.err = err;
+    BwPsoCompileFault fault{};
+    const long answer =
+        PsoCompilerGuardEnabled()
+            ? BwPsoGuardedCompile(&SerializeRootSigBody, &call,
+                                  what != nullptr ? what : "SerializeRootSignature", 0, 0, &fault)
+            : SerializeRootSigBody(&call);
+    if (fault.handled != 0) {
+        g_root_sig_serialize_faults.fetch_add(1, std::memory_order_relaxed);
+        return RootSigSerializeFaultRefusal(blob, err);
+    }
+    return static_cast<HRESULT>(answer);
+}
+
 // Runs one driver compile while holding one compile-job slot. The slot is
 // released in a `__finally` block and not by a `PipelineCompileJobSlot`
 // destructor: when the policy is on, the guard passes a non-access-violation
@@ -25229,8 +25338,8 @@ HRESULT SerializeExtendedRootSignature(const void* blob, size_t bytes,
     versioned.Desc_1_1 = extended;
     ID3DBlob* serialized = nullptr;
     ID3DBlob* errors = nullptr;
-    const HRESULT ser_hr = CallSystemD3D12SerializeVersionedRootSignature(
-        &versioned, &serialized, &errors);
+    const HRESULT ser_hr = GuardedSerializeVersionedRootSignature(
+        &versioned, &serialized, &errors, "SerializeExtendedRootSignature");
     if (errors) errors->Release();
     deserializer->Release();
     if (FAILED(ser_hr) || serialized == nullptr) {
@@ -27989,7 +28098,8 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
     versioned.Desc_1_1 = merged;
     ID3DBlob* serialized = nullptr;
     ID3DBlob* errors = nullptr;
-    const HRESULT hr = D3D12SerializeVersionedRootSignature(&versioned, &serialized, &errors);
+    const HRESULT hr = GuardedSerializeVersionedRootSignature(
+        &versioned, &serialized, &errors, "MergedRootSignatureSerialize");
     if (errors) errors->Release();
     if (FAILED(hr) || !serialized) return false;
     merged_blob.assign(static_cast<const uint8_t*>(serialized->GetBufferPointer()),
@@ -30567,11 +30677,11 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsSerializeRootSignature(
     if (!pRootSignature || !ppBlob) {
         return static_cast<int32_t>(E_INVALIDARG);
     }
-    return static_cast<int32_t>(CallSystemD3D12SerializeRootSignature(
+    return static_cast<int32_t>(GuardedSerializeRootSignature(
         static_cast<const D3D12_ROOT_SIGNATURE_DESC*>(pRootSignature),
         static_cast<D3D_ROOT_SIGNATURE_VERSION>(version),
         reinterpret_cast<ID3DBlob**>(ppBlob),
-        reinterpret_cast<ID3DBlob**>(ppErrorBlob)));
+        reinterpret_cast<ID3DBlob**>(ppErrorBlob), "SerializeRootSignature"));
 #else
     (void)pRootSignature; (void)version; (void)ppBlob; (void)ppErrorBlob;
     return XGR_E_FAIL;
@@ -30586,10 +30696,10 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsSerializeVersionedRootSignature(
     if (!pRootSignature || !ppBlob) {
         return static_cast<int32_t>(E_INVALIDARG);
     }
-    return static_cast<int32_t>(CallSystemD3D12SerializeVersionedRootSignature(
+    return static_cast<int32_t>(GuardedSerializeVersionedRootSignature(
         static_cast<const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*>(pRootSignature),
         reinterpret_cast<ID3DBlob**>(ppBlob),
-        reinterpret_cast<ID3DBlob**>(ppErrorBlob)));
+        reinterpret_cast<ID3DBlob**>(ppErrorBlob), "SerializeVersionedRootSignature"));
 #else
     (void)pRootSignature; (void)ppBlob; (void)ppErrorBlob;
     return XGR_E_FAIL;
@@ -30652,6 +30762,24 @@ extern "C" BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount() {
 
 extern "C" BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount() {
     g_guarded_graphics_compiles.exchange(0, std::memory_order_relaxed);
+}
+
+// Issue #1189 test harness probe (NOT retail Xbox ABI): arms a one-shot fault
+// in the next guarded root-signature serializer body so the device-free test can
+// drive the E_FAIL refusal and blob clearing path. Zero disarms an unspent arm.
+extern "C" BLACKWALL_D3D12_API void BlackwallArmRootSignatureSerializeFault(int32_t armed) {
+    g_root_sig_serialize_fault_arm.store(armed != 0 ? 1 : 0, std::memory_order_relaxed);
+}
+
+// Issue #1189 test harness probe (NOT retail Xbox ABI): how many guarded
+// root-signature serializer faults the shim has contained in this process, and a
+// reset so a test can start from a known count.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallRootSignatureSerializeFaultCount() {
+    return g_root_sig_serialize_faults.load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetRootSignatureSerializeFaultCount() {
+    g_root_sig_serialize_faults.store(0, std::memory_order_relaxed);
 }
 
 // Issue #830: how many host exceptions the guest-call boundary has contained in
@@ -33265,8 +33393,9 @@ int32_t D3D12XboxCreateRootSignature(
 
     ID3DBlob* sig_blob = nullptr;
     ID3DBlob* err_blob = nullptr;
-    HRESULT hr = CallSystemD3D12SerializeRootSignature(
-        &rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob);
+    HRESULT hr = GuardedSerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                 &sig_blob, &err_blob,
+                                                 "CreateRootSignatureSerialize");
     if (err_blob) err_blob->Release();
     if (FAILED(hr) || !sig_blob) {
         if (sig_blob) sig_blob->Release();
@@ -33740,8 +33869,9 @@ int32_t D3D12XboxCreateBindlessRootSignature(
 
     ID3DBlob* sig_blob = nullptr;
     ID3DBlob* err_blob = nullptr;
-    HRESULT hr = CallSystemD3D12SerializeRootSignature(
-        &rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob);
+    HRESULT hr = GuardedSerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                 &sig_blob, &err_blob,
+                                                 "CreateRootSignatureSerialize");
     if (err_blob) err_blob->Release();
     if (FAILED(hr) || !sig_blob) {
         if (sig_blob) sig_blob->Release();
