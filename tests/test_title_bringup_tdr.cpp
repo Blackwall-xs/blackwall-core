@@ -748,6 +748,255 @@ int TestTdrCapture() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1104: device removal latched from guarded pipeline-compile paths
+// ---------------------------------------------------------------------------
+
+int TestPipelineCompileRemovalLatch() {
+    // 0. The [STATS] line formatter matches the contract.
+    char stats_fields[96] = {};
+    FormatPipelineCompileRemovalStatsFields(stats_fields, sizeof(stats_fields), 3, 2);
+    SX_CHECK_EQ(std::string(stats_fields),
+                std::string("pso_compile_failures=3 pso_compile_removals=2 "));
+
+    // Create an isolated WARP device (never the host GPU).
+    std::string saved_env;
+    const char* existing = std::getenv("BLACKWALL_PREFER_WARP");
+    const bool had_env = existing != nullptr;
+    if (had_env) saved_env = existing;
+    _putenv_s("BLACKWALL_PREFER_WARP", "");
+    uint64_t device = 0;
+    const bool created = CreateLiveDevice(true, false, &device);
+    if (had_env) {
+        _putenv_s("BLACKWALL_PREFER_WARP", saved_env.c_str());
+    } else {
+        _putenv_s("BLACKWALL_PREFER_WARP", "");
+    }
+    SX_CHECK(created);
+
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> pixel;
+    std::vector<uint8_t> compute;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kVertexSource, "main", "vs_5_0", vertex).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kPixelSource, "main", "ps_5_0", pixel).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
+
+    uint64_t graphics_root = 0;
+    uint64_t compute_root = 0;
+    SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+
+    // 1. Healthy device: clean graphics and compute compiles leave the removal
+    //    record empty, capture no DRED output and count zero failures/removals.
+    blackwall::gpu::ResetDeviceRemovalState();
+    D3D12XBOX_PIPELINE_CACHE_STATS before_clean{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &before_clean), 0);
+
+    D3D12XBOX_GRAPHICS_PSO_DESC gfx_clean{};
+    gfx_clean.RootSignatureHandle = graphics_root;
+    gfx_clean.VS = {vertex.data(), vertex.size()};
+    gfx_clean.PS = {pixel.data(), pixel.size()};
+    gfx_clean.RtvFormat = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    uint64_t gfx_pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(device, &gfx_clean, &gfx_pso), 0);
+
+    D3D12XBOX_COMPUTE_PSO_DESC cs_clean{};
+    cs_clean.RootSignatureHandle = compute_root;
+    cs_clean.CS = {compute.data(), compute.size()};
+    uint64_t cs_pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &cs_clean, &cs_pso), 0);
+
+    D3D12XBOX_PIPELINE_CACHE_STATS after_clean{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &after_clean), 0);
+    SX_CHECK_EQ(after_clean.PsoCompileFailures, before_clean.PsoCompileFailures);
+    SX_CHECK_EQ(after_clean.PsoCompileRemovals, before_clean.PsoCompileRemovals);
+
+    blackwall::gpu::DeviceRemovalStateFixed healthy_removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&healthy_removal);
+    SX_CHECK(healthy_removal.readable);
+    SX_CHECK(!healthy_removal.removed);
+    SX_CHECK_EQ(healthy_removal.hresult, int32_t{0});
+
+    D3D12XBOX_TDR_DIAGNOSTICS healthy_diag{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &healthy_diag), 0);
+    SX_CHECK_EQ(healthy_diag.DeviceRemoved, uint32_t{0});
+    SX_CHECK_EQ(healthy_diag.DredCaptured, uint32_t{0});
+    SX_CHECK_EQ(healthy_diag.DredFailed, uint32_t{0});
+    SX_CHECK_EQ(healthy_diag.DredSkippedAlreadyCaptured, uint32_t{0});
+
+    // A second compute root signature, created while the device is healthy so
+    // the later removed-device compile below misses the PSO cache on a handle
+    // the shim accepts.
+    D3D12XBOX_ROOT_SIGNATURE_DESC second_compute_rs{};
+    second_compute_rs.NumRootConstants32Bit = 4;
+    second_compute_rs.NumUavs = 1;
+    uint64_t compute_root_2 = 0;
+    SX_CHECK_EQ(D3D12XboxCreateRootSignature(device, &second_compute_rs, &compute_root_2), 0);
+
+    // 2. Remove the isolated WARP device before a graphics compile. Do NOT call
+    //    PresentX: the compile path itself must query, latch, capture once and
+    //    publish the removal reason.
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
+    SX_CHECK(native != nullptr);
+    auto* host_device = static_cast<ID3D12Device*>(native);
+    ID3D12Device5* device5 = nullptr;
+    SX_CHECK(SUCCEEDED(host_device->QueryInterface(IID_PPV_ARGS(&device5))) && device5 != nullptr);
+    device5->RemoveDevice();
+    device5->Release();
+    host_device->Release();
+
+    // Use a distinct RTV format so the graphics compile misses the PSO cache.
+    D3D12XBOX_GRAPHICS_PSO_DESC gfx_removed = gfx_clean;
+    gfx_removed.RtvFormat = 87;  // DXGI_FORMAT_B8G8R8A8_UNORM
+    uint64_t removed_gfx_pso = 0;
+    const int32_t gfx_status =
+        D3D12XboxCreateGraphicsPipelineState(device, &gfx_removed, &removed_gfx_pso);
+    SX_CHECK(gfx_status != 0);
+    SX_CHECK_EQ(removed_gfx_pso, uint64_t{0});
+
+    blackwall::gpu::DeviceRemovalStateFixed after_gfx_removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&after_gfx_removal);
+    SX_CHECK(after_gfx_removal.readable);
+    SX_CHECK(after_gfx_removal.removed);
+    SX_CHECK_EQ(after_gfx_removal.hresult, static_cast<int32_t>(0x887A0005u));
+
+    D3D12XBOX_PIPELINE_CACHE_STATS after_first{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &after_first), 0);
+    SX_CHECK_EQ(after_first.PsoCompileFailures, before_clean.PsoCompileFailures + 1);
+    SX_CHECK_EQ(after_first.PsoCompileRemovals, before_clean.PsoCompileRemovals + 1);
+
+    D3D12XBOX_TDR_DIAGNOSTICS diag_first{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &diag_first), 0);
+    SX_CHECK_EQ(diag_first.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(diag_first.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(diag_first.DredSkippedAlreadyCaptured, uint32_t{1});
+    if (diag_first.DredSupported) {
+        SX_CHECK_EQ(diag_first.DredCaptured, uint32_t{1});
+        SX_CHECK_EQ(diag_first.DredFailed, uint32_t{0});
+    } else {
+        SX_CHECK_EQ(diag_first.DredCaptured, uint32_t{0});
+        SX_CHECK_EQ(diag_first.DredFailed, uint32_t{1});
+    }
+
+    // 3. A second failed compile (compute, different root signature handle so
+    //    it misses the PSO cache) counts the failure and removal but must NOT
+    //    capture DRED a second time.
+    D3D12XBOX_COMPUTE_PSO_DESC cs_removed{};
+    cs_removed.RootSignatureHandle = compute_root_2;
+    cs_removed.CS = {compute.data(), compute.size()};
+    uint64_t removed_cs_pso = 0;
+    const int32_t cs_status =
+        D3D12XboxCreateComputePipelineState(device, &cs_removed, &removed_cs_pso);
+    SX_CHECK(cs_status != 0);
+    SX_CHECK_EQ(removed_cs_pso, uint64_t{0});
+
+    D3D12XBOX_PIPELINE_CACHE_STATS after_second{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &after_second), 0);
+    SX_CHECK_EQ(after_second.PsoCompileFailures, before_clean.PsoCompileFailures + 2);
+    SX_CHECK_EQ(after_second.PsoCompileRemovals, before_clean.PsoCompileRemovals + 2);
+
+    D3D12XBOX_TDR_DIAGNOSTICS diag_second{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &diag_second), 0);
+    SX_CHECK_EQ(diag_second.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(diag_second.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(diag_second.DredCaptured, diag_first.DredCaptured);
+    SX_CHECK_EQ(diag_second.DredFailed, diag_first.DredFailed);
+    // +1 skipped by the second failed compile, +1 skipped by this diagnostics read.
+    SX_CHECK_EQ(diag_second.DredSkippedAlreadyCaptured, uint32_t{3});
+
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+
+    // 4. Guest COM proxy graphics compile path on a fresh isolated removed WARP
+    //    device latches into the owner handle device's removal tracker.
+    uint64_t proxy_owner = 0;
+    if (had_env) {
+        _putenv_s("BLACKWALL_PREFER_WARP", "");
+    }
+    const bool proxy_owner_created = CreateLiveDevice(true, false, &proxy_owner);
+    if (had_env) {
+        _putenv_s("BLACKWALL_PREFER_WARP", saved_env.c_str());
+    } else {
+        _putenv_s("BLACKWALL_PREFER_WARP", "");
+    }
+    SX_CHECK(proxy_owner_created);
+    void* guest = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(proxy_owner, &guest), 0);
+    SX_CHECK(guest != nullptr);
+
+    D3D12_ROOT_SIGNATURE_DESC empty_rs{};
+    ID3DBlob* rs_blob = nullptr;
+    ID3DBlob* rs_err = nullptr;
+    SX_CHECK(SUCCEEDED(D3D12SerializeRootSignature(&empty_rs, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                   &rs_blob, &rs_err)));
+    if (rs_err != nullptr) rs_err->Release();
+    const IID rs_iid = __uuidof(ID3D12RootSignature);
+    void* guest_rs = nullptr;
+    using CreateRsFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    SX_CHECK_EQ(GuestSlot<CreateRsFn>(guest, 16)(
+                    guest, 0, reinterpret_cast<uintptr_t>(rs_blob->GetBufferPointer()),
+                    rs_blob->GetBufferSize(), reinterpret_cast<uintptr_t>(&rs_iid),
+                    reinterpret_cast<uintptr_t>(&guest_rs)),
+                0);
+    rs_blob->Release();
+    SX_CHECK(guest_rs != nullptr);
+
+    blackwall::gpu::ResetDeviceRemovalState();
+    void* proxy_native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(proxy_owner, &proxy_native), 0);
+    SX_CHECK(proxy_native != nullptr);
+    auto* proxy_host = static_cast<ID3D12Device*>(proxy_native);
+    ID3D12Device5* proxy_device5 = nullptr;
+    SX_CHECK(SUCCEEDED(proxy_host->QueryInterface(IID_PPV_ARGS(&proxy_device5))) &&
+             proxy_device5 != nullptr);
+    proxy_device5->RemoveDevice();
+    proxy_device5->Release();
+    proxy_host->Release();
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC com_desc{};
+    com_desc.pRootSignature = static_cast<ID3D12RootSignature*>(guest_rs);
+    com_desc.VS = {vertex.data(), vertex.size()};
+    com_desc.PS = {pixel.data(), pixel.size()};
+    com_desc.SampleMask = UINT_MAX;
+    com_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    com_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    com_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    com_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    com_desc.NumRenderTargets = 1;
+    com_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    com_desc.SampleDesc.Count = 1;
+    void* com_pso = nullptr;
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    using CreatePsoFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    const intptr_t com_status = GuestSlot<CreatePsoFn>(guest, 10)(
+        guest, reinterpret_cast<uintptr_t>(&com_desc), reinterpret_cast<uintptr_t>(&pso_iid),
+        reinterpret_cast<uintptr_t>(&com_pso));
+    SX_CHECK(com_status != 0);
+    SX_CHECK(com_pso == nullptr);
+
+    blackwall::gpu::DeviceRemovalStateFixed proxy_removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&proxy_removal);
+    SX_CHECK(proxy_removal.readable);
+    SX_CHECK(proxy_removal.removed);
+    SX_CHECK_EQ(proxy_removal.hresult, static_cast<int32_t>(0x887A0005u));
+
+    D3D12XBOX_TDR_DIAGNOSTICS proxy_diag{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(proxy_owner, &proxy_diag), 0);
+    SX_CHECK_EQ(proxy_diag.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(proxy_diag.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(proxy_diag.DredSkippedAlreadyCaptured, uint32_t{1});
+
+    using ReleaseFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    GuestSlot<ReleaseFn>(guest_rs, 2)(guest_rs, 0, 0, 0);
+    GuestSlot<ReleaseFn>(guest, 2)(guest, 0, 0, 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(proxy_owner), 0);
+    blackwall::gpu::ResetDeviceRemovalState();
+
+    std::cout << "[test_title_bringup_tdr] issue #1104 compile removal latch: healthy compiles "
+                 "counted nothing, removed handle/COM compiles latched 0x887A0005 once with one "
+                 "DRED capture and skipped the second failed compile\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Part E: a shadowed buffer's bring-up through the guest COM path
 // ---------------------------------------------------------------------------
 
@@ -1324,6 +1573,7 @@ int main() {
     if (TestSyntheticFrameBringUp() != 0) return 1;
     if (TestVtableSlotTelemetry() != 0) return 1;
     if (TestTdrCapture() != 0) return 1;
+    if (TestPipelineCompileRemovalLatch() != 0) return 1;
     if (TestShadowedBufferBringUp() != 0) return 1;
 #else
     std::cout << "[test_title_bringup_tdr] no D3D12 on this host, the live parts are skipped\n";
