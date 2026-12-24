@@ -12,10 +12,15 @@
 //     reported changed;
 //   * a baseline recorded for another adapter class does not match, so its
 //     finding is new rather than known;
-//   * the adapter class fields and the JSON document round trip as declared.
+//   * the adapter class fields and the JSON document round trip as declared;
+//   * record-baseline mode writes a baseline from a recorded findings document,
+//     triages the same document as all known, refuses an existing target
+//     without the overwrite flag and refuses an unreadable target with a named
+//     error (issue #1161).
 
 #include "sx_check.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -27,12 +32,16 @@
 namespace {
 
 using blackwall::gpu::conformance::AdapterRecord;
+using blackwall::gpu::conformance::BaselineDiffLines;
 using blackwall::gpu::conformance::CaseOutcome;
 using blackwall::gpu::conformance::CaseRecord;
 using blackwall::gpu::conformance::DriverVersionClass;
+using blackwall::gpu::conformance::FindingsBaselineText;
 using blackwall::gpu::conformance::FindingsSummary;
 using blackwall::gpu::conformance::FindingsSummaryJson;
 using blackwall::gpu::conformance::ParseFindingsSummary;
+using blackwall::gpu::conformance::RecordBaselineResult;
+using blackwall::gpu::conformance::RecordFindingsBaseline;
 using blackwall::gpu::conformance::Triage;
 using blackwall::gpu::conformance::TriageEntry;
 using blackwall::gpu::conformance::TriageFails;
@@ -207,6 +216,110 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
         &ignored, &error));
 }
 
+std::string ReadText(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
+
+void CheckRecordBaselineMode(const FindingsSummary& baseline) {
+    const std::string target = "conformance-record-baseline-test.json";
+    std::remove(target.c_str());
+    const FindingsSummary recorded = LoadFixture("run-known.json");
+    const FindingsSummary expanded = LoadFixture("run-new-finding.json");
+
+    // The baseline text is the recorded document in baseline shape and round
+    // trips through the reader.
+    FindingsSummary reparsed_text;
+    std::string error;
+    SX_REQUIRE(ParseFindingsSummary(FindingsBaselineText(recorded), &reparsed_text, &error));
+    SX_REQUIRE(reparsed_text.adapters.size() == recorded.adapters.size());
+    SX_REQUIRE(reparsed_text.adapters[0].cases.size() == recorded.adapters[0].cases.size());
+    for (size_t i = 0; i < recorded.adapters[0].cases.size(); ++i) {
+        SX_REQUIRE(reparsed_text.adapters[0].cases[i].case_name ==
+                   recorded.adapters[0].cases[i].case_name);
+        SX_REQUIRE(reparsed_text.adapters[0].cases[i].outcome ==
+                   recorded.adapters[0].cases[i].outcome);
+    }
+
+    // A fresh target is written, read back and triaged as all known.
+    RecordBaselineResult first = RecordFindingsBaseline(recorded, target, false);
+    SX_REQUIRE(first.written);
+    SX_REQUIRE(!first.refused_existing);
+    SX_REQUIRE(first.error.empty());
+    SX_REQUIRE(first.diff.empty());
+    FindingsSummary readback;
+    SX_REQUIRE(ParseFindingsSummary(ReadText(target), &readback, &error));
+    const TriageReport all_known = Triage(readback, recorded);
+    SX_REQUIRE(all_known.known == 1u);
+    SX_REQUIRE(all_known.new_findings == 0u);
+    SX_REQUIRE(all_known.fixed == 0u);
+    SX_REQUIRE(all_known.changed == 0u);
+    SX_REQUIRE(!TriageFails(all_known, false));
+
+    // An existing target is refused without the overwrite flag, the diff is
+    // reported and the file keeps its content.
+    const std::string first_text = ReadText(target);
+    RecordBaselineResult refused = RecordFindingsBaseline(expanded, target, false);
+    SX_REQUIRE(!refused.written);
+    SX_REQUIRE(refused.refused_existing);
+    SX_REQUIRE(refused.error.find("overwrite") != std::string::npos);
+    SX_REQUIRE(ReadText(target) == first_text);
+    SX_REQUIRE(!refused.diff.empty());
+    bool diff_names_alu = false;
+    for (const std::string& line : refused.diff) {
+        if (line.find("kind=changed") != std::string::npos &&
+            line.find("case=alu_i32") != std::string::npos &&
+            line.find("baseline=pass") != std::string::npos &&
+            line.find("recorded=finding") != std::string::npos) {
+            diff_names_alu = true;
+        }
+    }
+    SX_REQUIRE(diff_names_alu);
+
+    // The overwrite flag replaces the target, and the new document is triaged
+    // as all known.
+    RecordBaselineResult overwritten = RecordFindingsBaseline(expanded, target, true);
+    SX_REQUIRE(overwritten.written);
+    SX_REQUIRE(overwritten.diff.size() == refused.diff.size());
+    FindingsSummary second_readback;
+    SX_REQUIRE(ParseFindingsSummary(ReadText(target), &second_readback, &error));
+    const TriageReport expanded_known = Triage(second_readback, expanded);
+    SX_REQUIRE(expanded_known.known == 2u);
+    SX_REQUIRE(expanded_known.new_findings == 0u);
+    SX_REQUIRE(expanded_known.fixed == 0u);
+    SX_REQUIRE(expanded_known.changed == 0u);
+    SX_REQUIRE(!TriageFails(expanded_known, false));
+
+    // The checked-in three-class baseline round trips through the writer and
+    // triages against itself with every known finding counted.
+    SX_REQUIRE(BaselineDiffLines(baseline, baseline).empty());
+    RecordBaselineResult full = RecordFindingsBaseline(baseline, target, true);
+    SX_REQUIRE(full.written);
+    FindingsSummary full_readback;
+    SX_REQUIRE(ParseFindingsSummary(ReadText(target), &full_readback, &error));
+    SX_REQUIRE(full_readback.adapters.size() == 3u);
+    const TriageReport self_known = Triage(full_readback, baseline);
+    SX_REQUIRE(self_known.known == 5u);
+    SX_REQUIRE(self_known.new_findings == 0u);
+    SX_REQUIRE(self_known.fixed == 0u);
+    SX_REQUIRE(self_known.changed == 0u);
+
+    // An unreadable target is refused with a named error and left untouched.
+    {
+        std::ofstream garbage(target, std::ios::binary | std::ios::trunc);
+        garbage << "not a conformance findings document";
+    }
+    const std::string garbage_text = ReadText(target);
+    RecordBaselineResult unreadable = RecordFindingsBaseline(recorded, target, true);
+    SX_REQUIRE(!unreadable.written);
+    SX_REQUIRE(!unreadable.refused_existing);
+    SX_REQUIRE(unreadable.error.find("unreadable") != std::string::npos);
+    SX_REQUIRE(ReadText(target) == garbage_text);
+    std::remove(target.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -254,7 +367,8 @@ int main() {
     CheckFixedAndChangedReported(baseline);
     CheckOtherAdapterClassDoesNotMatch(baseline);
     CheckDocumentRoundTrip(baseline);
-    std::cout << "[test_conformance_triage] baseline, triage known/new/fixed/changed and "
-                 "adapter class matching: 6 checks passed\n";
+    CheckRecordBaselineMode(baseline);
+    std::cout << "[test_conformance_triage] baseline, triage known/new/fixed/changed, "
+                 "adapter class matching and record-baseline mode: 7 checks passed\n";
     return 0;
 }
