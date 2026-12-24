@@ -3974,9 +3974,9 @@ uint32_t GuestDescriptorSlots(const XboxD3D12DescriptorHeapProxy& heap) {
 }
 
 // The first descriptor handle a title can compute for one heap and the one past
-// its last: the registered storage base for a title-memory heap, the virtual
-// base for a mirrored heap, the host heap's own start otherwise. False when the
-// heap carries no stride or no slot.
+// its last: the registered storage base for a title-memory heap (mirrored or
+// not), the virtual base for a mirrored heap backed by the host heap, the host
+// heap's own start otherwise. False when the heap carries no stride or no slot.
 bool GuestDescriptorRange(const XboxD3D12DescriptorHeapProxy& heap, uint64_t& begin,
                           uint64_t& end) {
     if (heap.increment == 0) return false;
@@ -4007,23 +4007,28 @@ void UnregisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
 }
 
 // Maps a handle the title computed over its own record storage onto the host
-// heap slot the record maps to. False is the refusal: a handle that names a
-// heap this loop serves through the descriptor pool instead, or no heap at all,
-// is not translated, and the caller that reads false refuses the write rather
-// than sending it past the pool's end.
+// heap slot the record maps to, for a title-memory heap the host made whole.
+// A title-memory heap that is also mirrored is skipped here: its console slot
+// is placed in the descriptor pool instead, and the mirror lookup
+// (FindMirroredHeapForHandle) reads the same guest descriptor range and
+// translates it (issue #1103). False therefore means only that no non-mirrored
+// title-memory heap owned the handle; the caller reads that as "not translated
+// here" and lets the mirror lookup and the host range guard decide, never as a
+// refusal by itself.
 bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     if (g_title_memory_heap_count.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_title_memory_heaps) {
         if (heap == nullptr || heap->title_memory == 0 || !heap->pc_heap) continue;
+        if (heap->mirror) continue;
         uint64_t begin = 0;
         uint64_t end = 0;
-        if (!GuestDescriptorRange(*heap, begin, end) || handle.ptr < begin ||
-            handle.ptr >= end) {
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
+        uint32_t index = 0;
+        if (!blackwall::gpu::GuestDescriptorHandleSlot(handle.ptr, begin, end, heap->increment,
+                                                      index)) {
             continue;
         }
-        if (heap->mirror) return false;
-        const uint64_t index = (handle.ptr - begin) / heap->increment;
         handle.ptr = heap->cpu_start.ptr + static_cast<SIZE_T>(index) * heap->increment;
         return true;
     }
@@ -4033,6 +4038,13 @@ bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
 // registry's lock, so a title with no heap at all pays one atomic load per
 // descriptor rather than a lock.
 std::atomic<uint32_t> g_heap_proxy_count{0};
+// Issue #1103: descriptor handles refused before the host was asked to write.
+// A handle that names no registered heap slot, or a handle whose translation
+// did not land inside a registered host heap CPU range (the untranslated
+// title-memory handle over a mirrored heap this issue fixes, or any later
+// drift), is refused and counted here instead of being forwarded to the
+// driver. Shown on the [STATS] line as deschandle_refused=.
+std::atomic<uint64_t> g_descriptor_handle_refused{0};
 // Issue #647: how many registered heap proxies own a twinned mirror. The release
 // path and the execute-time sync read it before the registry's lock, so a run
 // whose mirrors are untwinned (the default off switch) does no lock or loop
@@ -4106,6 +4118,46 @@ bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
         if (!GuestDescriptorRange(*heap, begin, end)) continue;
         if (handle.ptr >= begin && handle.ptr < end) return true;
     }
+    return false;
+}
+
+// Issue #1103: whether `handle` lies inside one registered host heap's CPU slot
+// range, the heap's own host storage from its CPU start over the slots the host
+// heap holds. The descriptor write path asks this after translation: a handle
+// that was left untranslated over title memory or over a virtual base is no
+// host slot, and forwarding it to the driver faults.
+bool IsHostDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr) continue;
+        if (blackwall::gpu::HostDescriptorHandleInRange(handle.ptr, heap->cpu_start.ptr,
+                                                        heap->host_descriptors,
+                                                        heap->increment)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Issue #1103: whether a destination handle names a slot of a live heap. A
+// handle outside every registered heap is refused here and counted, so every
+// host descriptor write the shim drops before the host is asked also shows on
+// the refused-handle counter.
+bool IsWritableDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (IsKnownDescriptorHandle(handle)) return true;
+    g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+// Issue #1103: the same check for a write path that has no mirror translation
+// (the render-target and depth-stencil views, whose heaps are never mirrored):
+// the destination must name a slot of a live heap and lie inside a registered
+// host heap CPU range, and a handle that fails either test is refused and
+// counted rather than forwarded.
+bool IsHostWritableDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (!IsWritableDescriptorHandle(handle)) return false;
+    if (IsHostDescriptorHandle(handle)) return true;
+    g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 
@@ -4199,22 +4251,29 @@ void ForgetViewResourceRange(uint64_t begin, uint64_t end) {
 #endif
 
 // The mirrored heap a CPU descriptor handle names, and how far into the console
-// heap the handle is. A handle outside every mirrored heap is not one of theirs
-// and the caller leaves it alone.
+// heap the handle is. The range is the heap's guest descriptor range (issue
+// #1103), the same range the title computes its handles over: a heap backed by
+// title memory is indexed from the base the title registered, a mirrored heap
+// the host made whole from its virtual base. A handle outside every mirrored
+// heap is not one of theirs and the caller leaves it for the host range guard
+// to decide.
 bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                XboxD3D12DescriptorHeapProxy*& out_heap,
                                uint32_t& out_console_slot) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
-        const uint64_t start = heap->virtual_start.ptr;
-        const uint64_t end =
-            start + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
-        if (handle.ptr < start || handle.ptr >= end) continue;
-        const uint64_t index = (handle.ptr - start) / heap->increment;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
+        uint32_t index = 0;
+        if (!blackwall::gpu::GuestDescriptorHandleSlot(handle.ptr, begin, end, heap->increment,
+                                                      index)) {
+            continue;
+        }
         if (index >= heap->orig_desc.NumDescriptors) continue;
         out_heap = heap;
-        out_console_slot = static_cast<uint32_t>(index);
+        out_console_slot = index;
         return true;
     }
     return false;
@@ -4251,9 +4310,16 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
     spans.reserve(g_heap_proxies.size());
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
+        // Issue #1103: the span is the heap's guest descriptor range, so a
+        // title-memory heap's runs are planned over its registered storage base
+        // and reach the per-descriptor translation instead of being copied as
+        // host memory.
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
         blackwall::gpu::d3d12x::DescriptorHeapSpan span;
-        span.base = heap->virtual_start.ptr;
-        span.size = static_cast<std::uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        span.base = begin;
+        span.size = end - begin;
         span.console_increment = heap->increment;
         span.mirrored = true;
         spans.push_back(span);
@@ -4262,8 +4328,10 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
 }
 
 // F27: the host slot a console descriptor handle must be written at. False when
-// the pool had no unpinned slot to give, which is the only case the write is
-// refused in: a mirrored heap never writes over a window a binding still names.
+// the pool had no unpinned slot to give (a mirrored heap never writes over a
+// window a binding still names), and false when the handle the write would use
+// does not lie inside a registered host heap CPU range (issue #1103): such a
+// handle is refused and counted instead of being forwarded to the driver.
 bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
                                        XboxD3D12DescriptorHeapProxy** out_heap = nullptr,
                                        uint32_t* out_console_slot = nullptr) {
@@ -4272,22 +4340,39 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
         *out_console_slot = blackwall::gpu::kInvalidDescriptorSlot;
     }
     // A handle over a title-memory heap's record range names that record
-    // memory, which no desktop descriptor write accepts; translate it into
-    // the host heap slot the record maps to.
-    if (TranslateTitleMemoryHandle(handle)) return true;
-    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return true;
-    XboxD3D12DescriptorHeapProxy* heap = nullptr;
-    uint32_t console_slot = 0;
-    if (!FindMirroredHeapForHandle(handle, heap, console_slot)) return true;
-    const auto target = heap->mirror->BeginWrite(console_slot);
-    if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+    // memory, which no desktop descriptor write accepts. A heap the host made
+    // whole is translated into the host slot the record maps to; a title-memory
+    // heap that is also mirrored is skipped there and translated by the mirror
+    // lookup below, which reads the same guest descriptor range (issue #1103).
+    if (!TranslateTitleMemoryHandle(handle) &&
+        g_heap_proxy_count.load(std::memory_order_acquire) != 0) {
+        XboxD3D12DescriptorHeapProxy* heap = nullptr;
+        uint32_t console_slot = 0;
+        if (FindMirroredHeapForHandle(handle, heap, console_slot)) {
+            const auto target = heap->mirror->BeginWrite(console_slot);
+            if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+                return false;
+            }
+            handle.ptr = heap->cpu_start.ptr +
+                         static_cast<SIZE_T>(target.host_slot) * heap->increment;
+            ClearRecycledHeapSlots(*heap, target.host_slot);
+            if (out_heap != nullptr) *out_heap = heap;
+            if (out_console_slot != nullptr) *out_console_slot = console_slot;
+        }
+    }
+    // Issue #1103: before the host descriptor write, confirm the translated
+    // handle lies inside a registered host heap CPU range. A handle left
+    // untranslated over title memory or a virtual base, or one that maps
+    // outside every host heap, is refused and counted here rather than sent to
+    // the driver, which faults on the first descriptor write.
+    if (!IsHostDescriptorHandle(handle)) {
+        g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
+        if (out_heap != nullptr) *out_heap = nullptr;
+        if (out_console_slot != nullptr) {
+            *out_console_slot = blackwall::gpu::kInvalidDescriptorSlot;
+        }
         return false;
     }
-    handle.ptr = heap->cpu_start.ptr +
-                 static_cast<SIZE_T>(target.host_slot) * heap->increment;
-    ClearRecycledHeapSlots(*heap, target.host_slot);
-    if (out_heap != nullptr) *out_heap = heap;
-    if (out_console_slot != nullptr) *out_console_slot = console_slot;
     return true;
 }
 
@@ -15288,6 +15373,12 @@ void MaybePrintStats(uint64_t frame) {
             compile_removal_fields, sizeof(compile_removal_fields),
             g_pso_compile_failures.load(std::memory_order_relaxed),
             g_pso_compile_removals.load(std::memory_order_relaxed));
+        // Issue #1103: the descriptor handles the write path refused before the
+        // host was asked, always present so a stats run states the count.
+        char descriptor_handle_fields[48] = {};
+        FormatDescriptorHandleRefusedStatsField(
+            descriptor_handle_fields, sizeof(descriptor_handle_fields),
+            g_descriptor_handle_refused.load(std::memory_order_relaxed));
         // Issue #928: the resolve validation outcomes, always present so a stats
         // run states both the refused resolves and the region fallbacks.
         char resolve_plan_fields[96] = {};
@@ -15370,7 +15461,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -15389,11 +15480,12 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      frame_gpu_fields, command_allocator_fields, compile_removal_fields,
-                     resolve_plan_fields, host_exception_fields, guest_call_site_fields,
-                     stall_fields, frame_gate_fields, mip_residency_fields,
-                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
-                     spill_guard_fields, deferred_release_fields, hazard_gate_fields,
-                     sampler_slot_fields, blackwall::FormatMemoryTelemetry(memory).c_str());
+                     descriptor_handle_fields, resolve_plan_fields, host_exception_fields,
+                     guest_call_site_fields, stall_fields, frame_gate_fields,
+                     mip_residency_fields, residency_policy_fields, shadow_slab_fields,
+                     deferred_cmd_fields, spill_guard_fields, deferred_release_fields,
+                     hazard_gate_fields, sampler_slot_fields,
+                     blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
         std::fprintf(stderr, "[STATS] mem %s\n",
@@ -24657,8 +24749,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // The same unknown-destination rule the SRV path runs: the title's own
         // record memory is no host descriptor slot, and a write over it is a
-        // removal.
-        if (!IsKnownDescriptorHandle(h)) {
+        // removal. Issue #1103: the refusal also moves the refused-handle
+        // counter the [STATS] line carries.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         // I295: the description is resolved, translated or staged into one the
@@ -24710,8 +24803,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         // A destination outside every registered heap is not a host descriptor
         // slot: the title reaches here with handles into its own descriptor
         // storage, and a host write over memory no host heap backs would be
-        // refused by the desktop driver with a device removal.
-        if (!IsKnownDescriptorHandle(h)) {
+        // refused by the desktop driver with a device removal. Issue #1103:
+        // the refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -24895,8 +24989,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // A destination outside every registered heap is not a host descriptor
         // slot, so nothing is written and the desktop driver is never asked to
-        // write a descriptor over memory it does not own.
-        if (!IsKnownDescriptorHandle(h)) {
+        // write a descriptor over memory it does not own. Issue #1103: the
+        // refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -24987,8 +25082,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // The same unknown-destination rule the SRV path runs: the title's own
-        // record memory is no host descriptor slot.
-        if (IsKnownDescriptorHandle(h)) {
+        // record memory is no host descriptor slot. Issue #1103: a refused
+        // handle is counted as well as dropped.
+        if (IsHostWritableDescriptorHandle(h)) {
             obj->pc_device->CreateRenderTargetView(pc_res, d, h);
             // i443: the clear and the bound-target paths carry only this
             // handle, so the resolve table learns which resource it names.
@@ -25015,7 +25111,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
         auto* res_proxy = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource) : nullptr;
         ID3D12Resource* pc_res = res_proxy ? res_proxy->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        if (IsKnownDescriptorHandle(h)) {
+        // Issue #1103: a handle outside every registered heap is dropped and
+        // counted.
+        if (IsHostWritableDescriptorHandle(h)) {
             obj->pc_device->CreateDepthStencilView(
                 pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
             if (res_proxy != nullptr && pc_res != nullptr &&
@@ -25039,8 +25137,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device && pDesc) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        // The same unknown-destination rule the SRV path runs.
-        if (!IsKnownDescriptorHandle(h)) {
+        // The same unknown-destination rule the SRV path runs. Issue #1103:
+        // the refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -28641,7 +28740,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     // A destination no live heap owns is not a host descriptor slot at all, so
     // nothing is written and the host is not asked to write over memory it
     // does not own.
-    if (!IsKnownDescriptorHandle(h)) return 0;
+    if (!IsWritableDescriptorHandle(h)) return 0;
     XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
     uint32_t mirrored_slot = 0;
     if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
@@ -28963,7 +29062,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     // A destination outside every registered heap is not a host descriptor
     // slot at all, so nothing is written and the desktop driver is never asked
     // to write a descriptor over memory it does not own.
-    if (!IsKnownDescriptorHandle(h)) {
+    if (!IsWritableDescriptorHandle(h)) {
         g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
         trace_outcome("bad handle");
         return 0;
@@ -33490,6 +33589,12 @@ int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle) {
     (void)handle;
     return -1;
 #endif
+}
+
+// Issue #1103: the refused-handle counter the [STATS] line carries as
+// deschandle_refused=, cumulative since process start.
+uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void) {
+    return g_descriptor_handle_refused.load(std::memory_order_relaxed);
 }
 
 int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
