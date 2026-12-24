@@ -228,6 +228,40 @@ ConsoleDescriptorHeapPlan PlanConsoleDescriptorHeap(uint32_t console_descriptors
                                                     uint32_t effective_limit,
                                                     uint32_t adapter_ceiling) noexcept;
 
+// Issue #1103: the console slot a CPU descriptor handle names inside one heap's
+// guest descriptor range. The range starts at the first handle a title can
+// compute for the heap (the registered title-memory base for a title-memory
+// heap, mirrored or not, and the virtual base for a mirrored heap the host made
+// whole) and ends `range_end` bytes later at the heap's own stride. False when
+// the stride is zero, the range is empty, or the handle lies outside it. The
+// mirror lookup and the non-mirrored title-memory translation both index
+// through this one function, so a title-memory heap's handles are indexed from
+// the base the title registered whichever path serves it.
+inline bool GuestDescriptorHandleSlot(uint64_t handle, uint64_t range_begin,
+                                      uint64_t range_end, uint32_t increment,
+                                      uint32_t& out_console_slot) noexcept {
+    if (increment == 0 || range_end <= range_begin || handle < range_begin ||
+        handle >= range_end) {
+        return false;
+    }
+    const uint64_t index = (handle - range_begin) / increment;
+    if (index > 0xFFFFFFFFull) return false;
+    out_console_slot = static_cast<uint32_t>(index);
+    return true;
+}
+
+// Issue #1103: whether a host CPU descriptor handle lies inside one registered
+// host heap's CPU slot range: `host_slots` slots of `increment` bytes starting
+// at `host_begin`. The descriptor write path asks this of every handle after
+// translation, and refuses and counts a handle no registered host heap holds
+// instead of forwarding it to the driver.
+inline bool HostDescriptorHandleInRange(uint64_t handle, uint64_t host_begin,
+                                        uint32_t host_slots, uint32_t increment) noexcept {
+    if (increment == 0 || host_slots == 0 || handle < host_begin) return false;
+    return handle - host_begin <
+           static_cast<uint64_t>(host_slots) * static_cast<uint64_t>(increment);
+}
+
 // F56: the typed null form a cleared UAV slot is written as. A driver that
 // validates the type of a null view against the shader's declared type removes
 // the device for a mismatch, so the type the slot held is remembered and the

@@ -260,26 +260,34 @@ own synthetic shaders.
 
 | Piece | Where | What it is |
 | :--- | :--- | :--- |
-| The manifest | `tests/fixtures/golden/manifest.txt` | One `image` line per fixture with its dimensions, FNV-1a 64 hash, tolerance rule and recorded reason. |
-| The fixtures | `tests/fixtures/golden/clear-textured-raster.ppm`, `tests/fixtures/golden/compute-readback.ppm` | Text PPM (P3) RGB8 frames, no binary data and no title frame. |
-| The comparator | `tools/frame_diff.py` | Standard-library pixel comparator: PPM read, FNV-1a hash, tolerance and exact rules, manifest verification. |
-| The CTest target | `test_golden_frame_corpus` (`tests/test_golden_frame_corpus.cpp`) | Renders both scenes on the default software-raster (WARP) adapter through the `d3d12_xs` synthetic device, compares each against the manifest and fixtures, and returns the skip line with exit code 77 on a host with no D3D12 adapter. |
+| The manifest | `tests/fixtures/golden/manifest.txt` | One `image` line per fixture with its dimensions, FNV-1a 64 hash, tolerance or exact rule, optional `maxval`, optional `adapter` and recorded reason. |
+| The fixtures | `tests/fixtures/golden/clear-textured-raster.ppm`, `compute-readback.ppm`, `srgb-linear-clear.ppm`, `msaa4-resolve.ppm`, `hdr10-pq-readback.ppm` | Text PPM (P3) frames, four RGB8 and one RGB16 (maxval 65535); no binary data and no title frame. |
+| The comparator | `tools/frame_diff.py` | Standard-library pixel comparator: 8-bit and 16-bit PPM read, FNV-1a hash, tolerance and exact rules, manifest verification. |
+| The CTest target | `test_golden_frame_corpus` (`tests/test_golden_frame_corpus.cpp`) | Renders the scenes on the default software-raster (WARP) adapter through the `d3d12_xs` synthetic device, compares each against the manifest and fixtures, reports `adapter=discrete` entries through `ReportSkippedPart` on WARP, and returns the skip line with exit code 77 on a host with no D3D12 adapter. |
 
-### The two scenes
+### The scenes
 
-| Id | Size | Rule | Scene |
-| :--- | :--- | :--- | :--- |
-| `clear-textured-raster` | 64x64 | tolerance (`max_channel_delta=4`, `max_differing_fraction=0.02`) | The synthetic device clears the target to its fixed clear colour and rasterises a triangle whose pixel shader draws a procedural checker and gradient (no texture resource, no title data). |
-| `compute-readback` | 16x16 | exact hash | A compute dispatch writes a deterministic RGBA8 gradient through a UAV; the synthetic device copies it to a readback heap and the CPU reads the bytes back. The image is the RGB lanes of those bytes. |
+| Id | Size | Rule | Adapter | Scene |
+| :--- | :--- | :--- | :--- | :--- |
+| `clear-textured-raster` | 64x64 | tolerance (`max_channel_delta=4`, `max_differing_fraction=0.02`) | any | The synthetic device clears the target to its fixed clear colour and rasterises a triangle whose pixel shader draws a procedural checker and gradient (no texture resource, no title data). |
+| `compute-readback` | 16x16 | exact hash | any | A compute dispatch writes a deterministic RGBA8 gradient through a UAV; the synthetic device copies it to a readback heap and the CPU reads the bytes back. The image is the RGB lanes of those bytes. |
+| `srgb-linear-clear` | 32x32 | tolerance (`max_channel_delta=2`, `max_differing_fraction=0.05`) | any | A linear clear and a linear pixel shader gradient written to an `R8G8B8A8_UNORM_SRGB` render target: the hardware encodes both the clear and the shader output so an sRGB/linear mix shows up as a delta. |
+| `msaa4-resolve` | 32x32 | tolerance (`max_channel_delta=4`, `max_differing_fraction=0.02`) | discrete | A 4x MSAA render target holding a diagonal gradient, resolved to a single sample by `ResolveSubresource` before the readback copy. Marked `adapter=discrete` because sample resolution is validated on a discrete adapter; on WARP the target reports `[blackwall-skip-part] part=msaa4-resolve.ppm reason=needs a discrete adapter` and continues. |
+| `hdr10-pq-readback` | 8x8 | tolerance (`max_channel_delta=4`, `max_differing_fraction=0.60`) | any | A compute dispatch applying the ST 2084 PQ OETF to a deterministic linear gradient and writing three 16-bit samples per pixel, read back into a maxval 65535 PPM fixture. |
 
 The manifest's `reason` field records why each image is in the corpus. The hash
-is the 64-bit FNV-1a of the RGB8 pixel bytes in row-major order with no header,
-the same offset basis and prime the capture and replay hashes use. An `exact`
-entry passes only when the hash equals the manifest hash. A `tolerance` entry
-passes when the largest channel delta of any pixel is at most
-`max_channel_delta` and the fraction of pixels that differ in any channel is at
-most `max_differing_fraction`. A failure names the golden file, the changed
-pixel count and the maximum channel delta.
+is the 64-bit FNV-1a of the pixel sample bytes in row-major order with no header:
+one byte per channel at maxval 255, and two big-endian bytes per channel at
+maxval 65535 (the PPM network byte order), the same offset basis and prime the
+capture and replay hashes use. `maxval` defaults to 255 and `adapter` to `any`;
+an entry with `adapter=discrete` is skipped on the software adapter through the
+existing skip contract (`ReportSkippedPart` and `ReportSkipSummary`), and its
+fixture is compared only on a discrete adapter. An `exact` entry passes only
+when the hash equals the manifest hash. A `tolerance` entry passes when the
+largest channel delta of any pixel is at most `max_channel_delta` and the
+fraction of pixels that differ in any channel is at most
+`max_differing_fraction`. A failure names the golden file, the changed pixel
+count and the maximum channel delta.
 
 ### Comparator commands
 
@@ -291,13 +299,14 @@ python tools/frame_diff.py compare actual.ppm tests/fixtures/golden/clear-textur
 python tools/frame_diff.py compare actual.ppm tests/fixtures/golden/compute-readback.ppm --exact
 ```
 
-`verify` checks that every fixture's dimensions and hash match the manifest;
-with `--actual-dir DIR` it also compares the manifest `file` in `DIR` against each
-golden fixture using that entry's rule. The comparator unit test
+`verify` checks that every fixture's dimensions, maxval and hash match the
+manifest; with `--actual-dir DIR` it also compares the manifest `file` in `DIR`
+against each golden fixture using that entry's rule. The comparator unit test
 `tests/test_frame_diff.py` runs in the CI `gates` job and covers a perturbation
 inside tolerance (passes), one beyond the channel delta (fails naming the file,
-changed count and max delta), one beyond the differing-pixel fraction (fails)
-and one pixel changed on the exact entry (fails).
+changed count and max delta), one beyond the differing-pixel fraction (fails),
+one pixel changed on the exact entry (fails), and 16-bit PPM parsing with the
+same exact and tolerance rules through both the P3 and P6 forms.
 
 ### Regeneration
 
@@ -310,9 +319,19 @@ build/test_golden_frame_corpus --regenerate
 python tools/frame_diff.py verify --manifest tests/fixtures/golden/manifest.txt
 ```
 
-`--regenerate` overwrites the two PPM fixtures and the `hash=` value of each
-manifest entry, keeping the dimensions, rules and human-written reasons. It is a
-deliberate manual command, never part of the CTest run. The normal CTest run
-takes no flag: it compares the fresh render with the committed fixtures and
-fails with the same file name, changed pixel count and max delta a regression
-would show.
+`--regenerate` overwrites the software-adapter PPM fixtures and the `hash=`
+value of each manifest entry it runs, keeping the dimensions, rules and
+human-written reasons. It skips `adapter=discrete` entries on WARP. To
+regenerate an adapter-only entry, request the discrete adapter explicitly:
+
+```sh
+build/test_golden_frame_corpus --hardware --regenerate
+build/test_golden_frame_corpus --regenerate
+```
+
+The second command restores the software-adapter fixtures, so the committed
+corpus stays the WARP render with the discrete entry recorded from hardware.
+`--regenerate` is a deliberate manual command, never part of the CTest run. The
+normal CTest run takes no flag: it compares the fresh render with the committed
+fixtures and fails with the same file name, changed pixel count and max delta a
+regression would show.

@@ -108,4 +108,36 @@ std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const PreloadMemoryFacts& memory_facts,
     uint32_t workers = kDefaultPipelineWorkers);
 
+// Issue #1107: what the in-run preload sinks do for one admitted state.
+// `compile` lifts the recorded shaders into the device cache, the sink the
+// preload has always taken. `build_host_pso`, when set, is called after a
+// successful `compile` for an admitted compute entry whose full description
+// is present and whose book header matched this host; it returns Ok only when
+// it built the host compute PSO at device creation from a matching translation
+// certificate. An empty `build_host_pso` keeps every state lift-only.
+struct PipelinePreloadSink {
+    std::function<Status(const PipelineBookEntry&)> compile;
+    std::function<Status(const PipelineBookEntry&)> build_host_pso;
+};
+
+// Issue #1107: reads the pipeline book header in `book_directory` and compares
+// it with `host_identity`. A book with no header line answers `kUnchecked`
+// (an older book, lifted as before); a header whose adapter, driver and
+// lifting ABI all match answers `kMatched`; any difference answers `kMismatch`.
+PipelinePreloadIdentity EvaluatePipelineBookIdentity(
+    const std::string& book_directory, const PipelineBookHostIdentity& host_identity);
+
+// Issue #1107: the host-identity-aware preload. Reads the book and its header,
+// evaluates the identity outcome, admits entries only when the header matches
+// or is absent, and builds compute host PSOs only when it matched and the
+// entry carries its full description. The run never waits for a worker and is
+// never null.
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    const PipelineWorkerPool& known_bad,
+    const PipelinePreloadSink& sink,
+    const PreloadMemoryFacts& memory_facts,
+    const PipelineBookHostIdentity& host_identity,
+    uint32_t workers = kDefaultPipelineWorkers);
+
 }  // namespace blackwall::gpu

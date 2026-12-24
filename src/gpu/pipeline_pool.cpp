@@ -29,6 +29,7 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 
@@ -714,6 +715,15 @@ const char* PreloadStopReasonName(PreloadStopReason reason) noexcept {
         case PreloadStopReason::kNone: break;
     }
     return "none";
+}
+
+const char* PipelinePreloadIdentityName(PipelinePreloadIdentity identity) noexcept {
+    switch (identity) {
+        case PipelinePreloadIdentity::kMatched: return "matched";
+        case PipelinePreloadIdentity::kMismatch: return "mismatch";
+        case PipelinePreloadIdentity::kUnchecked: break;
+    }
+    return "unchecked";
 }
 
 uint32_t PreloadCardTenthsFromValue(const char* value) {
@@ -2144,8 +2154,81 @@ bool PipelineWorkerPool::LoadJournal(const std::string& path) {
 // The pipeline book and its warm-up
 // ---------------------------------------------------------------------------
 
+uint32_t PipelineBookCurrentLiftAbiVersion() noexcept {
+    return static_cast<uint32_t>(rdna2::CurrentTranslatorIdentity().core_version);
+}
+
+uint64_t PipelineBookAdapterDescriptionHash(std::string_view description) noexcept {
+    uint64_t hash = 1469598103934665603ull;
+    for (const char c : description) {
+        hash ^= static_cast<uint8_t>(c);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
 std::string PipelineBookShaderBlobName(uint64_t digest) {
     return std::string(kPipelineShaderPrefix) + HexKey(digest) + ".bin";
+}
+
+std::string PipelineBookRootSignatureBlobName(uint64_t digest) {
+    return std::string(kPipelineRootSignaturePrefix) + HexKey(digest) + ".bin";
+}
+
+std::string PipelineBookHeaderLine(const PipelineBookHeader& header) {
+    return "{\"v\":1,\"kind\":\"header\""
+           ",\"adapter_desc\":\"" + HexKey(header.identity.adapter_description_hash) + "\""
+           ",\"vendor\":" + std::to_string(header.identity.vendor_id) +
+           ",\"device\":" + std::to_string(header.identity.device_id) +
+           ",\"driver\":\"" + HexKey(header.identity.driver_version) + "\""
+           ",\"lift_abi\":" + std::to_string(header.identity.lift_abi_version) + "}";
+}
+
+bool AppendPipelineBookHeader(const std::string& path, const PipelineBookHeader& header) {
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) return false;
+    out << PipelineBookHeaderLine(header) << "\n";
+    return out.good();
+}
+
+bool ReadPipelineBookHeader(const std::string& path, PipelineBookHeader* out_header) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    bool found = false;
+    PipelineBookHeader last;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] != '{') continue;
+        std::string kind;
+        if (!JsonField(line, "kind", kind) || kind != "header") continue;
+        uint64_t desc = 0;
+        uint64_t vendor = 0;
+        uint64_t device = 0;
+        uint64_t driver = 0;
+        uint64_t abi = 0;
+        if (!JsonHex(line, "adapter_desc", desc)) continue;
+        if (!JsonUint(line, "vendor", vendor)) continue;
+        if (!JsonUint(line, "device", device)) continue;
+        if (!JsonHex(line, "driver", driver)) continue;
+        if (!JsonUint(line, "lift_abi", abi)) continue;
+        PipelineBookHeader header;
+        header.identity.adapter_description_hash = desc;
+        header.identity.vendor_id = static_cast<uint32_t>(vendor);
+        header.identity.device_id = static_cast<uint32_t>(device);
+        header.identity.driver_version = driver;
+        header.identity.lift_abi_version = static_cast<uint32_t>(abi);
+        last = header;
+        found = true;
+    }
+    if (!found) return false;
+    if (out_header != nullptr) *out_header = last;
+    return true;
+}
+
+bool EnsurePipelineBookHeader(const std::string& path, const PipelineBookHeader& header) {
+    PipelineBookHeader existing;
+    if (ReadPipelineBookHeader(path, &existing) && existing == header) return true;
+    return AppendPipelineBookHeader(path, header);
 }
 
 bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry) {
@@ -2168,6 +2251,33 @@ bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry)
     if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
         out << ",\"cs\":\"" << HexKey(entry.cs_digest) << "\""
             << ",\"cs_blob\":\"" << entry.cs_blob << "\"";
+    }
+    // Issue #1107: the state-shape and certificate members are additive and
+    // written only when the record carries them, so an older line and an older
+    // reader are unchanged.
+    if (!entry.rs_blob.empty()) {
+        out << ",\"rs_blob\":\"" << entry.rs_blob << "\"";
+    }
+    if (entry.topology != 0) out << ",\"topology\":" << entry.topology;
+    if (entry.blend_state_hash != 0) {
+        out << ",\"blend\":\"" << HexKey(entry.blend_state_hash) << "\"";
+    }
+    if (entry.rasterizer_state_hash != 0) {
+        out << ",\"rasterizer\":\"" << HexKey(entry.rasterizer_state_hash) << "\"";
+    }
+    if (entry.depth_stencil_state_hash != 0) {
+        out << ",\"depth_stencil\":\"" << HexKey(entry.depth_stencil_state_hash) << "\"";
+    }
+    if (entry.input_layout_hash != 0) {
+        out << ",\"input_layout\":\"" << HexKey(entry.input_layout_hash) << "\"";
+    }
+    if (entry.sample_mask != 0) out << ",\"sample_mask\":" << entry.sample_mask;
+    if (entry.dsv_format != 0) out << ",\"dsv\":" << entry.dsv_format;
+    if (entry.lift_options_digest != 0) {
+        out << ",\"cert_lift\":\"" << HexKey(entry.lift_options_digest) << "\"";
+    }
+    if (entry.shader_ir_digest != 0) {
+        out << ",\"cert_ir\":\"" << HexKey(entry.shader_ir_digest) << "\"";
     }
     out << "}\n";
     return out.good();
@@ -2195,6 +2305,21 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
         JsonField(line, "ps_blob", entry.ps_blob);
         JsonHex(line, "cs", entry.cs_digest);
         JsonField(line, "cs_blob", entry.cs_blob);
+        JsonField(line, "rs_blob", entry.rs_blob);
+        uint64_t topology = 0;
+        if (JsonUint(line, "topology", topology)) entry.topology = static_cast<uint32_t>(topology);
+        JsonHex(line, "blend", entry.blend_state_hash);
+        JsonHex(line, "rasterizer", entry.rasterizer_state_hash);
+        JsonHex(line, "depth_stencil", entry.depth_stencil_state_hash);
+        JsonHex(line, "input_layout", entry.input_layout_hash);
+        uint64_t sample_mask = 0;
+        if (JsonUint(line, "sample_mask", sample_mask)) {
+            entry.sample_mask = static_cast<uint32_t>(sample_mask);
+        }
+        uint64_t dsv = 0;
+        if (JsonUint(line, "dsv", dsv)) entry.dsv_format = static_cast<uint32_t>(dsv);
+        JsonHex(line, "cert_lift", entry.lift_options_digest);
+        JsonHex(line, "cert_ir", entry.shader_ir_digest);
         if (entry.kind.empty()) entry.kind = "graphics";
         entries.push_back(std::move(entry));
     }
@@ -2611,7 +2736,11 @@ void PsoConstantTwinSet::Clear() {
 bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
                                     const std::vector<uint8_t>& console_shader,
                                     uint64_t shader_digest, uint64_t shader_bytes,
-                                    uint64_t root_signature_digest) {
+                                    uint64_t root_signature_digest,
+                                    const std::vector<uint8_t>& root_signature,
+                                    const PipelineBookHostIdentity* host_identity,
+                                    uint64_t lift_options_digest,
+                                    uint64_t shader_ir_digest) {
     if (book_directory.empty() || digest == 0 || console_shader.empty() || shader_digest == 0) {
         return false;
     }
@@ -2633,18 +2762,33 @@ bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t 
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes = shader_bytes;
     entry.sample_count = 1;
+    entry.lift_options_digest = lift_options_digest;
+    entry.shader_ir_digest = shader_ir_digest;
     entry.cs_blob = PipelineBookShaderBlobName(entry.cs_digest);
-    const std::filesystem::path blob_path = std::filesystem::path(book_directory) / entry.cs_blob;
-    if (!std::filesystem::exists(blob_path, ec)) {
-        std::ofstream out(blob_path, std::ios::binary | std::ios::trunc);
+    const auto write_blob = [&book_directory, &ec](const std::string& name,
+                                                   const std::vector<uint8_t>& bytes) {
+        const std::filesystem::path path = std::filesystem::path(book_directory) / name;
+        if (std::filesystem::exists(path, ec)) return true;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        out.write(reinterpret_cast<const char*>(console_shader.data()),
-                  static_cast<std::streamsize>(console_shader.size()));
-        if (!out.good()) return false;
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        return out.good();
+    };
+    if (!write_blob(entry.cs_blob, console_shader)) return false;
+    // Issue #1107: the serialized root signature is recorded beside the book so
+    // a preload can build a host compute PSO before the title creates its own
+    // signature.
+    if (!root_signature.empty()) {
+        entry.rs_blob = PipelineBookRootSignatureBlobName(root_signature_digest);
+        if (!write_blob(entry.rs_blob, root_signature)) return false;
     }
-    if (!AppendPipelineBook(
-            (std::filesystem::path(book_directory) / std::string(kPipelineBookFileName)).string(),
-            entry)) {
+    const std::string book_path =
+        (std::filesystem::path(book_directory) / std::string(kPipelineBookFileName)).string();
+    if (host_identity != nullptr) {
+        EnsurePipelineBookHeader(book_path, PipelineBookHeader{*host_identity});
+    }
+    if (!AppendPipelineBook(book_path, entry)) {
         return false;
     }
     recorded.insert(record_key);
@@ -2744,7 +2888,8 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
                                         const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
                                         const std::function<bool()>& cancelled,
-                                        PipelineFrameGate* frame_gate) {
+                                        PipelineFrameGate* frame_gate,
+                                        PipelinePreloadIdentity identity) {
     PipelinePreloadPlan plan;
     plan.stats.entries = book.size();
     std::set<uint64_t> seen;
@@ -2756,6 +2901,14 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
         // a second state and costs nothing.
         if (!seen.insert(entry.key).second) continue;
         ++plan.stats.unique;
+        // Issue #1107: the book header is checked before admitting any entry.
+        // A header that names another adapter, driver or lifting ABI refuses
+        // every state before the ceiling, the gate or the bad set is asked.
+        if (identity == PipelinePreloadIdentity::kMismatch) {
+            ++plan.stats.identity_refused;
+            ++plan.stats.refused;
+            continue;
+        }
         if (stopped_by_ceiling) {
             // The ceiling latched its first refusal: every state left is left
             // for on-demand loading, as the offline warm-up leaves it.
@@ -2825,6 +2978,7 @@ namespace {
 struct PreloadCounters {
     std::atomic<uint64_t> completed{0};
     std::atomic<uint64_t> failed{0};
+    std::atomic<uint64_t> host_pso_built{0};
     std::atomic<bool> cancel_requested{false};
 };
 
@@ -2846,7 +3000,9 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
     WarmStartPreloadCeiling* ceiling,
     const std::function<bool()>& cancelled,
     uint32_t workers,
-    PipelineFrameGate* frame_gate) {
+    PipelineFrameGate* frame_gate,
+    PipelinePreloadIdentity identity,
+    const std::function<Status(const PipelineBookEntry&)>& build_host_pso) {
     auto impl = std::make_shared<Impl>();
     impl->counters = std::make_shared<PreloadCounters>();
     const std::shared_ptr<PreloadCounters> counters = impl->counters;
@@ -2855,25 +3011,39 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
                (cancelled && cancelled());
     };
     PipelinePreloadPlan plan =
-        PlanPipelinePreload(book, known_bad, ceiling, stop_requested, frame_gate);
+        PlanPipelinePreload(book, known_bad, ceiling, stop_requested, frame_gate, identity);
     impl->base = plan.stats;
     impl->pool = std::make_unique<PipelineWorkerPool>(
         workers, kDefaultPipelineWaitMs, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes,
         std::string(), 0ull, /*faulted_store_enabled=*/false);
     for (const PipelineBookEntry& entry : plan.admitted) {
         const uint64_t key = entry.key;
-        const bool submitted = impl->pool->Submit(key, [counters, compile, entry]() -> Status {
-            const Status status =
-                compile ? compile(entry)
-                        : Status::Error(StatusCode::NotImplemented,
-                                        "no preload compile sink was supplied");
-            if (status.ok()) {
-                counters->completed.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                counters->failed.fetch_add(1, std::memory_order_relaxed);
-            }
-            return status;
-        });
+        // Issue #1107: a host compute PSO is attempted only when the header
+        // matched this host, the entry carries its full compute description
+        // and the caller supplied a build sink. The sink's Ok is what says the
+        // recorded certificate matched too.
+        const bool build_host = identity == PipelinePreloadIdentity::kMatched &&
+                                static_cast<bool>(build_host_pso) &&
+                                entry.HasComputeHostPsoDescription();
+        const bool submitted =
+            impl->pool->Submit(key, [counters, compile, build_host_pso, build_host, entry]() -> Status {
+                const Status status =
+                    compile ? compile(entry)
+                            : Status::Error(StatusCode::NotImplemented,
+                                            "no preload compile sink was supplied");
+                if (status.ok()) {
+                    if (build_host) {
+                        const Status built = build_host_pso(entry);
+                        if (built.ok()) {
+                            counters->host_pso_built.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    counters->completed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    counters->failed.fetch_add(1, std::memory_order_relaxed);
+                }
+                return status;
+            });
         if (submitted) {
             ++impl->base.submitted;
         } else {
@@ -2903,6 +3073,7 @@ PipelinePreloadStats PipelinePreloadRun::Stats() const {
     PipelinePreloadStats stats = impl_->base;
     stats.preloaded += impl_->counters->completed.load(std::memory_order_relaxed);
     stats.refused += impl_->counters->failed.load(std::memory_order_relaxed);
+    stats.host_pso_built += impl_->counters->host_pso_built.load(std::memory_order_relaxed);
     return stats;
 }
 

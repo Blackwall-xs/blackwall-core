@@ -1,0 +1,17 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Issue #1105: generated build identity, stamped by CMake at configure time.
+// Only the commit, dirty flag, build type, compiler and UTC build date are
+// recorded here: no user path, machine name or source path is written.
+#pragma once
+
+namespace blackwall {
+
+inline constexpr const char* kBuildCommit = "@BLACKWALL_BUILD_COMMIT@";
+inline constexpr bool kBuildDirty = @BLACKWALL_BUILD_DIRTY@;
+inline constexpr const char* kBuildType = "@BLACKWALL_BUILD_TYPE@";
+inline constexpr const char* kBuildCompiler = "@BLACKWALL_BUILD_COMPILER@";
+inline constexpr const char* kBuildDate = "@BLACKWALL_BUILD_DATE@";
+
+}  // namespace blackwall

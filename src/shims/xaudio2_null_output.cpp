@@ -891,11 +891,20 @@ void* const kNullEngineVtbl[13] = {
 
 }  // namespace
 
+// xaudio2_guest.cpp: process-wide counters of the guest-side effect chain that
+// runs when the host engine refuses a voice's chain (issue #1114).
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures);
+
 extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) {
     if (!out_stats) return kInvalidArg;
     out_stats->EffectsRun = g_effect_runs.load(std::memory_order_relaxed);
     out_stats->EffectsRefused = g_effect_refusals.load(std::memory_order_relaxed);
     out_stats->EffectsCrashed = g_effect_crashes.load(std::memory_order_relaxed);
+    uint64_t guest_passes = 0;
+    uint64_t guest_failures = 0;
+    BlackwallGuestXAudio2EffectStats(&guest_passes, &guest_failures);
+    out_stats->GuestPasses = guest_passes;
+    out_stats->GuestFailures = guest_failures;
     return 0;
 }
 
@@ -944,6 +953,8 @@ extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) 
         out_stats->EffectsRun = 0;
         out_stats->EffectsRefused = 0;
         out_stats->EffectsCrashed = 0;
+        out_stats->GuestPasses = 0;
+        out_stats->GuestFailures = 0;
     }
     return 0;
 }

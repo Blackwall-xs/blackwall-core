@@ -1165,11 +1165,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
 
 // The descriptor range one guest heap of this shim owns, as the title's own
 // arithmetic sees it: the first handle a title can compute for the heap and the
-// one past its last, with the stride between neighbouring slots. A mirrored heap
-// answers at its virtual base, a heap the host made whole at the host heap's own
-// start, and a heap whose records live in title-provided memory at the base the
-// title registered, over the slots that storage can hold. -1 when the object is
-// not a COM heap of this shim and -2 when the heap carries no slot.
+// one past its last, with the stride between neighbouring slots. A heap whose
+// records live in title-provided memory answers at the base the title
+// registered, over the slots that storage can hold, whether or not the heap is
+// also served through the descriptor mirror (issue #1103); a mirrored heap the
+// host made whole answers at its virtual base; a heap the host made whole at
+// the host heap's own start. -1 when the object is not a COM heap of this shim
+// and -2 when the heap carries no slot.
 typedef struct D3D12XBOX_DESCRIPTOR_RANGE {
     uint64_t First;
     uint64_t End;
@@ -1185,6 +1187,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetGuestDescriptorRange(
 // of those slots; a description pointer or a stale handle is not, and the write
 // paths refuse it instead of writing through it.
 BLACKWALL_D3D12_API int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle);
+
+// Issue #1103: how many host descriptor writes the shim refused before the host
+// was asked, because the destination handle named no registered host heap CPU
+// slot: a handle outside every registered heap, or a translated handle that
+// landed outside every host heap's CPU range. Cumulative since process start;
+// the same count appears on the shim [STATS] line as deschandle_refused=.
+BLACKWALL_D3D12_API uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void);
 
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
@@ -1600,6 +1609,15 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoCompileGraceHeld;
     uint64_t PsoCompileGracePromoted;
     uint64_t PsoCompileGraceExpired;
+    // Issue #1107: the book header identity check and the compute host PSOs
+    // built at device creation. `PsoPreloadIdentityRefused` counts the book
+    // entries refused because the book header named another adapter, driver or
+    // lifting ABI, included in `PsoPreloadRefused`. `PsoPreloadHostBuilt`
+    // counts the compute host PSOs the preload sink built at device creation
+    // after the header identity and the translation certificate matched. Both
+    // stay zero with the switch off or on a book without a header line.
+    uint64_t PsoPreloadHostBuilt;
+    uint64_t PsoPreloadIdentityRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -2254,4 +2272,17 @@ inline void FormatFrameGpuTickStatsFields(char* out, size_t capacity, uint64_t r
         out, capacity, "framegpu_ok=%llu framegpu_refused=%llu ",
         static_cast<unsigned long long>(resolved), static_cast<unsigned long long>(refused));
     if (written < 0) out[0] = 0;
+}
+
+// Issue #1103: formats the refused-handle field the shim [STATS] line carries
+// ("deschandle_refused=<n> "), so the stats line and the device-free test read
+// the same text. `refused` counts every host descriptor write refused before
+// the host was asked because the destination handle named no registered host
+// heap CPU slot.
+inline void FormatDescriptorHandleRefusedStatsField(char* out, size_t capacity,
+                                                    uint64_t refused) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(out, capacity, "deschandle_refused=%llu ",
+                                      static_cast<unsigned long long>(refused));
+    if (written < 0) out[0] = '\0';
 }

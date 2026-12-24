@@ -639,6 +639,10 @@ struct PipelineStateEntry {
     bool uses_spill_arena = false;
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    // Issue #1117: the sample count the state was built with, so the synthetic
+    // render resolves a multisampled target to one sample when the state asks
+    // for MSAA. One for a single-sample state, the shape every state had before.
+    uint32_t sample_count = 1;
     uint64_t pso_key = 0;
     // Issue #746: the digest the pipeline book names a compute state by, which
     // is the digest a dispatch bind records in the drawn hot set. Zero on a
@@ -1352,6 +1356,12 @@ struct D3D12XsDeviceState {
     std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
+    // Issue #1107: compute host PSOs the preload sink built at device creation
+    // from a book whose header identity matched, keyed by the state digest the
+    // frame's compute creation path computes. The frame path adopts one instead
+    // of compiling the state again; leftovers are released with the device.
+    std::unordered_map<uint64_t, ID3D12PipelineState*> preloaded_compute_psos;
+    std::mutex preloaded_compute_mutex;
     // Issue #96: the buffer the lifted `scratch_*` accesses read and write.  One
     // per device, made under the lock on the first dispatch that needs it and
     // kept in UNORDERED_ACCESS, because a spill's bytes belong to the draw that
@@ -3974,9 +3984,9 @@ uint32_t GuestDescriptorSlots(const XboxD3D12DescriptorHeapProxy& heap) {
 }
 
 // The first descriptor handle a title can compute for one heap and the one past
-// its last: the registered storage base for a title-memory heap, the virtual
-// base for a mirrored heap, the host heap's own start otherwise. False when the
-// heap carries no stride or no slot.
+// its last: the registered storage base for a title-memory heap (mirrored or
+// not), the virtual base for a mirrored heap backed by the host heap, the host
+// heap's own start otherwise. False when the heap carries no stride or no slot.
 bool GuestDescriptorRange(const XboxD3D12DescriptorHeapProxy& heap, uint64_t& begin,
                           uint64_t& end) {
     if (heap.increment == 0) return false;
@@ -4007,23 +4017,28 @@ void UnregisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
 }
 
 // Maps a handle the title computed over its own record storage onto the host
-// heap slot the record maps to. False is the refusal: a handle that names a
-// heap this loop serves through the descriptor pool instead, or no heap at all,
-// is not translated, and the caller that reads false refuses the write rather
-// than sending it past the pool's end.
+// heap slot the record maps to, for a title-memory heap the host made whole.
+// A title-memory heap that is also mirrored is skipped here: its console slot
+// is placed in the descriptor pool instead, and the mirror lookup
+// (FindMirroredHeapForHandle) reads the same guest descriptor range and
+// translates it (issue #1103). False therefore means only that no non-mirrored
+// title-memory heap owned the handle; the caller reads that as "not translated
+// here" and lets the mirror lookup and the host range guard decide, never as a
+// refusal by itself.
 bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     if (g_title_memory_heap_count.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_title_memory_heaps) {
         if (heap == nullptr || heap->title_memory == 0 || !heap->pc_heap) continue;
+        if (heap->mirror) continue;
         uint64_t begin = 0;
         uint64_t end = 0;
-        if (!GuestDescriptorRange(*heap, begin, end) || handle.ptr < begin ||
-            handle.ptr >= end) {
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
+        uint32_t index = 0;
+        if (!blackwall::gpu::GuestDescriptorHandleSlot(handle.ptr, begin, end, heap->increment,
+                                                      index)) {
             continue;
         }
-        if (heap->mirror) return false;
-        const uint64_t index = (handle.ptr - begin) / heap->increment;
         handle.ptr = heap->cpu_start.ptr + static_cast<SIZE_T>(index) * heap->increment;
         return true;
     }
@@ -4033,6 +4048,13 @@ bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
 // registry's lock, so a title with no heap at all pays one atomic load per
 // descriptor rather than a lock.
 std::atomic<uint32_t> g_heap_proxy_count{0};
+// Issue #1103: descriptor handles refused before the host was asked to write.
+// A handle that names no registered heap slot, or a handle whose translation
+// did not land inside a registered host heap CPU range (the untranslated
+// title-memory handle over a mirrored heap this issue fixes, or any later
+// drift), is refused and counted here instead of being forwarded to the
+// driver. Shown on the [STATS] line as deschandle_refused=.
+std::atomic<uint64_t> g_descriptor_handle_refused{0};
 // Issue #647: how many registered heap proxies own a twinned mirror. The release
 // path and the execute-time sync read it before the registry's lock, so a run
 // whose mirrors are untwinned (the default off switch) does no lock or loop
@@ -4106,6 +4128,46 @@ bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
         if (!GuestDescriptorRange(*heap, begin, end)) continue;
         if (handle.ptr >= begin && handle.ptr < end) return true;
     }
+    return false;
+}
+
+// Issue #1103: whether `handle` lies inside one registered host heap's CPU slot
+// range, the heap's own host storage from its CPU start over the slots the host
+// heap holds. The descriptor write path asks this after translation: a handle
+// that was left untranslated over title memory or over a virtual base is no
+// host slot, and forwarding it to the driver faults.
+bool IsHostDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr) continue;
+        if (blackwall::gpu::HostDescriptorHandleInRange(handle.ptr, heap->cpu_start.ptr,
+                                                        heap->host_descriptors,
+                                                        heap->increment)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Issue #1103: whether a destination handle names a slot of a live heap. A
+// handle outside every registered heap is refused here and counted, so every
+// host descriptor write the shim drops before the host is asked also shows on
+// the refused-handle counter.
+bool IsWritableDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (IsKnownDescriptorHandle(handle)) return true;
+    g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+// Issue #1103: the same check for a write path that has no mirror translation
+// (the render-target and depth-stencil views, whose heaps are never mirrored):
+// the destination must name a slot of a live heap and lie inside a registered
+// host heap CPU range, and a handle that fails either test is refused and
+// counted rather than forwarded.
+bool IsHostWritableDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (!IsWritableDescriptorHandle(handle)) return false;
+    if (IsHostDescriptorHandle(handle)) return true;
+    g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 
@@ -4199,22 +4261,29 @@ void ForgetViewResourceRange(uint64_t begin, uint64_t end) {
 #endif
 
 // The mirrored heap a CPU descriptor handle names, and how far into the console
-// heap the handle is. A handle outside every mirrored heap is not one of theirs
-// and the caller leaves it alone.
+// heap the handle is. The range is the heap's guest descriptor range (issue
+// #1103), the same range the title computes its handles over: a heap backed by
+// title memory is indexed from the base the title registered, a mirrored heap
+// the host made whole from its virtual base. A handle outside every mirrored
+// heap is not one of theirs and the caller leaves it for the host range guard
+// to decide.
 bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                XboxD3D12DescriptorHeapProxy*& out_heap,
                                uint32_t& out_console_slot) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
-        const uint64_t start = heap->virtual_start.ptr;
-        const uint64_t end =
-            start + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
-        if (handle.ptr < start || handle.ptr >= end) continue;
-        const uint64_t index = (handle.ptr - start) / heap->increment;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
+        uint32_t index = 0;
+        if (!blackwall::gpu::GuestDescriptorHandleSlot(handle.ptr, begin, end, heap->increment,
+                                                      index)) {
+            continue;
+        }
         if (index >= heap->orig_desc.NumDescriptors) continue;
         out_heap = heap;
-        out_console_slot = static_cast<uint32_t>(index);
+        out_console_slot = index;
         return true;
     }
     return false;
@@ -4251,9 +4320,16 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
     spans.reserve(g_heap_proxies.size());
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
+        // Issue #1103: the span is the heap's guest descriptor range, so a
+        // title-memory heap's runs are planned over its registered storage base
+        // and reach the per-descriptor translation instead of being copied as
+        // host memory.
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
         blackwall::gpu::d3d12x::DescriptorHeapSpan span;
-        span.base = heap->virtual_start.ptr;
-        span.size = static_cast<std::uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        span.base = begin;
+        span.size = end - begin;
         span.console_increment = heap->increment;
         span.mirrored = true;
         spans.push_back(span);
@@ -4262,8 +4338,10 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
 }
 
 // F27: the host slot a console descriptor handle must be written at. False when
-// the pool had no unpinned slot to give, which is the only case the write is
-// refused in: a mirrored heap never writes over a window a binding still names.
+// the pool had no unpinned slot to give (a mirrored heap never writes over a
+// window a binding still names), and false when the handle the write would use
+// does not lie inside a registered host heap CPU range (issue #1103): such a
+// handle is refused and counted instead of being forwarded to the driver.
 bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
                                        XboxD3D12DescriptorHeapProxy** out_heap = nullptr,
                                        uint32_t* out_console_slot = nullptr) {
@@ -4272,22 +4350,39 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
         *out_console_slot = blackwall::gpu::kInvalidDescriptorSlot;
     }
     // A handle over a title-memory heap's record range names that record
-    // memory, which no desktop descriptor write accepts; translate it into
-    // the host heap slot the record maps to.
-    if (TranslateTitleMemoryHandle(handle)) return true;
-    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return true;
-    XboxD3D12DescriptorHeapProxy* heap = nullptr;
-    uint32_t console_slot = 0;
-    if (!FindMirroredHeapForHandle(handle, heap, console_slot)) return true;
-    const auto target = heap->mirror->BeginWrite(console_slot);
-    if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+    // memory, which no desktop descriptor write accepts. A heap the host made
+    // whole is translated into the host slot the record maps to; a title-memory
+    // heap that is also mirrored is skipped there and translated by the mirror
+    // lookup below, which reads the same guest descriptor range (issue #1103).
+    if (!TranslateTitleMemoryHandle(handle) &&
+        g_heap_proxy_count.load(std::memory_order_acquire) != 0) {
+        XboxD3D12DescriptorHeapProxy* heap = nullptr;
+        uint32_t console_slot = 0;
+        if (FindMirroredHeapForHandle(handle, heap, console_slot)) {
+            const auto target = heap->mirror->BeginWrite(console_slot);
+            if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+                return false;
+            }
+            handle.ptr = heap->cpu_start.ptr +
+                         static_cast<SIZE_T>(target.host_slot) * heap->increment;
+            ClearRecycledHeapSlots(*heap, target.host_slot);
+            if (out_heap != nullptr) *out_heap = heap;
+            if (out_console_slot != nullptr) *out_console_slot = console_slot;
+        }
+    }
+    // Issue #1103: before the host descriptor write, confirm the translated
+    // handle lies inside a registered host heap CPU range. A handle left
+    // untranslated over title memory or a virtual base, or one that maps
+    // outside every host heap, is refused and counted here rather than sent to
+    // the driver, which faults on the first descriptor write.
+    if (!IsHostDescriptorHandle(handle)) {
+        g_descriptor_handle_refused.fetch_add(1, std::memory_order_relaxed);
+        if (out_heap != nullptr) *out_heap = nullptr;
+        if (out_console_slot != nullptr) {
+            *out_console_slot = blackwall::gpu::kInvalidDescriptorSlot;
+        }
         return false;
     }
-    handle.ptr = heap->cpu_start.ptr +
-                 static_cast<SIZE_T>(target.host_slot) * heap->increment;
-    ClearRecycledHeapSlots(*heap, target.host_slot);
-    if (out_heap != nullptr) *out_heap = heap;
-    if (out_console_slot != nullptr) *out_console_slot = console_slot;
     return true;
 }
 
@@ -5315,6 +5410,7 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         spill_arena = nullptr;
         present_sync.clear();
         pso_cache.clear();
+        preloaded_compute_psos.clear();
         return;
     }
     // i378: armed workers drain before the device goes away. A compile still
@@ -5370,6 +5466,13 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         if (kv.second) kv.second->Release();
     }
     pso_cache.clear();
+    {
+        std::lock_guard<std::mutex> lock(preloaded_compute_mutex);
+        for (auto& kv : preloaded_compute_psos) {
+            if (kv.second) kv.second->Release();
+        }
+        preloaded_compute_psos.clear();
+    }
     psos.clear();
     descriptor_heaps.clear();
     root_signatures.clear();
@@ -5795,7 +5898,8 @@ std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& 
     char text[256] = {};
     std::snprintf(text, sizeof(text),
                   "entries=%llu unique=%llu admitted=%llu submitted=%llu preloaded=%llu "
-                  "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s",
+                  "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s "
+                  "host_built=%llu identity_refused=%llu",
                   static_cast<unsigned long long>(stats.entries),
                   static_cast<unsigned long long>(stats.unique),
                   static_cast<unsigned long long>(stats.admitted),
@@ -5806,7 +5910,9 @@ std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& 
                   static_cast<unsigned long long>(stats.cancelled),
                   static_cast<unsigned long long>(stats.admitted_bytes /
                                                   blackwall::gpu::kPreloadBytesPerMiB),
-                  blackwall::gpu::PreloadStopReasonName(stats.stop));
+                  blackwall::gpu::PreloadStopReasonName(stats.stop),
+                  static_cast<unsigned long long>(stats.host_pso_built),
+                  static_cast<unsigned long long>(stats.identity_refused));
     return std::string(text);
 }
 
@@ -5842,9 +5948,13 @@ struct PreloadCompileGateSlot {
 // different shader and is refused), and lifted into `lift_cache` under the
 // book's root signature digest as the lift contract, the same contract the
 // frame's creation path keys its lift by.
-blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& directory,
-                                                const blackwall::gpu::PipelineBookEntry& entry,
-                                                blackwall::rdna2::LiftCache& lift_cache) {
+blackwall::Status TranslateRecordedPreloadEntry(
+    const std::filesystem::path& directory, const blackwall::gpu::PipelineBookEntry& entry,
+    blackwall::rdna2::LiftCache& lift_cache,
+    blackwall::ShaderTranslationResult* compute_out = nullptr,
+    bool* compute_translated = nullptr) {
+    if (compute_translated != nullptr) *compute_translated = false;
+    if (compute_out != nullptr) *compute_out = blackwall::ShaderTranslationResult{};
     struct Blob {
         const std::string* name;
         uint64_t digest;
@@ -5853,7 +5963,8 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
                            {&entry.ps_blob, entry.ps_digest},
                            {&entry.cs_blob, entry.cs_digest}};
     bool translated_any = false;
-    for (const Blob& blob : blobs) {
+    for (size_t blob_index = 0; blob_index < 3; ++blob_index) {
+        const Blob& blob = blobs[blob_index];
         if (blob.name->empty()) continue;
         std::vector<uint8_t> bytes;
         if (!ReadRecordedShaderBlob(directory / *blob.name, bytes)) {
@@ -5870,6 +5981,12 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
         const blackwall::Status status = blackwall::TranslateXboxShaderToPc(
             bytes, translated, &lift_cache, entry.root_signature_digest);
         if (!status.ok()) return status;
+        // Issue #1107: the compute slot's translation is handed back so the
+        // preload host compute PSO build reuses it instead of lifting twice.
+        if (blob_index == 2) {
+            if (compute_out != nullptr) *compute_out = translated;
+            if (compute_translated != nullptr) *compute_translated = true;
+        }
         translated_any = true;
     }
     if (!translated_any) {
@@ -5951,7 +6068,11 @@ blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory ShimFamilyCompileFactor
 // with the switch off or with no book directory named. The frame pool is
 // passed as a read-only bad-set source; the run compiles in its own pool.
 std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
-    blackwall::rdna2::LiftCache& lift_cache) {
+    blackwall::rdna2::LiftCache& lift_cache,
+    const blackwall::gpu::PipelineBookHostIdentity& host_identity,
+    const std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                          const blackwall::ShaderTranslationResult&)>&
+        build_host_pso) {
     if (!ShimPipelineWarmupArmed()) return nullptr;
     const std::string directory = ShimPipelineBookDirectory();
     if (directory.empty()) return nullptr;
@@ -5959,13 +6080,48 @@ std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
     const std::filesystem::path book_dir(directory);
     const blackwall::gpu::PreloadMemoryFacts facts =
         blackwall::gpu::QueryHostPreloadMemoryFacts();
+    struct ComputeLiftResult {
+        bool present = false;
+        blackwall::ShaderTranslationResult translation{};
+    };
+    auto compute_lifts = std::make_shared<std::unordered_map<uint64_t, ComputeLiftResult>>();
+    auto compute_lifts_mutex = std::make_shared<std::mutex>();
+    blackwall::gpu::PipelinePreloadSink sink;
+    sink.compile = [book_dir, &lift_cache, compute_lifts,
+                    compute_lifts_mutex](const blackwall::gpu::PipelineBookEntry& entry) {
+        blackwall::ShaderTranslationResult cs_tr{};
+        bool has_compute = false;
+        const blackwall::Status status =
+            TranslateRecordedPreloadEntry(book_dir, entry, lift_cache, &cs_tr, &has_compute);
+        if (status.ok() && has_compute) {
+            std::lock_guard<std::mutex> lock(*compute_lifts_mutex);
+            ComputeLiftResult result;
+            result.present = true;
+            result.translation = cs_tr;
+            (*compute_lifts)[entry.key] = std::move(result);
+        }
+        return status;
+    };
+    if (build_host_pso) {
+        sink.build_host_pso = [build_host_pso, compute_lifts, compute_lifts_mutex](
+                                  const blackwall::gpu::PipelineBookEntry& entry) {
+            blackwall::ShaderTranslationResult cs_tr{};
+            {
+                std::lock_guard<std::mutex> lock(*compute_lifts_mutex);
+                const auto found = compute_lifts->find(entry.key);
+                if (found == compute_lifts->end() || !found->second.present) {
+                    return blackwall::Status::Error(
+                        blackwall::StatusCode::NotFound,
+                        "no translated compute module for the preload host build");
+                }
+                cs_tr = found->second.translation;
+            }
+            return build_host_pso(entry, cs_tr);
+        };
+    }
     std::shared_ptr<blackwall::gpu::PipelinePreloadRun> run =
-        blackwall::gpu::StartPipelineBookPreload(
-            directory, ShimPipelinePool(),
-            [book_dir, &lift_cache](const blackwall::gpu::PipelineBookEntry& entry) {
-                return TranslateRecordedPreloadEntry(book_dir, entry, lift_cache);
-            },
-            facts, ShimPipelineWorkers());
+        blackwall::gpu::StartPipelineBookPreload(directory, ShimPipelinePool(), sink, facts,
+                                                 host_identity, ShimPipelineWorkers());
     const blackwall::gpu::PipelinePreloadStats stats = run->Stats();
     std::fprintf(stderr, "[Blackwall][d3d12_xs] pipeline preload: %s\n",
                  ShimPipelinePreloadLine(stats).c_str());
@@ -7104,7 +7260,8 @@ void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
     const blackwall::ShaderTranslationResult& ps_tr, uint32_t rtv_format,
-    uint32_t sample_count, uint64_t root_signature_digest) {
+    uint32_t sample_count, uint64_t root_signature_digest,
+    const blackwall::gpu::PipelineBookHostIdentity* host_identity = nullptr) {
     if (book_directory.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(book_directory, ec);
@@ -7138,10 +7295,14 @@ void RecordGraphicsPipelineInBook(
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    blackwall::gpu::AppendPipelineBook(
+    const std::string book_path =
         (std::filesystem::path(book_directory) /
-         std::string(blackwall::gpu::kPipelineBookFileName)).string(),
-        entry);
+         std::string(blackwall::gpu::kPipelineBookFileName)).string();
+    if (host_identity != nullptr) {
+        blackwall::gpu::EnsurePipelineBookHeader(
+            book_path, blackwall::gpu::PipelineBookHeader{*host_identity});
+    }
+    blackwall::gpu::AppendPipelineBook(book_path, entry);
 }
 
 // Issue #746: records one built compute state in the pipeline book, beside the
@@ -7151,11 +7312,14 @@ void RecordGraphicsPipelineInBook(
 // book writes nothing.
 void RecordComputePipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
-    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
+    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest,
+    const std::vector<uint8_t>& root_signature = {},
+    const blackwall::gpu::PipelineBookHostIdentity* host_identity = nullptr) {
     blackwall::gpu::RecordComputePipelineBookEntry(
         book_directory, digest, cs_raw,
         blackwall::HashShaderBytes(cs_raw.data(), cs_raw.size()),
-        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest);
+        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest, root_signature,
+        host_identity, cs_tr.lift_options_digest, cs_tr.shader_ir_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -7381,6 +7545,161 @@ blackwall::gpu::PsoBlobScope PsoScopeOf(ID3D12Device* device) {
     scope.adapter_luid = AdapterLuidDigest(device);
     scope.driver_version = ShimDriverBuildIdentity();
     return scope;
+}
+
+#if defined(_WIN32)
+std::string ShimNarrowAdapterDescription(const wchar_t* description) {
+    if (description == nullptr || description[0] == L'\0') return std::string();
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, description, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return std::string();
+    std::string narrow(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, description, -1, narrow.data(), needed, nullptr, nullptr);
+    return narrow;
+}
+
+// Issue #1107: the host identity a pipeline book header records for a proxy's
+// adapter: the adapter description digest, vendor and device id, and the driver
+// build identity the blob cache already uses.
+blackwall::gpu::PipelineBookHostIdentity ShimBookHostIdentityFromAdapter(IDXGIAdapter1* adapter) {
+    blackwall::gpu::PipelineBookHostIdentity identity;
+    identity.driver_version = ShimDriverBuildIdentity();
+    if (adapter != nullptr) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            identity.adapter_description_hash =
+                blackwall::gpu::PipelineBookAdapterDescriptionHash(
+                    ShimNarrowAdapterDescription(desc.Description));
+            identity.vendor_id = desc.VendorId;
+            identity.device_id = desc.DeviceId;
+        }
+    }
+    return identity;
+}
+#endif
+
+blackwall::gpu::PipelineBookHostIdentity ShimBackendBookHostIdentity(
+    const blackwall::D3D12Backend* backend) {
+    blackwall::gpu::PipelineBookHostIdentity identity;
+#if defined(_WIN32)
+    identity.driver_version = ShimDriverBuildIdentity();
+#endif
+    if (backend != nullptr) {
+        const blackwall::D3D12AdapterInfo& info = backend->AdapterInfo();
+        identity.adapter_description_hash =
+            blackwall::gpu::PipelineBookAdapterDescriptionHash(info.description);
+        identity.vendor_id = info.vendor_id;
+        identity.device_id = info.device_id;
+    }
+    return identity;
+}
+
+#if defined(_WIN32)
+// Issue #1107: builds the host compute PSO for one admitted book entry on the
+// device that created the preload. The recorded compute shader and root
+// signature blobs are checked against the digests the book recorded, the
+// translation certificate is checked against the one this build produces, and
+// only then is a native root signature and compute pipeline state made. The
+// built state is kept under the entry key so the frame's own compute creation
+// adopts it without a second compile.
+blackwall::Status ShimBuildPreloadedComputePso(
+    const std::filesystem::path& book_directory,
+    const blackwall::gpu::PipelineBookEntry& entry,
+    const blackwall::ShaderTranslationResult& cs_tr, ID3D12Device* device,
+    blackwall::gpu::PsoRefusalTable* refused,
+    std::unordered_map<uint64_t, ID3D12PipelineState*>* built, std::mutex* built_mutex) {
+    if (device == nullptr || built == nullptr || built_mutex == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                        "no host device for the preload host compute build");
+    }
+    if (!entry.HasComputeHostPsoDescription()) {
+        return blackwall::Status::Error(blackwall::StatusCode::InvalidArgument,
+                                        "the recorded compute state has no full description");
+    }
+    std::vector<uint8_t> cs_bytes;
+    if (!ReadRecordedShaderBlob(book_directory / entry.cs_blob, cs_bytes)) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded compute shader blob is missing");
+    }
+    if (blackwall::HashShaderBytes(cs_bytes.data(), cs_bytes.size()) != entry.cs_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded compute shader blob does not match its record");
+    }
+    std::vector<uint8_t> rs_bytes;
+    if (!ReadRecordedShaderBlob(book_directory / entry.rs_blob, rs_bytes)) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded root signature blob is missing");
+    }
+    if (blackwall::HashShaderBytes(rs_bytes.data(), rs_bytes.size()) !=
+        entry.root_signature_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::IoError,
+                                        "recorded root signature blob does not match its record");
+    }
+    if (cs_tr.lift_options_digest != entry.lift_options_digest ||
+        cs_tr.shader_ir_digest != entry.shader_ir_digest) {
+        return blackwall::Status::Error(blackwall::StatusCode::ShaderError,
+                                        "recorded translation certificate does not match");
+    }
+    PreloadCompileGateSlot slot(DriverCompileGate());
+    ID3D12RootSignature* root_signature = nullptr;
+    HRESULT hr = device->CreateRootSignature(0, rs_bytes.data(), rs_bytes.size(),
+                                             __uuidof(ID3D12RootSignature),
+                                             reinterpret_cast<void**>(&root_signature));
+    if (FAILED(hr) || root_signature == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                        "preload host root signature creation refused");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root_signature;
+    desc.CS = {cs_tr.pc_bytecode.data(), cs_tr.pc_bytecode.size()};
+    ID3D12PipelineState* pso = nullptr;
+    const uint32_t compute_shape = ComputeShapeFrom(cs_tr.uses_spill_arena, false);
+    hr = GuardedCreateComputePipeline(device, desc, &pso, entry.key, cs_tr.translated_hash,
+                                      compute_shape, refused);
+    root_signature->Release();
+    if (FAILED(hr) || pso == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                        "preload host compute PSO creation refused");
+    }
+    bool kept = false;
+    {
+        std::lock_guard<std::mutex> lock(*built_mutex);
+        kept = built->emplace(entry.key, pso).second;
+    }
+    if (!kept) pso->Release();
+    return blackwall::Status::Ok();
+}
+
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForDevice(const std::string& book_directory, ID3D12Device* device,
+                              blackwall::gpu::PsoRefusalTable* refused,
+                              std::unordered_map<uint64_t, ID3D12PipelineState*>* built,
+                              std::mutex* built_mutex) {
+    return [book_directory, device, refused, built, built_mutex](
+               const blackwall::gpu::PipelineBookEntry& entry,
+               const blackwall::ShaderTranslationResult& cs_tr) {
+        return ShimBuildPreloadedComputePso(std::filesystem::path(book_directory), entry, cs_tr,
+                                            device, refused, built, built_mutex);
+    };
+}
+#endif
+
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForState(D3D12XsDeviceState& state, const std::string& book_directory) {
+#if defined(_WIN32)
+    if (state.backend != nullptr) {
+        return ShimPreloadHostBuildForDevice(
+            book_directory, static_cast<ID3D12Device*>(state.backend->NativeDevice()),
+            &state.pso_refused, &state.preloaded_compute_psos,
+            &state.preloaded_compute_mutex);
+    }
+#else
+    (void)state;
+    (void)book_directory;
+#endif
+    return {};
 }
 
 // Points the device's per-state cache at the directory the title named, once. The
@@ -15189,6 +15508,12 @@ void MaybePrintStats(uint64_t frame) {
             command_allocator_fields, sizeof(command_allocator_fields),
             g_command_allocator_null_device.load(std::memory_order_relaxed),
             g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #1103: the descriptor handles the write path refused before the
+        // host was asked, always present so a stats run states the count.
+        char descriptor_handle_fields[48] = {};
+        FormatDescriptorHandleRefusedStatsField(
+            descriptor_handle_fields, sizeof(descriptor_handle_fields),
+            g_descriptor_handle_refused.load(std::memory_order_relaxed));
         // Issue #928: the resolve validation outcomes, always present so a stats
         // run states both the refused resolves and the region fallbacks.
         char resolve_plan_fields[96] = {};
@@ -15271,7 +15596,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -15289,12 +15614,12 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     frame_gpu_fields, command_allocator_fields, resolve_plan_fields,
-                     host_exception_fields, guest_call_site_fields, stall_fields,
-                     frame_gate_fields, mip_residency_fields, residency_policy_fields,
-                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
-                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
-                     blackwall::FormatMemoryTelemetry(memory).c_str());
+                     frame_gpu_fields, command_allocator_fields, descriptor_handle_fields,
+                     resolve_plan_fields, host_exception_fields, guest_call_site_fields,
+                     stall_fields, frame_gate_fields, mip_residency_fields,
+                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
+                     spill_guard_fields, deferred_release_fields, hazard_gate_fields,
+                     sampler_slot_fields, blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
         std::fprintf(stderr, "[STATS] mem %s\n",
@@ -20798,6 +21123,11 @@ struct XboxD3D12DeviceProxy {
 #if defined(_WIN32)
     ID3D12Device* pc_device = nullptr;
     IDXGIAdapter1* pc_adapter = nullptr;
+    // Issue #1107: the host identity this device reports to the pipeline book
+    // header, and the compute host PSOs the preload sink built at creation.
+    blackwall::gpu::PipelineBookHostIdentity book_host_identity{};
+    std::unordered_map<uint64_t, ID3D12PipelineState*> preloaded_compute_psos;
+    std::mutex preloaded_compute_mutex;
     // The GPU clamping pass of the indirect arguments (stage D3). Its root
     // signature and pipeline state belong to this device, so it lives and dies
     // with the device: a cache keyed by a bare device pointer would answer a new
@@ -21806,6 +22136,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyAddRef(void* self, uintptr_t, uintptr_t, ui
         static_cast<XboxD3D12DeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
+#if defined(_WIN32)
+std::function<blackwall::Status(const blackwall::gpu::PipelineBookEntry&,
+                                const blackwall::ShaderTranslationResult&)>
+ShimPreloadHostBuildForProxy(XboxD3D12DeviceProxy& proxy, const std::string& book_directory) {
+    return ShimPreloadHostBuildForDevice(book_directory, proxy.pc_device, &proxy.pso_refused,
+                                         &proxy.preloaded_compute_psos,
+                                         &proxy.preloaded_compute_mutex);
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -21827,6 +22167,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
         // so the run is waited on before the proxy (and its cache) is freed.
         WaitShimPipelinePreload(obj->preload_run);
         obj->preload_run.reset();
+        {
+            std::lock_guard<std::mutex> lock(obj->preloaded_compute_mutex);
+            for (auto& kv : obj->preloaded_compute_psos) {
+                if (kv.second != nullptr) kv.second->Release();
+            }
+            obj->preloaded_compute_psos.clear();
+        }
         if (obj->pc_device) {
             if (obj->owner_device_handle == 0) {
                 blackwall::XMemClearProcessDevice(obj->pc_device);
@@ -23578,7 +23925,22 @@ intptr_t CreateComputePipelineStateBody(
         ComputeTranslationCertificate(cs_tr);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
-    if (library.library != nullptr && library.library->native != nullptr) {
+    HRESULT hr = E_FAIL;
+    // Issue #1107: a host compute PSO the preload sink built at device creation
+    // for this manifest key is adopted instead of compiling the state again.
+    {
+        std::lock_guard<std::mutex> preload_lock(obj->preloaded_compute_mutex);
+        auto preloaded_it = obj->preloaded_compute_psos.find(
+            CacheFold(state_digest, root_sig_manifest_digest));
+        if (preloaded_it != obj->preloaded_compute_psos.end() &&
+            preloaded_it->second != nullptr) {
+            pc_pso = preloaded_it->second;
+            obj->preloaded_compute_psos.erase(preloaded_it);
+            hr = S_OK;
+            answered_by_library = true;
+        }
+    }
+    if (pc_pso == nullptr && library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
         if (SUCCEEDED(library.library->native->LoadComputePipeline(
                 library_name.c_str(), &desc, __uuidof(ID3D12PipelineState),
@@ -23606,7 +23968,6 @@ intptr_t CreateComputePipelineStateBody(
     // Issue #575: the compute shape recorded beside a contained fault.
     const uint32_t compute_shape =
         ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
-    HRESULT hr = E_FAIL;
     // i311: true when the armed ceiling branch built the state under the twin.
     // Such a state stays out of the library and the disk blob, which both name
     // the state without the signature the twin added.
@@ -23698,8 +24059,13 @@ intptr_t CreateComputePipelineStateBody(
     // that manifest pipeline key, with the console compute shader blob it was
     // built from. A state the device builds again is not appended a second
     // time.
-    RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
-                                root_sig_contract);
+    {
+        const std::vector<uint8_t> root_sig_bytes =
+            state_rs_proxy != nullptr ? state_rs_proxy->root_sig_blob : std::vector<uint8_t>{};
+        RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
+                                    root_sig_contract, root_sig_bytes,
+                                    &obj->book_host_identity);
+    }
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
@@ -24540,8 +24906,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // The same unknown-destination rule the SRV path runs: the title's own
         // record memory is no host descriptor slot, and a write over it is a
-        // removal.
-        if (!IsKnownDescriptorHandle(h)) {
+        // removal. Issue #1103: the refusal also moves the refused-handle
+        // counter the [STATS] line carries.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         // I295: the description is resolved, translated or staged into one the
@@ -24593,8 +24960,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         // A destination outside every registered heap is not a host descriptor
         // slot: the title reaches here with handles into its own descriptor
         // storage, and a host write over memory no host heap backs would be
-        // refused by the desktop driver with a device removal.
-        if (!IsKnownDescriptorHandle(h)) {
+        // refused by the desktop driver with a device removal. Issue #1103:
+        // the refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -24778,8 +25146,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // A destination outside every registered heap is not a host descriptor
         // slot, so nothing is written and the desktop driver is never asked to
-        // write a descriptor over memory it does not own.
-        if (!IsKnownDescriptorHandle(h)) {
+        // write a descriptor over memory it does not own. Issue #1103: the
+        // refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -24870,8 +25239,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         // The same unknown-destination rule the SRV path runs: the title's own
-        // record memory is no host descriptor slot.
-        if (IsKnownDescriptorHandle(h)) {
+        // record memory is no host descriptor slot. Issue #1103: a refused
+        // handle is counted as well as dropped.
+        if (IsHostWritableDescriptorHandle(h)) {
             obj->pc_device->CreateRenderTargetView(pc_res, d, h);
             // i443: the clear and the bound-target paths carry only this
             // handle, so the resolve table learns which resource it names.
@@ -24898,7 +25268,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
         auto* res_proxy = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource) : nullptr;
         ID3D12Resource* pc_res = res_proxy ? res_proxy->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        if (IsKnownDescriptorHandle(h)) {
+        // Issue #1103: a handle outside every registered heap is dropped and
+        // counted.
+        if (IsHostWritableDescriptorHandle(h)) {
             obj->pc_device->CreateDepthStencilView(
                 pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
             if (res_proxy != nullptr && pc_res != nullptr &&
@@ -24922,8 +25294,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device && pDesc) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        // The same unknown-destination rule the SRV path runs.
-        if (!IsKnownDescriptorHandle(h)) {
+        // The same unknown-destination rule the SRV path runs. Issue #1103:
+        // the refusal also moves the refused-handle counter.
+        if (!IsWritableDescriptorHandle(h)) {
             return 0;
         }
         XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
@@ -28524,7 +28897,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     // A destination no live heap owns is not a host descriptor slot at all, so
     // nothing is written and the host is not asked to write over memory it
     // does not own.
-    if (!IsKnownDescriptorHandle(h)) return 0;
+    if (!IsWritableDescriptorHandle(h)) return 0;
     XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
     uint32_t mirrored_slot = 0;
     if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
@@ -28846,7 +29219,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     // A destination outside every registered heap is not a host descriptor
     // slot at all, so nothing is written and the desktop driver is never asked
     // to write a descriptor over memory it does not own.
-    if (!IsKnownDescriptorHandle(h)) {
+    if (!IsWritableDescriptorHandle(h)) {
         g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
         trace_outcome("bad handle");
         return 0;
@@ -29392,6 +29765,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
+        proxy->book_host_identity = ShimBookHostIdentityFromAdapter(adapter);
         AcquireVramSlabSpareHeapProbe();
         proxy->holds_vram_slab_spare_probe = true;
         // Stage F78: the per-queue timestamp profiler holds one query heap per
@@ -29412,7 +29786,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         if (ShimPipelineWarmupArmed()) {
             const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
                 proxy->LiftCacheRef();
-            proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+            proxy->preload_run = StartShimPipelinePreload(
+                *lift_cache, proxy->book_host_identity,
+                ShimPreloadHostBuildForProxy(*proxy, ShimPipelineBookDirectory()));
         }
         *ppvDevice = proxy;
         return S_OK;
@@ -30026,7 +30402,15 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // same cache, so the recorded states are reused without a second lift.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed() && state->backend != nullptr) {
-        state->preload_run = StartShimPipelinePreload(state->backend->LiftCache());
+        blackwall::rdna2::LiftCache& lift_cache = state->backend->LiftCache();
+#if defined(_WIN32)
+        state->preload_run = StartShimPipelinePreload(
+            lift_cache, ShimBackendBookHostIdentity(state->backend.get()),
+            ShimPreloadHostBuildForState(*state, ShimPipelineBookDirectory()));
+#else
+        state->preload_run = StartShimPipelinePreload(
+            lift_cache, blackwall::gpu::PipelineBookHostIdentity{}, {});
+#endif
     }
 
     AcquireVramSlabSpareHeapProbe();
@@ -33246,13 +33630,16 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // F22: the COM creation path answers from the pipeline library this handle
     // device carries, so the proxy remembers which device it was opened from.
     proxy->owner_device_handle = device_handle;
+    proxy->book_host_identity = ShimBackendBookHostIdentity(it->second->backend.get());
     // Issue #576: the guest COM device proxy has its own lift cache, so the
     // recorded book is preloaded into it as well when the switch arms it.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed()) {
         const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
             proxy->LiftCacheRef();
-        proxy->preload_run = StartShimPipelinePreload(*lift_cache);
+        proxy->preload_run = StartShimPipelinePreload(
+            *lift_cache, proxy->book_host_identity,
+            ShimPreloadHostBuildForProxy(*proxy, ShimPipelineBookDirectory()));
     }
     *out_guest_device = proxy;
     return 0;
@@ -33373,6 +33760,12 @@ int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle) {
     (void)handle;
     return -1;
 #endif
+}
+
+// Issue #1103: the refused-handle counter the [STATS] line carries as
+// deschandle_refused=, cumulative since process start.
+uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void) {
+    return g_descriptor_handle_refused.load(std::memory_order_relaxed);
 }
 
 int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
@@ -34237,13 +34630,16 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
     }
 
     const uint32_t rtv_fmt = desc->RtvFormat ? desc->RtvFormat : 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    const uint32_t sample_count = desc->SampleCount ? desc->SampleCount : 1u;
     const uint64_t pso_key = vs_tr.translated_hash ^ (ps_tr.translated_hash * 1315423911ull) ^
-                             (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt);
+                             (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt) ^
+                             (static_cast<uint64_t>(sample_count) << 33);
 
     auto entry = std::make_unique<PipelineStateEntry>();
     entry->is_compute = false;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->rtv_format = rtv_fmt;
+    entry->sample_count = sample_count;
     entry->pso_key = pso_key;
     entry->uses_spill_arena = vs_tr.uses_spill_arena || ps_tr.uses_spill_arena;
 
@@ -34437,9 +34833,14 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         // F9: the state is recorded in the run's pipeline book, with the console
         // shader blobs it was built from, so the offline warm-up can translate
         // them without this title.
-        RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
-                                     vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
-                                     rs_it->second->lift_contract_digest);
+        {
+            const blackwall::gpu::PipelineBookHostIdentity book_host_identity =
+                ShimBackendBookHostIdentity(dev.backend.get());
+            RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in,
+                                         ps_in, vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
+                                         rs_it->second->lift_contract_digest,
+                                         &book_host_identity);
+        }
         // F29: a state this run compiled has its blob written for the next run, and
         // is tracked as resident so a later sweep can tell a state the frame draws
         // with from one it never touches. A state the twin built stays out of it:
@@ -34558,6 +34959,19 @@ static int32_t CreateComputePipelineStateHandleBody(
     }
 
 #if defined(_WIN32)
+    // Issue #1107: a host compute PSO the preload sink built at device creation
+    // for this state digest is adopted as the state cache entry instead of
+    // compiling the state again.
+    {
+        std::lock_guard<std::mutex> preload_lock(dev.preloaded_compute_mutex);
+        auto preloaded_it = dev.preloaded_compute_psos.find(library_digest);
+        if (preloaded_it != dev.preloaded_compute_psos.end() && preloaded_it->second != nullptr &&
+            dev.pso_cache.find(pso_key) == dev.pso_cache.end()) {
+            dev.pso_cache[pso_key] = preloaded_it->second;
+            dev.pso_cache_key_of_digest[library_digest] = pso_key;
+            dev.preloaded_compute_psos.erase(preloaded_it);
+        }
+    }
     auto cache_it = dev.pso_cache.find(pso_key);
     if (cache_it != dev.pso_cache.end() && cache_it->second) {
         ++dev.pso_cache_hits;
@@ -34683,8 +35097,13 @@ static int32_t CreateComputePipelineStateHandleBody(
         // Issue #746: the built state is recorded in the run's pipeline book,
         // with the console compute shader blob it was built from. The digest
         // the book names it by is the state_digest set above for both paths.
-        RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
-                                    rs_it->second->lift_contract_digest);
+        {
+            const blackwall::gpu::PipelineBookHostIdentity book_host_identity =
+                ShimBackendBookHostIdentity(dev.backend.get());
+            RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
+                                        rs_it->second->lift_contract_digest,
+                                        rs_it->second->serialized, &book_host_identity);
+        }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
@@ -35001,6 +35420,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     ID3D12GraphicsCommandList* cmd = nullptr;
     ID3D12DescriptorHeap* rtv_heap = nullptr;
     ID3D12Resource* rt = nullptr;
+    ID3D12Resource* resolved = nullptr;
     ID3D12Resource* rb = nullptr;
     ID3D12Fence* fence = nullptr;
     HANDLE ev = nullptr;
@@ -35009,6 +35429,7 @@ int32_t D3D12XboxRenderWithPipelineState(
         if (ev) CloseHandle(ev);
         if (fence) fence->Release();
         if (rb) rb->Release();
+        if (resolved) resolved->Release();
         if (rt) rt->Release();
         if (rtv_heap) rtv_heap->Release();
         if (cmd) cmd->Release();
@@ -35038,7 +35459,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     rt_desc.DepthOrArraySize = 1;
     rt_desc.MipLevels = 1;
     rt_desc.Format = static_cast<DXGI_FORMAT>(pso_it->second->rtv_format);
-    rt_desc.SampleDesc.Count = 1;
+    rt_desc.SampleDesc.Count = pso_it->second->sample_count ? pso_it->second->sample_count : 1u;
     rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     D3D12_CLEAR_VALUE cv{};
@@ -35056,6 +35477,20 @@ int32_t D3D12XboxRenderWithPipelineState(
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle = rtv_heap->GetCPUDescriptorHandleForHeapStart();
     native_dev->CreateRenderTargetView(rt, nullptr, rtv_handle);
+
+    // Issue #1117: a multisampled state resolves to a single-sample target
+    // before the readback copy; a single-sample state copies its target as it
+    // always did.
+    if (rt_desc.SampleDesc.Count > 1u) {
+        D3D12_RESOURCE_DESC resolve_desc = rt_desc;
+        resolve_desc.SampleDesc.Count = 1;
+        resolve_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = native_dev->CreateCommittedResource(
+            &def_heap, D3D12_HEAP_FLAG_NONE, &resolve_desc,
+            D3D12_RESOURCE_STATE_RESOLVE_DEST, nullptr,
+            __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resolved));
+        if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
+    }
 
     const uint64_t row_pitch = AlignUp(static_cast<uint64_t>(width) * 4ull, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const uint64_t rb_size = row_pitch * height;
@@ -35093,13 +35528,33 @@ int32_t D3D12XboxRenderWithPipelineState(
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->DrawInstanced(vertex_count, 1, 0, 0);
 
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = rt;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cmd->ResourceBarrier(1, &barrier);
+    ID3D12Resource* copy_source = rt;
+    if (resolved) {
+        D3D12_RESOURCE_BARRIER to_resolve{};
+        to_resolve.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_resolve.Transition.pResource = rt;
+        to_resolve.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        to_resolve.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        to_resolve.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &to_resolve);
+        cmd->ResolveSubresource(resolved, 0, rt, 0, rt_desc.Format);
+        D3D12_RESOURCE_BARRIER to_copy{};
+        to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_copy.Transition.pResource = resolved;
+        to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &to_copy);
+        copy_source = resolved;
+    } else {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = rt;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &barrier);
+    }
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource = rb;
@@ -35112,7 +35567,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     dst.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(row_pitch);
 
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = rt;
+    src.pResource = copy_source;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
     cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
@@ -35650,6 +36105,8 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoPreloadCancelled = preload.cancelled;
     out_stats->PsoPreloadAdmittedBytes = preload.admitted_bytes;
     out_stats->PsoPreloadStopReason = static_cast<uint64_t>(preload.stop);
+    out_stats->PsoPreloadHostBuilt = preload.host_pso_built;
+    out_stats->PsoPreloadIdentityRefused = preload.identity_refused;
     if (dev.backend != nullptr) {
         const blackwall::rdna2::LiftCache* lift_cache = dev.backend->LiftCacheIfCreated();
         if (lift_cache != nullptr) {
