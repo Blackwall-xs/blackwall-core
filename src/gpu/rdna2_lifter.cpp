@@ -12418,9 +12418,9 @@ Status LiftRdna2ToDxil(
                         // the lanes' own compare bits.  A pixel program's lanes
                         // outside the active mask (its quad helper lanes) test
                         // their own value: the reduction of a single lane is
-                        // its own bit (the reduction is idempotent), so their
-                        // predicate is OR'ed in beside the reduction over the
-                        // active lanes and they leave through the normal exit.
+                        // its own bit (the reduction is idempotent), so the
+                        // condition selects the active lanes' reduction and
+                        // leaves helper lanes their own predicate bit.
                         const dxil::V lane = guest_lane_at(cur);
                         const dxil::V low_shift =
                             mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(31u));
@@ -12453,17 +12453,14 @@ Status LiftRdna2ToDxil(
                                                mod.I32(0u));
                         };
                         auto pick_exec_word = [&]() -> dxil::V {
-                            dxil::V word = exec_dword_at(cur, 0u);
+                            dxil::V word = exec_dword_at(b, 0u);
                             if (mask_dwords > 1u) {
-                                word = mod.EmitSelect(cur, upper, exec_dword_at(cur, 1u), word);
+                                word = mod.EmitSelect(cur, upper, exec_dword_at(b, 1u), word);
                             }
                             return word;
                         };
                         const dxil::V own = lane_bit_of(pick_word(kOperandVcc));
                         const dxil::V active_bit = lane_bit_of(pick_exec_word());
-                        const dxil::V helper = mod.EmitBin(
-                            cur, dxil::Bin::And, own,
-                            mod.EmitBin(cur, dxil::Bin::Xor, active_bit, mod.Bool(true)));
                         const dxil::V active_pred =
                             mod.EmitBin(cur, dxil::Bin::And, own, active_bit);
                         auto wave_any = [&](dxil::V predicate) -> dxil::V {
@@ -12474,8 +12471,7 @@ Status LiftRdna2ToDxil(
                                 mod.EmitExtract(cur, ballot, 1u));
                             return mod.EmitCmp(cur, dxil::pred::kNe, both, mod.I32(0u));
                         };
-                        cond = mod.EmitBin(cur, dxil::Bin::Or, wave_any(active_pred),
-                                           wave_any(helper));
+                        cond = mod.EmitSelect(cur, active_bit, wave_any(active_pred), own);
                         ++helper_lane_exit_tests;
                     }
                 } else {

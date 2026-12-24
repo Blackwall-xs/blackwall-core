@@ -56,6 +56,7 @@ constexpr uint32_t kSoppEndpgm = 0x001;
 constexpr uint32_t kSoppCbranchScc0 = 0x004;
 constexpr uint32_t kSoppCbranchScc1 = 0x005;
 constexpr uint32_t kSoppCbranchVccz = 0x006;
+constexpr uint32_t kSoppCbranchVccnz = 0x007;
 // VOP1.
 constexpr uint32_t kVop1MovB32 = 0x001;
 // VOP2.
@@ -156,7 +157,7 @@ NativeProgram PixelProgram(const std::vector<uint8_t>& code) {
 /// exit:
 ///   exp mrt0, v0
 ///   endpgm
-std::vector<uint8_t> HelperLaneLoopCode() {
+std::vector<uint8_t> HelperLaneLoopCode(uint32_t exit_op = kSoppCbranchVccz) {
     Asm a;
     a.sop1(kSop1WqmB64, 126u, 126u);       // s_wqm_b64 exec, exec
     a.sop1(kSop1MovB32, 0u, Inline(0u));   // s0 = 0
@@ -166,7 +167,7 @@ std::vector<uint8_t> HelperLaneLoopCode() {
     a.vop1(kVop1MovB32, 1u, Sgpr(5u));     // v_mov_b32 v1, s5
     a.vop2(kVop2AddF32, 0u, Vgpr(0u), 1u); // v_add_f32 v0, v0, v1
     a.vopc(kVopcLtF32, Vgpr(0u), 1u);      // v_cmp_lt_f32 vcc, v0, v1
-    const Asm::Branch leave = a.sopp(kSoppCbranchVccz);
+    const Asm::Branch leave = a.sopp(exit_op);
     a.sop2(kSop2AddI32, 0u, 0u, Inline(1u));
     a.sopc(kSopcCmpLtU32, 0u, 1u);
     const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);
@@ -292,6 +293,32 @@ int main() {
         SX_CHECK(again_dxbc == control_dxbc);
         SX_CHECK(again_report.helper_lane_exit_tests == 0u);
         SX_CHECK(pattern_dxbc != control_dxbc);
+    }
+
+    // 2b. Both polarities and the paired wave64 mask dwords lower the same
+    //     helper-lane-private exit test and validate.  The vccnz form carries
+    //     the inverted branch condition through the same active-lane select,
+    //     and a live wave64 program reads both EXEC dwords of its block.
+    for (const uint32_t exit_op : {kSoppCbranchVccz, kSoppCbranchVccnz}) {
+        std::vector<uint8_t> polarity_dxbc;
+        LiftReport polarity_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(
+                     PixelProgram(HelperLaneLoopCode(exit_op)), polarity_dxbc,
+                     Unoptimized(), &polarity_report)
+                     .ok());
+        SX_CHECK(Validates(polarity_dxbc, "the helper-lane loop exit polarity"));
+        SX_CHECK(polarity_report.helper_lane_exit_tests == 1u);
+    }
+    {
+        NativeProgram wave64 = PixelProgram(HelperLaneLoopCode());
+        wave64.wave64 = true;
+        std::vector<uint8_t> wave64_dxbc;
+        LiftReport wave64_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(wave64, wave64_dxbc, Unoptimized(),
+                                                  &wave64_report)
+                     .ok());
+        SX_CHECK(Validates(wave64_dxbc, "the wave64 helper-lane loop exit"));
+        SX_CHECK(wave64_report.helper_lane_exit_tests == 1u);
     }
 
     // 3. The counter appears in the existing loop report line, and the report
