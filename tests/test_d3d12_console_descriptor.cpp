@@ -924,6 +924,83 @@ int TestAddressSrvPlan() {
     return 0;
 }
 
+// Issue #1103, device-free: a console view heap above the host limit and backed
+// by title memory is mirrored, and its handles are indexed from the base the
+// title registered. The handle at its CPU start names console slot 0 through the
+// guest descriptor range (never through the virtual base the lookup used to
+// read), the mirror places that slot in the pool and consumes it, and the
+// translated host handle lies inside the host heap's CPU range while the
+// untranslated title-memory address does not.
+int TestMirroredTitleMemoryHandleDeviceFree() {
+    using blackwall::gpu::ConsoleDescriptorHeapPlan;
+    using blackwall::gpu::DescriptorMirror;
+    using blackwall::gpu::DescriptorMirrorStats;
+    using blackwall::gpu::GuestDescriptorHandleSlot;
+    using blackwall::gpu::HostDescriptorHandleInRange;
+    using blackwall::gpu::PlanConsoleDescriptorHeap;
+
+    constexpr uint32_t kConsoleSlots = 5000;
+    constexpr uint32_t kHostLimit = 64;
+    constexpr uint32_t kIncrement = 32;
+    const ConsoleDescriptorHeapPlan plan =
+        PlanConsoleDescriptorHeap(kConsoleSlots, true, true, false, kHostLimit, 0u);
+    SX_CHECK(plan.mirrored);
+    SX_CHECK_EQ(plan.host_descriptors, kHostLimit);
+    SX_CHECK_EQ(plan.pool_slots, kHostLimit - blackwall::gpu::kDescriptorNullBankSlots);
+
+    // The title-memory base the heap's start handle answers and the guest
+    // descriptor range the title's arithmetic spans, beside the virtual base
+    // the old lookup tested.
+    const uint64_t title_memory = 0x0000010000000000ull;
+    const uint64_t guest_end =
+        title_memory + static_cast<uint64_t>(kConsoleSlots) * kIncrement;
+    const uint64_t virtual_begin = 0x40000000ull;
+    const uint64_t virtual_end =
+        virtual_begin + static_cast<uint64_t>(kConsoleSlots) * kIncrement;
+    const uint64_t host_begin = 0x0000020000000000ull;
+
+    uint32_t slot = 0xFFFFFFFFu;
+    SX_CHECK(GuestDescriptorHandleSlot(title_memory, title_memory, guest_end, kIncrement, slot));
+    SX_CHECK_EQ(slot, 0u);
+    uint32_t ignored = 0;
+    SX_CHECK(!GuestDescriptorHandleSlot(title_memory, virtual_begin, virtual_end, kIncrement,
+                                        ignored));
+    SX_CHECK(GuestDescriptorHandleSlot(
+        title_memory + 100ull * kIncrement, title_memory, guest_end, kIncrement, slot));
+    SX_CHECK_EQ(slot, 100u);
+    SX_CHECK(!GuestDescriptorHandleSlot(guest_end, title_memory, guest_end, kIncrement, ignored));
+
+    // The mirror places that slot and consumes it.
+    DescriptorMirror mirror(kConsoleSlots, plan.pool_slots,
+                            blackwall::gpu::kDescriptorMirrorShardCount, false);
+    SX_CHECK_EQ(mirror.Stats().writes, 0ull);
+    SX_CHECK_EQ(mirror.Stats().host_slots_in_use, 0ull);
+    SX_CHECK(GuestDescriptorHandleSlot(title_memory, title_memory, guest_end, kIncrement, slot));
+    const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+    SX_CHECK(target.host_slot != blackwall::gpu::kInvalidDescriptorSlot);
+    SX_CHECK(target.host_slot < plan.pool_slots);
+    mirror.CommitWrite(slot);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_CHECK_EQ(stats.writes, 1ull);
+    SX_CHECK_EQ(stats.host_slots_in_use, 1ull);
+
+    // The translated handle is inside the host heap's CPU range; the
+    // untranslated title-memory address and anything past the host range are
+    // not, so the write path refuses and counts them.
+    const uint64_t host_handle =
+        host_begin + static_cast<uint64_t>(target.host_slot) * kIncrement;
+    SX_CHECK(HostDescriptorHandleInRange(host_handle, host_begin, plan.host_descriptors,
+                                         kIncrement));
+    SX_CHECK(HostDescriptorHandleInRange(host_begin, host_begin, plan.host_descriptors,
+                                         kIncrement));
+    SX_CHECK(!HostDescriptorHandleInRange(title_memory, host_begin, plan.host_descriptors,
+                                          kIncrement));
+    SX_CHECK(!HostDescriptorHandleInRange(
+        host_begin + static_cast<uint64_t>(plan.host_descriptors) * kIncrement, host_begin,
+        plan.host_descriptors, kIncrement));
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // F27: the COM descriptor heap proxy
 // ---------------------------------------------------------------------------
@@ -1205,6 +1282,125 @@ int TestMirroredComDescriptorHeap() {
         SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(guest_device, &none), -1);
         SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(nullptr, &none), -1);
     }
+    SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+}
+
+// Issue #1103, live on the software adapter: a console heap backed by title
+// memory and above the 64-slot host limit is served through the mirror (issue
+// #531) and answers its CPU start with the title's registered storage. A
+// descriptor write at that start must translate through the mirror's guest
+// descriptor range into a host slot the mirror consumes, instead of forwarding
+// the title-memory address to the driver. A handle outside every registered heap
+// is refused, counted and never reaches a host view write.
+int TestMirroredTitleMemoryHeapWrite() {
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+
+    const uintptr_t increment = static_cast<uintptr_t>(CallComSlot(
+        guest_device, kDeviceSlotGetDescriptorIncrement,
+        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+    SX_CHECK(increment != 0);
+
+    struct ConsoleHeapDesc {
+        uint32_t Type;
+        uint32_t NumDescriptors;
+        uint32_t ShaderVisible;
+        uint32_t NodeMask;
+        uint64_t RecordBase;
+        uint64_t RecordBytes;
+    };
+    constexpr uint32_t kConsoleSlots = 5000;
+    std::vector<uint8_t> records(static_cast<size_t>(kConsoleSlots) * increment + 64u);
+    const uint64_t record_base =
+        (reinterpret_cast<uintptr_t>(records.data()) + 0xFu) & ~uintptr_t{0xFu};
+    ConsoleHeapDesc title_desc{};
+    title_desc.Type = 0;  // CBV/SRV/UAV
+    title_desc.NumDescriptors = kConsoleSlots;
+    title_desc.ShaderVisible = 1;
+    title_desc.NodeMask = 0;
+    title_desc.RecordBase = record_base;
+    title_desc.RecordBytes = static_cast<uint64_t>(kConsoleSlots) * increment;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                            reinterpret_cast<uintptr_t>(&title_desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&heap)),
+                0);
+    SX_CHECK(heap != nullptr);
+
+    // The heap is above the 64-slot host limit and pools the 59 slots before
+    // the typed null bank; its start handle is the registered storage base.
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Mirrored, 1u);
+    SX_CHECK_EQ(stats.ConsoleSlots, kConsoleSlots);
+    SX_CHECK_EQ(stats.HostSlots, 59u);
+    SX_CHECK_EQ(stats.Writes, 0ull);
+    SX_CHECK_EQ(stats.HostSlotsInUse, 0ull);
+    SX_CHECK_EQ(static_cast<uint64_t>(CallComSlot(heap, kHeapSlotGetCPUStart)), record_base);
+    D3D12XBOX_DESCRIPTOR_RANGE range{};
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorRange(heap, &range), 0);
+    SX_CHECK_EQ(range.First, record_base);
+    SX_CHECK_EQ(range.End,
+                record_base + static_cast<uint64_t>(kConsoleSlots) * increment);
+    SX_CHECK_EQ(range.Increment, static_cast<uint64_t>(increment));
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+    null_srv.Format = DXGI_FORMAT_R32_UINT;
+    null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_srv.Buffer.NumElements = 0;
+
+    // The handle at the heap's CPU start names console slot 0 of the guest
+    // descriptor range and translates to a host slot the mirror consumes.
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&null_srv), record_base),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Writes, 1ull);
+    SX_CHECK_EQ(stats.HostSlotsInUse, 1ull);
+    SX_CHECK_EQ(stats.PoolExhaustions, 0ull);
+
+    // A later handle in the same storage names that console slot, so the index
+    // is computed from the guest range and not from the virtual base.
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&null_srv),
+                            record_base + 100ull * increment),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Writes, 2ull);
+    // The pool is spread over 64 shards, so the second console slot can land
+    // on a shard whose one slot recycles the first: the host slots in use is
+    // at least one and never more than the two slots written.
+    SX_CHECK(stats.HostSlotsInUse >= 1ull);
+    SX_CHECK(stats.HostSlotsInUse <= 2ull);
+    const uint64_t in_use_after_two = stats.HostSlotsInUse;
+
+    // A handle outside every registered heap is refused, counted and never
+    // reaches a host view write.
+    const uint64_t refused_before = D3D12XboxGetDescriptorHandleRefusalCount();
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&null_srv),
+                            record_base + static_cast<uint64_t>(kConsoleSlots) * increment),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetDescriptorHandleRefusalCount(), refused_before + 1ull);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Writes, 2ull);
+    SX_CHECK_EQ(stats.HostSlotsInUse, in_use_after_two);
+
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotGetDeviceRemovedReason),
+                static_cast<intptr_t>(0));
+
+    SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
     SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     return 0;
@@ -2097,7 +2293,9 @@ int main() {
     if (TestBufferSrvPlan() != 0) return 1;
     if (TestAddressSrvPlan() != 0) return 1;
     if (TestLiveHeapWrites() != 0) return 1;
+    if (TestMirroredTitleMemoryHandleDeviceFree() != 0) return 1;
     if (TestMirroredComDescriptorHeap() != 0) return 1;
+    if (TestMirroredTitleMemoryHeapWrite() != 0) return 1;
     if (TestBulkDescriptorCopyThroughMirror() != 0) return 1;
     if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
     if (TestAddressSrvLiveOnWarp() != 0) return 1;
