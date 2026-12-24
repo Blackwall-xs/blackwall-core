@@ -189,6 +189,50 @@ void TestJsonEscapesText() {
     SX_REQUIRE(Contains(json, "line one\\nline two\\ttabbed"));
 }
 
+void TestHostIdentityFieldsAndBuildObject() {
+    // Issue #1158: the report carries the adapter driver and runtime versions
+    // and the configure-time build identity object when present.
+    TitleMeasurement measurement = SampleTitle();
+    measurement.adapters[0].driver_version = "32.0.31013.0";
+    measurement.adapters[0].d3d12_core_version = "10.0.22621.1";
+    measurement.adapters[0].agility_sdk_version = "620";
+    measurement.build_identity.present = true;
+    measurement.build_identity.commit = "ec46cd86";
+    measurement.build_identity.dirty = false;
+    measurement.build_identity.build_type = "Release";
+    measurement.build_identity.compiler = "MSVC 19.44.35230";
+    measurement.build_identity.date = "2026-12-24T00:00:00Z";
+
+    std::string json;
+    SX_REQUIRE(WriteTitleJson(measurement, json).ok());
+    SX_REQUIRE(Contains(json, "\"driver_version\": \"32.0.31013.0\""));
+    SX_REQUIRE(Contains(json, "\"d3d12_core_version\": \"10.0.22621.1\""));
+    SX_REQUIRE(Contains(json, "\"agility_sdk_version\": \"620\""));
+    SX_REQUIRE(Contains(json, "\"build_identity\": {"));
+    SX_REQUIRE(Contains(json, "\"commit\": \"ec46cd86\""));
+    SX_REQUIRE(Contains(json, "\"dirty\": false"));
+    SX_REQUIRE(Contains(json, "\"build_type\": \"Release\""));
+    SX_REQUIRE(Contains(json, "\"compiler\": \"MSVC 19.44.35230\""));
+    SX_REQUIRE(Contains(json, "\"date\": \"2026-12-24T00:00:00Z\""));
+
+    std::string text;
+    SX_REQUIRE(WriteTitleText(measurement, text).ok());
+    SX_REQUIRE(Contains(text, "host runtime identity"));
+    SX_REQUIRE(Contains(text, "driver_version"));
+    SX_REQUIRE(Contains(text, "32.0.31013.0"));
+    SX_REQUIRE(Contains(text, "d3d12_core_version"));
+    SX_REQUIRE(Contains(text, "agility_sdk_version"));
+    SX_REQUIRE(Contains(text, "build_identity: commit=ec46cd86"));
+
+    // An older report without the additive build identity keeps its shape:
+    // the object is omitted, while the adapter version fields are additive.
+    TitleMeasurement older = SampleTitle();
+    std::string older_json;
+    SX_REQUIRE(WriteTitleJson(older, older_json).ok());
+    SX_REQUIRE(!Contains(older_json, "\"build_identity\":"));
+    SX_REQUIRE(Contains(older_json, "\"driver_version\": \"\""));
+}
+
 void TestJsonWritesNullForNonFinite() {
     TitleMeasurement measurement = SampleTitle();
     measurement.adapters[0].frame_time.mean_ms = std::nan("");
@@ -425,6 +469,7 @@ int main() {
     TestCompareNamesTheRungDifference();
     TestCompareGuardsTheRatio();
     TestJsonReport();
+    TestHostIdentityFieldsAndBuildObject();
     TestJsonEscapesText();
     TestJsonWritesNullForNonFinite();
     TestReportRefusals();

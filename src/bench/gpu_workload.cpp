@@ -38,6 +38,7 @@
 
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/d3d12_core_probe.h"
 #endif
 
 namespace blackwall::bench::detail {
@@ -2383,6 +2384,64 @@ void AccumulateGpuFrame(GpuWorkloadReport& report, const GpuFrameResult& frame) 
     if (report.checksum == 0 && frame.checksum != 0) {
         report.checksum = frame.checksum;
     }
+}
+
+HostRuntimeIdentity ProbeHostRuntimeIdentity(const std::string& adapter_description) {
+    HostRuntimeIdentity identity;
+#if defined(_WIN32)
+    // Module and announcement probe from the existing preflight probe.
+    D3D12CoreCapabilities caps;
+    if (ProbeD3D12Core(caps).ok()) {
+        identity.d3d12_core_version = caps.core_version;
+        if (caps.agility.announced && caps.agility.sdk_version != 0) {
+            identity.agility_sdk_version = std::to_string(caps.agility.sdk_version);
+        }
+    }
+    // Adapter driver version from DXGI's UMD version, the same probe the
+    // conformance runner reads. Match the adapter by its description.
+    if (!adapter_description.empty()) {
+        IDXGIFactory1* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr) {
+            for (UINT index = 0;; ++index) {
+                IDXGIAdapter1* adapter = nullptr;
+                const HRESULT enumerated = factory->EnumAdapters1(index, &adapter);
+                if (enumerated == DXGI_ERROR_NOT_FOUND) {
+                    break;
+                }
+                if (FAILED(enumerated) || adapter == nullptr) {
+                    if (adapter != nullptr) {
+                        adapter->Release();
+                    }
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                const bool matches = SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                                     NarrowWide(desc.Description) == adapter_description;
+                if (matches) {
+                    LARGE_INTEGER version{};
+                    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice),
+                                                               &version))) {
+                        const uint64_t raw = static_cast<uint64_t>(version.QuadPart);
+                        char text[64] = {};
+                        std::snprintf(text, sizeof(text), "%u.%u.%u.%u",
+                                      static_cast<unsigned>((raw >> 48) & 0xFFFFu),
+                                      static_cast<unsigned>((raw >> 32) & 0xFFFFu),
+                                      static_cast<unsigned>((raw >> 16) & 0xFFFFu),
+                                      static_cast<unsigned>(raw & 0xFFFFu));
+                        identity.driver_version = text;
+                    }
+                    adapter->Release();
+                    break;
+                }
+                adapter->Release();
+            }
+            factory->Release();
+        }
+    }
+#else
+    (void)adapter_description;
+#endif
+    return identity;
 }
 
 }  // namespace blackwall::bench::detail
