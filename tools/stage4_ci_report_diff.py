@@ -25,6 +25,7 @@ Usage:
         [--reference LAST_MAIN.json] \
         [--fallback tests/fixtures/stage4/reference.json] \
         [--baseline tools/stage4_baseline.json] \
+        [--min-tolerance-pct FLOOR] \
         [--json diff.json] [--markdown diff.md]
 """
 
@@ -60,7 +61,9 @@ def choose_reference(reference_path, fallback_path):
     return None, None
 
 
-def build_diff_command(diff_tool, before, after, baseline, json_path, markdown_path):
+def build_diff_command(
+    diff_tool, before, after, baseline, json_path, markdown_path, min_tolerance_pct=None
+):
     """Build the stage4_report_diff.py argument vector for one comparison."""
     command = [
         sys.executable,
@@ -72,6 +75,8 @@ def build_diff_command(diff_tool, before, after, baseline, json_path, markdown_p
     ]
     if baseline:
         command.extend(["--baseline", baseline])
+    if min_tolerance_pct is not None:
+        command.extend(["--min-tolerance-pct", repr(min_tolerance_pct)])
     if json_path:
         command.extend(["--json", json_path])
     if markdown_path:
@@ -98,6 +103,13 @@ def main(argv=None):
         "--baseline",
         default=None,
         help="Optional baseline JSON passed through to tools/stage4_report_diff.py.",
+    )
+    parser.add_argument(
+        "--min-tolerance-pct",
+        dest="min_tolerance_pct",
+        type=float,
+        default=None,
+        help="Shared-runner noise floor passed to tools/stage4_report_diff.py.",
     )
     parser.add_argument("--json", dest="json_path", default=None, help="Write the JSON diff here.")
     parser.add_argument(
@@ -127,6 +139,7 @@ def main(argv=None):
         args.baseline,
         args.json_path,
         args.markdown_path,
+        args.min_tolerance_pct,
     )
     return subprocess.call(command)
 

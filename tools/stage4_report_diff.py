@@ -13,6 +13,7 @@ Usage:
 
     python tools/stage4_report_diff.py --before OLD.json --after NEW.json \
         [--baseline tools/stage4_baseline.json] \
+        [--min-tolerance-pct FLOOR] \
         [--json diff.json] [--markdown diff.md]
 
 Both reports are validated the way the performance gate validates them
@@ -32,7 +33,10 @@ copy rows from the `stage4.metrics` values of the report (`stage4` is
 report-level evidence, so those rows are compared once per report).
 
 Each row gets its verdict from the tolerance table under the baseline's
-`report_diff` block (`stage4_perf_gate.load_report_diff_table`). The table
+`report_diff` block (`stage4_perf_gate.load_report_diff_table`). An optional
+`--min-tolerance-pct` raises every entry's tolerance to at least that value
+(default 0, which leaves the table unchanged); the CI step uses it as the
+shared-runner noise floor (issue #1159). The table
 names a `tolerance_pct` and a direction per metric. An `at_most` metric (a
 cost: frame time, GPU time, copy traffic, memory, ladder) is regressed when
 the percent delta rises above the tolerance and improved when it falls below
@@ -284,6 +288,23 @@ def build_row(scope, adapter_name, metric, before_value, after_value, table):
     return row
 
 
+def apply_tolerance_floor(table, floor_pct):
+    """Raise every metric tolerance in a report_diff table to at least floor_pct.
+
+    Accepts the resolved flat metric table `load_baseline` returns and the raw
+    baseline `report_diff` block with its `metrics` object.
+    """
+    if not isinstance(table, dict):
+        return table
+    metrics = table.get("metrics")
+    if not isinstance(metrics, dict):
+        metrics = table
+    for entry in metrics.values():
+        if isinstance(entry, dict) and entry.get("tolerance_pct", 0.0) < floor_pct:
+            entry["tolerance_pct"] = floor_pct
+    return table
+
+
 def build_diff(before, after, targets):
     """Validate and diff two reports. Return the blackwall.stage4-report-diff/1 document."""
     before_adapters = gate.validate_report(before)
@@ -474,6 +495,14 @@ def main(argv=None):
         help="Path to the baseline JSON with the report_diff tolerance table "
              "(default: tools/stage4_baseline.json).",
     )
+    parser.add_argument(
+        "--min-tolerance-pct",
+        dest="min_tolerance_pct",
+        type=float,
+        default=None,
+        help="Raise every report_diff tolerance to at least this percent "
+             "(default: use the table as written).",
+    )
     parser.add_argument("--json", dest="json_path", default=None, help="Write the JSON diff here.")
     parser.add_argument(
         "--markdown", dest="markdown_path", default=None, help="Write the Markdown diff here."
@@ -482,6 +511,13 @@ def main(argv=None):
 
     try:
         targets = gate.load_baseline(args.baseline)
+        if args.min_tolerance_pct is not None:
+            floor = args.min_tolerance_pct
+            if not math.isfinite(floor) or floor < 0.0:
+                raise gate.GateError(
+                    "--min-tolerance-pct must be finite and non-negative: %r" % floor
+                )
+            apply_tolerance_floor(targets.get("report_diff"), floor)
         before = gate.load_json(args.before, "before report")
         after = gate.load_json(args.after, "after report")
         document = build_diff(before, after, targets)

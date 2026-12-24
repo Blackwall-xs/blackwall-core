@@ -1,7 +1,7 @@
 {
   "schema": "blackwall.bench.title/1",
   "title_id": "blackwall-synthetic",
-  "build": "slower-build",
+  "build": "regressed-build",
   "host": "windows / 2 logical cpus / 8192 MiB ram",
   "arms": [
     "workload"
@@ -29,12 +29,12 @@
       },
       "frame_time": {
         "frames": 60,
-        "mean_ms": 44.0,
-        "p95_ms": 66.0,
-        "p99_ms": 82.0
+        "mean_ms": 70.8,
+        "p95_ms": 110.0,
+        "p99_ms": 137.6
       },
-      "rendered_fps": 22.7,
-      "presented_fps": 22.7,
+      "rendered_fps": 14.1,
+      "presented_fps": 14.1,
       "copies": {
         "bytes_per_frame_mean": 33554432.0
       },

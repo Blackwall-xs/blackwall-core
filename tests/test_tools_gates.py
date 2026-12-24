@@ -2961,6 +2961,7 @@ class TestStage4ReportDiffCi(unittest.TestCase):
         self.assertIn("--after stage4-bench.json", run)
         self.assertIn("--reference stage4-reference/stage4-bench.json", run)
         self.assertIn("--fallback tests/fixtures/stage4/reference.json", run)
+        self.assertIn("--min-tolerance-pct 90", run)
         self.assertIn("--json stage4-bench-diff.json", run)
         self.assertIn("--markdown stage4-bench-diff.md", run)
         condition = step["if"]
@@ -3007,6 +3008,7 @@ class TestStage4ReportDiffCi(unittest.TestCase):
             result = self._run_wrapper([
                 "--after", self.REGRESSED,
                 "--reference", self.REFERENCE,
+                "--min-tolerance-pct", "90",
                 "--json", json_path,
                 "--markdown", markdown_path,
             ])
@@ -3017,6 +3019,30 @@ class TestStage4ReportDiffCi(unittest.TestCase):
             self.assertGreater(document["counts"]["regressed"], 0)
             with open(markdown_path, "r", encoding="utf-8") as handle:
                 self.assertIn("regressed", handle.read())
+
+    def test_ci_tolerance_floor_absorbs_the_shared_runner_noise_band(self):
+        fixtures = os.path.join(REPO_ROOT, "tests", "fixtures", "stage4-report-diff")
+        before = os.path.join(fixtures, "before.json")
+        after = os.path.join(fixtures, "after-slower-p95.json")
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            strict = self._run_wrapper([
+                "--after", after,
+                "--reference", before,
+                "--json", json_path,
+            ])
+            self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+            relaxed = self._run_wrapper([
+                "--after", after,
+                "--reference", before,
+                "--min-tolerance-pct", "90",
+                "--json", json_path,
+            ])
+            self.assertEqual(relaxed.returncode, 0, relaxed.stdout + relaxed.stderr)
+            with open(json_path, "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            self.assertEqual(document["counts"]["regressed"], 0)
+            self.assertEqual(document["rows"][0]["tolerance_pct"], 90.0)
 
     def test_fallback_fixture_is_used_when_the_fetched_reference_is_absent(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3056,6 +3082,7 @@ class TestStage4ReportDiffCi(unittest.TestCase):
             text = handle.read()
         self.assertIn("tools/stage4_ci_report_diff.py", text)
         self.assertIn("stage4-bench-diff", text)
+        self.assertIn("--min-tolerance-pct", text)
         self.assertIn("retention", text.lower())
 
 
