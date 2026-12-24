@@ -1179,6 +1179,44 @@ int main() {
         }
     }
 
+    // --- Issue #1155: cache_dir resolves the warm cache directory ---
+    {
+        UnsetEnvVar("BLACKWALL_PIPELINE_BOOK");
+        const std::string path = TempProfilePath("CACHEDIR1155");
+        WriteProfile(path, "{\"version\": 1, \"cache_dir\": \"profile-warm-cache\"}");
+        blackwall::TitleProfile profile;
+        SX_REQUIRE(blackwall::LoadTitleProfile(path, profile).ok());
+        SX_REQUIRE(profile.cache_dir.has_value() && *profile.cache_dir == "profile-warm-cache");
+
+        // The profile key resolves before the run directory and publishes when
+        // no caller value exists.
+        SX_REQUIRE(blackwall::ResolveWarmCacheDirectory(profile, "run/dir") ==
+                   "profile-warm-cache");
+        SX_REQUIRE(blackwall::PublishWarmCacheDirectory(profile, "run/dir"));
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_PIPELINE_BOOK") == "profile-warm-cache");
+
+        // A caller value wins over the profile and is never overwritten.
+        SetEnvVar("BLACKWALL_PIPELINE_BOOK", "caller/dir");
+        SX_REQUIRE(blackwall::ResolveWarmCacheDirectory(profile, "run/dir") == "caller/dir");
+        SX_REQUIRE(!blackwall::PublishWarmCacheDirectory(profile, "run/dir"));
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_PIPELINE_BOOK") == "caller/dir");
+
+        // No profile key and no caller value falls back to the run directory.
+        UnsetEnvVar("BLACKWALL_PIPELINE_BOOK");
+        blackwall::TitleProfile empty_profile;
+        SX_REQUIRE(blackwall::ResolveWarmCacheDirectory(empty_profile, "run/dir") == "run/dir");
+        SX_REQUIRE(blackwall::PublishWarmCacheDirectory(empty_profile, "run/dir"));
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_PIPELINE_BOOK") == "run/dir");
+
+        // No source at all leaves the switch unset and the directory empty.
+        UnsetEnvVar("BLACKWALL_PIPELINE_BOOK");
+        SX_REQUIRE(blackwall::ResolveWarmCacheDirectory(empty_profile, "").empty());
+        SX_REQUIRE(!blackwall::PublishWarmCacheDirectory(empty_profile, ""));
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_PIPELINE_BOOK").empty());
+
+        RemoveProfile(path);
+    }
+
 #if defined(_WIN32)
     TestProfileValidateThroughRunner();
 #endif
