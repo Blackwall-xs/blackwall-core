@@ -128,7 +128,6 @@ constexpr uint32_t kKindControllerAxis = 0x00000002u;
 constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0003u));
 constexpr intptr_t kReferenceTooOld = static_cast<intptr_t>(static_cast<int32_t>(0x838A0004u));
 constexpr intptr_t kNoInterface = static_cast<intptr_t>(static_cast<int32_t>(0x80004002u));
-constexpr intptr_t kNotImpl = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 constexpr intptr_t kInvalidArg = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
 constexpr intptr_t kDeviceNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
 
@@ -181,43 +180,6 @@ std::string CaptureStderr(Fn&& run) {
     run();
     return {};
 #endif
-}
-
-// The refusal count in one captured trace line of the named IGameInput method,
-// or -1 when the line is missing.
-int RefusalCountIn(const std::string& text, const char* method) {
-    const size_t at = text.find(std::string("IGameInput::") + method + " (slot ");
-    const size_t hash = at == std::string::npos ? at : text.find("(#", at);
-    if (hash == std::string::npos) return -1;
-    int count = 0;
-    for (size_t i = hash + 2; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
-        count = count * 10 + (text[i] - '0');
-    }
-    return count;
-}
-
-// One IGameInput slot with no offline answer keeps the named counted E_NOTIMPL
-// refusal: it prints its name and slot, and a second call moves the count.
-template <typename Fn>
-bool CheckGiRefusal(int slot, const char* method, Fn&& call) {
-    intptr_t answer = 0;
-    const std::string first = CaptureStderr([&] { answer = call(); });
-    if (answer != kNotImpl) return false;
-    const std::string second = CaptureStderr([&] { answer = call(); });
-    if (answer != kNotImpl) return false;
-#if defined(_WIN32)
-    if (first.find(std::string("IGameInput::") + method + " (slot " + std::to_string(slot) + ",") ==
-            std::string::npos ||
-        first.find(") -> E_NOTIMPL (#") == std::string::npos) {
-        return false;
-    }
-    const int n1 = RefusalCountIn(first, method);
-    if (n1 <= 0 || RefusalCountIn(second, method) != n1 + 1) return false;
-#else
-    (void)slot;
-    (void)method;
-#endif
-    return true;
 }
 
 struct ReadingEvents {
@@ -895,30 +857,54 @@ int main() {
         Call(next2, 2);
         Call(previous1, 2);
 
-        // Every IGameInput slot that stays unimplemented answers the named
-        // counted E_NOTIMPL refusal.
-        void* object_out = nullptr;
-        alignas(8) uint8_t device_id_value[32] = {};
-        SX_CHECK_EQ(Call(input, kGiGetTemporalReading, uint64_t{1}, static_cast<void*>(nullptr), &object_out),
-                    kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiRegisterKeyboardLayoutCallback, static_cast<void*>(nullptr),
-                         static_cast<void*>(nullptr), &OnReading, &system_token),
-                    kNotImpl);
-        // Issue #943: with the switch off both slots keep the named counted
-        // E_NOTIMPL refusal, printed and counted per call.
-        SX_CHECK(CheckGiRefusal(kGiCreateDispatcher, "CreateDispatcher",
-                                [&] { return Call(input, kGiCreateDispatcher, &object_out); }));
-        SX_CHECK(CheckGiRefusal(kGiCreateAggregateDevice, "CreateAggregateDevice", [&] {
-            return Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad}, &object_out);
-        }));
-        SX_CHECK_EQ(Call(input, kGiFindDeviceFromId, static_cast<void*>(device_id_value), &object_out),
-                    kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, static_cast<void*>(nullptr), &object_out), kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformHandle, uintptr_t{0}, &object_out), kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformString, static_cast<void*>(nullptr), &object_out),
-                    kNotImpl);
-        SX_CHECK_EQ(Call(input, kGiEnableOemDeviceSupport, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
-                    kNotImpl);
+        // Issue #1150: with the switch unset the offline-answerable resolution
+        // and dispatcher slots answer from the virtual device model instead of
+        // refusing. GetTemporalReading returns a retained reading at or before
+        // a live timestamp and FindDeviceFromId resolves the pad's 32-byte
+        // device id, and neither slot writes a refusal line or moves the
+        // refusal counter.
+        void* live_reading = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad},
+                         static_cast<void*>(nullptr), &live_reading),
+                    intptr_t{0});
+        SX_CHECK(live_reading != nullptr);
+        const uint64_t live_timestamp = static_cast<uint64_t>(Call(live_reading, kReadGetTimestamp));
+        void* temporal = reinterpret_cast<void*>(0x1);
+        const std::string temporal_trace = CaptureStderr([&] {
+            Call(input, kGiGetTemporalReading, live_timestamp, static_cast<void*>(nullptr), &temporal);
+        });
+        SX_CHECK(temporal != nullptr && temporal != reinterpret_cast<void*>(0x1));
+        SX_CHECK(temporal_trace.find("IGameInput::GetTemporalReading (slot 7,") == std::string::npos);
+        if (temporal && temporal != reinterpret_cast<void*>(0x1)) Call(temporal, 2);
+
+        void* pad_device = nullptr;
+        Call(live_reading, kReadGetDevice, &pad_device);
+        SX_CHECK(pad_device != nullptr);
+        const auto* pad_info = reinterpret_cast<const uint8_t*>(Call(pad_device, kDevGetDeviceInfo));
+        SX_CHECK(pad_info != nullptr);
+        alignas(8) uint8_t pad_id_bytes[32] = {};
+        std::memcpy(pad_id_bytes, pad_info + 0x20, sizeof(pad_id_bytes));
+        void* found_by_id = reinterpret_cast<void*>(0x1);
+        const std::string find_trace = CaptureStderr([&] {
+            Call(input, kGiFindDeviceFromId, static_cast<void*>(pad_id_bytes), &found_by_id);
+        });
+        SX_CHECK(found_by_id == pad_device);
+        SX_CHECK(find_trace.find("IGameInput::FindDeviceFromId (slot 16,") == std::string::npos);
+        if (found_by_id && found_by_id != reinterpret_cast<void*>(0x1)) Call(found_by_id, 2);
+        if (pad_device) Call(pad_device, 2);
+        Call(live_reading, 2);
+
+        // Dispatcher creation and the aggregate device query answer objects
+        // with the switch unset, exactly as with it set.
+        void* dispatcher = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateDispatcher, &dispatcher), intptr_t{0});
+        SX_CHECK(dispatcher != nullptr);
+        if (dispatcher) Call(dispatcher, 2);
+        void* aggregate = nullptr;
+        SX_CHECK_EQ(Call(input, kGiCreateAggregateDevice, uintptr_t{kKindGamepad}, &aggregate),
+                    intptr_t{0});
+        SX_CHECK(aggregate != nullptr);
+        if (aggregate) Call(aggregate, 2);
 
         // The ring is bounded: after 70 further state changes the reference
         // taken before them has fallen out and answers REFERENCE_READING_TOO_OLD.
@@ -943,10 +929,10 @@ int main() {
         Call(oldest, 2);
     }
 
-    // 9. Issue #845: with BLACKWALL_INPUT_DEVICE_SLOTS=1 the remaining offline
-    //    IGameInput slots answer from the virtual device model; the switch off
-    //    already refused them above. Issue #943: the dispatcher and aggregate
-    //    device slots answer under the same switch.
+    // 9. Issue #1150: the offline-answerable IGameInput slots answer from the
+    //    virtual device model whether BLACKWALL_INPUT_DEVICE_SLOTS is unset or
+    //    exact 1; this pass re-checks every resolution, layout, OEM, dispatcher
+    //    and aggregate slot with the switch armed.
     {
         SetDeviceSlotsSwitch("1");
         void* input = reinterpret_cast<void*>(gi);
@@ -1084,9 +1070,9 @@ int main() {
         Call(r_late, 2);
         Call(pad_reading, 2);
 
-        // Issue #943: with the switch armed CreateDispatcher returns a
-        // dispatcher object and CreateAggregateDevice returns an aggregate
-        // device, each released through its own Release.
+        // Issue #943/#1150: CreateDispatcher returns a dispatcher object and
+        // CreateAggregateDevice returns an aggregate device, each released
+        // through its own Release.
         void* dispatcher = nullptr;
         SX_CHECK_EQ(Call(input, kGiCreateDispatcher, &dispatcher), intptr_t{0});
         SX_CHECK(dispatcher != nullptr);

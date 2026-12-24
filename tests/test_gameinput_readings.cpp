@@ -832,14 +832,13 @@ void TestPollPumpSharedRing() {
     SetPollSharedCadence("");
 }
 
-// Issue #943: the dispatcher and aggregate-device slots behind
-// BLACKWALL_INPUT_DEVICE_SLOTS. With the switch armed, CreateDispatcher returns
-// a dispatcher whose queue takes callback deliveries on the virtual device model
-// poll path and drains them in order on Dispatch, and StopCallback drops queued
-// work; CreateAggregateDevice returns a device that presents the union of the
-// virtual gamepad, keyboard and mouse readings. With the switch off both slots
-// answer the named counted E_NOTIMPL refusal and the remaining device refusals
-// still increment their counters.
+// Issue #943/#1150: the dispatcher and aggregate-device slots. CreateDispatcher
+// returns a dispatcher whose queue takes callback deliveries on the virtual
+// device model poll path and drains them in order on Dispatch, and StopCallback
+// drops queued work; CreateAggregateDevice returns a device that presents the
+// union of the virtual gamepad, keyboard and mouse readings. Issue #1150 makes
+// both answers the default with BLACKWALL_INPUT_DEVICE_SLOTS unset as well, and
+// the remaining device refusals still increment their counters.
 struct DispatcherOrderEvents {
     int count = 0;
     uint32_t buttons[8] = {};
@@ -1095,16 +1094,21 @@ void TestGameInputDispatcherAggregate() {
     }
     CHECK_EQ(GameInputDestroy(gi), 0);
 
-    // Switch off: both slots keep the named counted E_NOTIMPL refusal, and the
-    // remaining device refusals still increment their counters.
+    // Issue #1150: with the switch unset both slots answer exactly as with it
+    // armed, and the remaining device refusals still increment their counters.
     SetDeviceSlotsSwitch("");
     uint64_t gi2 = 0;
     CHECK_EQ(GameInputCreate(&gi2), 0);
     void* input2 = reinterpret_cast<void*>(gi2);
     void* refused = reinterpret_cast<void*>(0x1);
-    CHECK_EQ(Call(input2, kGiCreateDispatcher, &refused), kE_NOTIMPL);
+    CHECK_EQ(Call(input2, kGiCreateDispatcher, &refused), intptr_t{0});
+    CHECK(refused != nullptr && refused != reinterpret_cast<void*>(0x1));
+    if (refused && refused != reinterpret_cast<void*>(0x1)) Call(refused, 2);
+    refused = reinterpret_cast<void*>(0x1);
     CHECK_EQ(Call(input2, kGiCreateAggregateDevice, uintptr_t{GAMEINPUT_KIND_GAMEPAD}, &refused),
-             kE_NOTIMPL);
+             intptr_t{0});
+    CHECK(refused != nullptr && refused != reinterpret_cast<void*>(0x1));
+    if (refused && refused != reinterpret_cast<void*>(0x1)) Call(refused, 2);
     reading = nullptr;
     CHECK_EQ(Call(input2, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
                   static_cast<void*>(nullptr), &reading),
