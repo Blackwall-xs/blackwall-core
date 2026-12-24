@@ -165,11 +165,18 @@ struct BLACKWALL_FX_EQUALIZER_PARAMETERS {
 // channels), and every call that faulted or threw and was caught. A chain
 // wider than the console's 8 slots is refused at SetEffectChain with
 // E_INVALIDARG and moves none of these counters. The fallback on any failure
-// is passthrough.
+// is passthrough. Issue #1114 adds the guest-side counters for a chain the
+// host engine refused: GuestPasses counts the 10 ms passes run over a
+// guest-side chain (one per pass and voice) and GuestFailures counts the
+// effect calls that failed during them (a refused lock, a fault, a throw or
+// an output channel count above 8). Both stay zero until a host refuses a
+// chain, and no host effect call is made on that fallback path.
 struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsRun;
     uint64_t EffectsRefused;
     uint64_t EffectsCrashed;
+    uint64_t GuestPasses;
+    uint64_t GuestFailures;
 };
 
 // Silent XAudio2 output fallback record (issue #768): a run whose host audio
