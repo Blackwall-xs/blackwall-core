@@ -133,6 +133,9 @@ bool TornTailAndMalformed(const fs::path& sandbox) {
 
     // A name that escapes the save root or names a metadata file is refused.
     for (const std::string& bad_name : {std::string("2e2e2f736c6f7431"),       // ../slot1
+                                        std::string("2e2e202f736c6f7431"),     // .. /slot1 (trailing space)
+                                        std::string("736c6f74312e20"),         // slot1. (trailing space)
+                                        std::string("736c6f74312e"),           // slot1. (trailing dot)
                                         std::string("2f6162736f6c757465"),      // /absolute
                                         std::string("2e6277736176652d696f2d6a6f75726e616c")}) {
         std::string bad = std::string(blackwall::kSaveIoJournalHeader) + "\n";

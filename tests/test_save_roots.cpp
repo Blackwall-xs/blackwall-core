@@ -704,6 +704,40 @@ bool Win32WriteRedirect(const fs::path& sandbox) {
     CHECK(stats.io_refused == 2u);
     CHECK(stats.io_redirected == 1u);
 
+    // A tail segment ending in a space is malformed: Windows strips the
+    // trailing space on resolution, so ".. " resolves as ".." and walks out
+    // of the save root. The redirect refuses it, leaves the open on the
+    // current translation and counts a refusal.
+    HANDLE space_handle = create_w(L"Q:\\.. \\escape-sp.dat", GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (space_handle != INVALID_HANDLE_VALUE) {
+        CHECK(close_f(space_handle));
+    }
+    CHECK(!fs::exists(save_root / "escape-sp.dat"));
+    CHECK(!fs::exists(save_root / "Saves" / "escape-sp.dat"));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_refused == 3u);
+    CHECK(stats.io_redirected == 1u);
+    CHECK(blackwall::ReadSaveIoJournalFile(journal_path, &records));
+    CHECK(records.size() == 3u);
+
+    // The same for a tail segment ending in a dot: the trailing dot is
+    // stripped on resolution, so the segment must be refused, not redirected.
+    fs::create_directories(package / "Saves" / "dotsave", ec);
+    HANDLE dot_handle = create_w(L"Q:\\Saves\\dotsave.\\slot-dot.dat", GENERIC_WRITE, 0,
+                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dot_handle != INVALID_HANDLE_VALUE) {
+        CHECK(close_f(dot_handle));
+    }
+    CHECK(!fs::exists(save_root / "Saves" / "dotsave."));
+    CHECK(!fs::exists(save_root / "Saves" / "dotsave"));
+    CHECK(fs::exists(package / "Saves" / "dotsave" / "slot-dot.dat"));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_refused == 4u);
+    CHECK(stats.io_redirected == 1u);
+    CHECK(blackwall::ReadSaveIoJournalFile(journal_path, &records));
+    CHECK(records.size() == 3u);
+
     // With the switch off every write keeps the current translation and moves
     // no counter.
     SetEnvVar("BLACKWALL_WIN32_WRITE_SAVE_ROOT", "0");
@@ -717,7 +751,7 @@ bool Win32WriteRedirect(const fs::path& sandbox) {
     CHECK(!fs::exists(save_root / "Saves" / "off.dat"));
     stats = blackwall::SnapshotSaveJournal();
     CHECK(stats.io_redirected == 1u);
-    CHECK(stats.io_refused == 2u);
+    CHECK(stats.io_refused == 4u);
     CHECK(stats.io_writes == 1u);
     CHECK(stats.io_closes == 1u);
 

@@ -357,8 +357,8 @@ SaveJournalParseResult ReadSaveJournalFile(const std::filesystem::path& path,
 namespace {
 
 // A relative path below the save root, `/` separators: no absolute path, no
-// empty or dots-only segment, no drive or stream separator and no metadata
-// marker. A planted or corrupted journal therefore cannot name anything
+// empty or dots-only segment, no segment ending in a dot or a space, no drive
+// or stream separator and no metadata marker. A planted or corrupted journal therefore cannot name anything
 // outside the save root or shadow the shim's own files.
 bool ValidSaveIoRelativeName(const std::string& name) {
     if (name.empty() || name.front() == '/' || name.back() == '/') {
@@ -370,6 +370,7 @@ bool ValidSaveIoRelativeName(const std::string& name) {
         if (end == std::string::npos) end = name.size();
         const std::string segment = name.substr(at, end - at);
         if (segment.empty() || segment == "." || segment == ".." ||
+            segment.back() == '.' || segment.back() == ' ' ||
             segment.find_first_not_of('.') == std::string::npos ||
             segment.find(':') != std::string::npos || segment.find('\\') != std::string::npos ||
             IsSaveMetadataName(segment)) {

@@ -1288,8 +1288,10 @@ std::string NarrowUtf8(const std::wstring& wide) {
 
 // Splits the path below the package root into clean segments. False when the
 // tail is empty or carries a segment the redirect refuses: empty, a dot
-// segment, a segment with a drive, stream or foreign separator character, or a
-// name the save shim reserves as metadata.
+// segment, a segment ending in a dot or a space (Windows strips the trailing
+// character on resolution, so ".. " would walk out of the save root), a
+// segment with a drive, stream or foreign separator character, or a name the
+// save shim reserves as metadata.
 bool CleanRelativeSegments(const std::wstring& tail, std::vector<std::wstring>* segments) {
     if (tail.empty()) {
         return false;
@@ -1301,6 +1303,7 @@ bool CleanRelativeSegments(const std::wstring& tail, std::vector<std::wstring>* 
         if (end == std::wstring::npos) end = tail.size();
         const std::wstring segment = tail.substr(at, end - at);
         if (segment.empty() || segment == L"." || segment == L".." ||
+            segment.back() == L'.' || segment.back() == L' ' ||
             segment.find(L':') != std::wstring::npos ||
             segment.find_first_not_of(L'.') == std::wstring::npos) {
             return false;
