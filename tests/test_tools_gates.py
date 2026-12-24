@@ -29,6 +29,7 @@ import check_gates  # noqa: E402
 import classify_docs_only  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
+import stage4_ci_report_diff  # noqa: E402
 
 
 def make_file(directory, name, content):
@@ -2900,6 +2901,189 @@ class TestStage4ReportDiffTool(unittest.TestCase):
         self.assertIn("tools/stage4_report_diff.py", text)
         self.assertIn("### 6.9", text)
         self.assertIn("report_diff", text)
+
+
+class TestStage4ReportDiffCi(unittest.TestCase):
+    """Issue #1159: the stage4-bench CI job diffs its report against a retained reference."""
+
+    WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml")
+    WRAPPER = os.path.join(TOOLS_DIR, "stage4_ci_report_diff.py")
+    DOC = os.path.join(REPO_ROOT, "docs", "BENCHMARKS.md")
+    FIXTURES = os.path.join(REPO_ROOT, "tests", "fixtures", "stage4")
+    REFERENCE = os.path.join(FIXTURES, "reference.json")
+    REGRESSED = os.path.join(FIXTURES, "regressed.json")
+
+    def _load_workflow(self):
+        with open(self.WORKFLOW, "r", encoding="utf-8") as handle:
+            return yaml.safe_load(handle)
+
+    def _steps(self):
+        workflow = self._load_workflow()
+        return workflow["jobs"]["stage4-bench"]["steps"]
+
+    def _step_by_name(self, name):
+        for step in self._steps():
+            if step.get("name") == name:
+                return step
+        self.fail("stage4-bench job has no step named %r" % name)
+
+    def test_workflow_yaml_parses_and_orders_fetch_diff_and_upload(self):
+        names = [step.get("name") for step in self._steps()]
+        fetch = "Fetch the last successful main bench report reference"
+        diff = "Diff the Stage 4 bench report against the retained reference"
+        upload = "Keep the bench report diff"
+        self.assertIn(fetch, names)
+        self.assertIn(diff, names)
+        self.assertIn(upload, names)
+        retry = "Run the Stage 4 frame loop at the 30 fps tier and gate (up to 3 attempts)"
+        self.assertLess(names.index(retry), names.index(fetch))
+        self.assertLess(names.index(fetch), names.index(diff))
+        self.assertLess(names.index(diff), names.index(upload))
+
+    def test_fetch_step_downloads_the_last_successful_main_bench_report(self):
+        step = self._step_by_name("Fetch the last successful main bench report reference")
+        run = step["run"]
+        self.assertEqual(step["shell"], "bash")
+        self.assertTrue(step.get("continue-on-error"))
+        self.assertIn("gh run list", run)
+        self.assertIn("--workflow ci.yml", run)
+        self.assertIn("--branch main", run)
+        self.assertIn("--status success", run)
+        self.assertIn("gh run download", run)
+        self.assertIn("--name stage4-bench-report", run)
+        self.assertIn("--dir stage4-reference", run)
+        self.assertIn("GH_TOKEN", step["env"])
+
+    def test_diff_step_runs_the_wrapper_with_json_and_markdown(self):
+        step = self._step_by_name("Diff the Stage 4 bench report against the retained reference")
+        run = step["run"]
+        self.assertIn("tools/stage4_ci_report_diff.py", run)
+        self.assertIn("--after stage4-bench.json", run)
+        self.assertIn("--reference stage4-reference/stage4-bench.json", run)
+        self.assertIn("--fallback tests/fixtures/stage4/reference.json", run)
+        self.assertIn("--min-tolerance-pct 90", run)
+        self.assertIn("--json stage4-bench-diff.json", run)
+        self.assertIn("--markdown stage4-bench-diff.md", run)
+        condition = step["if"]
+        self.assertIn("!cancelled()", condition)
+        self.assertIn("hashFiles('stage4-bench.json') != ''", condition)
+
+    def test_upload_step_keeps_both_diff_files(self):
+        step = self._step_by_name("Keep the bench report diff")
+        self.assertEqual(step["with"]["name"], "stage4-bench-diff")
+        self.assertIn("stage4-bench-diff.json", step["with"]["path"])
+        self.assertIn("stage4-bench-diff.md", step["with"]["path"])
+        self.assertIn("always()", step["if"])
+
+    def _run_wrapper(self, args):
+        return subprocess.run(
+            [sys.executable, self.WRAPPER] + args,
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+
+    def test_identical_pair_exits_zero_and_writes_the_diff_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            markdown_path = os.path.join(directory, "diff.md")
+            result = self._run_wrapper([
+                "--after", self.REFERENCE,
+                "--reference", self.REFERENCE,
+                "--json", json_path,
+                "--markdown", markdown_path,
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with open(json_path, "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            self.assertEqual(document["counts"]["regressed"], 0)
+            with open(markdown_path, "r", encoding="utf-8") as handle:
+                self.assertIn("regressed=0", handle.read())
+
+    def test_regressed_pair_fails_the_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            markdown_path = os.path.join(directory, "diff.md")
+            result = self._run_wrapper([
+                "--after", self.REGRESSED,
+                "--reference", self.REFERENCE,
+                "--min-tolerance-pct", "90",
+                "--json", json_path,
+                "--markdown", markdown_path,
+            ])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("FAIL", result.stdout)
+            with open(json_path, "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            self.assertGreater(document["counts"]["regressed"], 0)
+            with open(markdown_path, "r", encoding="utf-8") as handle:
+                self.assertIn("regressed", handle.read())
+
+    def test_ci_tolerance_floor_absorbs_the_shared_runner_noise_band(self):
+        fixtures = os.path.join(REPO_ROOT, "tests", "fixtures", "stage4-report-diff")
+        before = os.path.join(fixtures, "before.json")
+        after = os.path.join(fixtures, "after-slower-p95.json")
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            strict = self._run_wrapper([
+                "--after", after,
+                "--reference", before,
+                "--json", json_path,
+            ])
+            self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+            relaxed = self._run_wrapper([
+                "--after", after,
+                "--reference", before,
+                "--min-tolerance-pct", "90",
+                "--json", json_path,
+            ])
+            self.assertEqual(relaxed.returncode, 0, relaxed.stdout + relaxed.stderr)
+            with open(json_path, "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            self.assertEqual(document["counts"]["regressed"], 0)
+            self.assertEqual(document["rows"][0]["tolerance_pct"], 90.0)
+
+    def test_fallback_fixture_is_used_when_the_fetched_reference_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            missing = os.path.join(directory, "missing-artifact.json")
+            result = self._run_wrapper([
+                "--after", self.REFERENCE,
+                "--reference", missing,
+                "--fallback", self.REFERENCE,
+                "--json", json_path,
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("fallback report", result.stdout)
+            self.assertTrue(os.path.isfile(json_path))
+
+    def test_no_retained_reference_prints_one_named_skip_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            markdown_path = os.path.join(directory, "diff.md")
+            missing = os.path.join(directory, "missing.json")
+            result = self._run_wrapper([
+                "--after", self.REFERENCE,
+                "--reference", missing,
+                "--fallback", os.path.join(directory, "no-fallback.json"),
+                "--json", json_path,
+                "--markdown", markdown_path,
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            self.assertEqual(lines, [stage4_ci_report_diff.SKIP_LINE])
+            self.assertIn("SKIP - no retained reference report", result.stdout)
+            self.assertFalse(os.path.exists(json_path))
+            self.assertFalse(os.path.exists(markdown_path))
+
+    def test_docs_benchmarks_documents_the_ci_diff_and_reference_retention(self):
+        with open(self.DOC, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("tools/stage4_ci_report_diff.py", text)
+        self.assertIn("stage4-bench-diff", text)
+        self.assertIn("--min-tolerance-pct", text)
+        self.assertIn("retention", text.lower())
 
 
 if __name__ == "__main__":
