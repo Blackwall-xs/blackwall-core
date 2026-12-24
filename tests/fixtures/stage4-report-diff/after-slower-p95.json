@@ -1,0 +1,94 @@
+{
+  "schema": "blackwall.bench.title/1",
+  "title_id": "blackwall-synthetic",
+  "build": "build-after",
+  "host": "windows / 2 logical cpus / 8192 MiB ram",
+  "arms": [
+    "workload"
+  ],
+  "adapters": [
+    {
+      "description": "Microsoft Basic Render Driver 10.0",
+      "class": "software",
+      "cache_mode": "warm",
+      "source": "workload",
+      "cache": {
+        "hits": 60,
+        "misses": 0,
+        "entries": 1,
+        "shader_cache": {
+          "hits": 240,
+          "misses": 0,
+          "entries": 4
+        },
+        "pso_cache": {
+          "hits": 240,
+          "misses": 0,
+          "entries": 4
+        }
+      },
+      "frame_time": {
+        "frames": 60,
+        "mean_ms": 20.0,
+        "p95_ms": 34.0,
+        "p99_ms": 32.0
+      },
+      "rendered_fps": 50.0,
+      "presented_fps": 50.0,
+      "copies": {
+        "bytes_per_frame_mean": 33554432.0
+      },
+      "memory": {
+        "measured": true,
+        "peak_rss_bytes": 104857600,
+        "peak_commit_bytes": 209715200
+      },
+      "rungs": []
+    }
+  ],
+  "gpu_time": {
+    "frames": 60,
+    "mean_ms": 8.0,
+    "p95_ms": 12.0,
+    "max_ms": 12.0
+  },
+  "stage4": {
+    "profile": "blackwall-synthetic",
+    "budget_tier": "60fps",
+    "memory_band": "under-4gib",
+    "measured_per_title": true,
+    "targets_met": true,
+    "metrics": [
+      {
+        "metric": "bytes_copied_per_frame",
+        "unit": "bytes",
+        "measured": true,
+        "value": 33554432
+      },
+      {
+        "metric": "peak_rss_bytes",
+        "unit": "bytes",
+        "measured": true,
+        "value": 104857600
+      },
+      {
+        "metric": "peak_commit_bytes",
+        "unit": "bytes",
+        "measured": true,
+        "value": 209715200
+      },
+      {
+        "metric": "ladder_rungs",
+        "unit": "count",
+        "measured": true,
+        "value": 3
+      },
+      {
+        "metric": "ladder_scaled_rungs",
+        "unit": "count",
+        "measured": true,
+        "value": 2
+      }
+    ]
+  }
+}

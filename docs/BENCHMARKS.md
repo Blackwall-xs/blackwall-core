@@ -1221,6 +1221,64 @@ the report without a verdict and exits `0`. The JSON and readable forms are
 the ones of sections 2 and 4. `test_frame_log_report` covers the derived
 numbers, the unmeasured reasons, both tiers and the CLI.
 
+### 6.9 Cross-build report diff
+
+A stored report is judged against fixed ceilings (section 6.6), so a 5 percent
+slowdown against the previous accepted build can pass the gate silently.
+`tools/stage4_report_diff.py` (issue #1116) compares two stored Stage 4 JSON
+reports and gives every metric row an absolute delta, a percent delta and a
+verdict. It is a standard-library, device-free tool and changes no production
+code:
+
+    python tools/stage4_report_diff.py --before OLD.json --after NEW.json \
+        [--baseline tools/stage4_baseline.json] \
+        [--json diff.json] [--markdown diff.md]
+
+Both reports pass the performance gate's own `validate_report` rules (`schema`,
+`title_id`, `adapters[]` with `frame_time.mean_ms` and `frame_time.p99_ms`).
+A pair whose `title_id` differs is refused with exit status 1, and so is a pair
+whose adapter lists differ. A pair whose adapters select different host classes
+(or match no baseline host class) is refused with exit status 3, the gate's
+documented cross-class refusal. The tool exits 1 when any row regresses and 0
+when no row does.
+
+The compared rows are the frame-time rows (`frame_time_mean_ms`,
+`frame_time_p95_ms`, `frame_time_p99_ms`), both rate rows (`rendered_fps`,
+`presented_fps`), the two GPU-time rows (`gpu_time_mean_ms`,
+`gpu_time_p95_ms`), the adapter cache rows (`cache_hits`, `cache_misses`,
+`cache_entries` and the additive `shader_cache` and `pso_cache` hit, miss and
+entry rows when the reports carry them), and the report-level Stage 4 memory
+and copy rows (`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`,
+`ladder_rungs`, `ladder_scaled_rungs`) from the `stage4.metrics` values. The
+frame-time, rate, GPU-time and cache rows are compared once per adapter; the
+memory and copy rows are report-level and compared once per report.
+
+The verdict comes from the tolerance table under the baseline's `report_diff`
+block (issue #1116, validated by `stage4_perf_gate.load_report_diff_table`),
+not from the gate ceilings: the table is a run-to-run noise band. Each row
+names a `tolerance_pct` and a `direction`. An `at_most` cost row (frame times,
+GPU time, copy traffic, memory, ladder) is regressed when the percent delta
+rises above the tolerance and improved when it falls below negative tolerance.
+An `at_least` row (the rates and the cache hit rows) is regressed when the
+percent delta falls below negative tolerance and improved when it rises above
+the tolerance. A delta inside the band is within noise. A metric with no
+tolerance entry (the cache entry counts) is informational and is never
+reported as regressed, and so is a row present in only one report or a row
+whose reference value is zero, because a percent delta has no basis there. The
+shipped table uses a 5 percent band for every listed metric and is the one
+place to change it; a change records the runs it was measured on in the
+baseline's `report_diff.source` field.
+
+The JSON document (`blackwall.stage4-report-diff/1`) and the Markdown table are
+byte-deterministic for the same reports and baseline: rows come in the fixed
+order above and no input path, run time or host detail is written.
+`tests/test_stage4_report_diff.py` covers identical reports (zero regressed
+rows), the slower p95 fixture, a regressed memory row, an improved row,
+within-noise rows, a row with no tolerance entry, a zero reference value, a
+one-sided row, title id and host class refusals, malformed reports and
+byte-deterministic output. Wiring the diff of the stored reports of two builds
+into CI is a named follow-up and is not part of this tool.
+
 ## 7. What this does not prove
 
 - **No title ran.** The frame loop is synthetic: it measures the allocator, the
@@ -1254,10 +1312,12 @@ numbers, the unmeasured reasons, both tiers and the CLI.
   target bytes is clamped to `kMaxBenchPages`, so the largest rungs of a ladder
   can share a range size at the ceiling. The ladder stops describing a larger
   target once it hits the clamp.
-- **No regression tracking.** A report is stored, not compared: watching a
-  series of reports for a change is a later task. The CI job of section 6.5
-  keeps one report per build, which is what a comparison would be able to read,
-  and it does not diff them.
+- **No regression tracking in CI yet.** The CI job of section 6.5 keeps one
+  report per build and does not diff them; `tools/stage4_report_diff.py`
+  (section 6.9, issue #1116) compares two stored reports on demand and gives
+  each row a regressed, improved, within noise or informational verdict against
+  the baseline's `report_diff` tolerance table, and the CI wiring that would
+  run it between two builds is a named follow-up.
 - **The thresholds are a locator, not a claim.** The one built-in profile is
   written with headroom over the M2 recorded ladder, so it catches a run that
   halved, not a run that regressed by a few percent; and it is not enforced on a

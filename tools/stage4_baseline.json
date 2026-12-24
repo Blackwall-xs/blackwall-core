@@ -147,6 +147,83 @@
       }
     }
   },
+  "report_diff": {
+    "source": "Cross-build report diff tolerance table (issue #1116): the run-to-run noise band for tools/stage4_report_diff.py. Each row names a metric, its tolerance percentage and its direction; at_most rows (frame times, GPU time, copy traffic, memory and ladder rows) regress when the percent delta rises above the tolerance, at_least rows (the two rates and the cache hit rows) regress when it falls below negative tolerance, and any delta inside the band is within noise. The table is a noise band for comparing two stored reports, not the gate ceiling of section 6.6; a metric with no entry here (the cache entry counts) is informational and never regressed.",
+    "metrics": {
+      "frame_time_mean_ms": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "frame_time_p95_ms": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "frame_time_p99_ms": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "rendered_fps": {
+        "tolerance_pct": 5.0,
+        "direction": "at_least"
+      },
+      "presented_fps": {
+        "tolerance_pct": 5.0,
+        "direction": "at_least"
+      },
+      "gpu_time_mean_ms": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "gpu_time_p95_ms": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "bytes_copied_per_frame": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "peak_rss_bytes": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "peak_commit_bytes": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "ladder_rungs": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "ladder_scaled_rungs": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "cache_hits": {
+        "tolerance_pct": 5.0,
+        "direction": "at_least"
+      },
+      "cache_misses": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "shader_cache_hits": {
+        "tolerance_pct": 5.0,
+        "direction": "at_least"
+      },
+      "shader_cache_misses": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      },
+      "pso_cache_hits": {
+        "tolerance_pct": 5.0,
+        "direction": "at_least"
+      },
+      "pso_cache_misses": {
+        "tolerance_pct": 5.0,
+        "direction": "at_most"
+      }
+    }
+  },
   "warm_cache": {
     "hotset_floor_pct": 75.0
   }

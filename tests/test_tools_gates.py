@@ -2860,5 +2860,47 @@ class TestWorkflowTimeouts(unittest.TestCase):
             self.assertGreater(job["timeout-minutes"], 0)
 
 
+class TestStage4ReportDiffTool(unittest.TestCase):
+    """Issue #1116: the cross-build Stage 4 report diff tool and its docs."""
+
+    FIXTURES = os.path.join(REPO_ROOT, "tests", "fixtures", "stage4-report-diff")
+    TOOL = os.path.join(TOOLS_DIR, "stage4_report_diff.py")
+    DOC = os.path.join(REPO_ROOT, "docs", "BENCHMARKS.md")
+
+    def test_cli_writes_deterministic_json_and_markdown_on_a_fixture_pair(self):
+        before = os.path.join(self.FIXTURES, "before.json")
+        after = os.path.join(self.FIXTURES, "after-slower-p95.json")
+        with tempfile.TemporaryDirectory() as directory:
+            json_path = os.path.join(directory, "diff.json")
+            markdown_path = os.path.join(directory, "diff.md")
+            result = subprocess.run(
+                [sys.executable, self.TOOL, "--before", before, "--after", after,
+                 "--json", json_path, "--markdown", markdown_path],
+                cwd=REPO_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            with open(json_path, "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            self.assertEqual(document["schema"], "blackwall.stage4-report-diff/1")
+            regressed = [row for row in document["rows"] if row["verdict"] == "regressed"]
+            self.assertEqual([row["metric"] for row in regressed], ["frame_time_p95_ms"])
+            self.assertEqual(regressed[0]["before"], 28)
+            self.assertEqual(regressed[0]["after"], 34)
+            with open(markdown_path, "r", encoding="utf-8") as handle:
+                markdown = handle.read()
+            self.assertIn("frame_time_p95_ms", markdown)
+            self.assertIn("regressed", markdown)
+
+    def test_docs_benchmarks_documents_the_diff_tool_and_tolerance_table(self):
+        with open(self.DOC, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("tools/stage4_report_diff.py", text)
+        self.assertIn("### 6.9", text)
+        self.assertIn("report_diff", text)
+
+
 if __name__ == "__main__":
     unittest.main()
