@@ -257,6 +257,7 @@ BootReport MakeBootReport(const EmulatorConfig& config, const BootModeSettings& 
     BootReport report;
     report.schema = kBootReportSchema;
     report.runner_version = kVersionString;
+    report.build = CurrentBuildIdentity();
     report.exit_class = BootExitClass::BootError;
     report.switches = EffectiveBootSwitches(config, mode);
     return report;
@@ -295,6 +296,17 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "{\n";
     out += "  \"schema\": " + JsonEscape(report.schema) + ",\n";
     out += "  \"runner_version\": " + JsonEscape(report.runner_version) + ",\n";
+    // Issue #1105: additive build identity object, written when the report
+    // carries one; an older document without it keeps its earlier shape.
+    if (report.build.present) {
+        out += "  \"build\": {\n";
+        out += "    \"commit\": " + JsonEscape(report.build.commit) + ",\n";
+        out += "    \"dirty\": " + JsonBool(report.build.dirty) + ",\n";
+        out += "    \"build_type\": " + JsonEscape(report.build.build_type) + ",\n";
+        out += "    \"compiler\": " + JsonEscape(report.build.compiler) + ",\n";
+        out += "    \"date\": " + JsonEscape(report.build.date) + "\n";
+        out += "  },\n";
+    }
     out += "  \"exit_class\": " + JsonEscape(BootExitClassName(report.exit_class)) + ",\n";
     out += "  \"frames_presented\": " + JsonCount(report.frames.presented) + ",\n";
     out += "  \"frames_refused\": " + JsonCount(report.frames.refused) + ",\n";
@@ -492,6 +504,21 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     };
 
     if (!read_string(&doc, "runner_version", &report.runner_version)) return false;
+    // Issue #1105: additive build identity object; an older document without
+    // it parses with an absent identity and a wrong type is refused.
+    const diag::Json* build = doc.Find("build");
+    if (build != nullptr) {
+        if (build->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"build\" is not an object";
+            return false;
+        }
+        report.build.present = true;
+        if (!read_string(build, "commit", &report.build.commit)) return false;
+        if (!read_bool(build, "dirty", &report.build.dirty)) return false;
+        if (!read_string(build, "build_type", &report.build.build_type)) return false;
+        if (!read_string(build, "compiler", &report.build.compiler)) return false;
+        if (!read_string(build, "date", &report.build.date)) return false;
+    }
     if (!read_count(&doc, "frames_presented", &report.frames.presented)) return false;
     if (!read_count(&doc, "frames_refused", &report.frames.refused)) return false;
     if (!read_count(&doc, "frames_missed", &report.frames.missed)) return false;

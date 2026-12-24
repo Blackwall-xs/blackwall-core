@@ -6,6 +6,66 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" BLACKWALL_VERSION_RAW)
 string(STRIP "${BLACKWALL_VERSION_RAW}" BLACKWALL_VERSION_VALUE)
 project(Blackwall VERSION ${BLACKWALL_VERSION_VALUE} LANGUAGES C CXX)
 
+# Issue #1105: stamp a small build identity at configure time into the generated
+# header include/blackwall/build_identity.hpp. The commit is unknown when git is
+# absent or the source tree is not a checkout, the dirty flag is true when git
+# reports a modified or untracked worktree, and the UTC build date honors
+# SOURCE_DATE_EPOCH when it is set. Only the commit, dirty flag, build type,
+# compiler id and version and date are recorded: no user path or machine name.
+set(BLACKWALL_BUILD_COMMIT "unknown")
+set(BLACKWALL_BUILD_DIRTY "false")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _bw_commit
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _bw_commit_rc)
+    if(_bw_commit_rc EQUAL 0 AND "${_bw_commit}" MATCHES "^[0-9a-fA-F]+$")
+        string(TOLOWER "${_bw_commit}" BLACKWALL_BUILD_COMMIT)
+    endif()
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" status --porcelain
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _bw_status
+        ERROR_QUIET
+        RESULT_VARIABLE _bw_status_rc)
+    if(_bw_status_rc EQUAL 0 AND NOT "${_bw_status}" STREQUAL "")
+        set(BLACKWALL_BUILD_DIRTY "true")
+    endif()
+endif()
+if(NOT CMAKE_BUILD_TYPE STREQUAL "")
+    set(BLACKWALL_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+else()
+    set(BLACKWALL_BUILD_TYPE "unknown")
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "")
+    set(BLACKWALL_BUILD_COMPILER "unknown")
+elseif(CMAKE_CXX_COMPILER_VERSION STREQUAL "")
+    set(BLACKWALL_BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID}")
+else()
+    set(BLACKWALL_BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+endif()
+string(TIMESTAMP BLACKWALL_BUILD_DATE "%Y-%m-%dT%H:%M:%SZ" UTC)
+foreach(_bw_var
+        BLACKWALL_BUILD_COMMIT
+        BLACKWALL_BUILD_TYPE
+        BLACKWALL_BUILD_COMPILER
+        BLACKWALL_BUILD_DATE)
+    string(REPLACE "\\" "\\\\" ${_bw_var} "${${_bw_var}}")
+    string(REPLACE "\"" "\\\"" ${_bw_var} "${${_bw_var}}")
+endforeach()
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/blackwall")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/blackwall/build_identity.hpp.in"
+    "${CMAKE_BINARY_DIR}/generated/blackwall/build_identity.hpp"
+    @ONLY)
+# Every target, including the portable host targets that do not link
+# blackwall_core, can include the generated build identity header.
+include_directories("${CMAKE_BINARY_DIR}/generated")
+
 # MASM (ml64) for the register-faithful QueryApiImpl entry shim: the title's
 # start-up calls QueryApiImpl and then reuses rdx/r8 without reloading them,
 # which no portable C++ implementation can guarantee. Windows only; the Linux

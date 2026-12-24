@@ -1377,8 +1377,10 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         root.Set("unclean_end", std::move(unclean_end));
     }
 
-    // Issue #758: the first-match crash classification, emitted only when a
-    // rule matched, so a clean run's JSON is unchanged.
+    // Issue #758: the crash classification, emitted only when a rule matched,
+    // so a clean run's JSON is unchanged. Issue #1106 adds the ordered events
+    // list while the class, confidence and evidence members keep the first
+    // match's values.
     if (report.crash_classification.matched) {
         Json classification = Json::MakeObject();
         classification.Set(
@@ -1388,6 +1390,18 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
             "confidence",
             Json::MakeString(runtime::CrashConfidenceName(report.crash_classification.confidence)));
         classification.Set("evidence", Json::MakeString(report.crash_classification.evidence));
+        Json events = Json::MakeArray();
+        for (const runtime::CrashClassificationEvent& event :
+             report.crash_classification.events) {
+            Json row = Json::MakeObject();
+            row.Set("row", Json::MakeNumber(static_cast<double>(event.row)));
+            row.Set("class", Json::MakeString(runtime::CrashClassName(event.crash_class)));
+            row.Set("confidence",
+                    Json::MakeString(runtime::CrashConfidenceName(event.confidence)));
+            row.Set("evidence", Json::MakeString(event.evidence));
+            events.Push(std::move(row));
+        }
+        classification.Set("events", std::move(events));
         root.Set("crash_classification", std::move(classification));
     }
 
@@ -1508,13 +1522,27 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     }
     out << "\n**Verdict.** " << report.verdict << "\n";
     // Issue #758: the crash class beside the verdict, printed only when a rule
-    // matched, so a clean run's Markdown is unchanged.
+    // matched, so a clean run's Markdown is unchanged. Issue #1106 prints one
+    // secondary line with every matched class only when more than one matched.
     if (report.crash_classification.matched) {
         out << "**Crash class.** `"
             << runtime::CrashClassName(report.crash_classification.crash_class)
             << "` (confidence "
             << runtime::CrashConfidenceName(report.crash_classification.confidence) << "): "
             << LineText(report.crash_classification.evidence) << "\n";
+        if (report.crash_classification.events.size() > 1) {
+            out << "**Crash classes.** " << report.crash_classification.events.size()
+                << " matched:";
+            for (size_t i = 0; i < report.crash_classification.events.size(); ++i) {
+                const runtime::CrashClassificationEvent& event =
+                    report.crash_classification.events[i];
+                out << (i == 0 ? " " : "; ") << "[row " << event.row << "] `"
+                    << runtime::CrashClassName(event.crash_class) << "` (confidence "
+                    << runtime::CrashConfidenceName(event.confidence) << "): "
+                    << LineText(event.evidence);
+            }
+            out << "\n";
+        }
     }
     // Issue #954: the unclean-end marker, emitted only when it parsed, so a
     // switch-unset, missing-marker or malformed-marker run keeps the

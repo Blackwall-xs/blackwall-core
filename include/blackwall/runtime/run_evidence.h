@@ -55,6 +55,7 @@
 #include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/save_evidence.h"
+#include "blackwall/version.hpp"
 
 namespace blackwall {
 
@@ -400,6 +401,9 @@ struct RunEvidenceRecord {
     std::string date;
     bool has_runner_version = false;
     std::string runner_version;
+    // Issue #1105: additive build identity, emitted as the "build" object when
+    // present. An older record or boot report without it stays valid.
+    BuildIdentity build;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without
@@ -462,6 +466,8 @@ public:
     void SetDate(std::string date);
     // Issue #941: the runner version banner the record states.
     void SetRunnerVersion(std::string runner_version);
+    // Issue #1105: the build identity the record states.
+    void SetBuildIdentity(const BuildIdentity& build);
 
     const RunEvidenceConfig& config() const noexcept { return config_; }
     uint64_t frames_presented() const noexcept {

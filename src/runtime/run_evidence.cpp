@@ -672,6 +672,20 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += ",\"runner_version\":";
         out += Quote(record.runner_version);
     }
+    // Issue #1105: additive build identity, emitted when the record carries it.
+    if (record.build.present) {
+        out += ",\"build\":{\"commit\":";
+        out += Quote(record.build.commit);
+        out += ",\"dirty\":";
+        out += record.build.dirty ? "true" : "false";
+        out += ",\"build_type\":";
+        out += Quote(record.build.build_type);
+        out += ",\"compiler\":";
+        out += Quote(record.build.compiler);
+        out += ",\"date\":";
+        out += Quote(record.build.date);
+        out += "}";
+    }
 
     if (record.has_pacing) {
         out += ",\"pacing\":{\"p95_us\":";
@@ -977,6 +991,11 @@ void RunEvidenceAccumulator::SetRunnerVersion(std::string runner_version) {
     record_.runner_version = std::move(runner_version);
 }
 
+void RunEvidenceAccumulator::SetBuildIdentity(const BuildIdentity& build) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    record_.build = build;
+}
+
 double RunEvidenceAccumulator::first_frame_ms() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!first_frame_seen_ || !run_started_ || first_frame_us_ < run_start_us_) {
@@ -1054,6 +1073,7 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecordLocked() const {
     record.date = record_.date;
     record.has_runner_version = !record_.runner_version.empty();
     record.runner_version = record_.runner_version;
+    record.build = record_.build;
     record.boot_has_exit_class = true;
     record.boot_exit_class = exit_class_;
     record.boot_has_frames_presented = true;
@@ -1611,6 +1631,7 @@ bool RunEvidenceSession::FinishInternalLocked(const std::string& exit_class, boo
     RunEvidenceCurrentDateUtc(&date);
     accumulator_.SetDate(std::move(date));
     accumulator_.SetRunnerVersion(std::string(blackwall::kVersionBanner));
+    accumulator_.SetBuildIdentity(blackwall::CurrentBuildIdentity());
     if (memory_sample != nullptr) {
         accumulator_.SampleMemory(*memory_sample);
     } else if (take_live_memory_sample) {
@@ -1758,6 +1779,21 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
     if (StringMember(&boot_doc, "date", &record.date)) {
         record.has_date = !record.date.empty();
+    }
+    // Issue #1105: the build identity the boot report carries, read
+    // additively; a boot report without it leaves the member absent.
+    if (const Json* build = Member(&boot_doc, "build")) {
+        if (build->type == Json::Type::kObject) {
+            BuildIdentity identity;
+            identity.present = true;
+            if (StringMember(build, "commit", &identity.commit)) {
+                BoolMember(build, "dirty", &identity.dirty);
+                StringMember(build, "build_type", &identity.build_type);
+                StringMember(build, "compiler", &identity.compiler);
+                StringMember(build, "date", &identity.date);
+                if (!identity.commit.empty()) record.build = std::move(identity);
+            }
+        }
     }
 
     // 3. frame-log.txt: the sustained window, computed from the frame records
