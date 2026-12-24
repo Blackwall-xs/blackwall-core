@@ -69,9 +69,10 @@ constexpr size_t kDispatcherQueueCapacity = 64;
 // device-disconnected code sits below it at 0x838A0001 and the two reading
 // codes follow at 0x838A0003 and 0x838A0004.
 constexpr int32_t kGAMEINPUT_E_DEVICE_NOT_FOUND = static_cast<int32_t>(0x838A0002u);
-// Exact "1" answers the offline-answerable IGameInput and IGameInputDevice
-// slots from the virtual device model; unset or any other value leaves every
-// one of them on the named counted E_NOTIMPL refusal. Read at each call.
+// Issue #1150: the offline-answerable IGameInput slots answer from the virtual
+// device model by default. Exact "1" arms the device raw-report slots (the
+// injected raw report view); unset or any other value leaves those slots on the
+// named counted E_NOTIMPL refusal. Read at each call.
 constexpr const char* kInputDeviceSlotsSwitch = "BLACKWALL_INPUT_DEVICE_SLOTS";
 // The report view a virtual device hands out is bounded like an injected raw
 // HID report and is read only.
@@ -2344,9 +2345,10 @@ intptr_t BLACKWALL_GI_CALL GiNamedRefusalSlot(void*, uintptr_t a1, uintptr_t a2,
 }
 
 // ---------------------------------------------------------------------------
-// Issue #845: the remaining offline-answerable IGameInput slots. Each answers
-// from the virtual device model once BLACKWALL_INPUT_DEVICE_SLOTS is exact
-// "1"; otherwise it keeps the named counted E_NOTIMPL refusal above.
+// Issue #845: the remaining offline-answerable IGameInput slots. Issue #1150:
+// each answers from the virtual device model by default, with or without
+// BLACKWALL_INPUT_DEVICE_SLOTS; the switch now arms only the device raw-report
+// slots.
 // ---------------------------------------------------------------------------
 
 template <int Slot>
@@ -2375,7 +2377,6 @@ intptr_t GiRefuseUnknownDevice(const char* method, uintptr_t value) {
 // oldest snapshot the bounded ring still keeps answers REFERENCE_READING_TOO_OLD.
 intptr_t BLACKWALL_GI_CALL GiGetTemporalReading(void* self, uint64_t timestamp, uintptr_t device,
                                                 uintptr_t pp_reading) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<7>(self, timestamp, device, pp_reading);
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(pp_reading);
     if (!obj || !out || timestamp == 0) return kE_INVALIDARG;
@@ -2413,7 +2414,6 @@ intptr_t BLACKWALL_GI_CALL GiGetTemporalReading(void* self, uint64_t timestamp, 
 // the keyboard layout, so it never fires.
 intptr_t BLACKWALL_GI_CALL GiRegisterKeyboardLayoutCallback(
     void* self, uintptr_t device, uintptr_t context, uintptr_t callback_fn, uintptr_t out_token_ptr) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<11>(self, device, context, callback_fn);
     auto* obj = static_cast<GameInputObject*>(self);
     if (!obj || !callback_fn) {
         if (out_token_ptr) *reinterpret_cast<uint64_t*>(out_token_ptr) = 0;
@@ -2435,7 +2435,6 @@ intptr_t BLACKWALL_GI_CALL GiRegisterKeyboardLayoutCallback(
 // FindDeviceFromId (vtable[16]): the 32-byte device id of the device
 // information block at +0x20 names one of the virtual devices.
 intptr_t BLACKWALL_GI_CALL GiFindDeviceFromId(void* self, uintptr_t value, uintptr_t out_device, uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<16>(self, value, out_device, 0);
     auto** out = reinterpret_cast<void**>(out_device);
     if (!out || value == 0) return kE_INVALIDARG;
     *out = nullptr;
@@ -2450,7 +2449,6 @@ intptr_t BLACKWALL_GI_CALL GiFindDeviceFromId(void* self, uintptr_t value, uintp
 
 // FindDeviceFromObject (vtable[17]): the virtual device COM object itself.
 intptr_t BLACKWALL_GI_CALL GiFindDeviceFromObject(void* self, uintptr_t value, uintptr_t out_device, uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<17>(self, value, out_device, 0);
     auto** out = reinterpret_cast<void**>(out_device);
     if (!out || value == 0) return kE_INVALIDARG;
     *out = nullptr;
@@ -2468,7 +2466,6 @@ intptr_t BLACKWALL_GI_CALL GiFindDeviceFromObject(void* self, uintptr_t value, u
 // refused by name.
 intptr_t BLACKWALL_GI_CALL GiFindDeviceFromPlatformHandle(void* self, uintptr_t handle, uintptr_t out_device,
                                                           uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<18>(self, handle, out_device, 0);
     auto** out = reinterpret_cast<void**>(out_device);
     if (!out) return kE_INVALIDARG;
     *out = nullptr;
@@ -2490,7 +2487,6 @@ bool PlatformStringMatches(const wchar_t* wide, const char* ascii, size_t length
 // its 32-byte device id string in UTF-16.
 intptr_t BLACKWALL_GI_CALL GiFindDeviceFromPlatformString(void* self, uintptr_t value, uintptr_t out_device,
                                                           uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<19>(self, value, out_device, 0);
     auto** out = reinterpret_cast<void**>(out_device);
     if (!out || value == 0) return kE_INVALIDARG;
     *out = nullptr;
@@ -2513,9 +2509,6 @@ intptr_t BLACKWALL_GI_CALL GiFindDeviceFromPlatformString(void* self, uintptr_t 
 intptr_t BLACKWALL_GI_CALL GiEnableOemDeviceSupport(void* self, uint16_t vendor_id, uint16_t product_id,
                                                     uint8_t interface_num, uint8_t collection_num,
                                                     uint32_t supported_input) {
-    if (!InputDeviceSlotsEnabled()) {
-        return GiNamedRefusalSlot<20>(self, vendor_id, product_id, (uintptr_t{interface_num} << 8) | collection_num);
-    }
     auto* obj = static_cast<GameInputObject*>(self);
     if (!obj) return kE_INVALIDARG;
     {
@@ -2657,12 +2650,10 @@ const std::array<GiComFn, 5> kGiDispatcherVtbl = {
     reinterpret_cast<GiComFn>(&DispOpenWaitHandle),
 };
 
-// IGameInput::CreateDispatcher (vtable[14]): with the switch armed, returns a
-// dispatcher object and switches the client to manual dispatch until its last
-// reference is released. With the switch off it keeps the named counted
-// E_NOTIMPL refusal.
+// IGameInput::CreateDispatcher (vtable[14]): returns a dispatcher object and
+// switches the client to manual dispatch until its last reference is released.
+// Issue #1150: it answers by default, with the switch unset or set.
 intptr_t BLACKWALL_GI_CALL GiCreateDispatcher(void* self, uintptr_t out_dispatcher, uintptr_t, uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<14>(self, out_dispatcher, 0, 0);
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(out_dispatcher);
     if (!obj || !out) return kE_INVALIDARG;
@@ -2693,14 +2684,13 @@ intptr_t BLACKWALL_GI_CALL GiCreateDispatcher(void* self, uintptr_t out_dispatch
     return kS_OK;
 }
 
-// IGameInput::CreateAggregateDevice (vtable[15], inputKind, device): with the
-// switch armed, returns a reference-counted aggregate device that presents the
-// union of the virtual gamepad, keyboard and mouse, or E_INVALIDARG when the
-// requested kind names none of them. With the switch off it keeps the named
-// counted E_NOTIMPL refusal.
+// IGameInput::CreateAggregateDevice (vtable[15], inputKind, device): returns a
+// reference-counted aggregate device that presents the union of the virtual
+// gamepad, keyboard and mouse, or E_INVALIDARG when the requested kind names
+// none of them. Issue #1150: it answers by default, with the switch unset or
+// set.
 intptr_t BLACKWALL_GI_CALL GiCreateAggregateDevice(void* self, uintptr_t input_kind, uintptr_t out_device,
                                                    uintptr_t) {
-    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<15>(self, input_kind, out_device, 0);
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(out_device);
     if (!obj || !out) return kE_INVALIDARG;

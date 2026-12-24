@@ -116,6 +116,17 @@ std::string RenderAdapters(const std::vector<AdapterMeasurement>& adapters) {
     return table.Render();
 }
 
+// Issue #1158: the additive host runtime identity the adapter row carries.
+std::string RenderHostRuntimeIdentity(const std::vector<AdapterMeasurement>& adapters) {
+    Table table({false, false, false, false});
+    table.AddRow({"adapter", "driver_version", "d3d12_core_version", "agility_sdk_version"});
+    for (const AdapterMeasurement& adapter : adapters) {
+        table.AddRow({adapter.description, adapter.driver_version, adapter.d3d12_core_version,
+                      adapter.agility_sdk_version});
+    }
+    return table.Render();
+}
+
 std::string RenderFrameTime(const std::vector<AdapterMeasurement>& adapters) {
     Table table({false, true, true, true, true, true, true, true, true});
     table.AddRow({"adapter", "frames", "mean_ms", "min_ms", "max_ms", "p50_ms", "p95_ms", "p99_ms", "fps"});
@@ -480,6 +491,13 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     if (!measurement.host.empty()) {
         report += "host: " + measurement.host + "\n";
     }
+    if (measurement.build_identity.present) {
+        report += "build_identity: commit=" + measurement.build_identity.commit +
+                  " dirty=" + (measurement.build_identity.dirty ? "yes" : "no") +
+                  " build_type=" + measurement.build_identity.build_type +
+                  " compiler=" + measurement.build_identity.compiler +
+                  " date=" + measurement.build_identity.date + "\n";
+    }
     if (!measurement.arms.empty()) {
         report += "arms:";
         for (const std::string& arm : measurement.arms) {
@@ -489,6 +507,7 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     }
     report += "\n";
     report += Section("adapters", RenderAdapters(measurement.adapters));
+    report += Section("host runtime identity", RenderHostRuntimeIdentity(measurement.adapters));
     report += Section("frame time (ms)", RenderFrameTime(measurement.adapters));
     report += Section("frame-log gpu time (ms)", RenderGpuTime(measurement.gpu_time));
     report += Section("rendered vs presented fps", RenderFramerate(measurement.adapters));

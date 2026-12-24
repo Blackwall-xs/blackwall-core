@@ -202,6 +202,18 @@ void TestCleanReportRoundTrip() {
     SX_REQUIRE(parsed.switches.guest_cpu_topology == "smt-off");
     SX_REQUIRE(parsed.max_frames_stops == 0);
 
+    // Issue #1155: the resolved warm cache directory is additive in the
+    // switches object and round-trips; an empty value leaves the document
+    // without the member.
+    SX_REQUIRE(!Contains(json, "warm_cache_dir"));
+    BootReport cached = report;
+    cached.switches.warm_cache_dir = "warm-cache-dir";
+    const std::string cached_json = blackwall::runtime::FormatBootReportJson(cached);
+    SX_REQUIRE(Contains(cached_json, "\"warm_cache_dir\": \"warm-cache-dir\""));
+    BootReport cached_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(cached_json, &cached_parsed, &error));
+    SX_REQUIRE(cached_parsed.switches.warm_cache_dir == "warm-cache-dir");
+
     // Issue #834: the additive maximum-frames stop counter is emitted only when
     // non-zero and reads back whole and refuses a wrong type.
     BootReport capped = report;
@@ -2073,6 +2085,7 @@ void TestBootPlanInProcess() {
     ScopedEnvVar env_in_process("BLACKWALL_IN_PROCESS");
     ScopedEnvVar env_import_routing("BLACKWALL_IMPORT_ROUTING");
     ScopedEnvVar env_tls_redirect("BLACKWALL_TLS_SLOT0_REDIRECT");
+    ScopedEnvVar env_pipeline_book("BLACKWALL_PIPELINE_BOOK");
 
     const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
     const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
@@ -2136,6 +2149,7 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(plan.switches.headless);
     SX_REQUIRE(plan.switches.in_process);
     SX_REQUIRE(!plan.switches.import_routing);
+    SX_REQUIRE(plan.switches.warm_cache_dir.empty());
     // No side effects: --vulkan was reported, not published to the process
     // environment.
     SX_REQUIRE(!EnvVarIsSet("BLACKWALL_GPU_BACKEND"));
@@ -2192,11 +2206,13 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(!implicit_plan.profile_path_given);
     SX_REQUIRE(implicit_plan.profile_path.empty());
     SX_REQUIRE(implicit_plan.switches.gpu_backend == "d3d12");
+    SX_REQUIRE(implicit_plan.switches.warm_cache_dir.empty());
     const std::string implicit_json = blackwall::runtime::FormatBootPlanJson(
         implicit_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
     SX_REQUIRE(Contains(implicit_json, "\"source\": \"title-id\""));
     SX_REQUIRE(!Contains(implicit_json, "\"path\""));
     SX_REQUIRE(!Contains(implicit_json, "profiles"));
+    SX_REQUIRE(!Contains(implicit_json, "warm_cache_dir"));
 
     // A profile that the schema refuses is refused here with the boot's own
     // message.
@@ -2211,6 +2227,52 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(Contains(bad_status.message, "title profile rejected:"));
     SX_REQUIRE(Contains(bad_status.message, "unknown title profile key 'unknown_key'"));
     std::remove(bad_profile_path.c_str());
+
+    // Issue #1155: the profile cache_dir key resolves the warm cache directory
+    // shown by the plan without publishing anything, an explicit caller value
+    // wins over it, the run directory is the fallback when the profile carries
+    // no key, and the absent case keeps the plan without the additive member.
+    {
+        const std::string cache_profile = TempPath("blackwall_boot_plan_cache_profile.json");
+        WriteTextFile(cache_profile, "{\"version\": 1, \"cache_dir\": \"plan-profile-cache\"}");
+        blackwall::EmulatorConfig cache_config;
+        cache_config.profile_path = cache_profile;
+        cache_config.run_dir = "plan-run-dir";
+        blackwall::runtime::BootPlan cache_plan;
+        const blackwall::Status cache_status = blackwall::runtime::ResolveBootPlan(
+            PackagePath("default_boot_probe"), cache_config, false, &cache_plan);
+        SX_REQUIRE(cache_status.ok());
+        SX_REQUIRE(cache_plan.switches.warm_cache_dir == "plan-profile-cache");
+        SX_REQUIRE(!EnvVarIsSet("BLACKWALL_PIPELINE_BOOK"));
+        const std::string cache_json = blackwall::runtime::FormatBootPlanJson(
+            cache_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+        SX_REQUIRE(Contains(cache_json, "\"warm_cache_dir\": \"plan-profile-cache\""));
+
+        // The caller's environment value wins over the profile key.
+        SetEnvironmentVariableA("BLACKWALL_PIPELINE_BOOK", "caller-plan-cache");
+        _putenv_s("BLACKWALL_PIPELINE_BOOK", "caller-plan-cache");
+        blackwall::runtime::BootPlan caller_plan;
+        SX_REQUIRE(blackwall::runtime::ResolveBootPlan(
+                       PackagePath("default_boot_probe"), cache_config, false, &caller_plan)
+                       .ok());
+        SX_REQUIRE(caller_plan.switches.warm_cache_dir == "caller-plan-cache");
+        SetEnvironmentVariableA("BLACKWALL_PIPELINE_BOOK", nullptr);
+        _putenv_s("BLACKWALL_PIPELINE_BOOK", "");
+
+        // A profile without the key falls back to the run directory.
+        const std::string plain_profile = TempPath("blackwall_boot_plan_plain_profile.json");
+        WriteTextFile(plain_profile, "{\"version\": 1}");
+        blackwall::EmulatorConfig run_config;
+        run_config.profile_path = plain_profile;
+        run_config.run_dir = "plan-run-dir";
+        blackwall::runtime::BootPlan run_plan;
+        SX_REQUIRE(blackwall::runtime::ResolveBootPlan(
+                       PackagePath("default_boot_probe"), run_config, false, &run_plan)
+                       .ok());
+        SX_REQUIRE(run_plan.switches.warm_cache_dir == "plan-run-dir");
+        std::remove(cache_profile.c_str());
+        std::remove(plain_profile.c_str());
+    }
 }
 
 void TestBootPrintPlanThroughRunner() {
@@ -2453,11 +2515,18 @@ void TestRunEvidenceDirectoryThroughRunner() {
         SX_REQUIRE(std::filesystem::exists(path));
         const std::string text = ReadText(path.string());
         // No emitted document carries the run directory, the build directory,
-        // a directory separator or a user home path.
-        SX_REQUIRE(!Contains(text, run_dir));
-        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
-        SX_REQUIRE(!Contains(text, "Users"));
-        SX_REQUIRE(text.find('\\') == std::string::npos);
+        // a directory separator or a user home path, except the boot report's
+        // switches.warm_cache_dir (issue #1155), which resolves to the run
+        // directory when the profile carries no cache_dir.
+        if (std::string(file) == blackwall::kRunEvidenceBootReportFile) {
+            SX_REQUIRE(Contains(text, "\"warm_cache_dir\": "));
+            SX_REQUIRE(!Contains(text, "Users"));
+        } else {
+            SX_REQUIRE(!Contains(text, run_dir));
+            SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+            SX_REQUIRE(!Contains(text, "Users"));
+            SX_REQUIRE(text.find('\\') == std::string::npos);
+        }
     }
 
     // Every emitted JSON document parses and the live audio document carries
@@ -2504,6 +2573,7 @@ void TestRunEvidenceDirectoryThroughRunner() {
         &parsed_report, &parse_error));
     SX_REQUIRE(parsed_report.exit_class == BootExitClass::Clean);
     SX_REQUIRE(parsed_report.frames.presented == 2);
+    SX_REQUIRE(parsed_report.switches.warm_cache_dir == run_dir);
     SX_REQUIRE(parsed_report.build.present);
     SX_REQUIRE(parsed_report.build.commit == blackwall::kBuildCommit);
     SX_REQUIRE(Contains(ReadText((std::filesystem::path(run_dir) /
