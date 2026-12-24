@@ -931,3 +931,37 @@ across processes through the persisted ledger beside the save root, exercised
 by a simulated second process session in the tests rather than a real two-launch
 title round trip, and in a child-process boot the runner's input and save guards read
 the guest counters from the child run-state page.
+
+## 11. Win32 file writes: per-user save root and IO journal (issue #1151)
+
+A title that saves through the Win32 file APIs instead of the XGameSave API
+previously wrote onto the mapped package path. With the class B switch
+`BLACKWALL_WIN32_WRITE_SAVE_ROOT=1` (exact `1`, off by default; any other value
+or unset leaves every open unchanged and moves no counter), a title write open
+through `CreateFileW` or `CreateFile2` whose translated host path falls under the
+published package root `BLACKWALL_PACKAGE_ROOT` is opened under the per-user save
+root of the configured user (`BLACKWALL_USER_XUID`, the default signed-in user
+when unset) under the configuration id `BLACKWALL_TITLE_ID` (sanitized, `win32`
+when unset), keeping the tail below the package root. A write open is an access
+mask with a write or append bit, or a creation disposition that creates or
+overwrites. A read of an existing save is not a write open and keeps the current
+path translation.
+
+Every redirected open, the byte count of each write (through the `WriteFile`
+hook) and the close (through the `CloseHandle` hook) are appended as one line
+each to `.bwsave-io-journal` in that save root (`blackwall-save-io-journal v1`).
+The relative path is hex-encoded, so the journal carries no absolute path and no
+user folder, and the journal name is save metadata hidden from enumeration, the
+quota, the migration and the debris sweep. `SnapshotSaveJournal()` reports
+`io_redirected`, `io_refused`, `io_writes` and `io_closes`. A write path under
+the package root whose tail is malformed or whose save destination directory
+cannot be created leaves the open unchanged and counts a refusal.
+
+The switch rows live in `docs/ENV_SWITCHES.md`, `src/runtime/settings_catalog.cpp`,
+`tests/test_settings_catalog.cpp` and `WarmEnvSwitchClassifications`
+(runtime-only). The device-free evidence is `tests/test_save_roots.cpp` (a write
+open on a synthetic mounted package path lands under the per-user save root, the
+journal records the open, the write and the close, a read-only open of an
+existing save keeps the current translation, a non-writable root and a malformed
+tail each leave the open unchanged and count a refusal, and the switch off
+leaves the write on the package path) and `tests/test_save_journal.cpp`.
