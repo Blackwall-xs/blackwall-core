@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lilith
+GenericName=Blackwall Launcher
+Comment=Cross-platform desktop launcher for Blackwall
+Exec=lilith
+Icon=blackwall
+Terminal=false
+Categories=Game;Utility;
+X-AppImage-Version=@PROJECT_VERSION@

@@ -1,8 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-# The project version here is the single source of truth: the build passes it to
-# include/blackwall/version.hpp as BLACKWALL_VERSION_*, which is what the runner
-# prints and what tests/test_version.cpp checks. Bump it in one place only.
-project(Blackwall VERSION 0.1.0 LANGUAGES C CXX)
+# The project version here is the single source of truth: read from the root
+# VERSION file and passed to include/blackwall/version.hpp as BLACKWALL_VERSION_*
+# and to Lilith as LILITH_VERSION_*. Bump VERSION in one place only.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" BLACKWALL_VERSION_RAW)
+string(STRIP "${BLACKWALL_VERSION_RAW}" BLACKWALL_VERSION_VALUE)
+project(Blackwall VERSION ${BLACKWALL_VERSION_VALUE} LANGUAGES C CXX)
 
 # MASM (ml64) for the register-faithful QueryApiImpl entry shim: the title's
 # start-up calls QueryApiImpl and then reuses rdx/r8 without reloading them,
@@ -608,6 +610,35 @@ blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_replay.cpp)
 
 # ---------------------------------------------------------------------------
+# Lilith Desktop Launcher (ADR 0006, Milestone L1)
+# ---------------------------------------------------------------------------
+add_library(lilith_core STATIC
+    apps/lilith/src/lilith_scaffold.cpp
+    apps/lilith/src/lilith_json.cpp
+    apps/lilith/src/lilith_config.cpp
+    apps/lilith/src/lilith_env.cpp
+    apps/lilith/src/lilith_runner.cpp
+    apps/lilith/src/lilith_diag.cpp
+)
+target_include_directories(lilith_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/apps/lilith/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(lilith_core PUBLIC
+    LILITH_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    LILITH_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    LILITH_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    LILITH_VERSION_STRING="${PROJECT_VERSION}"
+    LILITH_LICENSE="GPL-3.0-or-later"
+)
+blackwall_enable_warnings(lilith_core)
+
+option(BLACKWALL_BUILD_LILITH "Build the Lilith Dear ImGui desktop launcher" ON)
+if(BLACKWALL_BUILD_LILITH)
+    add_subdirectory(apps/lilith)
+endif()
+
+# ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
 # ---------------------------------------------------------------------------
 add_executable(hello_scarlett tests/synthetic_games/hello_scarlett/main.cpp)
@@ -968,6 +999,10 @@ endfunction()
 
 blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
+blackwall_add_test(test_lilith_scaffold tests/test_lilith_scaffold.cpp)
+target_link_libraries(test_lilith_scaffold PRIVATE lilith_core)
+blackwall_enable_warnings(test_lilith_scaffold)
+set_tests_properties(test_lilith_scaffold PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_x64_prologue_relocator tests/test_x64_prologue_relocator.cpp)
 blackwall_enable_warnings(test_x64_prologue_relocator)
 # Issue #634: the CTest skip contract helper. Device-free: checks the
