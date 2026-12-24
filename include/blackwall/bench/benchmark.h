@@ -34,6 +34,7 @@
 #include "blackwall/bench/targets.h"
 #include "blackwall/core/status.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/version.hpp"
 
 namespace blackwall::bench {
 
@@ -493,6 +494,12 @@ struct ResolutionRungMeasurement {
 // One adapter's measurement of one title.
 struct AdapterMeasurement {
     std::string description;
+    // Issue #1158: host runtime identity from the existing device and module
+    // probes. Empty when the run opened no adapter or the probe could not
+    // answer; the fields carry no user path and no title data.
+    std::string driver_version;
+    std::string d3d12_core_version;
+    std::string agility_sdk_version;
     XMemAdapterClass adapter_class = XMemAdapterClass::Unknown;
     // The heap plan's name for this adapter, from `XMemHeapPlan::name`.
     std::string heap_plan;
@@ -630,6 +637,10 @@ struct TitleMeasurement {
     std::string title_id;
     // The runner version and build type the measurement was taken with.
     std::string build;
+    // Issue #1158: the shared configure-time build identity object, additive
+    // beside the `build` string. Written only when `present` is true so an
+    // older report keeps its exact earlier shape.
+    BuildIdentity build_identity;
     // The host the measurement ran on, without a user path in it.
     std::string host;
     // The arms this measurement covers.
@@ -746,6 +757,12 @@ Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
 // observable, which is not the same as no adapter being present and is
 // reported as such.
 std::vector<XMemAdapterMemoryInfo> EnumerateAdapters();
+
+// Issue #1158: stamps the adapter row's driver_version, d3d12_core_version and
+// agility_sdk_version from the host's DXGI driver probe and the D3D12Core
+// module probe. A probe that cannot answer leaves its field empty rather than
+// guessed, and no user path or title data is recorded.
+void FillAdapterHostIdentity(AdapterMeasurement& out);
 
 // Runs the resolution ladder: one synthetic run per internal render resolution,
 // all presented onto `options.output_resolution`, recording each rung's frame

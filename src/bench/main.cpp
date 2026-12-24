@@ -457,6 +457,7 @@ int main(int argc, char** argv) {
             blackwall::bench::Stage4ReportFromFrameLog(samples, title_id, targets,
                                                        options.require_targets);
         measurement.build = BuildDescription();
+        measurement.build_identity = blackwall::CurrentBuildIdentity();
         // --no-stage4 skips the verdict (and so its gate) on a frame log too.
         if (!options.evaluate_stage4) {
             measurement.stage4 = blackwall::bench::Stage4Verdict{};
@@ -469,6 +470,7 @@ int main(int argc, char** argv) {
     blackwall::bench::TitleMeasurement measurement{};
     measurement.title_id = options.title_id;
     measurement.build = BuildDescription();
+    measurement.build_identity = blackwall::CurrentBuildIdentity();
     measurement.host = HostDescription();
     measurement.arms = {blackwall::bench::ArmName(options.bench.arm)};
     measurement.notes = DefaultNotes(adapters, options.bench);
@@ -554,6 +556,7 @@ int main(int argc, char** argv) {
         measured.output_resolution = options.bench.output_resolution;
         measured.cache_mode = blackwall::bench::CacheModeName(options.bench.cache_mode);
         measured.source = blackwall::bench::kReportSourceWorkload;
+        blackwall::bench::FillAdapterHostIdentity(measured);
         if (!arm.rungs.empty()) {
             const blackwall::bench::ArmRungMeasurement& candidate = arm.rungs.back();
             measured.r2_rung = candidate.rung;
