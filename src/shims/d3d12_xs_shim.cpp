@@ -23223,19 +23223,6 @@ intptr_t CreateGraphicsPipelineStateBody(
         manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
-    // Issue #1107: a host compute PSO the preload sink built at device creation
-    // for this manifest key is adopted instead of compiling the state again.
-    {
-        std::lock_guard<std::mutex> preload_lock(obj->preloaded_compute_mutex);
-        auto preloaded_it = obj->preloaded_compute_psos.find(
-            CacheFold(state_digest, root_sig_manifest_digest));
-        if (preloaded_it != obj->preloaded_compute_psos.end() &&
-            preloaded_it->second != nullptr) {
-            pc_pso = preloaded_it->second;
-            obj->preloaded_compute_psos.erase(preloaded_it);
-            answered_by_library = true;
-        }
-    }
     if (library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
         if (SUCCEEDED(library.library->native->LoadGraphicsPipeline(
@@ -23843,7 +23830,22 @@ intptr_t CreateComputePipelineStateBody(
         ComputeTranslationCertificate(cs_tr);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
-    if (library.library != nullptr && library.library->native != nullptr) {
+    HRESULT hr = E_FAIL;
+    // Issue #1107: a host compute PSO the preload sink built at device creation
+    // for this manifest key is adopted instead of compiling the state again.
+    {
+        std::lock_guard<std::mutex> preload_lock(obj->preloaded_compute_mutex);
+        auto preloaded_it = obj->preloaded_compute_psos.find(
+            CacheFold(state_digest, root_sig_manifest_digest));
+        if (preloaded_it != obj->preloaded_compute_psos.end() &&
+            preloaded_it->second != nullptr) {
+            pc_pso = preloaded_it->second;
+            obj->preloaded_compute_psos.erase(preloaded_it);
+            hr = S_OK;
+            answered_by_library = true;
+        }
+    }
+    if (pc_pso == nullptr && library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
         if (SUCCEEDED(library.library->native->LoadComputePipeline(
                 library_name.c_str(), &desc, __uuidof(ID3D12PipelineState),
@@ -23871,7 +23873,6 @@ intptr_t CreateComputePipelineStateBody(
     // Issue #575: the compute shape recorded beside a contained fault.
     const uint32_t compute_shape =
         ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
-    HRESULT hr = E_FAIL;
     // i311: true when the armed ceiling branch built the state under the twin.
     // Such a state stays out of the library and the disk blob, which both name
     // the state without the signature the twin added.
