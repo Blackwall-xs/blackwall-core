@@ -100,6 +100,12 @@ bool LoopCapReportSink::Record(uint64_t program_hash,
 bool LoopCapReportSink::Record(uint64_t program_hash,
                                const std::vector<uint32_t>& loop_indices,
                                uint32_t exempt_loops) {
+    return Record(program_hash, loop_indices, exempt_loops, 0u);
+}
+
+bool LoopCapReportSink::Record(uint64_t program_hash,
+                               const std::vector<uint32_t>& loop_indices,
+                               uint32_t exempt_loops, uint32_t helper_lane_exits) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (programs_.find(program_hash) != programs_.end()) return false;
     if (programs_.size() >= kMaxPrograms) {
@@ -111,8 +117,10 @@ bool LoopCapReportSink::Record(uint64_t program_hash,
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
     entries_ += static_cast<uint32_t>(sorted.size());
     exempt_entries_ += exempt_loops;
+    helper_lane_exit_entries_ += helper_lane_exits;
     programs_.emplace(program_hash, std::move(sorted));
     exempt_.emplace(program_hash, exempt_loops);
+    helper_lane_exits_.emplace(program_hash, helper_lane_exits);
     return true;
 }
 
@@ -129,6 +137,11 @@ uint32_t LoopCapReportSink::entries() const noexcept {
 uint32_t LoopCapReportSink::exempt_entries() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return exempt_entries_;
+}
+
+uint32_t LoopCapReportSink::helper_lane_exit_entries() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return helper_lane_exit_entries_;
 }
 
 uint32_t LoopCapReportSink::refused() const noexcept {
@@ -155,6 +168,13 @@ uint32_t LoopCapReportSink::ExemptOf(uint64_t program_hash) const {
     return it->second;
 }
 
+uint32_t LoopCapReportSink::HelperLaneExitsOf(uint64_t program_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = helper_lane_exits_.find(program_hash);
+    if (it == helper_lane_exits_.end()) return 0u;
+    return it->second;
+}
+
 std::string FormatLoopCapReportLine(uint64_t program_hash,
                                     const std::vector<uint32_t>& loop_indices) {
     char head[64] = {};
@@ -176,9 +196,17 @@ std::string FormatLoopCapReportLine(uint64_t program_hash,
 std::string FormatLoopCapReportLine(uint64_t program_hash,
                                     const std::vector<uint32_t>& loop_indices,
                                     uint32_t exempt_loops) {
+    return FormatLoopCapReportLine(program_hash, loop_indices, exempt_loops, 0u);
+}
+
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices,
+                                    uint32_t exempt_loops,
+                                    uint32_t helper_lane_exit_tests) {
     std::string line = FormatLoopCapReportLine(program_hash, loop_indices);
-    char tail[32] = {};
-    std::snprintf(tail, sizeof(tail), " exempt %u", exempt_loops);
+    char tail[64] = {};
+    std::snprintf(tail, sizeof(tail), " exempt %u helper_exit %u", exempt_loops,
+                  helper_lane_exit_tests);
     line += tail;
     return line;
 }

@@ -369,6 +369,16 @@ struct LiftReport {
     // value the loop entered with.  This field counts the edges that are gone,
     // so a device-free test can pin the rule.
     uint32_t wave_reduction_back_edges_elided = 0;
+    // Issue #1157: how many bounded loops of a pixel program had a loop-exit
+    // test that is a wave reduction (`s_cbranch_vccz`/`s_cbranch_vccnz` on a
+    // compare the loop body updates from a cross-lane read) and for which the
+    // lift emitted a helper-lane-private reduction: the active lanes take the
+    // wave reduction and lanes outside the active mask test their own value (the
+    // idempotent reduction of a single lane) so they can leave through the
+    // loop's normal exit.  Zero for a program without the pattern; the
+    // loop-limit guard's abort exit (`loop_guards`) is separate and does not
+    // count here.
+    uint32_t helper_lane_exit_tests = 0;
     // Stage i354: how many natural loops the structuring named were bounded with
     // an iteration counter and a guard edge, and the cap they were bounded at.  A
     // loop whose carried value the optimizer folds away - the header phi's
@@ -825,7 +835,7 @@ static_assert(sizeof(LiftCacheEntryHeader) == 96, "the on-disk header is a fixed
 // name list (count + length-prefixed strings).  All integers little-endian.
 // A separate checksum covers the section for tamper detection.
 constexpr size_t kLiftReportSectionMagic = 0x42574C52;  // "BWLR"
-constexpr uint8_t kLiftReportSectionVersion = 1;
+constexpr uint8_t kLiftReportSectionVersion = 2;
 
 bool SerializeLiftReport(const LiftReport& report, std::vector<uint8_t>& out_section);
 bool DeserializeLiftReport(const uint8_t* data, size_t size, LiftReport& out_report);

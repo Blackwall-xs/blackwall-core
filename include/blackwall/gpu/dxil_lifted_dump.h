@@ -97,24 +97,34 @@ public:
     // exempt count beside the capped loop indices.
     bool Record(uint64_t program_hash, const std::vector<uint32_t>& loop_indices,
                 uint32_t exempt_loops);
+    // The same, also recording how many helper-lane loop exit tests the lift
+    // emitted for the program (issue #1157): the cap report then names the
+    // helper-lane exit count beside the exempt count.
+    bool Record(uint64_t program_hash, const std::vector<uint32_t>& loop_indices,
+                uint32_t exempt_loops, uint32_t helper_lane_exits);
 
     // How many distinct programs were recorded, and the total loop entries.
     uint32_t programs() const noexcept;
     uint32_t entries() const noexcept;
     // Total exempt loops recorded across the programs.
     uint32_t exempt_entries() const noexcept;
+    // Total helper-lane loop exit tests recorded across the programs.
+    uint32_t helper_lane_exit_entries() const noexcept;
     // Distinct programs refused because the bound was already reached.
     uint32_t refused() const noexcept;
     bool Reported(uint64_t program_hash) const;
     std::vector<uint32_t> LoopsOf(uint64_t program_hash) const;
     uint32_t ExemptOf(uint64_t program_hash) const;
+    uint32_t HelperLaneExitsOf(uint64_t program_hash) const;
 
 private:
     mutable std::mutex mutex_;
     std::map<uint64_t, std::vector<uint32_t>> programs_;
     std::map<uint64_t, uint32_t> exempt_;
+    std::map<uint64_t, uint32_t> helper_lane_exits_;
     uint32_t entries_ = 0;
     uint32_t exempt_entries_ = 0;
+    uint32_t helper_lane_exit_entries_ = 0;
     uint32_t refused_ = 0;
 };
 
@@ -127,5 +137,11 @@ std::string FormatLoopCapReportLine(uint64_t program_hash,
 std::string FormatLoopCapReportLine(uint64_t program_hash,
                                     const std::vector<uint32_t>& loop_indices,
                                     uint32_t exempt_loops);
+// The same line with the helper-lane loop exit test count appended as
+// ` helper_exit <n>` (issue #1157).  The three-argument form above reports zero.
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices,
+                                    uint32_t exempt_loops,
+                                    uint32_t helper_lane_exit_tests);
 
 }  // namespace blackwall
