@@ -15,6 +15,10 @@
 // C++20, Blackwall's own core, GPL-3.0-or-later.
 #pragma once
 
+#include <string>
+
+#include "blackwall/build_identity.hpp"
+
 #ifndef BLACKWALL_VERSION_MAJOR
 #define BLACKWALL_VERSION_MAJOR 0
 #endif
@@ -46,5 +50,33 @@ inline constexpr const char* kLicenseId = BLACKWALL_LICENSE;
 // One line a binary can print: "Blackwall 0.1.0 (GPL-3.0-or-later)".
 inline constexpr const char* kVersionBanner =
     "Blackwall " BLACKWALL_VERSION_STRING " (" BLACKWALL_LICENSE ")";
+
+// Issue #1105: the build identity generated at configure time by CMake. The
+// header carries only the short commit ("unknown" when git is absent), the
+// dirty flag, the build type, the compiler id and version and the UTC build
+// date. The runner-version members above stay byte-identical for older readers.
+struct BuildIdentity {
+    std::string commit;
+    bool dirty = false;
+    std::string build_type;
+    std::string compiler;
+    std::string date;
+    bool present = false;
+};
+
+// The build identity this binary was configured with.
+inline BuildIdentity CurrentBuildIdentity() {
+    BuildIdentity identity;
+    identity.commit = kBuildCommit;
+    identity.dirty = kBuildDirty;
+    identity.build_type = kBuildType;
+    identity.compiler = kBuildCompiler;
+    identity.date = kBuildDate;
+    identity.present = true;
+    return identity;
+}
+
+// The dirty marker printed beside the commit in the version output.
+inline constexpr const char* kBuildDirtyMarker = kBuildDirty ? "dirty" : "clean";
 
 }  // namespace blackwall

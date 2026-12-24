@@ -244,6 +244,10 @@ int main(int argc, char** argv) {
     }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
+        // Issue #1105: the version output names the build commit and dirty
+        // marker beside the unchanged version banner.
+        std::cout << "commit " << blackwall::kBuildCommit << " " << blackwall::kBuildDirtyMarker
+                  << "\n";
         return 0;
     }
     if (cmd == "--doctor" || cmd == "doctor") {
