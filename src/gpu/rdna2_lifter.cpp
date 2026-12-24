@@ -1623,6 +1623,7 @@ constexpr size_t kLiftReportMaxUnsupportedFormBytes = 64;
 //   u32  loop_counter_cap
 //   u32  loop_literal_exempt
 //   u32  view_index_clamps
+//   u32  helper_lane_exit_tests
 //   u32  unsupported_opcodes count
 //   per name: u32 length, then length bytes (capped; longer names are refused)
 //   u64  checksum over everything above with this field taken as zero
@@ -1660,6 +1661,7 @@ bool SerializeLiftReport(const LiftReport& report, std::vector<uint8_t>& out_sec
     put_u32(report.loop_counter_cap);
     put_u32(report.loop_literal_exempt);
     put_u32(report.view_index_clamps);
+    put_u32(report.helper_lane_exit_tests);
     const uint32_t name_count =
         static_cast<uint32_t>(std::min(report.unsupported_opcodes.size(),
                                        static_cast<size_t>(kLiftReportMaxUnsupportedForms)));
@@ -1740,6 +1742,8 @@ bool DeserializeLiftReport(const uint8_t* data, size_t size, LiftReport& out_rep
     out_report.loop_literal_exempt = v32;
     if (!read_u32(v32)) return false;
     out_report.view_index_clamps = v32;
+    if (!read_u32(v32)) return false;
+    out_report.helper_lane_exit_tests = v32;
     if (!read_u32(v32)) return false;
     const uint32_t name_count = v32;
     if (name_count > kLiftReportMaxUnsupportedForms) return false;
@@ -1973,6 +1977,68 @@ Status LiftRdna2ToDxil(
     LaneIndependenceReport lane_independence;
     st = AnalyzeLaneIndependence(ir, control_flow, lane_independence);
     if (!st.ok()) return st;
+
+    // Issue #1157: a bounded loop whose exit test is a wave reduction.  The
+    // pattern is a pixel program's natural loop that leaves on a lane-mask test
+    // (`s_cbranch_vccz`/`s_cbranch_vccnz`) whose compare the loop body feeds
+    // from a cross-lane read.  A pixel program runs quad helper lanes outside
+    // the active mask, and folding those lanes into the wave reduction either
+    // decides the exit for the active lanes or leaves the helper lanes no exit
+    // of their own.  The branch lowering emits the helper-lane-private
+    // reduction for each block named here: the active lanes take the wave
+    // reduction and lanes outside the active mask test their own value through
+    // the idempotent reduction of a single lane.  Only a program one host wave
+    // runs as one guest wave is lowered here; an emulated wave64 keeps the loop
+    // it wrote.
+    std::vector<size_t> helper_lane_exit_blocks;
+    if (program.stage == HwStage::Ps && !emulate_wave64) {
+        for (const LoopRegion& loop : control_flow.loops) {
+            if (loop.header == kNoBlock || loop.header >= ir.blocks.size()) continue;
+            // Quad helper lanes exist only where the loop is not entered with the
+            // whole wave active: a full-wave loop is the recovery's shape and
+            // keeps the lowering it had.
+            if (masks.StateOf(loop.header) == MaskState::kFull) continue;
+            bool cross_lane = false;
+            bool compares_to_mask = false;
+            for (size_t b : loop.blocks) {
+                if (b >= ir.blocks.size()) continue;
+                for (const IrInst& inst : ir.blocks[b].insts) {
+                    const std::string_view name = inst.machine.name
+                                                      ? std::string_view(inst.machine.name)
+                                                      : std::string_view{};
+                    if (name == "v_readlane_b32" || name == "v_readfirstlane_b32") {
+                        cross_lane = true;
+                    }
+                    if (name.rfind("v_cmp_", 0) == 0) {
+                        for (const auto& [reg, ssa_val] : inst.writes) {
+                            (void)ssa_val;
+                            if (reg.kind == Reg::Kind::S && reg.index == kOperandVcc) {
+                                compares_to_mask = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!cross_lane || !compares_to_mask) continue;
+            for (size_t b : loop.blocks) {
+                if (b >= ir.blocks.size()) continue;
+                const IrBlock& block = ir.blocks[b];
+                if (block.exit.kind != Exit::Kind::Branch || block.insts.empty()) continue;
+                const bool leaves_taken = !loop.Contains(block.exit.taken);
+                const bool leaves_not_taken = !loop.Contains(block.exit.not_taken);
+                if (!leaves_taken && !leaves_not_taken) continue;
+                const std::string_view nm = block.insts.back().machine.name
+                                                ? std::string_view(block.insts.back().machine.name)
+                                                : std::string_view{};
+                if (nm != "s_cbranch_vccz" && nm != "s_cbranch_vccnz") continue;
+                helper_lane_exit_blocks.push_back(b);
+            }
+        }
+        std::sort(helper_lane_exit_blocks.begin(), helper_lane_exit_blocks.end());
+        helper_lane_exit_blocks.erase(
+            std::unique(helper_lane_exit_blocks.begin(), helper_lane_exit_blocks.end()),
+            helper_lane_exit_blocks.end());
+    }
 
     // Stage F23: what the program's own FSSM root layout and used-resource
     // table say about the descriptors it names.  The resolution follows the
@@ -3317,6 +3383,9 @@ Status LiftRdna2ToDxil(
     // edge emitted as the constant false, so the loop runs its body at most
     // once and the exit carries the header's intrinsic answer.
     uint32_t wave_reduction_back_edges_elided = 0;
+    // Issue #1157: how many bounded loops of a pixel program exit on a wave
+    // reduction and took the helper-lane-private reduction emitted below.
+    uint32_t helper_lane_exit_tests = 0;
     // Stage F65: the LDS wave fences emitted after a plain group-shared store,
     // counted only when the caller asked for them.
     uint32_t lds_fences_emitted = 0;
@@ -4558,6 +4627,39 @@ Status LiftRdna2ToDxil(
     // Whether any lane of the wave is enabled where `inst` stands.
     auto exec_active = [&](size_t b, const IrInst& inst) -> dxil::V {
         return mask_active(b, inst, kOperandExec, mask_dwords).value_or(mod.Bool(true));
+    };
+    // Issue #1157: the console execution mask dword `k` (0 or 1) that reaches
+    // `block`, as the dxil value that holds it.  The walk reads the block's own
+    // phi for the mask, then the nearest dominating block that writes it, and
+    // falls back to the program's entry value (every lane enabled).  A program
+    // that never writes the mask therefore reads it as the whole wave.
+    auto exec_dword_at = [&](size_t block, uint32_t k) -> dxil::V {
+        const Reg exec_reg = Reg::S(static_cast<uint8_t>(kOperandExec + k));
+        dxil::V entry = mod.I32(0xFFFFFFFFu);
+        for (const auto& [reg, ssa_val] : ir.inputs) {
+            if (reg != exec_reg) continue;
+            auto it = val_map.find(ssa_val);
+            if (it != val_map.end()) entry = it->second;
+        }
+        for (size_t b = block; b != kNoBlock && b < ir.blocks.size();) {
+            for (const auto& phi : ir.blocks[b].phis) {
+                if (phi.reg != exec_reg) continue;
+                auto it = val_map.find(phi.value);
+                if (it != val_map.end()) return it->second;
+            }
+            for (auto inst = ir.blocks[b].insts.rbegin();
+                 inst != ir.blocks[b].insts.rend(); ++inst) {
+                for (const auto& [reg, ssa_val] : inst->writes) {
+                    if (reg != exec_reg) continue;
+                    auto it = val_map.find(ssa_val);
+                    if (it != val_map.end()) return it->second;
+                }
+            }
+            const size_t idom = control_flow.dominator[b];
+            if (idom == b || idom == kNoBlock) break;
+            b = idom;
+        }
+        return entry;
     };
     // The mask one dword of a save or wrexec form computes from the dword the
     // instruction found in EXEC and the source dword it names.
@@ -12310,6 +12412,68 @@ Status LiftRdna2ToDxil(
                             .value_or(mod.Bool(false));
                     });
                     invert = (nm == "s_cbranch_vccz");
+                    if (std::binary_search(helper_lane_exit_blocks.begin(),
+                                           helper_lane_exit_blocks.end(), b)) {
+                        // Issue #1157: the exit test is the wave reduction of
+                        // the lanes' own compare bits.  A pixel program's lanes
+                        // outside the active mask (its quad helper lanes) test
+                        // their own value: the reduction of a single lane is
+                        // its own bit (the reduction is idempotent), so the
+                        // condition selects the active lanes' reduction and
+                        // leaves helper lanes their own predicate bit.
+                        const dxil::V lane = guest_lane_at(cur);
+                        const dxil::V low_shift =
+                            mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(31u));
+                        const dxil::V upper =
+                            mask_dwords > 1u
+                                ? mod.EmitCmp(cur, dxil::pred::kUgeI, lane, mod.I32(32u))
+                                : mod.Bool(false);
+                        auto word_from_reads = [&](const Reg& reg) -> dxil::V {
+                            for (const auto& [read_reg, read_value] : last.reads) {
+                                if (read_reg == reg) return get_val(read_value, i32_t);
+                            }
+                            return mod.I32(0u);
+                        };
+                        auto pick_word = [&](uint8_t first) -> dxil::V {
+                            dxil::V word = word_from_reads(
+                                Reg::S(static_cast<uint8_t>(first)));
+                            if (mask_dwords > 1u) {
+                                const dxil::V high = word_from_reads(
+                                    Reg::S(static_cast<uint8_t>(first + 1u)));
+                                word = mod.EmitSelect(cur, upper, high, word);
+                            }
+                            return word;
+                        };
+                        auto lane_bit_of = [&](dxil::V word) -> dxil::V {
+                            const dxil::V shifted =
+                                mod.EmitBin(cur, dxil::Bin::LShr, word, low_shift);
+                            return mod.EmitCmp(cur, dxil::pred::kNe,
+                                               mod.EmitBin(cur, dxil::Bin::And, shifted,
+                                                           mod.I32(1u)),
+                                               mod.I32(0u));
+                        };
+                        auto pick_exec_word = [&]() -> dxil::V {
+                            dxil::V word = exec_dword_at(b, 0u);
+                            if (mask_dwords > 1u) {
+                                word = mod.EmitSelect(cur, upper, exec_dword_at(b, 1u), word);
+                            }
+                            return word;
+                        };
+                        const dxil::V own = lane_bit_of(pick_word(kOperandVcc));
+                        const dxil::V active_bit = lane_bit_of(pick_exec_word());
+                        const dxil::V active_pred =
+                            mod.EmitBin(cur, dxil::Bin::And, own, active_bit);
+                        auto wave_any = [&](dxil::V predicate) -> dxil::V {
+                            const dxil::V ballot = mod.EmitCall(
+                                cur, ensure_wave_ballot(), {mod.I32(116u), predicate});
+                            const dxil::V both = mod.EmitBin(
+                                cur, dxil::Bin::Or, mod.EmitExtract(cur, ballot, 0u),
+                                mod.EmitExtract(cur, ballot, 1u));
+                            return mod.EmitCmp(cur, dxil::pred::kNe, both, mod.I32(0u));
+                        };
+                        cond = mod.EmitSelect(cur, active_bit, wave_any(active_pred), own);
+                        ++helper_lane_exit_tests;
+                    }
                 } else {
                     if (nm == "s_cbranch_scc0") invert = true;
                     // The scalar bit is one value for the wave, so a paired
@@ -12504,9 +12668,11 @@ Status LiftRdna2ToDxil(
             program.code.empty()
                 ? kLiftCacheFnvOffsetBasis
                 : LiftCacheChecksum(program.code.data(), program.code.size());
-        if (report_sink.Record(program_hash, guarded_loop_indices, loop_literal_exempt)) {
-            const std::string line =
-                FormatLoopCapReportLine(program_hash, guarded_loop_indices, loop_literal_exempt);
+        if (report_sink.Record(program_hash, guarded_loop_indices, loop_literal_exempt,
+                               helper_lane_exit_tests)) {
+            const std::string line = FormatLoopCapReportLine(
+                program_hash, guarded_loop_indices, loop_literal_exempt,
+                helper_lane_exit_tests);
             std::lock_guard<std::mutex> lock(report_print_mutex);
             std::fprintf(stderr, "[Blackwall][d3d12_xs] %s\n", line.c_str());
         }
@@ -13812,6 +13978,7 @@ Status LiftRdna2ToDxil(
         report->barriers_elided = barriers_elided;
         report->wave_reductions = wave_reductions_applied;
         report->wave_reduction_back_edges_elided = wave_reduction_back_edges_elided;
+        report->helper_lane_exit_tests = helper_lane_exit_tests;
         // Stage F65: the fences the Intel Arc path asked for.
         report->lds_fences_emitted = lds_fences_emitted;
         // Issue #403: the early-depth declaration and the buffer-load

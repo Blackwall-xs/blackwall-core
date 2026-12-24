@@ -2587,6 +2587,11 @@ blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
 blackwall_enable_warnings(test_rdna2_stages)
 blackwall_add_test(test_rdna2_bdd_wave tests/test_rdna2_bdd_wave.cpp)
 blackwall_enable_warnings(test_rdna2_bdd_wave)
+# Issue #1157: a pixel program whose bounded loop exits on a wave reduction
+# emits a helper-lane-private reduction for the quad helper lanes outside the
+# active mask, and reports its count in LiftReport and the loop report line.
+blackwall_add_test(test_rdna2_helper_lane_loop tests/test_rdna2_helper_lane_loop.cpp)
+blackwall_enable_warnings(test_rdna2_helper_lane_loop)
 # F64: the host-GPU execution conformance runner. The lift half runs on any
 # host; the live half dispatches each case on the discrete adapter and on WARP
 # and compares the UAV the dispatch leaves against the CPU reference.
