@@ -2175,6 +2175,19 @@ std::string PipelineBookRootSignatureBlobName(uint64_t digest) {
     return std::string(kPipelineRootSignaturePrefix) + HexKey(digest) + ".bin";
 }
 
+uint64_t PipelineBookStateShapeDigest(const uint32_t* words, size_t count) noexcept {
+    uint64_t hash = 1469598103934665603ull;
+    if (words == nullptr) return hash;
+    for (size_t index = 0; index < count; ++index) {
+        const uint32_t word = words[index];
+        for (int shift = 0; shift < 32; shift += 8) {
+            hash ^= static_cast<uint8_t>((word >> shift) & 0xffu);
+            hash *= 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
 std::string PipelineBookHeaderLine(const PipelineBookHeader& header) {
     return "{\"v\":1,\"kind\":\"header\""
            ",\"adapter_desc\":\"" + HexKey(header.identity.adapter_description_hash) + "\""
@@ -2979,6 +2992,7 @@ struct PreloadCounters {
     std::atomic<uint64_t> completed{0};
     std::atomic<uint64_t> failed{0};
     std::atomic<uint64_t> host_pso_built{0};
+    std::atomic<uint64_t> host_pso_refused{0};
     std::atomic<bool> cancel_requested{false};
 };
 
@@ -3018,13 +3032,15 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
         std::string(), 0ull, /*faulted_store_enabled=*/false);
     for (const PipelineBookEntry& entry : plan.admitted) {
         const uint64_t key = entry.key;
-        // Issue #1107: a host compute PSO is attempted only when the header
-        // matched this host, the entry carries its full compute description
-        // and the caller supplied a build sink. The sink's Ok is what says the
-        // recorded certificate matched too.
+        // Issue #1107: a host PSO is attempted only when the header matched
+        // this host, the entry carries its full description and the caller
+        // supplied a build sink. Issue #1149: the same path covers a graphics
+        // entry whose state shape, shader blobs and certificate are recorded.
+        // The sink's Ok is what says the recorded certificate matched too.
         const bool build_host = identity == PipelinePreloadIdentity::kMatched &&
                                 static_cast<bool>(build_host_pso) &&
-                                entry.HasComputeHostPsoDescription();
+                                (entry.HasComputeHostPsoDescription() ||
+                                 entry.HasGraphicsHostPsoDescription());
         const bool submitted =
             impl->pool->Submit(key, [counters, compile, build_host_pso, build_host, entry]() -> Status {
                 const Status status =
@@ -3036,6 +3052,8 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
                         const Status built = build_host_pso(entry);
                         if (built.ok()) {
                             counters->host_pso_built.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            counters->host_pso_refused.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                     counters->completed.fetch_add(1, std::memory_order_relaxed);
@@ -3074,6 +3092,7 @@ PipelinePreloadStats PipelinePreloadRun::Stats() const {
     stats.preloaded += impl_->counters->completed.load(std::memory_order_relaxed);
     stats.refused += impl_->counters->failed.load(std::memory_order_relaxed);
     stats.host_pso_built += impl_->counters->host_pso_built.load(std::memory_order_relaxed);
+    stats.host_pso_refused += impl_->counters->host_pso_refused.load(std::memory_order_relaxed);
     return stats;
 }
 

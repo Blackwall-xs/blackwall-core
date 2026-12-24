@@ -1632,6 +1632,13 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // Both stay zero while the switches are unset.
     uint64_t PsoVsDigestSkipped;
     uint64_t PsoVsDigestDumped;
+    // Issue #1149: the graphics host PSOs the preload sink attempted but
+    // refused (certificate, state shape or driver refused the compile) and the
+    // host PSOs, compute and graphics, that a later frame creation adopted
+    // under the book key instead of compiling the state again. Both stay zero
+    // with the switch off or on a book whose header matches no host PSO build.
+    uint64_t PsoPreloadHostRefused;
+    uint64_t PsoPreloadHostAdopted;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
