@@ -27,6 +27,7 @@
 #include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/config.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
@@ -409,6 +410,40 @@ void TestDeviceRemovalBootReportFields() {
     SX_REQUIRE(guest.device_lost);
     SX_REQUIRE(guest.device_lost_reason == "removed");
     SX_REQUIRE(guest.exit_class == BootExitClass::GuestFault);
+
+    // Issue #1104: the published removal-latch page feeds ApplyBootDeviceRemoval
+    // without overwriting the first reason, and a clean reset leaves the boot
+    // report healthy.
+    blackwall::gpu::ResetDeviceRemovalState();
+    blackwall::gpu::DeviceRemovalStateFixed latched;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
+    SX_REQUIRE(latched.readable);
+    SX_REQUIRE(!latched.removed);
+    SX_REQUIRE(latched.hresult == 0);
+    BootReport from_clean_latch = CleanReportFixture();
+    if (latched.readable && latched.removed) {
+        blackwall::runtime::ApplyBootDeviceRemoval(&from_clean_latch, latched.hresult);
+    }
+    SX_REQUIRE(!from_clean_latch.device_lost);
+    SX_REQUIRE(from_clean_latch.device_lost_reason == "none");
+    SX_REQUIRE(from_clean_latch.exit_class == BootExitClass::Clean);
+
+    blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0005u));
+    blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0006u));
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
+    SX_REQUIRE(latched.readable);
+    SX_REQUIRE(latched.removed);
+    SX_REQUIRE(latched.hresult == static_cast<int32_t>(0x887A0005u));
+    BootReport from_latch = CleanReportFixture();
+    blackwall::runtime::ApplyBootDeviceRemoval(&from_latch, latched.hresult);
+    const std::string latched_json = blackwall::runtime::FormatBootReportJson(from_latch);
+    BootReport latched_parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(latched_json, &latched_parsed, &error));
+    SX_REQUIRE(latched_parsed.device_lost);
+    SX_REQUIRE(latched_parsed.device_lost_reason == "removed");
+    SX_REQUIRE(latched_parsed.exit_class == BootExitClass::HostFault);
+    blackwall::gpu::ResetDeviceRemovalState();
 }
 
 #if defined(_WIN32)

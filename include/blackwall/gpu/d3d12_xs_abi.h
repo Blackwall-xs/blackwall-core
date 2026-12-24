@@ -1600,6 +1600,12 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoCompileGraceHeld;
     uint64_t PsoCompileGracePromoted;
     uint64_t PsoCompileGraceExpired;
+    // Issue #1104: failed guarded graphics/compute pipeline compiles (a failed
+    // HRESULT or a caught driver fault) and the subset where the device-removal
+    // reason was non-zero and latched through the removal tracker. Cumulative
+    // since process start. Zero when every compile succeeds.
+    uint64_t PsoCompileFailures;
+    uint64_t PsoCompileRemovals;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -2254,4 +2260,18 @@ inline void FormatFrameGpuTickStatsFields(char* out, size_t capacity, uint64_t r
         out, capacity, "framegpu_ok=%llu framegpu_refused=%llu ",
         static_cast<unsigned long long>(resolved), static_cast<unsigned long long>(refused));
     if (written < 0) out[0] = 0;
+}
+
+// Issue #1104: formats the two guarded pipeline-compile outcome fields the shim
+// [STATS] line carries ("pso_compile_failures=<n> pso_compile_removals=<n> "),
+// so the stats line and tests read the same text.
+inline void FormatPipelineCompileRemovalStatsFields(char* out, size_t capacity,
+                                                    uint64_t failures,
+                                                    uint64_t removals) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "pso_compile_failures=%llu pso_compile_removals=%llu ",
+        static_cast<unsigned long long>(failures),
+        static_cast<unsigned long long>(removals));
+    if (written < 0) out[0] = '\0';
 }

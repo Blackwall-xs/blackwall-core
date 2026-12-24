@@ -6046,6 +6046,46 @@ extern "C" long BW_PSO_SEH_CALL ComputeCompileBody(void* context) {
 // one. The per-device counter beside it is what the cache statistics report.
 std::atomic<uint64_t> g_pso_compiler_faults{0};
 
+// Issue #1104: failed guarded graphics/compute pipeline compiles (a failed
+// HRESULT or a caught driver fault) and the subset where the device-removal
+// reason was non-zero and latched through the removal tracker. Cumulative since
+// process start; zero when every compile succeeds.
+std::atomic<uint64_t> g_pso_compile_failures{0};
+std::atomic<uint64_t> g_pso_compile_removals{0};
+
+// Issue #1104: called only after a guarded graphics or compute pipeline compile
+// failed or caught a driver fault, with an already-queried removal reason so
+// callers that already asked GetDeviceRemovedReason() never ask twice.
+void NotePipelineCompileFailureWithReason(ID3D12Device* device, TdrTracker* tdr,
+                                          const char* compile_name, HRESULT call_hr,
+                                          HRESULT reason, bool faulted) {
+    g_pso_compile_failures.fetch_add(1, std::memory_order_relaxed);
+    if (reason == S_OK) return;
+    g_pso_compile_removals.fetch_add(1, std::memory_order_relaxed);
+    MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
+    std::fprintf(
+        stderr,
+        "[Blackwall][d3d12_xs] %s %s (hr=0x%08X) saw device removed (reason=0x%08X)\n",
+        compile_name != nullptr ? compile_name : "pipeline-compile",
+        faulted ? "faulted" : "failed",
+        static_cast<unsigned>(static_cast<uint32_t>(call_hr)),
+        static_cast<unsigned>(static_cast<uint32_t>(reason)));
+    std::fflush(stderr);
+}
+
+// Issue #1104: called only after a guarded graphics or compute pipeline compile
+// returned a failed HRESULT or a caught driver fault. Asks the device for its
+// removal reason once; when non-zero, latches it through the existing removal
+// tracker (one-time DRED capture and process-wide removal page) and logs one
+// line naming the compile, call result and removal code. A clean compile never
+// reaches this helper and never queries GetDeviceRemovedReason.
+void NotePipelineCompileFailure(ID3D12Device* device, TdrTracker* tdr,
+                                const char* compile_name, HRESULT call_hr,
+                                bool faulted) {
+    const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+    NotePipelineCompileFailureWithReason(device, tdr, compile_name, call_hr, reason, faulted);
+}
+
 // i378: every guarded graphics compile this process asked for, pool workers
 // included. A diagnostic the tests read through the exports below: with the
 // pool armed and the ceiling off, one unique state is one compile, so a count
@@ -6275,7 +6315,7 @@ blackwall::gpu::PipelineCompileDeviceRemovedPredicate PipelineCompileDeviceRemov
 HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                       ID3D12PipelineState** out, uint64_t state_digest,
-                                      uint64_t shader_hash) {
+                                      uint64_t shader_hash, TdrTracker* tdr) {
     auto owned = std::make_shared<BoundedGraphicsJob>();
     owned->device = device;
     owned->desc = desc;
@@ -6332,22 +6372,29 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
                                           std::move(wait_options));
     if (!dispatched.ok()) {
         *out = nullptr;
+        const HRESULT call_hr = static_cast<HRESULT>(dispatched.hr);
+        const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+        NotePipelineCompileFailureWithReason(device, tdr, "CreateGraphicsPipelineState",
+                                             call_hr, reason, /*faulted=*/false);
         if (dispatched.device_lost) {
-            const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : E_FAIL;
-            return reason != S_OK ? reason : static_cast<HRESULT>(dispatched.hr);
+            return reason != S_OK ? reason : (device == nullptr ? E_FAIL : call_hr);
         }
-        return static_cast<HRESULT>(dispatched.hr);
+        return call_hr;
     }
     auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
     if (owned->fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         if (built != nullptr) built->Release();
         *out = nullptr;
+        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
+                                   /*faulted=*/true);
         return E_FAIL;
     }
     *out = built;
     const HRESULT hr = static_cast<HRESULT>(dispatched.hr);
     if (FAILED(hr) || built == nullptr) {
+        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
+                                   /*faulted=*/false);
         if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
         RefusedPsoStateDump(desc, hr);
     }
@@ -6358,7 +6405,8 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
                                      uint64_t shader_hash, uint32_t compute_shape, bool contain,
-                                     blackwall::gpu::PsoRefusalTable* refused) {
+                                     blackwall::gpu::PsoRefusalTable* refused,
+                                     TdrTracker* tdr) {
     auto owned = std::make_shared<BoundedComputeJob>();
     owned->device = device;
     owned->desc = desc;
@@ -6406,11 +6454,14 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
                                           std::move(wait_options));
     if (!dispatched.ok()) {
         *out = nullptr;
+        const HRESULT call_hr = static_cast<HRESULT>(dispatched.hr);
+        const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+        NotePipelineCompileFailureWithReason(device, tdr, "CreateComputePipelineState",
+                                             call_hr, reason, /*faulted=*/false);
         if (dispatched.device_lost) {
-            const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : E_FAIL;
-            return reason != S_OK ? reason : static_cast<HRESULT>(dispatched.hr);
+            return reason != S_OK ? reason : (device == nullptr ? E_FAIL : call_hr);
         }
-        return static_cast<HRESULT>(dispatched.hr);
+        return call_hr;
     }
     auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
     if (owned->fault.handled != 0) {
@@ -6424,10 +6475,19 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
             refused->Record(state_digest,
                             blackwall::gpu::MakePsoRefusalRecord(state_digest, owned->fault));
         }
-        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+        const HRESULT fault_hr =
+            contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
+                                   /*faulted=*/true);
+        return fault_hr;
     }
     *out = built;
-    return static_cast<HRESULT>(dispatched.hr);
+    const HRESULT hr = static_cast<HRESULT>(dispatched.hr);
+    if (FAILED(hr) || built == nullptr) {
+        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
+                                   /*faulted=*/false);
+    }
+    return hr;
 }
 
 // One graphics compile, under the guard when the policy is on. The driver call
@@ -6438,7 +6498,8 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
 HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                       ID3D12PipelineState** out, uint64_t state_digest,
-                                      uint64_t shader_hash, bool count_compile = true) {
+                                      uint64_t shader_hash, bool count_compile = true,
+                                      TdrTracker* tdr = nullptr) {
     if (out == nullptr) return E_INVALIDARG;
     if (count_compile) {
         g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
@@ -6447,7 +6508,7 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     // dispatcher's job; with the switch at its default zero this is the call it
     // always was.
     if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash);
+        return BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash, tdr);
     }
     GraphicsCompileCall call;
     call.device = device;
@@ -6460,10 +6521,14 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
+        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
+                                   /*faulted=*/true);
         return E_FAIL;
     }
     const HRESULT hr = static_cast<HRESULT>(guarded);
     if (FAILED(hr) || *out == nullptr) {
+        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
+                                   /*faulted=*/false);
         if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
         RefusedPsoStateDump(desc, hr);
     }
@@ -6479,7 +6544,8 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
                                      uint64_t shader_hash, uint32_t compute_shape,
-                                     blackwall::gpu::PsoRefusalTable* refused) {
+                                     blackwall::gpu::PsoRefusalTable* refused,
+                                     TdrTracker* tdr = nullptr) {
     if (out == nullptr) return E_INVALIDARG;
     const bool contain = ComputeFaultContainmentEnabled();
     if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
@@ -6490,7 +6556,7 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     // it; off by default.
     if (ShimPipelineStallMs() != 0) {
         return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash,
-                                            compute_shape, contain, refused);
+                                            compute_shape, contain, refused, tdr);
     }
     ComputeCompileCall call;
     call.device = device;
@@ -6507,9 +6573,18 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
             refused->Record(state_digest,
                             blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
         }
-        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+        const HRESULT fault_hr =
+            contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
+                                   /*faulted=*/true);
+        return fault_hr;
     }
-    return static_cast<HRESULT>(guarded);
+    const HRESULT hr = static_cast<HRESULT>(guarded);
+    if (FAILED(hr) || *out == nullptr) {
+        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
+                                   /*faulted=*/false);
+    }
+    return hr;
 }
 
 // N7: the one shader-heap ceiling decision, shared by the graphics and the
@@ -6836,7 +6911,7 @@ HRESULT CompileGraphicsPipelineWithPool(
     ID3D12Device* native_dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t key,
     ID3D12PipelineState** out,
     const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {},
-    uint64_t family_key = 0) {
+    uint64_t family_key = 0, TdrTracker* tdr = nullptr) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
     // Issue #997: tag a cull-chain state on the pool and consult the bounded
@@ -7039,6 +7114,15 @@ HRESULT CompileGraphicsPipelineWithPool(
             std::lock_guard<std::mutex> lock(deferred->mutex);
             const HRESULT failed_hr = deferred->hr;
             ShimDeferredGraphicsBuilds().Forget(key);
+            // Issue #1104: the worker passed tdr=nullptr so it never held a raw
+            // tracker pointer across deferral or locked g_mutex; complete the
+            // per-device DRED capture on the caller thread without recounting.
+            if (tdr != nullptr && native_dev != nullptr && FAILED(failed_hr)) {
+                const HRESULT reason = native_dev->GetDeviceRemovedReason();
+                if (reason != S_OK) {
+                    MarkRemovedWithDevice(native_dev, tdr, static_cast<int32_t>(reason));
+                }
+            }
             return failed_hr;
         }
         case blackwall::gpu::DeferredBuildAction::kFailDeviceLost: {
@@ -7049,7 +7133,13 @@ HRESULT CompileGraphicsPipelineWithPool(
             // device.
             const HRESULT reason = native_dev->GetDeviceRemovedReason();
             ShimDeferredGraphicsBuilds().Forget(key);
-            return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
+            const HRESULT result = reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
+            if (reason != S_OK) {
+                NotePipelineCompileFailureWithReason(native_dev, tdr,
+                                                     "CreateGraphicsPipelineState", result,
+                                                     reason, /*faulted=*/false);
+            }
+            return result;
         }
         case blackwall::gpu::DeferredBuildAction::kKeepAndPending:
             // Issue #593: the frame's wait budget is spent and the compile is
@@ -7081,7 +7171,8 @@ HRESULT CompileGraphicsPipelineWithPool(
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
-    const HRESULT inline_hr = GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0);
+    const HRESULT inline_hr =
+        GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0, true, tdr);
     // Issue #1016: a fresh holder's ceiling reservation pays for this inline
     // build too. When a state was built it moves to the state (the proxy carries
     // it); when nothing was built the holder gives it back when it goes.
@@ -15189,6 +15280,14 @@ void MaybePrintStats(uint64_t frame) {
             command_allocator_fields, sizeof(command_allocator_fields),
             g_command_allocator_null_device.load(std::memory_order_relaxed),
             g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #1104: the guarded pipeline-compile failures and latched
+        // removals, always present so a stats run separates a clean compile run
+        // from a compile-time device loss.
+        char compile_removal_fields[96] = {};
+        FormatPipelineCompileRemovalStatsFields(
+            compile_removal_fields, sizeof(compile_removal_fields),
+            g_pso_compile_failures.load(std::memory_order_relaxed),
+            g_pso_compile_removals.load(std::memory_order_relaxed));
         // Issue #928: the resolve validation outcomes, always present so a stats
         // run states both the refused resolves and the region fallbacks.
         char resolve_plan_fields[96] = {};
@@ -15271,7 +15370,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -15289,12 +15388,12 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     frame_gpu_fields, command_allocator_fields, resolve_plan_fields,
-                     host_exception_fields, guest_call_site_fields, stall_fields,
-                     frame_gate_fields, mip_residency_fields, residency_policy_fields,
-                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
-                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
-                     blackwall::FormatMemoryTelemetry(memory).c_str());
+                     frame_gpu_fields, command_allocator_fields, compile_removal_fields,
+                     resolve_plan_fields, host_exception_fields, guest_call_site_fields,
+                     stall_fields, frame_gate_fields, mip_residency_fields,
+                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
+                     spill_guard_fields, deferred_release_fields, hazard_gate_fields,
+                     sampler_slot_fields, blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
         std::fprintf(stderr, "[STATS] mem %s\n",
@@ -15436,7 +15535,8 @@ XboxD3D12SimpleObjectProxy* GuestPipelineStateOf(XboxD3D12GraphicsCommandListPro
 // title that toggles between a few masks therefore makes a few pipeline states
 // rather than one per draw, and the host keeps the mask where it has a field for
 // it: in the pipeline state itself.
-ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t mask) {
+ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t mask,
+                                     TdrTracker* tdr = nullptr) {
     for (const auto& variant : pso->mask_variants) {
         if (variant.first == mask) return variant.second;
     }
@@ -15454,7 +15554,7 @@ ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t m
     // fault record, and the variant is not counted as a title state compile.
     const HRESULT hr = GuardedCreateGraphicsPipeline(device, desc, &variant,
                                                      pso->pso_cache_digest, 0,
-                                                     /*count_compile=*/false);
+                                                     /*count_compile=*/false, tdr);
     device->Release();
     if (FAILED(hr) || !variant) return nullptr;
     // The description points into `graphics_state`, which the state keeps alive;
@@ -15596,7 +15696,8 @@ void ApplyConstantSpecializedPipeline(XboxD3D12GraphicsCommandListProxy* obj, bo
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc = pso->twin_compute_state->desc;
                 desc.CachedPSO = {nullptr, 0};
                 const HRESULT hr = GuardedCreateComputePipeline(
-                    obj->pc_device, desc, &twin, twin_key, 0, pso->twin_compute_shape, nullptr);
+                    obj->pc_device, desc, &twin, twin_key, 0, pso->twin_compute_shape, nullptr,
+                    obj->owner_tdr);
                 if (FAILED(hr) || !twin) return false;
             } else {
                 if (!pso->twin_graphics_state) return false;
@@ -15604,7 +15705,8 @@ void ApplyConstantSpecializedPipeline(XboxD3D12GraphicsCommandListProxy* obj, bo
                     pso->twin_graphics_state->kept.desc;
                 desc.CachedPSO = {nullptr, 0};
                 const HRESULT hr = GuardedCreateGraphicsPipeline(
-                    obj->pc_device, desc, &twin, twin_key, 0, /*count_compile=*/false);
+                    obj->pc_device, desc, &twin, twin_key, 0, /*count_compile=*/false,
+                    obj->owner_tdr);
                 if (FAILED(hr) || !twin) return false;
             }
             pso->constant_twin_psos.push_back(twin);
@@ -16054,7 +16156,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
                 request.pixel_shader_present = pso->graphics_state->has_pixel_shader();
                 const d3d12x::SampleMaskPlan plan = d3d12x::PlanSampleMaskOverride(request);
                 if (plan.action == d3d12x::SampleMaskAction::BindVariant) {
-                    if (ID3D12PipelineState* variant = MaskedVariantOf(pso, plan.mask)) {
+                    if (ID3D12PipelineState* variant = MaskedVariantOf(pso, plan.mask, obj->owner_tdr)) {
                         host_pso = variant;
                         g_sample_mask_binds.fetch_add(1, std::memory_order_relaxed);
                     } else {
@@ -23026,6 +23128,12 @@ intptr_t CreateGraphicsPipelineStateBody(
     // the state without the signature, so a later run could be answered with it
     // from a load made under the plain signature, whose list binds the plain
     // signature the twin's state does not match.
+    TdrTracker* compile_tdr = &obj->tdr;
+    if (obj->owner_device_handle != 0) {
+        if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) {
+            compile_tdr = owner;
+        }
+    }
     bool twin_built = false;
     const auto retry_under_twin = [&]() {
         if (hr != E_INVALIDARG || pc_pso != nullptr || state_rs_proxy == nullptr) return;
@@ -23034,7 +23142,8 @@ intptr_t CreateGraphicsPipelineStateBody(
         desc.pRootSignature = state_rs_proxy->pc_obj_extended;
         desc.CachedPSO.pCachedBlob = nullptr;
         desc.CachedPSO.CachedBlobSizeInBytes = 0;
-        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
+        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0, true,
+                                           compile_tdr);
         twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
     };
     // F9/i378: with the pool armed, the compile goes to the pool and is waited
@@ -23071,7 +23180,7 @@ intptr_t CreateGraphicsPipelineStateBody(
         // E_OUTOFMEMORY without submitting anything.
         hr = CompileGraphicsPipelineWithPool(
             obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
-            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key);
+            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key, compile_tdr);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
             // Issue #1016: the pool's compile gave its own ceiling reservation
@@ -23103,7 +23212,8 @@ intptr_t CreateGraphicsPipelineStateBody(
         const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
             shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
-                hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
+                hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0,
+                                                   true, compile_tdr);
                 if (FAILED(hr) || !pc_pso) {
                     // The driver built nothing: the ceiling gives the reservation
                     // back and this answers with the driver's own failure, not
@@ -23120,7 +23230,8 @@ intptr_t CreateGraphicsPipelineStateBody(
             &hr);
         if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
     } else {
-        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
+        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0, true,
+                                           compile_tdr);
     }
     if (pc_pso != nullptr && !twin_built && !answered_by_library &&
         library.library != nullptr && library.library->native != nullptr) {
@@ -23610,6 +23721,12 @@ intptr_t CreateComputePipelineStateBody(
     // i311: true when the armed ceiling branch built the state under the twin.
     // Such a state stays out of the library and the disk blob, which both name
     // the state without the signature the twin added.
+    TdrTracker* compile_tdr = &obj->tdr;
+    if (obj->owner_device_handle != 0) {
+        if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) {
+            compile_tdr = owner;
+        }
+    }
     bool twin_built = false;
     if (pc_pso != nullptr) {
         // The library answered the state: nothing was compiled, so there are no
@@ -23624,7 +23741,7 @@ intptr_t CreateComputePipelineStateBody(
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
                 hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
                                                   cs_tr.translated_hash, compute_shape,
-                                                  &obj->pso_refused);
+                                                  &obj->pso_refused, compile_tdr);
                 if (FAILED(hr) || !pc_pso) {
                     return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                     "CreateComputePipelineState failed");
@@ -23645,7 +23762,7 @@ intptr_t CreateComputePipelineStateBody(
                 desc.CachedPSO.CachedBlobSizeInBytes = 0;
                 hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
                                                   cs_tr.translated_hash, compute_shape,
-                                                  &obj->pso_refused);
+                                                  &obj->pso_refused, compile_tdr);
                 twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
                 return twin_built;
             },
@@ -23654,7 +23771,7 @@ intptr_t CreateComputePipelineStateBody(
     } else {
         hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
                                           cs_tr.translated_hash, compute_shape,
-                                          &obj->pso_refused);
+                                          &obj->pso_refused, compile_tdr);
     }
     if (pc_pso != nullptr && !twin_built && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
@@ -23687,7 +23804,7 @@ intptr_t CreateComputePipelineStateBody(
             desc.CachedPSO.CachedBlobSizeInBytes = 0;
             hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
                                               cs_tr.translated_hash, compute_shape,
-                                              &obj->pso_refused);
+                                              &obj->pso_refused, compile_tdr);
         }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
@@ -34340,7 +34457,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
             // F29: the one driver compile, under the fault guard.
             hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native, library_digest,
-                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
+                                               vs_tr.translated_hash ^ ps_tr.translated_hash, true,
+                                               &dev.tdr);
             if (FAILED(hr) || !entry->native) {
                 return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                 "CreateGraphicsPipelineState failed");
@@ -34370,7 +34488,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
             pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
             hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native,
                                                library_digest,
-                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
+                                               vs_tr.translated_hash ^ ps_tr.translated_hash, true,
+                                               &dev.tdr);
             twin_built = SUCCEEDED(hr) && entry->native != nullptr;
         };
         if (entry->native) {
@@ -34389,7 +34508,7 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
             }
             hr = CompileGraphicsPipelineWithPool(
                 native_dev, pso_desc, library_digest, &entry->native,
-                ShimFamilyCompileFactory(family_lift_cache));
+                ShimFamilyCompileFactory(family_lift_cache), 0, &dev.tdr);
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
                 retry_under_twin();
@@ -34627,7 +34746,7 @@ static int32_t CreateComputePipelineStateHandleBody(
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
                 hr = GuardedCreateComputePipeline(
                     native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
-                    compute_shape, &dev.pso_refused);
+                    compute_shape, &dev.pso_refused, &dev.tdr);
                 twin_built = SUCCEEDED(hr) && entry->native != nullptr;
             };
             if (ShaderHeapCeilingArmed()) {
@@ -34642,7 +34761,7 @@ static int32_t CreateComputePipelineStateHandleBody(
                 const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
                     hr = GuardedCreateComputePipeline(
                         native_dev, pso_desc, &entry->native, library_digest,
-                        cs_tr.translated_hash, compute_shape, &dev.pso_refused);
+                        cs_tr.translated_hash, compute_shape, &dev.pso_refused, &dev.tdr);
                     if (FAILED(hr) || !entry->native) {
                         return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                         "CreateComputePipelineState failed");
@@ -34663,7 +34782,7 @@ static int32_t CreateComputePipelineStateHandleBody(
             } else {
                 hr = GuardedCreateComputePipeline(
                     native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
-                    compute_shape, &dev.pso_refused);
+                    compute_shape, &dev.pso_refused, &dev.tdr);
                 retry_under_twin();
                 if (FAILED(hr) || !entry->native) {
                     return static_cast<int32_t>(hr);
@@ -35636,6 +35755,9 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoColdEvictions = dev.pso_cold_evictions;
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);
+    // Issue #1104: guarded pipeline-compile failures and latched removals.
+    out_stats->PsoCompileFailures = g_pso_compile_failures.load(std::memory_order_relaxed);
+    out_stats->PsoCompileRemovals = g_pso_compile_removals.load(std::memory_order_relaxed);
     // Issue #576: the in-run preload counters and the device lift cache's own
     // hit and miss counts, so a boot reports what was preloaded, deferred and
     // refused and whether a later state reused the preloaded module.

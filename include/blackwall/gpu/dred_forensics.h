@@ -139,10 +139,11 @@ void ReadDredCaptureStateFixed(DredCaptureStateFixed* out);
 
 // Issue #837: the first device-removal reason the shim's removal latch saw in
 // this process. The latch publishes it from every removal report (present,
-// fence, submit, draw and the on-demand diagnostics read), keeping only the
-// first non-zero HRESULT. The runner reads it at boot end through a fixed
-// snapshot of the shared page every module of the process maps, so a lost
-// device reaches the boot report without the opt-in debug-print trap.
+// fence, submit, draw, guarded pipeline compile and the on-demand diagnostics
+// read), keeping only the first non-zero HRESULT. The runner reads it at boot
+// end through a fixed snapshot of the shared page every module of the process
+// maps, so a lost device reaches the boot report without the opt-in debug-print
+// trap.
 void PublishDeviceRemoval(int32_t hresult);
 
 struct DeviceRemovalStateFixed {
