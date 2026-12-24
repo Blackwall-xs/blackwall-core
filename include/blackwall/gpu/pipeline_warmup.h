@@ -111,10 +111,12 @@ std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
 // Issue #1107: what the in-run preload sinks do for one admitted state.
 // `compile` lifts the recorded shaders into the device cache, the sink the
 // preload has always taken. `build_host_pso`, when set, is called after a
-// successful `compile` for an admitted compute entry whose full description
-// is present and whose book header matched this host; it returns Ok only when
-// it built the host compute PSO at device creation from a matching translation
-// certificate. An empty `build_host_pso` keeps every state lift-only.
+// successful `compile` for an admitted entry whose full description is present
+// (a compute entry since issue #1107, a graphics entry with its recorded state
+// shape since issue #1149) and whose book header matched this host; it returns
+// Ok only when it built the host PSO at device creation from a matching
+// translation certificate. An empty `build_host_pso` keeps every state
+// lift-only.
 struct PipelinePreloadSink {
     std::function<Status(const PipelineBookEntry&)> compile;
     std::function<Status(const PipelineBookEntry&)> build_host_pso;
@@ -129,9 +131,9 @@ PipelinePreloadIdentity EvaluatePipelineBookIdentity(
 
 // Issue #1107: the host-identity-aware preload. Reads the book and its header,
 // evaluates the identity outcome, admits entries only when the header matches
-// or is absent, and builds compute host PSOs only when it matched and the
-// entry carries its full description. The run never waits for a worker and is
-// never null.
+// or is absent, and builds host PSOs only when it matched and the entry
+// carries its full description. The run never waits for a worker and is never
+// null.
 std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const std::string& book_directory,
     const PipelineWorkerPool& known_bad,

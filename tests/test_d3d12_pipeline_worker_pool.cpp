@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -2120,6 +2121,343 @@ void ThePreloadChecksTheBookIdentityAndBuildsComputeHostPso() {
 #endif
 }
 
+// Issue #1149: a complete graphics entry with a matching host header builds the
+// host graphics state at device creation and registers it under the book key; a
+// header naming another host refuses the entry and increments identity_refused
+// instead of building; an entry without the full state description stays
+// lift-only and leaves the counters unchanged.
+void ThePreloadBuildsGraphicsHostPso() {
+    const std::vector<uint8_t> root_sig = MakeTestRootSignatureBytes();
+    PipelineBookHostIdentity host;
+    host.adapter_description_hash = PipelineBookAdapterDescriptionHash("Blackwall Software Adapter");
+    host.vendor_id = 0x1414u;
+    host.device_id = 0x008cu;
+    host.driver_version = 0x0123456789abcdefull;
+    constexpr uint64_t kGraphicsLift = 0xC1C2ull;
+    constexpr uint64_t kGraphicsIr = 0x1213ull;
+
+    auto write_graphics_book = [&root_sig, kGraphicsLift, kGraphicsIr](
+                                   const std::string& dir, uint64_t key,
+                                   const PipelineBookHostIdentity* header, bool full_shape) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::vector<uint8_t> vs = {'g', 'v', 's', '1'};
+        const std::vector<uint8_t> ps = {'g', 'p', 's', '1'};
+        const auto write = [&dir](const std::string& name, const std::vector<uint8_t>& bytes) {
+            std::ofstream out(std::filesystem::path(dir) / name,
+                              std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            return out.good();
+        };
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.vs_digest = blackwall::HashShaderBytes(vs.data(), vs.size());
+        entry.ps_digest = blackwall::HashShaderBytes(ps.data(), ps.size());
+        entry.vs_blob = PipelineBookShaderBlobName(entry.vs_digest);
+        entry.ps_blob = PipelineBookShaderBlobName(entry.ps_digest);
+        if (!write(entry.vs_blob, vs) || !write(entry.ps_blob, ps)) return false;
+        entry.root_signature_digest =
+            blackwall::HashShaderBytes(root_sig.data(), root_sig.size());
+        entry.rs_blob = PipelineBookRootSignatureBlobName(entry.root_signature_digest);
+        if (!write(entry.rs_blob, root_sig)) return false;
+        entry.shader_bytes = 128u;
+        entry.rtv_format = 28u;
+        entry.sample_count = 1u;
+        entry.lift_options_digest = kGraphicsLift;
+        entry.shader_ir_digest = kGraphicsIr;
+        if (full_shape) {
+            entry.topology = 3u;
+            entry.sample_mask = 0xffffffffu;
+            entry.blend_state_hash = 0x1111ull;
+            entry.rasterizer_state_hash = 0x2222ull;
+            entry.depth_stencil_state_hash = 0x3333ull;
+            entry.input_layout_hash = 0x4444ull;
+            entry.dsv_format = 45u;
+        }
+        const std::string book_path =
+            (std::filesystem::path(dir) / std::string(kPipelineBookFileName)).string();
+        if (header != nullptr) EnsurePipelineBookHeader(book_path, PipelineBookHeader{*header});
+        return AppendPipelineBook(book_path, entry);
+    };
+
+    // A complete graphics entry with a matching header builds the host state
+    // under the book key and counts it in host_pso_built.
+    {
+        TempDirectory temp("bw-preload-graphics-match");
+        const std::string dir = temp.path();
+        constexpr uint64_t kKey = 0x1149ull;
+        SX_REQUIRE(write_graphics_book(dir, kKey, &host, true));
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, host) == PipelinePreloadIdentity::kMatched);
+        const std::vector<PipelineBookEntry> entries =
+            ReadPipelineBook((std::filesystem::path(dir) / std::string(kPipelineBookFileName))
+                                 .string());
+        SX_REQUIRE(entries.size() == 1u);
+        SX_REQUIRE(entries[0].HasGraphicsHostPsoDescription());
+        SX_REQUIRE(!entries[0].HasComputeHostPsoDescription());
+        SX_REQUIRE(entries[0].topology == 3u);
+        SX_REQUIRE(entries[0].sample_mask == 0xffffffffu);
+        SX_REQUIRE(entries[0].dsv_format == 45u);
+        SX_REQUIRE(entries[0].blend_state_hash == 0x1111ull);
+        SX_REQUIRE(entries[0].input_layout_hash == 0x4444ull);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        std::atomic<uint64_t> built_key{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds, &built_key](const PipelineBookEntry& entry) -> Status {
+            if (!entry.HasGraphicsHostPsoDescription()) {
+                return Status::Error(StatusCode::InvalidArgument, "description missing");
+            }
+            built_key.store(entry.key);
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        SX_REQUIRE(run != nullptr);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.entries == 1u);
+        SX_REQUIRE(stats.unique == 1u);
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.submitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(stats.host_pso_refused == 0u);
+        SX_REQUIRE(builds.load() == 1);
+        SX_REQUIRE(built_key.load() == kKey);
+    }
+
+    // A header naming another host refuses the graphics entry and builds
+    // nothing.
+    {
+        TempDirectory temp("bw-preload-graphics-mismatch");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_graphics_book(dir, 0x114aull, &host, true));
+        PipelineBookHostIdentity other = host;
+        other.device_id ^= 0x1u;
+        SX_REQUIRE(EvaluatePipelineBookIdentity(dir, other) ==
+                   PipelinePreloadIdentity::kMismatch);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry&) {
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, other, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.unique == 1u);
+        SX_REQUIRE(stats.admitted == 0u);
+        SX_REQUIRE(stats.submitted == 0u);
+        SX_REQUIRE(stats.preloaded == 0u);
+        SX_REQUIRE(stats.refused == 1u);
+        SX_REQUIRE(stats.identity_refused == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(stats.host_pso_refused == 0u);
+        SX_REQUIRE(builds.load() == 0);
+    }
+
+    // An entry without the full state description stays lift-only and leaves
+    // the counters unchanged.
+    {
+        TempDirectory temp("bw-preload-graphics-partial");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_graphics_book(dir, 0x114bull, &host, false));
+        const std::vector<PipelineBookEntry> entries =
+            ReadPipelineBook((std::filesystem::path(dir) / std::string(kPipelineBookFileName))
+                                 .string());
+        SX_REQUIRE(entries.size() == 1u);
+        SX_REQUIRE(!entries[0].HasStateShape());
+        SX_REQUIRE(!entries[0].HasGraphicsHostPsoDescription());
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry&) {
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(stats.host_pso_refused == 0u);
+        SX_REQUIRE(builds.load() == 0);
+    }
+
+    // A sink that refuses the build counts in host_pso_refused while the
+    // state is still lifted.
+    {
+        TempDirectory temp("bw-preload-graphics-refused");
+        const std::string dir = temp.path();
+        SX_REQUIRE(write_graphics_book(dir, 0x114c0ull, &host, true));
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry&) {
+            builds.fetch_add(1);
+            return Status::Error(StatusCode::ShaderError, "certificate mismatch");
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(stats.host_pso_refused == 1u);
+        SX_REQUIRE(builds.load() == 1);
+    }
+
+#if defined(_WIN32)
+    // The software-adapter half: a real host graphics PSO is built on a WARP
+    // device at device creation through the preload sink when the identity and
+    // the full state shape are present, and no PSO is built when the identity
+    // differs.
+    IDXGIFactory4* factory = nullptr;
+    IDXGIAdapter* warp_adapter = nullptr;
+    ID3D12Device* device = nullptr;
+    ID3D12RootSignature* native_rs = nullptr;
+    ID3DBlob* vs_blob = nullptr;
+    ID3DBlob* vs_errors = nullptr;
+    ID3DBlob* ps_blob = nullptr;
+    ID3DBlob* ps_errors = nullptr;
+    const auto release_warp = [&]() {
+        if (native_rs != nullptr) native_rs->Release();
+        if (vs_blob != nullptr) vs_blob->Release();
+        if (vs_errors != nullptr) vs_errors->Release();
+        if (ps_blob != nullptr) ps_blob->Release();
+        if (ps_errors != nullptr) ps_errors->Release();
+        if (device != nullptr) device->Release();
+        if (warp_adapter != nullptr) warp_adapter->Release();
+        if (factory != nullptr) factory->Release();
+    };
+    const auto skip_warp = [&](const std::string& reason) {
+        release_warp();
+        blackwall::test::ReportSkippedPart("test_d3d12_pipeline_worker_pool",
+                                           "WARP graphics host PSO build", reason);
+        blackwall::test::ReportSkipSummary("test_d3d12_pipeline_worker_pool", 4, 1);
+    };
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+        skip_warp("no DXGI factory");
+        return;
+    }
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter))) || warp_adapter == nullptr) {
+        skip_warp("no WARP adapter");
+        return;
+    }
+    HRESULT device_hr = D3D12CreateDevice(warp_adapter, D3D_FEATURE_LEVEL_12_0,
+                                          IID_PPV_ARGS(&device));
+    if (FAILED(device_hr) || device == nullptr) {
+        device_hr = D3D12CreateDevice(warp_adapter, D3D_FEATURE_LEVEL_11_0,
+                                      IID_PPV_ARGS(&device));
+    }
+    if (FAILED(device_hr) || device == nullptr) {
+        skip_warp("WARP device creation failed");
+        return;
+    }
+    static const char kVsHlsl[] =
+        "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0.0, 0.0, 0.0, 1.0); }";
+    static const char kPsHlsl[] = "float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }";
+    if (FAILED(D3DCompile(kVsHlsl, sizeof(kVsHlsl) - 1, nullptr, nullptr, nullptr, "main",
+                          "vs_5_0", 0, 0, &vs_blob, &vs_errors)) ||
+        vs_blob == nullptr) {
+        skip_warp("vertex shader compile failed");
+        return;
+    }
+    if (FAILED(D3DCompile(kPsHlsl, sizeof(kPsHlsl) - 1, nullptr, nullptr, nullptr, "main",
+                          "ps_5_0", 0, 0, &ps_blob, &ps_errors)) ||
+        ps_blob == nullptr) {
+        skip_warp("pixel shader compile failed");
+        return;
+    }
+    if (FAILED(device->CreateRootSignature(0, root_sig.data(), root_sig.size(),
+                                           IID_PPV_ARGS(&native_rs))) ||
+        native_rs == nullptr) {
+        skip_warp("root signature creation failed");
+        return;
+    }
+
+    TempDirectory temp("bw-preload-graphics-warp");
+    const std::string dir = temp.path();
+    SX_REQUIRE(write_graphics_book(dir, 0x114dull, &host, true));
+    PipelineWorkerPool frame(2, 100);
+    std::atomic<int> warp_builds{0};
+    std::atomic<int> warp_failures{0};
+    PipelinePreloadSink warp_sink;
+    warp_sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+    warp_sink.build_host_pso = [&](const PipelineBookEntry& entry) -> Status {
+        if (!entry.HasGraphicsHostPsoDescription()) {
+            return Status::Error(StatusCode::InvalidArgument, "description missing");
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = native_rs;
+        desc.VS.pShaderBytecode = vs_blob->GetBufferPointer();
+        desc.VS.BytecodeLength = vs_blob->GetBufferSize();
+        desc.PS.pShaderBytecode = ps_blob->GetBufferPointer();
+        desc.PS.BytecodeLength = ps_blob->GetBufferSize();
+        desc.BlendState.AlphaToCoverageEnable = FALSE;
+        desc.BlendState.IndependentBlendEnable = FALSE;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.SampleMask = entry.sample_mask;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthEnable = FALSE;
+        desc.DepthStencilState.StencilEnable = FALSE;
+        desc.PrimitiveTopologyType =
+            static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(entry.topology);
+        desc.DSVFormat = static_cast<DXGI_FORMAT>(entry.dsv_format);
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(entry.rtv_format);
+        desc.SampleDesc.Count = entry.sample_count;
+        ID3D12PipelineState* pso = nullptr;
+        const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+        if (FAILED(hr) || pso == nullptr) {
+            warp_failures.fetch_add(1);
+            return Status::Error(StatusCode::DeviceError,
+                                 "WARP graphics host PSO creation refused");
+        }
+        pso->Release();
+        warp_builds.fetch_add(1);
+        return Status::Ok();
+    };
+    {
+        auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.identity_refused == 0u);
+        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(stats.host_pso_refused == 0u);
+        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(warp_failures.load() == 0);
+    }
+    {
+        PipelineBookHostIdentity other = host;
+        other.vendor_id ^= 0x1u;
+        auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, other, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.identity_refused == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(warp_failures.load() == 0);
+    }
+    release_warp();
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2155,6 +2493,7 @@ int main() {
     TheBookPreloadHandlesAMissingBook();
     ThePreloadKeepsFramePoolKeysSeparate();
     ThePreloadChecksTheBookIdentityAndBuildsComputeHostPso();
+    ThePreloadBuildsGraphicsHostPso();
     TheFamilyPrefetchQueuesSiblingsOnce();
     AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
     AQueuedFamilyLiftJobKeepsItsCacheAlive();
