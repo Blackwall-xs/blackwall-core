@@ -1299,6 +1299,14 @@ bool ReadPipelineBookHeader(const std::string& path, PipelineBookHeader* out_hea
 inline constexpr std::string_view kPipelineRootSignaturePrefix = "rs-";
 std::string PipelineBookRootSignatureBlobName(uint64_t digest);
 
+// Issue #1149: the 64-bit FNV-1a digest of a graphics state description block,
+// given as the sequence of 32-bit words the description flattens to. The book
+// writer hashes each block (blend, rasterizer, depth-stencil, input layout)
+// with this and the host build rebuilds the canonical block and checks its
+// digest against the record, so a state whose description the builder cannot
+// reproduce stays lift-only.
+uint64_t PipelineBookStateShapeDigest(const uint32_t* words, size_t count) noexcept;
+
 // One line of a pipeline book: the state a run built, named by what decides it
 // and not by the handles the session happened to use, so a later run recognises
 // it. `key` is the same digest the pipeline library names the state by.
@@ -1365,6 +1373,19 @@ struct PipelineBookEntry {
     bool HasComputeHostPsoDescription() const noexcept {
         return kind == "compute" && cs_digest != 0 && !cs_blob.empty() && !rs_blob.empty() &&
                root_signature_digest != 0 && shader_bytes != 0 && HasLiftCertificate();
+    }
+    // Issue #1149: true when the entry is a graphics state with the full
+    // description the preload sink needs to build a host graphics PSO: its
+    // recorded vertex shader blob (and pixel shader blob when the entry names
+    // a pixel shader), its state shape, its root signature contract and blob,
+    // its shader bytes, its render-target format and its translation
+    // certificate. An entry without any of these stays lift-only.
+    bool HasGraphicsHostPsoDescription() const noexcept {
+        const bool graphics_kind = kind.empty() || kind == "graphics";
+        const bool pixel_ok = ps_digest == 0 || !ps_blob.empty();
+        return graphics_kind && vs_digest != 0 && !vs_blob.empty() && pixel_ok &&
+               !rs_blob.empty() && root_signature_digest != 0 && shader_bytes != 0 &&
+               rtv_format != 0 && HasStateShape() && HasLiftCertificate();
     }
 };
 
@@ -1587,10 +1608,17 @@ struct PipelinePreloadStats {
     // Issue #1107: states the plan refused because the book header names
     // another host; included in `refused`. Zero when the book has no header.
     uint64_t identity_refused = 0;
-    // Issue #1107: compute states whose host PSO the preload sink built at
-    // device creation, after the header matched this host and the entry's
-    // recorded translation certificate matched.
+    // Issue #1107: compute states (and, since issue #1149, graphics states)
+    // whose host PSO the preload sink built at device creation, after the
+    // header matched this host and the entry's recorded translation
+    // certificate matched.
     uint64_t host_pso_built = 0;
+    // Issue #1149: host PSO builds the preload sink attempted for an admitted
+    // entry with a full description but refused (certificate or shape did not
+    // match, or the driver refused the compile). Not part of `refused`, which
+    // counts states the plan did not admit: a state whose host build was
+    // refused was still lifted.
+    uint64_t host_pso_refused = 0;
     PreloadStopReason stop = PreloadStopReason::kNone;
 };
 
@@ -1649,8 +1677,10 @@ public:
     // `build_host_pso` after its lift succeeds, on the same worker. That sink
     // returns Ok only when it built the host compute PSO (the recorded
     // translation certificate matched), and the run counts it in
-    // `host_pso_built`. With no build sink, or `identity` not matched, every
-    // state is lift-only as before.
+    // `host_pso_built`. Issue #1149 extends the same path to a graphics entry
+    // whose HasGraphicsHostPsoDescription() holds; an attempt that returns a
+    // failure is counted in `host_pso_refused`. With no build sink, or
+    // `identity` not matched, every state is lift-only as before.
     static std::shared_ptr<PipelinePreloadRun> Start(
         const std::vector<PipelineBookEntry>& book,
         const PipelineWorkerPool& known_bad,

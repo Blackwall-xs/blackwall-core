@@ -1158,6 +1158,102 @@ void TheManifestCoversTheRootSignatureBlobAndHeader() {
     SX_REQUIRE(changed.loaded == 2u);
 }
 
+// Issue #1149: a graphics entry carries every field the host graphics PSO build
+// needs, the state-shape digest is stable over the same 32-bit words, and an
+// entry missing any required field stays lift-only.
+void TheGraphicsHostPsoDescriptionNeedsEveryField() {
+    PipelineBookEntry entry;
+    entry.key = 0x1149ull;
+    entry.kind = "graphics";
+    entry.vs_digest = 0x101ull;
+    entry.vs_blob = PipelineBookShaderBlobName(entry.vs_digest);
+    entry.ps_digest = 0x202ull;
+    entry.ps_blob = PipelineBookShaderBlobName(entry.ps_digest);
+    entry.root_signature_digest = 0x303ull;
+    entry.rs_blob = PipelineBookRootSignatureBlobName(entry.root_signature_digest);
+    entry.shader_bytes = 4096u;
+    entry.rtv_format = 28u;
+    entry.sample_count = 1u;
+    entry.topology = 3u;
+    entry.sample_mask = 0xffffffffu;
+    entry.blend_state_hash = 0x11ull;
+    entry.rasterizer_state_hash = 0x22ull;
+    entry.depth_stencil_state_hash = 0x33ull;
+    entry.input_layout_hash = 0x44ull;
+    entry.dsv_format = 45u;
+    entry.lift_options_digest = 0x55ull;
+    entry.shader_ir_digest = 0x66ull;
+    SX_REQUIRE(entry.HasGraphicsHostPsoDescription());
+    SX_REQUIRE(!entry.HasComputeHostPsoDescription());
+
+    SX_REQUIRE(PipelineBookStateShapeDigest(nullptr, 0) == 1469598103934665603ull);
+    const uint32_t words[] = {1u, 2u, 3u};
+    const uint64_t digest = PipelineBookStateShapeDigest(words, 3u);
+    SX_REQUIRE(digest == PipelineBookStateShapeDigest(words, 3u));
+    const uint32_t other_words[] = {1u, 2u, 4u};
+    SX_REQUIRE(PipelineBookStateShapeDigest(other_words, 3u) != digest);
+
+    {
+        PipelineBookEntry depth_only = entry;
+        depth_only.ps_digest = 0;
+        depth_only.ps_blob.clear();
+        SX_REQUIRE(depth_only.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.kind = "compute";
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.vs_blob.clear();
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.ps_blob.clear();
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.rs_blob.clear();
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.rtv_format = 0;
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.topology = 0;
+        e.sample_mask = 0;
+        e.blend_state_hash = 0;
+        e.rasterizer_state_hash = 0;
+        e.depth_stencil_state_hash = 0;
+        e.input_layout_hash = 0;
+        e.dsv_format = 0;
+        SX_REQUIRE(!e.HasStateShape());
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.lift_options_digest = 0;
+        e.shader_ir_digest = 0;
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.shader_bytes = 0;
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+    {
+        PipelineBookEntry e = entry;
+        e.root_signature_digest = 0;
+        SX_REQUIRE(!e.HasGraphicsHostPsoDescription());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1165,6 +1261,7 @@ int main() {
     TheManifestCoversComputeBookEntries();
     TheBookHeaderAndStateShapeRoundTrip();
     TheManifestCoversTheRootSignatureBlobAndHeader();
+    TheGraphicsHostPsoDescriptionNeedsEveryField();
     VerifyReportsMismatchAndMissingWithoutDeleting();
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();

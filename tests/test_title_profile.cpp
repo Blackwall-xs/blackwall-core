@@ -146,6 +146,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_VULKAN_DESCRIPTOR_BUFFERS", "Vulkan binding path, armed through its environment switch"},
     {"BLACKWALL_VULKAN_MEMORY_SLABS", "memory allocation policy, armed through its environment switch"},
     {"BLACKWALL_WAIT_HOLDER_PROBE", "diagnostic wait-holder attribution probe, not a title behaviour"},
+    {"BLACKWALL_WIN32_WRITE_SAVE_ROOT", "Win32 save IO policy, armed through its environment switch"},
 };
 
 std::string ReadTextFile(const std::string& path) {

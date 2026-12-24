@@ -48,6 +48,58 @@ inline constexpr char kSaveJournalHeader[] = "blackwall-save-journal v1";
 inline constexpr size_t kSaveJournalMaxBytes = 16u * 1024u;
 inline constexpr uint64_t kSaveJournalHashBasis = 14695981039346656037ull;
 
+// Issue #1151 - the Win32 file IO journal. A title write opened through
+// CreateFileW or CreateFile2 under the writable package root is redirected
+// into the per-user save root, and every redirected open, the bytes each write
+// moved and the close are appended as one line each to a separate append-only
+// journal in that save root. The file is `.bwsave-io-journal`, a metadata name
+// the save shim hides from enumeration, the quota, the migration and the
+// debris sweep.
+//
+// Format (text, one record per line, LF, appended in event order):
+//   blackwall-save-io-journal v1
+//   open <relative path as hex> <access decimal> <disposition decimal>
+//   write <relative path as hex> <bytes decimal>
+//   close <relative path as hex>
+//
+// The relative path is the path below the save root with `/` separators,
+// hex-encoded, so the journal carries no absolute path and no user folder.
+// A trailing partial line is a torn append and is ignored on read; a wrong
+// header is malformed.
+inline constexpr char kSaveIoJournalFileName[] = ".bwsave-io-journal";
+inline constexpr char kSaveIoJournalMarker[] = ".bwsave-io-journal";
+inline constexpr char kSaveIoJournalHeader[] = "blackwall-save-io-journal v1";
+inline constexpr size_t kSaveIoJournalMaxBytes = 256u * 1024u;
+
+enum class SaveIoJournalKind {
+    kOpen,
+    kWrite,
+    kClose,
+};
+
+struct SaveIoJournalRecord {
+    SaveIoJournalKind kind = SaveIoJournalKind::kOpen;
+    std::string name;       // relative path below the save root, `/` separators
+    uint32_t access = 0;    // kOpen: the requested access mask
+    uint32_t disposition = 0;  // kOpen: the creation disposition
+    uint64_t bytes = 0;     // kWrite: bytes written
+};
+
+// One journal line, terminated by LF, without the header.
+std::string FormatSaveIoJournalRecord(const SaveIoJournalRecord& record);
+
+// Appends every record in order, writing the header first when the file is
+// missing or empty. Each record is flushed as one line so a crash leaves at
+// most one torn trailing line. True when every record reached the file.
+bool AppendSaveIoJournalRecords(const std::filesystem::path& path,
+                                const std::vector<SaveIoJournalRecord>& records);
+
+// Reads the journal. Returns false when the file is missing, unreadable,
+// oversized or carries a wrong header; a trailing line without its newline is
+// ignored (a torn append), so every complete record before it is kept.
+bool ReadSaveIoJournalFile(const std::filesystem::path& path,
+                           std::vector<SaveIoJournalRecord>* out);
+
 struct SaveJournalBlob {
     std::string name;            // sanitized destination file name
     bool old_present = false;
@@ -94,11 +146,20 @@ struct SaveJournalStats {
     uint64_t replayed = 0;     // complete journals rolled forward
     uint64_t rolled_back = 0;  // incomplete journals rolled back
     uint64_t refused = 0;      // malformed or unusable journals refused
+    // Issue #1151: Win32 write redirection counters.
+    uint64_t io_redirected = 0;  // write opens redirected into the save root
+    uint64_t io_refused = 0;     // write opens refused the redirect
+    uint64_t io_writes = 0;      // writes recorded for redirected handles
+    uint64_t io_closes = 0;      // closes recorded for redirected handles
 };
 
 void SaveJournalNoteReplayed();
 void SaveJournalNoteRolledBack();
 void SaveJournalNoteRefused();
+void SaveJournalNoteIoRedirected();
+void SaveJournalNoteIoRefused();
+void SaveJournalNoteIoWrite();
+void SaveJournalNoteIoClose();
 SaveJournalStats SnapshotSaveJournal();
 void ResetSaveJournal();
 

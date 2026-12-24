@@ -1791,6 +1791,10 @@ blackwall_enable_warnings(test_xgamesave_persistence)
 blackwall_add_test(test_save_roots tests/test_save_roots.cpp)
 target_link_libraries(test_save_roots PRIVATE xgameruntime)
 blackwall_enable_warnings(test_save_roots)
+# Issue #1151: the Win32 file IO journal of a redirected title write.
+blackwall_add_test(test_save_journal tests/test_save_journal.cpp)
+target_link_libraries(test_save_journal PRIVATE blackwall_core)
+blackwall_enable_warnings(test_save_journal)
 # The console reservation shape is Win32 page management; the Linux CI job
 # exercises the mapping engine host build instead.
 if(WIN32)
@@ -2644,7 +2648,7 @@ set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg
 # unlabelled.
 # Issue #566: the XGameSave persistence test touches only the filesystem, so it
 # carries the cpu label as well.
-set_tests_properties(test_xgamesave_persistence test_save_roots PROPERTIES LABELS "win32;cpu")
+set_tests_properties(test_xgamesave_persistence test_save_roots test_save_journal PROPERTIES LABELS "win32;cpu")
 set_tests_properties(
     test_dxil_lifted_dump
     test_pso_signature_coverage
