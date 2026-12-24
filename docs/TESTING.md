@@ -114,11 +114,14 @@ mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
 control. `python tools/generate_status.py --build-dir build` counts the skipped
 targets from the `[blackwall-skip]` line, and the tracker states the skip
 figure beside the baseline (`CTest skips on the default run (WARP preferred)`).
-`test_golden_frame_corpus` (`win32;gpu`) renders the two synthetic golden scenes
-on the default software-raster adapter and compares them with the committed
-manifest and fixtures; on a host with no D3D12 adapter it reports the skip line
-and exits 77. The corpus, the comparator and the regeneration command are in
-[FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) section 8.
+`test_golden_frame_corpus` (`win32;gpu`) renders the synthetic golden scenes on
+the default software-raster adapter and compares them with the committed
+manifest and fixtures; an entry marked `adapter=discrete` in the manifest is
+reported through `ReportSkippedPart` on WARP and the run exits 0, and on a host
+with no D3D12 adapter it reports the skip line and exits 77. Issue #1117 adds
+the sRGB target, 4x MSAA resolve and 16-bit HDR10 PQ scenes beside the two
+original 8-bit ones. The corpus, the comparator and the regeneration command
+are in [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) section 8.
 
 ### The CTest skip budget and evidence (issue #858)
 

@@ -182,6 +182,65 @@ constexpr uint32_t kMaxEffectSlots = 8;
 constexpr size_t kMaxDecodedBlocks = 256;
 constexpr size_t kMaxDecodedBytes = 8u * 1024u * 1024u;
 
+// Issue #1114: the ceilings one 10 ms pass of a guest-side chain holds a block
+// and its channel count to, the same ones the silent output engine's chain
+// uses, and the wave-format tags a locked effect format names.
+constexpr uint32_t kMaxEffectBlockFrames = 4096;
+constexpr uint32_t kMaxEffectChannels = 8;
+constexpr uint16_t kWaveFormatPcm = 1;
+constexpr uint16_t kWaveFormatIeeeFloat = 3;
+
+// IXAPO methods, in the declaration order xapo.h gives them with IUnknown's
+// three slots first. The effect object is the title's own implementation, read
+// through its vtable the way this module reads every other guest interface.
+constexpr int kXapoQueryInterface = 0;
+constexpr int kXapoRelease = 2;
+constexpr int kXapoLockForProcess = 8;
+constexpr int kXapoUnlockForProcess = 9;
+constexpr int kXapoProcess = 10;
+// IXAPOParameters, the optional interface QueryInterface hands back for its own
+// IID: SetParameters is slot 3 after IUnknown.
+constexpr int kXapoParametersSet = 3;
+constexpr int32_t kXapoBufferValid = 1;  // XAPO_BUFFER_VALID
+
+struct XapoGuid {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+};
+// IID_IXAPOParameters, xapo.h.
+const XapoGuid kIidXapoParameters = {0x26D95C66u, 0x80F2u, 0x499Au,
+                                     {0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98}};
+
+// The structs a locked effect reads, as xapo.h packs them (1-byte packing there
+// as well) and the 18-byte WAVEFORMATEX its LockForProcess receives.
+#pragma pack(push, 1)
+struct EffectLockedParams {
+    const void* format;
+    uint32_t max_frames;
+};
+struct EffectProcessParams {
+    void* buffer;
+    int32_t buffer_flags;
+    uint32_t valid_frames;
+};
+struct EffectWaveFormat {
+    uint16_t format_tag;
+    uint16_t channels;
+    uint32_t sample_rate;
+    uint32_t avg_bytes_per_second;
+    uint16_t block_align;
+    uint16_t bits_per_sample;
+    uint16_t extra_size;
+};
+#pragma pack(pop)
+
+// Process-wide counters of the guest-side effect chain that runs when the host
+// engine refuses a voice's chain (issue #1114), read back through
+// BlackwallXAudio2EffectStats beside the silent output's counters.
+std::atomic<uint64_t> g_guest_effect_passes{0};
+std::atomic<uint64_t> g_guest_effect_failures{0};
+
 // ---- objects -----------------------------------------------------------------
 
 enum class VoiceKind { kSource, kSubmix, kMastering };
@@ -192,11 +251,16 @@ struct Xma2DecodeWorker;
 // One slot of the effect chain the title installed on a voice. The effect
 // object is the title's own IXAPO implementation: the host engine drives it
 // when the host accepts the chain (the silent output engine runs it over each
-// 10 ms pass), and this slot keeps the state the title can read back when the
-// shim answers here instead: whether the slot is enabled and the parameters it
-// was last given.
+// 10 ms pass). When the host refuses the chain, this slot keeps the object,
+// its output channel count, its enabled state, its lock state and the
+// parameters it was last given, and the guest-side pass below runs the object
+// itself in slot order over each 10 ms pass (issue #1114).
 struct EffectSlot {
+    void* effect = nullptr;        // the title's IXAPO object
+    uint32_t output_channels = 0;  // 0 keeps the previous slot's channel count
     bool enabled = true;
+    bool locked = false;  // LockForProcess succeeded on the guest-side pass
+    bool failed = false;  // a call failed: the slot stays out of the chain from now on
     std::vector<uint8_t> parameters;
 };
 
@@ -711,8 +775,17 @@ struct VoiceProxy {
     // the live AV-sync feed at the submission boundary (issue #933).
     uint32_t guest_block_align = 0;
     // True while the voice is started, so the engine knows a source voice is
-    // playing (issue #933).
-    bool started = false;
+    // playing (issue #933) and the guest-side effect pass (issue #1114) skips
+    // a source voice that is not started.
+    std::atomic<bool> started{false};
+    // Issue #1114: the creation format the guest-side effect chain locks an
+    // object with, matching the silent output engine's rule: 16-bit PCM for a
+    // PCM16 source voice, 32-bit IEEE float for a float, decoder-fed or mixing
+    // voice.
+    uint16_t effect_channels = 0;
+    uint32_t effect_sample_rate = 0;
+    uint16_t effect_format_tag = kWaveFormatIeeeFloat;
+    uint16_t effect_bits = 32;
 };
 
 struct EngineProxy {
@@ -720,6 +793,14 @@ struct EngineProxy {
     std::atomic<uint32_t> refs{1};
     std::atomic<void*> host{nullptr};  // host IXAudio2, or the silent engine
     std::atomic<bool> silent{false};
+    // Issue #1114: guards the guest-side effect slots and the pass that runs
+    // them, and the voice list the pass walks. Recursive so a title's effect
+    // object can call back into the voice API on the audio thread.
+    std::recursive_mutex guest_effects_mu;
+    // True once the internal guest-side effect pass bridge is registered on
+    // the host engine, the first time a voice falls back to a guest-side
+    // chain. Guarded by mu like the rest of callbacks.
+    bool guest_effect_bridge = false;
     // Issue #933: the guest output path's live AV-sync feed. Null with the
     // evidence switch off and on an engine whose host is the silent output
     // engine, which feeds the same live accumulator on its own pass thread.
@@ -734,6 +815,232 @@ struct EngineProxy {
     bool xma2_sync_decode = true;
     bool xma2_used = false;
 };
+
+// ---- guest-side effect chain (issue #1114) -----------------------------------
+//
+// When the host engine refuses a voice's effect chain the proxy keeps the
+// bounded 8-slot chain guest-side. The title's effect objects are its own
+// IXAPO implementations, so the proxy runs them itself over each 10 ms pass's
+// block, in slot order, the way the silent output engine runs an accepted
+// chain on the quiet path, and no host effect call is made. Every call into a
+// title's object goes through one scalar-only frame with a structured-exception
+// handler and a C++ catch, so a fault or a throw is caught at the call and the
+// slot is left out of the chain with the block passing through it unchanged.
+
+// Calls one method of the title's effect object. Scalars only: MSVC refuses
+// `__try` in a frame that owns anything with a destructor (C2712), so the vtable
+// lookup and the call live here and the caller keeps the state. The vtable read
+// is inside the guard too, because a title that installed something that is not
+// an object pointer is one of the failures this has to survive.
+uint64_t GuardedEffectInvoke(void* object, int slot, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
+                             uintptr_t a5, int* faulted) {
+    *faulted = 0;
+    uint64_t result = 0;
+#if defined(_MSC_VER)
+    __try {
+        void** vtable = *reinterpret_cast<void***>(object);
+        using Fn = uint64_t(WINAPI*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+        result = reinterpret_cast<Fn>(vtable[slot])(object, a1, a2, a3, a4, a5);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *faulted = 1;
+        result = 0;
+    }
+#else
+    (void)object;
+    (void)slot;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    *faulted = 1;
+#endif
+    return result;
+}
+
+// One guarded call into a title's effect object. A fault is caught by the
+// structured-exception frame above and a C++ exception thrown by the title's
+// own code is caught here; either way the caller takes the passthrough path.
+uint64_t InvokeEffect(void* object, int slot, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
+                      uintptr_t a5, int* faulted) {
+    *faulted = 0;
+    try {
+        return GuardedEffectInvoke(object, slot, a1, a2, a3, a4, a5, faulted);
+    } catch (...) {
+        *faulted = 1;
+        return 0;
+    }
+}
+
+// The format one slot is locked with: the voice's creation format with that
+// slot's channel count. Anything that is not 16-bit PCM is locked as 32-bit IEEE
+// float, which is what a decoder-fed or mixing voice carries.
+EffectWaveFormat GuestEffectFormat(const VoiceProxy& v, uint32_t channels) {
+    EffectWaveFormat format{};
+    const bool pcm16 = v.effect_format_tag == kWaveFormatPcm && v.effect_bits == 16;
+    format.format_tag = pcm16 ? kWaveFormatPcm : kWaveFormatIeeeFloat;
+    format.channels = static_cast<uint16_t>(channels);
+    format.sample_rate = v.effect_sample_rate;
+    format.bits_per_sample = pcm16 ? 16 : 32;
+    format.block_align = static_cast<uint16_t>(channels * (format.bits_per_sample / 8));
+    format.avg_bytes_per_second = v.effect_sample_rate * format.block_align;
+    format.extra_size = 0;
+    return format;
+}
+
+// Unlocks a slot's effect and forgets its lock state. A fault is counted and
+// swallowed: the voice is being destroyed or its chain replaced.
+void UnlockGuestEffectSlot(EffectSlot& slot) {
+    if (slot.locked && slot.effect != nullptr) {
+        int faulted = 0;
+        InvokeEffect(slot.effect, kXapoUnlockForProcess, 0, 0, 0, 0, 0, &faulted);
+        if (faulted) g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+    }
+    slot.locked = false;
+}
+
+// Hands parameter bytes to the effect object's own IXAPOParameters interface the
+// way a host engine does (QueryInterface, SetParameters, Release). An object
+// that does not expose IXAPOParameters keeps the bytes in the slot state only,
+// which is what the title reads back from GetEffectParameters.
+void DeliverGuestEffectParameters(EffectSlot& slot, const uint8_t* bytes, uintptr_t count) {
+    if (slot.effect == nullptr || slot.failed) return;
+    void* parameters = nullptr;
+    int faulted = 0;
+    const int32_t hr = static_cast<int32_t>(InvokeEffect(
+        slot.effect, kXapoQueryInterface, reinterpret_cast<uintptr_t>(&kIidXapoParameters),
+        reinterpret_cast<uintptr_t>(&parameters), 0, 0, 0, &faulted));
+    if (faulted) {
+        g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+        slot.failed = true;
+        return;
+    }
+    if (hr < 0 || parameters == nullptr) return;
+    InvokeEffect(parameters, kXapoParametersSet, reinterpret_cast<uintptr_t>(bytes), count, 0, 0, 0, &faulted);
+    if (faulted) {
+        g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+        slot.failed = true;
+    }
+    int release_faulted = 0;
+    InvokeEffect(parameters, kXapoRelease, 0, 0, 0, 0, 0, &release_faulted);
+    if (release_faulted) g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Runs one voice's guest-side chain over one 10 ms pass's block. The host
+// engine refused the chain, so the block handed to the chain is silence with
+// the pass's frame count and the voice's creation format; what runs is the
+// title's own objects, in chain order, honouring each slot's enabled state,
+// output channel count and stored parameters, bounded by the console ceiling
+// of 8 slots and the block and channel ceilings above. A slot whose lock is
+// refused or whose call faults is left out of the chain from then on and the
+// block passes through it unchanged. The caller holds guest_effects_mu.
+void ProcessGuestEffects(VoiceProxy& v) {
+    bool any_enabled = false;
+    for (const EffectSlot& slot : v.effects) {
+        if (slot.enabled && slot.effect != nullptr && !slot.failed) {
+            any_enabled = true;
+            break;
+        }
+    }
+    if (!any_enabled) return;
+
+    const uint64_t nominal = static_cast<uint64_t>(v.effect_sample_rate) * 10u / 1000u;
+    const uint32_t frames = static_cast<uint32_t>(
+        nominal == 0 ? 1u : (nominal > kMaxEffectBlockFrames ? kMaxEffectBlockFrames : nominal));
+    const uint32_t sample_bytes = (v.effect_format_tag == kWaveFormatPcm && v.effect_bits == 16) ? 2u : 4u;
+    uint32_t in_channels = v.effect_channels;
+    if (in_channels == 0 || in_channels > kMaxEffectChannels) return;
+    std::vector<uint8_t> first_block;
+    std::vector<uint8_t> second_block;
+    std::vector<uint8_t>* in = &first_block;
+    std::vector<uint8_t>* out = &second_block;
+    first_block.assign(static_cast<size_t>(frames) * in_channels * sample_bytes, 0);
+    g_guest_effect_passes.fetch_add(1, std::memory_order_relaxed);
+
+    for (EffectSlot& slot : v.effects) {
+        if (!slot.enabled || slot.effect == nullptr || slot.failed) continue;
+        const uint32_t out_channels = slot.output_channels != 0 ? slot.output_channels : in_channels;
+        if (out_channels == 0 || out_channels > kMaxEffectChannels) {
+            g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+            slot.failed = true;
+            continue;
+        }
+        out->assign(static_cast<size_t>(frames) * out_channels * sample_bytes, 0);
+        if (!slot.locked) {
+            EffectWaveFormat in_format = GuestEffectFormat(v, in_channels);
+            EffectWaveFormat out_format = GuestEffectFormat(v, out_channels);
+            EffectLockedParams in_locked{&in_format, frames};
+            EffectLockedParams out_locked{&out_format, frames};
+            int faulted = 0;
+            const int32_t hr = static_cast<int32_t>(InvokeEffect(
+                slot.effect, kXapoLockForProcess, 1u, reinterpret_cast<uintptr_t>(&in_locked), 1u,
+                reinterpret_cast<uintptr_t>(&out_locked), 0, &faulted));
+            if (faulted) {
+                g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+                slot.failed = true;
+                continue;
+            }
+            if (hr < 0) {
+                g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+                slot.failed = true;
+                continue;
+            }
+            slot.locked = true;
+        }
+        EffectProcessParams in_process{in->data(), kXapoBufferValid, frames};
+        EffectProcessParams out_process{out->data(), kXapoBufferValid, frames};
+        int faulted = 0;
+        InvokeEffect(slot.effect, kXapoProcess, 1u, reinterpret_cast<uintptr_t>(&in_process), 1u,
+                     reinterpret_cast<uintptr_t>(&out_process), 1u, &faulted);
+        if (faulted) {
+            // Passthrough: the block the chain holds stays the one that went in.
+            g_guest_effect_failures.fetch_add(1, std::memory_order_relaxed);
+            slot.failed = true;
+            continue;
+        }
+        std::swap(in, out);
+        in_channels = out_channels;
+    }
+}
+
+// One host processing pass drives every voice whose chain the host refused.
+// A source voice runs its guest-side chain only while started; a submix or
+// mastering voice runs it every pass, matching the silent output engine's
+// quiet path. No host engine call is made from here.
+void RunGuestEffectPasses(EngineProxy* e) {
+    std::lock_guard<std::recursive_mutex> lock(e->guest_effects_mu);
+    for (VoiceProxy* v : e->voices) {
+        if (v->host_effects || v->effect_count == 0) continue;
+        if (v->kind == VoiceKind::kSource && !v->started.load(std::memory_order_relaxed)) continue;
+        ProcessGuestEffects(*v);
+    }
+}
+
+void WINAPI GuestEffectPassStart(CallbackBridge* b) {
+    if (b->owner != nullptr) RunGuestEffectPasses(b->owner);
+}
+void WINAPI GuestEffectPassEnd(CallbackBridge*) {}
+void WINAPI GuestEffectPassCriticalError(CallbackBridge*, int32_t) {}
+void* const kGuestEffectPassVtbl[] = {
+    reinterpret_cast<void*>(&GuestEffectPassStart),
+    reinterpret_cast<void*>(&GuestEffectPassEnd),
+    reinterpret_cast<void*>(&GuestEffectPassCriticalError),
+};
+
+// Registers the internal pass bridge on the host engine once, the first time a
+// voice falls back to a guest-side chain. Engine mu held; the host call adds a
+// callback, it does not call one.
+void EnsureGuestEffectBridgeLocked(EngineProxy* e) {
+    if (e->guest_effect_bridge) return;
+    auto* bridge = new CallbackBridge{kGuestEffectPassVtbl, nullptr, nullptr, nullptr, e};
+    const int32_t hr = VCall<int32_t, void*>(e->host, 3, bridge);
+    if (hr < 0) {
+        delete bridge;
+        return;
+    }
+    e->callbacks.push_back(bridge);
+    e->guest_effect_bridge = true;
+}
 
 // One FIFO decode worker per engine. Submit copies the descriptor and returns;
 // the worker decodes in submit order and parks results on `completed`, which
@@ -825,6 +1132,15 @@ bool XAudio2TestForceFallback() {
     return v != nullptr && v[0] == '1';
 }
 
+// Test-only hook for the guest-side effect chain (issue #1114): a harness
+// switch, not a runner switch. A value starting with 1 makes VoiceSetEffectChain
+// act as a host that refuses the chain (the chain is never forwarded), so a
+// test drives the real guest-side fallback branch with no host that refuses.
+bool XAudio2TestRefuseChain() {
+    const char* v = std::getenv("BLACKWALL_XAUDIO2_TEST_REFUSE_CHAIN");
+    return v != nullptr && v[0] == '1';
+}
+
 // A host audio device failure (HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) that is
 // not a call error, so it takes the silent fallback branch.
 constexpr int32_t kHostAudioUnavailable = static_cast<int32_t>(0x80070490u);
@@ -891,15 +1207,23 @@ int32_t WINAPI VoiceSetOutputVoices(VoiceProxy* v, const VoiceSends* sends) {
 // chain (an effect object it cannot drive, or an XAPO its runtime will not
 // accept) does the voice fall back to keeping the chain guest-side: the slot
 // count, each slot's initial state and the parameters a later
-// SetEffectParameters stores are still answered from this state, so a title's
-// EnableEffect / DisableEffect / GetEffectState / SetEffectParameters /
-// GetEffectParameters calls behave as the API defines instead of being refused.
-// On that fallback the effect objects themselves stay uncalled, which is the
-// honest gap stated in the docs.
+// SetEffectParameters stores are still answered from this state, and the
+// guest-side pass (issue #1114) runs the title's effect objects over each host
+// processing pass, in slot order, with passthrough on any failure. No host
+// effect call is made on that fallback path.
 int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
+    EngineProxy* engine = v->engine;
     if (!chain) {
-        v->effect_count = 0;
-        v->host_effects = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(engine->guest_effects_mu);
+            for (EffectSlot& slot : v->effects) {
+                UnlockGuestEffectSlot(slot);
+                slot = EffectSlot{};
+                slot.enabled = false;
+            }
+            v->effect_count = 0;
+            v->host_effects = false;
+        }
         return VCall<int32_t, const EffectChain*>(v->host, 2, nullptr);
     }
     if (chain->effect_count > kMaxEffectSlots) {
@@ -912,60 +1236,104 @@ int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
     for (uint32_t i = 0; i < chain->effect_count; ++i) {
         if (descs[i].effect == nullptr) return kInvalidArg;
     }
-    for (uint32_t i = 0; i < kMaxEffectSlots; ++i) {
-        v->effects[i].enabled = i < chain->effect_count ? descs[i].initial_state != 0 : false;
-        if (i >= chain->effect_count) v->effects[i].parameters.clear();
-    }
-    v->effect_count = chain->effect_count;
 
     // The guest descriptor has the same field order as the host's
     // XAUDIO2_EFFECT_DESCRIPTOR (object, initial state, output channels), so the
     // title's table is what the host is handed; the host keeps its own copy.
-    const int32_t host_hr = VCall<int32_t, const EffectChain*>(v->host, 2, chain);
-    v->host_effects = host_hr >= 0;
+    // The guest-side state is installed after the host answered, under the
+    // lock the guest pass takes, so a pass never sees a half-written chain.
+    int32_t host_hr;
+    if (XAudio2TestRefuseChain()) {
+        host_hr = static_cast<int32_t>(0x80004005u);  // E_FAIL, a host refusal
+    } else {
+        host_hr = VCall<int32_t, const EffectChain*>(v->host, 2, chain);
+    }
+    if (host_hr < 0 && chain->effect_count != 0) {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        EnsureGuestEffectBridgeLocked(engine);
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(engine->guest_effects_mu);
+        for (uint32_t i = 0; i < kMaxEffectSlots; ++i) {
+            EffectSlot& slot = v->effects[i];
+            UnlockGuestEffectSlot(slot);
+            slot.locked = false;
+            slot.failed = false;
+            slot.effect = i < chain->effect_count ? descs[i].effect : nullptr;
+            slot.output_channels = i < chain->effect_count ? descs[i].output_channels : 0;
+            slot.enabled = i < chain->effect_count ? descs[i].initial_state != 0 : false;
+            if (i >= chain->effect_count) slot.parameters.clear();
+        }
+        v->effect_count = chain->effect_count;
+        v->host_effects = host_hr >= 0;
+    }
     XA2_TRACE(8, "voice %p SetEffectChain(%u effects): %s", static_cast<void*>(v), chain->effect_count,
-              v->host_effects ? "forwarded to the host voice"
-                              : "host refused the chain, kept guest-side");
+              host_hr >= 0 ? "forwarded to the host voice"
+                           : "host refused the chain, kept guest-side");
     // A host that cannot take the chain must not fail the title's call: the
     // chain is honoured from the guest-side state instead.
-    return v->host_effects ? host_hr : static_cast<int32_t>(0);
+    return host_hr >= 0 ? host_hr : static_cast<int32_t>(0);
 }
 
 int32_t WINAPI VoiceEnableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
-    if (slot >= v->effect_count) return kInvalidArg;
-    v->effects[slot].enabled = true;
-    if (v->host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 3, slot, op_set);
+    bool host_effects;
+    {
+        std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+        if (slot >= v->effect_count) return kInvalidArg;
+        v->effects[slot].enabled = true;
+        host_effects = v->host_effects;
+    }
+    if (host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 3, slot, op_set);
     return kOk;
 }
 
 int32_t WINAPI VoiceDisableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
-    if (slot >= v->effect_count) return kInvalidArg;
-    v->effects[slot].enabled = false;
-    if (v->host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 4, slot, op_set);
+    bool host_effects;
+    {
+        std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+        if (slot >= v->effect_count) return kInvalidArg;
+        v->effects[slot].enabled = false;
+        host_effects = v->host_effects;
+    }
+    if (host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 4, slot, op_set);
     return kOk;
 }
 
 void WINAPI VoiceGetEffectState(VoiceProxy* v, uint32_t slot, int32_t* enabled) {
     if (!enabled) return;
-    if (slot >= v->effect_count) {
-        *enabled = 0;
-        return;
+    bool host_effects;
+    {
+        std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+        if (slot >= v->effect_count) {
+            *enabled = 0;
+            return;
+        }
+        host_effects = v->host_effects;
+        if (!host_effects) {
+            *enabled = v->effects[slot].enabled ? 1 : 0;
+            return;
+        }
     }
-    if (v->host_effects) {
-        VCall<void, uint32_t, int32_t*>(v->host, 5, slot, enabled);
-        return;
-    }
-    *enabled = v->effects[slot].enabled ? 1 : 0;
+    VCall<void, uint32_t, int32_t*>(v->host, 5, slot, enabled);
 }
 
 int32_t WINAPI VoiceSetEffectParameters(VoiceProxy* v, uint32_t slot, const void* params,
                                         uint32_t bytes, uint32_t op_set) {
-    if (slot >= v->effect_count) return kInvalidArg;
-    if (bytes != 0 && !params) return kInvalidArg;
-    v->effects[slot].parameters.assign(static_cast<const uint8_t*>(params),
-                                       static_cast<const uint8_t*>(params) + bytes);
+    bool host_effects;
+    {
+        std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+        if (slot >= v->effect_count) return kInvalidArg;
+        if (bytes != 0 && !params) return kInvalidArg;
+        EffectSlot& effect = v->effects[slot];
+        effect.parameters.assign(static_cast<const uint8_t*>(params),
+                                 static_cast<const uint8_t*>(params) + bytes);
+        host_effects = v->host_effects;
+        // On the guest-side fallback the effect object hears its own parameters
+        // through its IXAPOParameters interface, as it would from any engine.
+        if (!host_effects) DeliverGuestEffectParameters(effect, effect.parameters.data(), bytes);
+    }
     XA2_TRACE(8, "voice %p SetEffectParameters(slot=%u, %u bytes)", static_cast<void*>(v), slot, bytes);
-    if (v->host_effects) {
+    if (host_effects) {
         return VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(v->host, 6, slot, params, bytes,
                                                                        op_set);
     }
@@ -974,16 +1342,21 @@ int32_t WINAPI VoiceSetEffectParameters(VoiceProxy* v, uint32_t slot, const void
 }
 
 int32_t WINAPI VoiceGetEffectParameters(VoiceProxy* v, uint32_t slot, void* params, uint32_t bytes) {
-    if (slot >= v->effect_count) return kInvalidArg;
-    if (bytes != 0 && !params) return kInvalidArg;
-    if (v->host_effects) {
-        return VCall<int32_t, uint32_t, void*, uint32_t>(v->host, 7, slot, params, bytes);
+    bool host_effects;
+    {
+        std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+        if (slot >= v->effect_count) return kInvalidArg;
+        if (bytes != 0 && !params) return kInvalidArg;
+        host_effects = v->host_effects;
+        if (!host_effects) {
+            const std::vector<uint8_t>& stored = v->effects[slot].parameters;
+            const size_t copy = stored.size() < bytes ? stored.size() : bytes;
+            if (copy != 0) std::memcpy(params, stored.data(), copy);
+            if (copy < bytes) std::memset(static_cast<uint8_t*>(params) + copy, 0, bytes - copy);
+            return kOk;
+        }
     }
-    const std::vector<uint8_t>& stored = v->effects[slot].parameters;
-    const size_t copy = stored.size() < bytes ? stored.size() : bytes;
-    if (copy != 0) std::memcpy(params, stored.data(), copy);
-    if (copy < bytes) std::memset(static_cast<uint8_t*>(params) + copy, 0, bytes - copy);
-    return kOk;
+    return VCall<int32_t, uint32_t, void*, uint32_t>(v->host, 7, slot, params, bytes);
 }
 
 // A source voice's own details: the stream layout the title asked for, over the
@@ -1029,8 +1402,7 @@ void WINAPI VoiceGetOutputMatrix(VoiceProxy* v, void* dest, uint32_t src_channel
 // Clears the started state a source voice held, so an engine with no playing
 // source reports no live audio pass (issue #933).
 void NoteSourceStopped(VoiceProxy* v) {
-    if (!v->started) return;
-    v->started = false;
+    if (!v->started.exchange(false, std::memory_order_relaxed)) return;
     if (v->engine != nullptr) v->engine->started_sources.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -1057,20 +1429,27 @@ void WINAPI VoiceDestroy(VoiceProxy* v) {
     VCall<void>(v->host, 18);  // returns once no callback of this voice is running
     if (v->xma2) v->xma2->Clear();  // the host voice is gone: no live block is read again
     {
-        std::lock_guard<std::mutex> lock(v->engine->mu);
-        auto& voices = v->engine->voices;
-        for (auto it = voices.begin(); it != voices.end(); ++it) {
-            if (*it == v) { voices.erase(it); break; }
+        // Wait for a guest-side effect pass that is inside this voice's chain
+        // (issue #1114), unlock any slot it locked, then take the voice out of
+        // the engine's list so no later pass sees it again.
+        EngineProxy* engine = v->engine;
+        std::lock_guard<std::recursive_mutex> effects_lock(engine->guest_effects_mu);
+        for (EffectSlot& slot : v->effects) UnlockGuestEffectSlot(slot);
+        {
+            std::lock_guard<std::mutex> lock(engine->mu);
+            auto& voices = engine->voices;
+            for (auto it = voices.begin(); it != voices.end(); ++it) {
+                if (*it == v) { voices.erase(it); break; }
+            }
         }
+        delete v->callback;
+        delete v;
     }
-    delete v->callback;
-    delete v;
 }
 
 int32_t WINAPI SourceStart(VoiceProxy* v, uint32_t flags, uint32_t op_set) {
     const int32_t hr = VCall<int32_t, uint32_t, uint32_t>(v->host, 19, flags, op_set);
-    if (hr >= 0 && !v->started) {
-        v->started = true;
+    if (hr >= 0 && !v->started.exchange(true, std::memory_order_relaxed)) {
         if (v->engine != nullptr) {
             v->engine->started_sources.fetch_add(1, std::memory_order_relaxed);
             // Issue #933: the first started source voice reports its format
@@ -1741,7 +2120,9 @@ uint32_t WINAPI EngineRelease(EngineProxy* e) {
                          e->xma2_sync_decode ? "on" : "off");
         }
         // Releasing the engine destroyed the voices the title left behind.
+        // Any slot a guest-side chain locked is unlocked first (issue #1114).
         for (VoiceProxy* voice : e->voices) {
+            for (EffectSlot& slot : voice->effects) UnlockGuestEffectSlot(slot);
             delete voice->callback;
             delete voice;
         }
@@ -1797,6 +2178,9 @@ int32_t FinishVoice(EngineProxy* e, int32_t hr, void* host_voice, VoiceKind kind
     }
     auto* voice = new VoiceProxy{vtbl, host_voice, kind, bridge, e};
     {
+        // guest_effects_mu keeps the guest-side effect pass from walking the
+        // voice list while it changes (issue #1114).
+        std::lock_guard<std::recursive_mutex> effects_lock(e->guest_effects_mu);
         std::lock_guard<std::mutex> lock(e->mu);
         e->voices.push_back(voice);
     }
@@ -1940,6 +2324,15 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
         auto* voice = static_cast<VoiceProxy*>(*out);
         voice->guest_channels = channels;
         voice->guest_sample_rate = rate;
+        // Issue #1114: the creation format a guest-side chain locks with, the
+        // same rule the silent output engine follows: 16-bit PCM only for a
+        // plain PCM16 descriptor, IEEE float for a float, extensible or
+        // decoder-fed (XMA2) voice.
+        voice->effect_channels = channels;
+        voice->effect_sample_rate = rate != 0 ? rate : 48000u;
+        const bool pcm16 = !is_xma2 && tag == kWaveFormatPcm && bits == 16;
+        voice->effect_format_tag = pcm16 ? kWaveFormatPcm : kWaveFormatIeeeFloat;
+        voice->effect_bits = pcm16 ? 16 : 32;
         // An XMA2 voice's frames arrive from the decoder, not from its packet
         // bytes, so only a PCM voice counts frames by its guest stride.
         voice->guest_block_align = is_xma2 ? 0u : static_cast<uint32_t>(block_align);
@@ -1976,6 +2369,13 @@ int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t chan
     XA2_TRACE(16, "IXAudio2::CreateSubmixVoice(ch=%u, rate=%u, flags=0x%x, stage=%u) -> 0x%08x", channels, rate,
               flags, stage, static_cast<uint32_t>(hr));
     const int32_t finished = FinishVoice(e, hr, host_voice, VoiceKind::kSubmix, kSubmixVoiceVtbl, nullptr, out);
+    if (finished >= 0 && *out) {
+        auto* voice = static_cast<VoiceProxy*>(*out);
+        voice->effect_channels = channels != 0 ? channels : 2u;
+        voice->effect_sample_rate = rate != 0 ? rate : 48000u;
+        voice->effect_format_tag = kWaveFormatIeeeFloat;
+        voice->effect_bits = 32;
+    }
     if (chain && chain->effect_count != 0 && finished >= 0 && *out) {
         VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
     }
@@ -1985,9 +2385,16 @@ int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t chan
 // Turns a host mastering voice into the guest-facing proxy, installing the
 // title's effect chain when it supplied one.
 int32_t FinishMasteringVoice(EngineProxy* e, void** out, int32_t hr, void* host_voice, uint32_t channels,
-                             const EffectChain* chain) {
+                             uint32_t rate, const EffectChain* chain) {
     const int32_t finished =
         FinishVoice(e, hr, host_voice, VoiceKind::kMastering, kMasteringVoiceVtbl, nullptr, out);
+    if (finished >= 0 && *out) {
+        auto* voice = static_cast<VoiceProxy*>(*out);
+        voice->effect_channels = channels != 0 ? channels : 2u;
+        voice->effect_sample_rate = rate != 0 ? rate : 48000u;
+        voice->effect_format_tag = kWaveFormatIeeeFloat;
+        voice->effect_bits = 32;
+    }
     if (finished >= 0 && *out && chain && chain->effect_count != 0) {
         VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
     }
@@ -2013,7 +2420,7 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
         hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
             e->host, 7, &host_voice, wanted_channels, rate, host_flags, nullptr, nullptr, category);
     }
-    if (hr >= 0) return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
+    if (hr >= 0) return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, rate, chain);
 
     // A spatial (multichannel) endpoint the host audio stack refuses is the case
     // a title must survive: Windows spatial audio can be absent, disabled, or
@@ -2032,7 +2439,7 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
                          "[Blackwall][xaudio2_9] CreateMasteringVoice with %u channels failed (0x%08x): "
                          "falling back to a stereo endpoint\n",
                          wanted_channels, static_cast<uint32_t>(hr));
-            return FinishMasteringVoice(e, out, stereo_hr, stereo_voice, 2u, chain);
+            return FinishMasteringVoice(e, out, stereo_hr, stereo_voice, 2u, rate, chain);
         }
     }
 
@@ -2063,7 +2470,7 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
     XA2_TRACE(8, "IXAudio2::CreateMasteringVoice(ch=%u, rate=%u, flags=0x%x, device=%p, category=%u) -> 0x%08x",
               wanted_channels, rate, flags, static_cast<const void*>(device_id), category,
               static_cast<uint32_t>(hr));
-    return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
+    return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, rate, chain);
 }
 
 template <int Slot, typename Ret, typename... Args>
@@ -2183,6 +2590,13 @@ extern "C" int32_t BlackwallXAudio2Xma2Stats(XAUDIO2_XMA2_DECODE_STATS* out_stat
     return 0;
 }
 
+// Issue #1114: the guest-side effect chain counters read by
+// BlackwallXAudio2EffectStats, which owns the statistics export.
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures) {
+    if (out_passes) *out_passes = g_guest_effect_passes.load(std::memory_order_relaxed);
+    if (out_failures) *out_failures = g_guest_effect_failures.load(std::memory_order_relaxed);
+}
+
 #else  // !_WIN32
 
 extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t, uint32_t) {
@@ -2194,6 +2608,11 @@ extern "C" int32_t BlackwallXAudio2Xma2Stats(XAUDIO2_XMA2_DECODE_STATS* out_stat
     if (!out_stats) return static_cast<int32_t>(0x80070057u);
     *out_stats = {};
     return 0;
+}
+
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures) {
+    if (out_passes) *out_passes = 0;
+    if (out_failures) *out_failures = 0;
 }
 
 #endif

@@ -1244,6 +1244,61 @@ private:
     uint32_t wait_ms_ = kDefaultPipelineWaitMs;
 };
 
+// Issue #1107: the lifting ABI version this build lifts under. It is the core
+// lowering version of the translator identity the lift cache keys entries by,
+// so a book whose states were lifted under another ABI is not trusted to build
+// host PSOs for this build.
+uint32_t PipelineBookCurrentLiftAbiVersion() noexcept;
+
+// The 64-bit FNV-1a digest of an adapter description string, so a book header
+// can name the adapter without storing its text.
+uint64_t PipelineBookAdapterDescriptionHash(std::string_view description) noexcept;
+
+// Issue #1107: the host identity a pipeline book header records. The book a
+// run leaves behind belongs to the adapter, the driver build and the lifting
+// ABI that produced it, so a later run on another host refuses its entries
+// instead of trusting a state built for different hardware and a different
+// translator.
+struct PipelineBookHostIdentity {
+    uint64_t adapter_description_hash = 0;
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    uint64_t driver_version = 0;
+    uint32_t lift_abi_version = PipelineBookCurrentLiftAbiVersion();
+
+    friend bool operator==(const PipelineBookHostIdentity&,
+                           const PipelineBookHostIdentity&) = default;
+    bool Known() const noexcept {
+        return adapter_description_hash != 0 || vendor_id != 0 || device_id != 0 ||
+               driver_version != 0;
+    }
+};
+
+struct PipelineBookHeader {
+    PipelineBookHostIdentity identity{};
+
+    friend bool operator==(const PipelineBookHeader&, const PipelineBookHeader&) = default;
+};
+
+// The additive header line of a pipeline book: one JSON object carrying the
+// host identity above. It has no "key" member, so an older reader that reads
+// entries by their key skips the line and keeps parsing every line it knew.
+std::string PipelineBookHeaderLine(const PipelineBookHeader& header);
+// Appends one header line to the book at `path`. Additive: existing entry
+// lines stay where they are.
+bool AppendPipelineBookHeader(const std::string& path, const PipelineBookHeader& header);
+// Leaves the book carrying `header`: does nothing when its last header line
+// already names the same identity, otherwise appends one header line.
+bool EnsurePipelineBookHeader(const std::string& path, const PipelineBookHeader& header);
+// Reads the last valid header line of the book at `path`. False when the book
+// is absent or carries no header line (an older book).
+bool ReadPipelineBookHeader(const std::string& path, PipelineBookHeader* out_header);
+
+// The file name prefix of a recorded root-signature blob, followed by its
+// hexadecimal digest and ".bin".
+inline constexpr std::string_view kPipelineRootSignaturePrefix = "rs-";
+std::string PipelineBookRootSignatureBlobName(uint64_t digest);
+
 // One line of a pipeline book: the state a run built, named by what decides it
 // and not by the handles the session happened to use, so a later run recognises
 // it. `key` is the same digest the pipeline library names the state by.
@@ -1267,6 +1322,50 @@ struct PipelineBookEntry {
     std::string vs_blob;
     std::string ps_blob;
     std::string cs_blob;
+    // Issue #1107: the state shape that decides a graphics PSO, additive and
+    // written only when present, so an older graphics line is byte for byte
+    // the line earlier readers already read. The three state hashes are
+    // digests of the description blocks (blend, rasterizer, depth-stencil);
+    // `topology` is the primitive topology type and `sample_mask` the sample
+    // mask. `rtv_format` above is the render-target format and `dsv_format`
+    // the depth-stencil format.
+    uint32_t topology = 0;
+    uint64_t blend_state_hash = 0;
+    uint64_t rasterizer_state_hash = 0;
+    uint64_t depth_stencil_state_hash = 0;
+    uint64_t input_layout_hash = 0;
+    uint32_t sample_mask = 0;
+    uint32_t dsv_format = 0;
+    // Issue #1107: the translation certificate the state's shader lift was
+    // produced under, additive and written only when present. A host compute
+    // PSO is built at device creation only for a compute entry whose recorded
+    // certificate still matches the translation this build produces.
+    uint64_t lift_options_digest = 0;
+    uint64_t shader_ir_digest = 0;
+    // Issue #1107: the serialized root-signature blob beside the book, written
+    // as rs-<digest>.bin, so a compute host PSO can be built before the title
+    // creates its own signature. Empty on an older line.
+    std::string rs_blob;
+
+    // Issue #1107: true when the entry carries any of the additive graphics
+    // state-shape fields.
+    bool HasStateShape() const noexcept {
+        return topology != 0 || blend_state_hash != 0 || rasterizer_state_hash != 0 ||
+               depth_stencil_state_hash != 0 || input_layout_hash != 0 || sample_mask != 0 ||
+               dsv_format != 0;
+    }
+    // True when the entry carries the translation certificate of its lift.
+    bool HasLiftCertificate() const noexcept {
+        return lift_options_digest != 0 || shader_ir_digest != 0;
+    }
+    // True when the entry is a compute state with the full description the
+    // preload sink needs to build a host compute PSO: its recorded compute
+    // shader blob, its root signature contract and blob, its shader bytes and
+    // its translation certificate.
+    bool HasComputeHostPsoDescription() const noexcept {
+        return kind == "compute" && cs_digest != 0 && !cs_blob.empty() && !rs_blob.empty() &&
+               root_signature_digest != 0 && shader_bytes != 0 && HasLiftCertificate();
+    }
 };
 
 std::string PipelineBookShaderBlobName(uint64_t digest);
@@ -1286,7 +1385,11 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path);
 bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
                                     const std::vector<uint8_t>& console_shader,
                                     uint64_t shader_digest, uint64_t shader_bytes,
-                                    uint64_t root_signature_digest);
+                                    uint64_t root_signature_digest,
+                                    const std::vector<uint8_t>& root_signature = {},
+                                    const PipelineBookHostIdentity* host_identity = nullptr,
+                                    uint64_t lift_options_digest = 0,
+                                    uint64_t shader_ir_digest = 0);
 
 // Keeps the entries whose key belongs to shard `index` of `process_count`, so
 // several processes cover the book once and never the same state twice.
@@ -1322,6 +1425,23 @@ enum class PreloadStopReason : uint8_t {
 // "none", "card-budget", "ram-headroom", "commit-headroom" or
 // "memory-reserve".
 const char* PreloadStopReasonName(PreloadStopReason reason) noexcept;
+
+// Issue #1107: what a preload verified about the book header before admitting
+// any entry. `kUnchecked` is a book with no header line (an older book): its
+// entries are admitted for lifting as before and no host PSO is built.
+// `kMatched` is a header that names this host: its entries are admitted and a
+// compute entry whose full description and certificate are present may build
+// a host compute PSO at device creation. `kMismatch` is a header that names
+// another adapter, driver or lifting ABI: every entry is refused and counted
+// in `identity_refused`.
+enum class PipelinePreloadIdentity : uint8_t {
+    kUnchecked = 0,
+    kMatched = 1,
+    kMismatch = 2,
+};
+
+// "unchecked", "matched" or "mismatch".
+const char* PipelinePreloadIdentityName(PipelinePreloadIdentity identity) noexcept;
 
 struct PreloadCeilingLimits {
     uint32_t card_tenths = kDefaultPreloadCardTenths;
@@ -1464,6 +1584,13 @@ struct PipelinePreloadStats {
     // Issue #932: states the plan refused because the compile gate's
     // free-memory admission refused their compile size; included in `refused`.
     uint64_t refused_by_memory_gate = 0;
+    // Issue #1107: states the plan refused because the book header names
+    // another host; included in `refused`. Zero when the book has no header.
+    uint64_t identity_refused = 0;
+    // Issue #1107: compute states whose host PSO the preload sink built at
+    // device creation, after the header matched this host and the entry's
+    // recorded translation certificate matched.
+    uint64_t host_pso_built = 0;
     PreloadStopReason stop = PreloadStopReason::kNone;
 };
 
@@ -1488,11 +1615,18 @@ struct PipelinePreloadPlan {
 // `refused_by_memory_gate` and left for on-demand loading, and the plan's stop
 // is `memory-reserve` when the ceiling stopped nothing. With the gate off the
 // plan is the call it was.
+// Issue #1107: `identity` is what the caller verified about the book header
+// before admitting any entry. With `PipelinePreloadIdentity::kMismatch` every
+// unique state is refused before any other policy and counted in `refused` and
+// `identity_refused`; with the default `kUnchecked` the plan is the call it
+// was.
 PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
                                         const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
                                         const std::function<bool()>& cancelled = {},
-                                        PipelineFrameGate* frame_gate = nullptr);
+                                        PipelineFrameGate* frame_gate = nullptr,
+                                        PipelinePreloadIdentity identity =
+                                            PipelinePreloadIdentity::kUnchecked);
 
 // One in-run preload: the plan, the submission of its admitted states to the
 // pool's workers, and the live counters. `Start` never waits for a worker, so
@@ -1510,6 +1644,13 @@ public:
     // preload pool only, never by `known_bad` and never in the faulted store.
     // `compile` must outlive the submitted work. The run owns the pool, so
     // destroying the run waits for every submitted lift.
+    // Issue #1107: with `identity` matched and a non-empty `build_host_pso`,
+    // an admitted compute entry whose full description is present is handed to
+    // `build_host_pso` after its lift succeeds, on the same worker. That sink
+    // returns Ok only when it built the host compute PSO (the recorded
+    // translation certificate matched), and the run counts it in
+    // `host_pso_built`. With no build sink, or `identity` not matched, every
+    // state is lift-only as before.
     static std::shared_ptr<PipelinePreloadRun> Start(
         const std::vector<PipelineBookEntry>& book,
         const PipelineWorkerPool& known_bad,
@@ -1517,7 +1658,9 @@ public:
         WarmStartPreloadCeiling* ceiling = nullptr,
         const std::function<bool()>& cancelled = {},
         uint32_t workers = kDefaultPipelineWorkers,
-        PipelineFrameGate* frame_gate = nullptr);
+        PipelineFrameGate* frame_gate = nullptr,
+        PipelinePreloadIdentity identity = PipelinePreloadIdentity::kUnchecked,
+        const std::function<Status(const PipelineBookEntry&)>& build_host_pso = {});
 
     // Stops the plan at the next state it has not admitted yet; the plan is
     // built synchronously inside Start, so after Start returns this latches the
