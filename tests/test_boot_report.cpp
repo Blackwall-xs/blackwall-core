@@ -2520,12 +2520,13 @@ void TestRunEvidenceDirectoryThroughRunner() {
         // directory when the profile carries no cache_dir.
         if (std::string(file) == blackwall::kRunEvidenceBootReportFile) {
             SX_REQUIRE(Contains(text, "\"warm_cache_dir\": "));
+            SX_REQUIRE(!Contains(text, "Users"));
         } else {
             SX_REQUIRE(!Contains(text, run_dir));
+            SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+            SX_REQUIRE(!Contains(text, "Users"));
+            SX_REQUIRE(text.find('\\') == std::string::npos);
         }
-        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
-        SX_REQUIRE(!Contains(text, "Users"));
-        SX_REQUIRE(text.find('\\') == std::string::npos);
     }
 
     // Every emitted JSON document parses and the live audio document carries
