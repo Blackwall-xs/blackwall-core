@@ -656,13 +656,19 @@ void TestThresholdsAndReports() {
     CHECK(quiet_json.find("\"thresholds_exceeded\": false") != std::string::npos);
 }
 
-// SessionBuildId sanitizes the version banner to a no-space ASCII value.
+// SessionBuildId is the configure-time commit (with -dirty when the worktree
+// was dirty) sanitized to a no-space ASCII value.
 void TestSessionBuildId() {
     using blackwall::SanitizeSessionValue;
     using blackwall::SessionBuildId;
+    std::string expected(blackwall::kBuildCommit);
+    if (blackwall::kBuildDirty) expected += "-dirty";
+    expected = SanitizeSessionValue(expected);
+    if (expected.empty()) expected = "unknown";
     const std::string id = SessionBuildId();
     CHECK(!id.empty());
-    CHECK(id == SanitizeSessionValue(blackwall::kVersionBanner));
+    CHECK(id == expected);
+    CHECK(!id.empty() && id.find(' ') == std::string::npos);
     for (const char c : id) {
         const unsigned char byte = static_cast<unsigned char>(c);
         CHECK(byte > 0x20 && byte != 0x7f && byte < 0x80);

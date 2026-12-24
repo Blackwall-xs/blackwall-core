@@ -233,9 +233,9 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.stage4-gate-summary/1` | `tools/stage4_perf_gate.py --json-summary <path>`, `build_summary` | [`BENCHMARKS.md`](BENCHMARKS.md) section 6.6 | `schema` first, then `title_id`, `host_class`, `legacy_baseline`, `passed`, `exit_code`, `lines`, optional `adapter_pattern`, optional `cpu_count`, optional `ram_class`, optional `known_classes`, optional `error`, optional `report_only`. |
-| `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`, optional `max_frames_stops` (written only when the maximum-frames cap stopped the run). |
-| `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`. |
-| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`, optional `host_class`, optional `adapter`, optional `date`, optional `runner_version`. |
+| `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`, optional `max_frames_stops` (written only when the maximum-frames cap stopped the run), optional `build` (issue #1105: `commit`, `dirty`, `build_type`, `compiler`, `date`). |
+| `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`, optional `build`. |
+| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, section 5.1 below, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`, optional `host_class`, optional `adapter`, optional `date`, optional `runner_version`, optional `build`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`, optional `growth`. |
@@ -436,6 +436,38 @@ zero-fills or guesses them. The live writer fills `host_class` and `adapter`
 from the boot probe adapter description and Stage 4 host-class classifier, the
 UTC date, and the runner version banner.
 
+## 5.5 `build` object in the boot report, boot plan and playability evidence (issue #1105)
+
+Issue #1105 stamps a configure-time build identity into a generated header,
+`build/generated/blackwall/build_identity.hpp` (template
+[`include/blackwall/build_identity.hpp.in`](../include/blackwall/build_identity.hpp.in),
+filled by `CMakeLists.txt`), and emits it as the additive top-level `build`
+object of three documents: `blackwall.boot-report/1` (written by the runner on
+every boot exit path), `blackwall.boot-plan/1` (written by `--print-plan`) and
+`blackwall.playability.evidence/1` (written by the live run-evidence writer and
+passed through by the directory builder from `boot-report.json`). The generated
+header records only the short commit, the dirty flag, the build type, the
+compiler id and version and the UTC build date: no user path, machine name or
+source path is written.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `commit` | string | Short commit (up to 12 lowercase hex digits) the binary was configured from, or `unknown` when git is absent or the tree is not a checkout. |
+| `dirty` | boolean | True when git reported a modified or untracked worktree at configure time. |
+| `build_type` | string | The configured `CMAKE_BUILD_TYPE` (`Release`, `Debug`, ...), or `unknown` when unset. |
+| `compiler` | string | Compiler id and version, for example `MSVC 19.44.35230`. |
+| `date` | string | UTC build date in `YYYY-MM-DDTHH:MM:SSZ` form, honoring `SOURCE_DATE_EPOCH` when set. |
+
+**Compatibility.** The object is additive. The boot report, boot plan and
+playability evidence writers keep every earlier member with its current value,
+including the byte-identical `runner_version` string, and the readers tolerate
+the `build` object absent: a checked-in evidence fixture or an older document
+without it still parses. A boot report `build` member that is present but not
+an object, or whose known members have the wrong type, is refused by
+`ParseBootReportJson`. The frame-log session `build_id` is the sanitized commit
+(with a `-dirty` suffix when dirty), and `blackwall --version` prints the
+commit and clean or dirty marker after the unchanged version banner.
+
 ## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
 
 Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
@@ -536,6 +568,7 @@ top-level member follows, in emitted order:
 | :--- | :--- | :--- |
 | `schema` | string | Always `"blackwall.boot-plan/1"`. A consumer refuses any other tag and tolerates unknown additive members. |
 | `runner_version` | string | The runner version string (`blackwall::kVersionString`). |
+| `build` | object | Optional, additive (issue #1105): configure-time build identity with `commit`, `dirty`, `build_type`, `compiler` and `date`, see section 5.5. |
 | `stage` | string | The planned stage; `"play"` for `boot`. |
 | `package_root` | string | Absolute package directory given on the command line. |
 | `title_id` | string | The title id read from the package config; never a title name. |

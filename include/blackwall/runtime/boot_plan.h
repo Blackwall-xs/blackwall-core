@@ -34,6 +34,8 @@ inline constexpr const char* kBootPlanSchema = "blackwall.boot-plan/1";
 // the only paths, and both come straight from the caller's command line.
 struct BootPlan {
     std::string runner_version;
+    // Issue #1105: additive build identity written as the "build" object.
+    BuildIdentity build;
     std::string stage = "play";
     std::string package_root;  // absolute package directory given on the command line
     std::string title_id;      // from the package config; never a title name

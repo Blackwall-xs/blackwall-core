@@ -38,9 +38,9 @@ FrameLogSessionMetadata BuildSessionMetadata(const std::string& build_id,
 // sanitized value, or an empty string when the input trims to nothing.
 std::string SanitizeSessionValue(const std::string& value);
 
-// The no-space build this binary was produced from: kVersionBanner sanitized
-// to the session charset, or "0.1.0" when the banner carries no encodable
-// characters.
+// The no-space build this binary was produced from (issue #1105): the
+// configure-time commit, suffixed "-dirty" when the worktree was dirty, or
+// "unknown" when the commit could not be encoded.
 std::string SessionBuildId();
 
 // The session start as ISO-8601 UTC from the system clock, e.g.

@@ -40,6 +40,7 @@
 #include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/virtual_drive.h"
+#include "blackwall/version.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -1955,6 +1956,71 @@ void TestFrameLogSessionThroughRunner() {
     std::remove(off_log.c_str());
 }
 
+void TestBuildIdentityInBootReport() {
+    // Issue #1105: the build identity generated at configure time is written
+    // as an additive object in the boot report; an older document without it
+    // still parses, and a wrong type is refused.
+    const blackwall::BuildIdentity current = blackwall::CurrentBuildIdentity();
+    SX_REQUIRE(current.present);
+    SX_REQUIRE(!current.commit.empty());
+    SX_REQUIRE(!current.build_type.empty());
+    SX_REQUIRE(!current.compiler.empty());
+    SX_REQUIRE(current.date.size() == 20 && current.date.back() == 'Z');
+    SX_REQUIRE(current.commit.find('\\') == std::string::npos);
+    SX_REQUIRE(current.commit.find('/') == std::string::npos);
+    SX_REQUIRE(current.build_type.find('\\') == std::string::npos);
+    SX_REQUIRE(current.compiler.find('\\') == std::string::npos);
+    SX_REQUIRE(current.date.find('\\') == std::string::npos);
+
+    const BootReport report = CleanReportFixture();
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    SX_REQUIRE(Contains(json, "\"build\": {"));
+    SX_REQUIRE(Contains(json, "\"commit\": \"" + current.commit + "\""));
+    SX_REQUIRE(Contains(json, std::string("\"dirty\": ") +
+                                   (current.dirty ? "true" : "false")));
+    SX_REQUIRE(Contains(json, "\"build_type\": \"" + current.build_type + "\""));
+    SX_REQUIRE(Contains(json, "\"compiler\": \"" + current.compiler + "\""));
+    SX_REQUIRE(Contains(json, "\"date\": \"" + current.date + "\""));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(parsed.build.present);
+    SX_REQUIRE(parsed.build.commit == current.commit);
+    SX_REQUIRE(parsed.build.dirty == current.dirty);
+    SX_REQUIRE(parsed.build.build_type == current.build_type);
+    SX_REQUIRE(parsed.build.compiler == current.compiler);
+    SX_REQUIRE(parsed.build.date == current.date);
+
+    // An older report without the build object parses with it absent.
+    BootReport older = report;
+    older.build = blackwall::BuildIdentity{};
+    const std::string older_json = blackwall::runtime::FormatBootReportJson(older);
+    SX_REQUIRE(!Contains(older_json, "\"build\""));
+    BootReport older_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(older_json, &older_parsed, &error));
+    SX_REQUIRE(!older_parsed.build.present);
+    SX_REQUIRE(older_parsed.runner_version == report.runner_version);
+
+    // A build member of the wrong type is refused.
+    const std::string wrong_build = ReplaceOnce(
+        json, "\"build\": {", "\"build\": \"not-an-object\", \"ignored\": {");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_build, &parsed, &error));
+    SX_REQUIRE(Contains(error, "build"));
+
+    // The generated header carries only the identity constants and no path.
+    const std::string header =
+        ReadText(BuildPath("generated/blackwall/build_identity.hpp"));
+    SX_REQUIRE(Contains(header, "kBuildCommit"));
+    SX_REQUIRE(Contains(header, "kBuildDirty"));
+    SX_REQUIRE(Contains(header, "kBuildType"));
+    SX_REQUIRE(Contains(header, "kBuildCompiler"));
+    SX_REQUIRE(Contains(header, "kBuildDate"));
+    SX_REQUIRE(!Contains(header, BLACKWALL_SOURCE_DIR));
+    SX_REQUIRE(!Contains(header, BLACKWALL_BINARY_DIR));
+    SX_REQUIRE(!Contains(header, "Users"));
+    SX_REQUIRE(header.find('\\') == std::string::npos);
+}
+
 void WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     SX_REQUIRE(out.good());
@@ -2042,6 +2108,10 @@ void TestBootPlanInProcess() {
     const std::string json = blackwall::runtime::FormatBootPlanJson(
         plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
     SX_REQUIRE(Contains(json, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(json, "\"build\": {"));
+    SX_REQUIRE(Contains(json, std::string("\"commit\": \"") + blackwall::kBuildCommit + "\""));
+    SX_REQUIRE(plan.build.present);
+    SX_REQUIRE(plan.build.commit == blackwall::kBuildCommit);
     SX_REQUIRE(Contains(json, "\"stage\": \"play\""));
     SX_REQUIRE(Contains(json, "\"source\": \"explicit\""));
     SX_REQUIRE(Contains(json, "\"loaded\": true"));
@@ -2155,6 +2225,8 @@ void TestBootPrintPlanThroughRunner() {
     SX_REQUIRE(ok.output.back() == '\n');
     SX_REQUIRE(Contains(ok.output, "\"schema\": \"blackwall.boot-plan/1\""));
     SX_REQUIRE(Contains(ok.output, "\"runner_version\":"));
+    SX_REQUIRE(Contains(ok.output, "\"build\": {"));
+    SX_REQUIRE(Contains(ok.output, std::string("\"commit\": \"") + blackwall::kBuildCommit + "\""));
     SX_REQUIRE(Contains(ok.output, "\"stage\": \"play\""));
     SX_REQUIRE(Contains(ok.output, "\"source\": \"explicit\""));
     SX_REQUIRE(Contains(ok.output, "\"loaded\": true"));
@@ -2397,6 +2469,8 @@ void TestRunEvidenceDirectoryThroughRunner() {
         &parsed_report, &parse_error));
     SX_REQUIRE(parsed_report.exit_class == BootExitClass::Clean);
     SX_REQUIRE(parsed_report.frames.presented == 2);
+    SX_REQUIRE(parsed_report.build.present);
+    SX_REQUIRE(parsed_report.build.commit == blackwall::kBuildCommit);
     SX_REQUIRE(Contains(ReadText((std::filesystem::path(run_dir) /
                                  blackwall::kRunEvidenceFrameLogFile)
                                     .string()),
@@ -2415,6 +2489,13 @@ void TestRunEvidenceDirectoryThroughRunner() {
     SX_REQUIRE(!Contains(record, run_dir));
     blackwall::diag::Json record_doc;
     SX_REQUIRE(blackwall::diag::Json::Parse(record, &record_doc, &parse_error));
+    const blackwall::diag::Json* build_member = record_doc.Find("build");
+    SX_REQUIRE(build_member != nullptr &&
+               build_member->type == blackwall::diag::Json::Type::kObject);
+    const blackwall::diag::Json* build_commit =
+        build_member != nullptr ? build_member->Find("commit") : nullptr;
+    SX_REQUIRE(build_commit != nullptr &&
+               build_commit->text == blackwall::kBuildCommit);
     const blackwall::diag::Json* audio_member = record_doc.Find("audio");
     SX_REQUIRE(audio_member != nullptr &&
                audio_member->type == blackwall::diag::Json::Type::kObject);
@@ -2978,6 +3059,20 @@ void TestDeviceRemovalProbeThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+void TestVersionOutputThroughRunner() {
+    // Issue #1105: the runner's version output names the build commit and the
+    // clean or dirty marker beside the unchanged version banner.
+    const std::string log_path = TempPath("blackwall_version_output.log");
+    const ProcessResult run = RunProcess(RunnerExe(), {"--version"}, log_path);
+    SX_REQUIRE(run.started);
+    SX_REQUIRE(run.exit_code == 0);
+    SX_REQUIRE(Contains(run.output, blackwall::kVersionBanner));
+    const std::string marker =
+        std::string("commit ") + blackwall::kBuildCommit + " " + blackwall::kBuildDirtyMarker;
+    SX_REQUIRE(Contains(run.output, marker));
+    std::remove(log_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -2985,6 +3080,7 @@ int main() {
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();
+    TestBuildIdentityInBootReport();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
     TestRunEvidenceAvSyncSwitchRestoredBetweenBoots();
@@ -3003,6 +3099,7 @@ int main() {
     TestEvidenceOutFoldsSiblingDocumentsThroughRunner();
     TestBootPlanInProcess();
     TestBootPrintPlanThroughRunner();
+    TestVersionOutputThroughRunner();
     TestFrameLogSessionThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
