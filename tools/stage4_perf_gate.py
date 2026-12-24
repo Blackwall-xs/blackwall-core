@@ -86,6 +86,14 @@ and a `measured_per_title` of false is accepted for the same reason. A harness
 report keeps its strictness: an unmeasured row still fails the tier assertion
 and `measured_per_title` must still be true.
 
+Cross-build report diff tolerance table (issue #1116): the baseline's optional
+`report_diff` block holds the per-metric noise tolerance and direction the
+`tools/stage4_report_diff.py` tool uses to classify a run-to-run delta as
+regressed, improved or within noise. The gate itself does not read that table;
+`load_report_diff_table` validates and returns it so the diff tool and this
+gate share one baseline loader. A metric with no entry in the table is
+informational in the diff output and never regressed.
+
 Report-only mode (issue #743): the manual hardware GPU lane runs this gate
 against a hardware report before a hardware host-class baseline is recorded.
 With `--report-only` the gate prints the same delta lines and a REPORT-ONLY
@@ -511,12 +519,14 @@ def load_baseline(path):
             "memory_bands": load_memory_bands(baseline),
             "warm_cache": load_warm_cache_floors(baseline),
             "frame_log": load_frame_log_profile(baseline),
+            "report_diff": load_report_diff_table(baseline),
         }
     targets = load_metric_rows(baseline.get("metrics"), "baseline.metrics")
     targets["cache"] = load_cache_floors(baseline)
     targets["memory_bands"] = load_memory_bands(baseline)
     targets["warm_cache"] = load_warm_cache_floors(baseline)
     targets["frame_log"] = load_frame_log_profile(baseline)
+    targets["report_diff"] = load_report_diff_table(baseline)
     host_class = baseline.get("host_class")
     if isinstance(host_class, str) and host_class:
         targets["host_class"] = host_class
@@ -573,6 +583,41 @@ def load_frame_log_profile(baseline):
             REQUIRED_COST_METRICS + RATE_METRICS,
         )
     }
+
+
+def load_report_diff_table(baseline):
+    """Resolve the cross-build report diff tolerance table (issue #1116).
+
+    The `report_diff` block is optional so a baseline without one keeps
+    loading; the diff tool then reports every row as informational. When
+    present it must be an object holding a `metrics` object, one row per
+    metric with a finite non-negative `tolerance_pct` and a `direction` of
+    `at_most` (a cost: a rise beyond tolerance is a regression) or `at_least`
+    (a rate or floor: a fall beyond tolerance is a regression).
+    """
+    block = baseline.get("report_diff")
+    if block is None:
+        return {}
+    require_mapping(block, "baseline.report_diff")
+    if "metrics" not in block:
+        raise GateError("baseline.report_diff is missing field: metrics")
+    rows = require_mapping(block.get("metrics"), "baseline.report_diff.metrics")
+    table = {}
+    for metric in sorted(rows):
+        what = "baseline.report_diff.metrics.%s" % metric
+        row = require_mapping(rows.get(metric), what)
+        direction = row.get("direction")
+        if direction not in ("at_most", "at_least"):
+            raise GateError(
+                "%s.direction is not one of at_most, at_least: %r" % (what, direction)
+            )
+        if "tolerance_pct" not in row:
+            raise GateError("%s is missing field: tolerance_pct" % what)
+        tolerance = require_number(row.get("tolerance_pct"), what + ".tolerance_pct")
+        if tolerance < 0:
+            raise GateError("%s.tolerance_pct must be non-negative" % what)
+        table[metric] = {"tolerance_pct": float(tolerance), "direction": direction}
+    return table
 
 
 def load_warm_cache_floors(baseline):

@@ -1973,5 +1973,70 @@ class TestStage4PerfGate(unittest.TestCase):
         self.assertIn("ERROR", result.stdout)
 
 
+class TestReportDiffToleranceTable(unittest.TestCase):
+    """Issue #1116: the baseline report_diff table shared with the diff tool."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bw-stage4-diff-table-")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _baseline_with_diff(self, report_diff):
+        content = baseline()
+        content["report_diff"] = report_diff
+        return write_json(self.tmp, "baseline-diff.json", content)
+
+    def test_table_loads_tolerance_and_direction(self):
+        path = self._baseline_with_diff({
+            "metrics": {
+                "frame_time_p95_ms": {"tolerance_pct": 5.0, "direction": "at_most"},
+                "rendered_fps": {"tolerance_pct": 2.5, "direction": "at_least"},
+            }
+        })
+        targets = stage4_perf_gate.load_baseline(path)
+        self.assertEqual(targets["report_diff"], {
+            "frame_time_p95_ms": {"tolerance_pct": 5.0, "direction": "at_most"},
+            "rendered_fps": {"tolerance_pct": 2.5, "direction": "at_least"},
+        })
+
+    def test_baseline_without_report_diff_block_returns_empty_table(self):
+        path = write_json(self.tmp, "baseline-no-diff.json", baseline())
+        targets = stage4_perf_gate.load_baseline(path)
+        self.assertEqual(targets["report_diff"], {})
+
+    def test_bad_direction_and_negative_tolerance_are_refused(self):
+        cases = {
+            "bad_direction": {"metrics": {"frame_time_mean_ms": {
+                "tolerance_pct": 5.0, "direction": "sideways"}}},
+            "missing_direction": {"metrics": {"frame_time_mean_ms": {
+                "tolerance_pct": 5.0}}},
+            "negative_tolerance": {"metrics": {"frame_time_mean_ms": {
+                "tolerance_pct": -1.0, "direction": "at_most"}}},
+            "missing_metrics": {},
+        }
+        for name, block in cases.items():
+            with self.subTest(case=name):
+                path = self._baseline_with_diff(block)
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.load_baseline(path)
+
+    def test_shipped_baseline_carries_the_documented_tolerance_rows(self):
+        targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        table = targets["report_diff"]
+        for metric in ("frame_time_mean_ms", "frame_time_p95_ms", "frame_time_p99_ms",
+                       "rendered_fps", "presented_fps", "gpu_time_mean_ms",
+                       "gpu_time_p95_ms", "bytes_copied_per_frame", "peak_rss_bytes",
+                       "peak_commit_bytes", "ladder_rungs", "ladder_scaled_rungs",
+                       "cache_hits", "cache_misses", "shader_cache_hits",
+                       "shader_cache_misses", "pso_cache_hits", "pso_cache_misses"):
+            self.assertIn(metric, table)
+        self.assertEqual(table["frame_time_p99_ms"]["direction"], "at_most")
+        self.assertEqual(table["presented_fps"]["direction"], "at_least")
+        self.assertNotIn("cache_entries", table)
+
+
 if __name__ == "__main__":
     unittest.main()
