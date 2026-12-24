@@ -639,6 +639,10 @@ struct PipelineStateEntry {
     bool uses_spill_arena = false;
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    // Issue #1117: the sample count the state was built with, so the synthetic
+    // render resolves a multisampled target to one sample when the state asks
+    // for MSAA. One for a single-sample state, the shape every state had before.
+    uint32_t sample_count = 1;
     uint64_t pso_key = 0;
     // Issue #746: the digest the pipeline book names a compute state by, which
     // is the digest a dispatch bind records in the drawn hot set. Zero on a
@@ -34237,13 +34241,16 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
     }
 
     const uint32_t rtv_fmt = desc->RtvFormat ? desc->RtvFormat : 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    const uint32_t sample_count = desc->SampleCount ? desc->SampleCount : 1u;
     const uint64_t pso_key = vs_tr.translated_hash ^ (ps_tr.translated_hash * 1315423911ull) ^
-                             (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt);
+                             (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt) ^
+                             (static_cast<uint64_t>(sample_count) << 33);
 
     auto entry = std::make_unique<PipelineStateEntry>();
     entry->is_compute = false;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->rtv_format = rtv_fmt;
+    entry->sample_count = sample_count;
     entry->pso_key = pso_key;
     entry->uses_spill_arena = vs_tr.uses_spill_arena || ps_tr.uses_spill_arena;
 
@@ -35001,6 +35008,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     ID3D12GraphicsCommandList* cmd = nullptr;
     ID3D12DescriptorHeap* rtv_heap = nullptr;
     ID3D12Resource* rt = nullptr;
+    ID3D12Resource* resolved = nullptr;
     ID3D12Resource* rb = nullptr;
     ID3D12Fence* fence = nullptr;
     HANDLE ev = nullptr;
@@ -35009,6 +35017,7 @@ int32_t D3D12XboxRenderWithPipelineState(
         if (ev) CloseHandle(ev);
         if (fence) fence->Release();
         if (rb) rb->Release();
+        if (resolved) resolved->Release();
         if (rt) rt->Release();
         if (rtv_heap) rtv_heap->Release();
         if (cmd) cmd->Release();
@@ -35038,7 +35047,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     rt_desc.DepthOrArraySize = 1;
     rt_desc.MipLevels = 1;
     rt_desc.Format = static_cast<DXGI_FORMAT>(pso_it->second->rtv_format);
-    rt_desc.SampleDesc.Count = 1;
+    rt_desc.SampleDesc.Count = pso_it->second->sample_count ? pso_it->second->sample_count : 1u;
     rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     D3D12_CLEAR_VALUE cv{};
@@ -35056,6 +35065,20 @@ int32_t D3D12XboxRenderWithPipelineState(
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle = rtv_heap->GetCPUDescriptorHandleForHeapStart();
     native_dev->CreateRenderTargetView(rt, nullptr, rtv_handle);
+
+    // Issue #1117: a multisampled state resolves to a single-sample target
+    // before the readback copy; a single-sample state copies its target as it
+    // always did.
+    if (rt_desc.SampleDesc.Count > 1u) {
+        D3D12_RESOURCE_DESC resolve_desc = rt_desc;
+        resolve_desc.SampleDesc.Count = 1;
+        resolve_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = native_dev->CreateCommittedResource(
+            &def_heap, D3D12_HEAP_FLAG_NONE, &resolve_desc,
+            D3D12_RESOURCE_STATE_RESOLVE_DEST, nullptr,
+            __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resolved));
+        if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
+    }
 
     const uint64_t row_pitch = AlignUp(static_cast<uint64_t>(width) * 4ull, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const uint64_t rb_size = row_pitch * height;
@@ -35093,13 +35116,33 @@ int32_t D3D12XboxRenderWithPipelineState(
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->DrawInstanced(vertex_count, 1, 0, 0);
 
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = rt;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cmd->ResourceBarrier(1, &barrier);
+    ID3D12Resource* copy_source = rt;
+    if (resolved) {
+        D3D12_RESOURCE_BARRIER to_resolve{};
+        to_resolve.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_resolve.Transition.pResource = rt;
+        to_resolve.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        to_resolve.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        to_resolve.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &to_resolve);
+        cmd->ResolveSubresource(resolved, 0, rt, 0, rt_desc.Format);
+        D3D12_RESOURCE_BARRIER to_copy{};
+        to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_copy.Transition.pResource = resolved;
+        to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &to_copy);
+        copy_source = resolved;
+    } else {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = rt;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &barrier);
+    }
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource = rb;
@@ -35112,7 +35155,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     dst.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(row_pitch);
 
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = rt;
+    src.pResource = copy_source;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
     cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);

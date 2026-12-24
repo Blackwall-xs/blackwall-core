@@ -1,6 +1,12 @@
 blackwall-golden 1 hash=fnv1a64-rgb8
-# Each image is an RGB8 PPM fixture compared by tests/test_golden_frame_corpus
+# Each image is an RGB PPM fixture compared by tests/test_golden_frame_corpus
 # (WARP raster and compute readback) and by tools/frame_diff.py.
-# hash is the 64-bit FNV-1a of the RGB8 pixel bytes in row-major order.
+# hash is the 64-bit FNV-1a of the pixel sample bytes in row-major order: one
+# byte per channel at maxval 255, big-endian two bytes per channel at
+# maxval 65535. maxval defaults to 255; adapter defaults to any, and an entry
+# marked adapter=discrete is skipped on the software adapter.
 image id=clear-textured-raster file=clear-textured-raster.ppm width=64 height=64 rule=tolerance max_channel_delta=4 max_differing_fraction=0.02 hash=0x7657cd9f27285fac reason=known clear colour plus a rasterised procedural checker triangle
 image id=compute-readback file=compute-readback.ppm width=16 height=16 rule=exact max_channel_delta=0 max_differing_fraction=0 hash=0x3a334b44dfb8c7a5 reason=compute dispatch writing an RGBA8 gradient read back through a UAV
+image id=srgb-linear-clear file=srgb-linear-clear.ppm width=32 height=32 rule=tolerance max_channel_delta=2 max_differing_fraction=0.05 hash=0x1279dda36f41a6be reason=linear clear and linear pixel shader encoded into an R8G8B8A8_UNORM_SRGB target
+image id=msaa4-resolve file=msaa4-resolve.ppm width=32 height=32 rule=tolerance max_channel_delta=4 max_differing_fraction=0.02 adapter=discrete hash=0x42641d40a9ad5f07 reason=a 4x MSAA render target resolved to one sample on a discrete adapter
+image id=hdr10-pq-readback file=hdr10-pq-readback.ppm width=8 height=8 maxval=65535 rule=tolerance max_channel_delta=4 max_differing_fraction=0.60 hash=0xe37d418a4a3c9d27 reason=compute dispatch writing 16-bit PQ code values read back as a maxval 65535 PPM
