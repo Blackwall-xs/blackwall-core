@@ -892,6 +892,36 @@ int main() {
         SX_CHECK(found_by_id == default_pad_device);
         SX_CHECK(find_trace.find("IGameInput::FindDeviceFromId (slot 16,") == std::string::npos);
         if (found_by_id && found_by_id != reinterpret_cast<void*>(0x1)) Call(found_by_id, 2);
+
+        // The other resolution, layout and OEM slots answer identically with
+        // the switch unset: object and null-handle lookups, the display name
+        // match, the keyboard layout token and the OEM flag record.
+        void* found_object = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromObject, default_pad_device, &found_object), intptr_t{0});
+        SX_CHECK(found_object == default_pad_device);
+        if (found_object) Call(found_object, 2);
+        void* found_handle = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformHandle, uintptr_t{0}, &found_handle),
+                    intptr_t{0});
+        SX_CHECK(found_handle == default_pad_device);
+        if (found_handle) Call(found_handle, 2);
+        void* found_name = nullptr;
+        SX_CHECK_EQ(Call(input, kGiFindDeviceFromPlatformString, L"Blackwall Virtual Gamepad", &found_name),
+                    intptr_t{0});
+        SX_CHECK(found_name == default_pad_device);
+        if (found_name) Call(found_name, 2);
+        uint64_t default_layout_token = 0;
+        SX_CHECK_EQ(Call(input, kGiRegisterKeyboardLayoutCallback, static_cast<void*>(nullptr),
+                         static_cast<void*>(nullptr), &OnKeyboardLayout, &default_layout_token),
+                    intptr_t{0});
+        SX_CHECK(default_layout_token != 0);
+        if (default_layout_token) {
+            SX_CHECK_EQ(Call(input, kGiUnregisterCallback, default_layout_token, uint64_t{0}), intptr_t{1});
+        }
+        SX_CHECK_EQ(Call(input, kGiEnableOemDeviceSupport, uint16_t{0x045Eu}, uint16_t{0x0B12u}, uint8_t{0},
+                         uint8_t{0}, uint32_t{kKindGamepad}),
+                    intptr_t{0});
+
         if (default_pad_device) Call(default_pad_device, 2);
         Call(live_reading, 2);
 
