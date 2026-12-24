@@ -113,6 +113,28 @@ class TestStage4ReportDiff(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("PASS", result.stdout)
 
+    def test_additive_host_identity_members_are_ignored(self):
+        # Issue #1158: the adapter version fields and root build identity
+        # object do not change the compared rows or the diff output.
+        before = before_report()
+        after = copy.deepcopy(before)
+        after["build_identity"] = {
+            "commit": "ec46cd86",
+            "dirty": False,
+            "build_type": "Release",
+            "compiler": "MSVC 19.44.35230",
+            "date": "2026-12-24T00:00:00Z",
+        }
+        for adapter in after["adapters"]:
+            adapter["driver_version"] = "32.0.31013.0"
+            adapter["d3d12_core_version"] = "10.0.22621.1"
+            adapter["agility_sdk_version"] = "620"
+        plain = stage4_report_diff.build_diff(before, copy.deepcopy(before), shipped_targets())
+        stamped = stage4_report_diff.build_diff(before, after, shipped_targets())
+        self.assertEqual(plain["rows"], stamped["rows"])
+        self.assertEqual(plain["counts"], stamped["counts"])
+        self.assertEqual(plain["build_after"], stamped["build_after"])
+
     def test_slower_p95_fixture_names_the_row_values_and_delta(self):
         before = read_fixture("before.json")
         after = read_fixture("after-slower-p95.json")

@@ -80,10 +80,11 @@ FRAME_LOG_SOURCE = Path("src/runtime/frame_log.cpp")
 # section 10 key table, the related-schema row, the checked-in example and the
 # docs/ENV_SWITCHES.md class B key paragraph must agree on this list.
 TITLE_PROFILE_KEYS = (
-    "prefer_warp", "gpu_backend", "shader_override_dir", "skip_bink", "frame_rate",
-    "hdr10", "present_vsync", "in_process", "import_routing", "tls_slot0_redirect",
-    "headless", "guest_cpu_topology", "package_drive", "require_drive", "safe_mode",
-    "capture_frames", "d3d12x_extended_slots", "d3d12x_format_parity",
+    "prefer_warp", "gpu_backend", "shader_override_dir", "cache_dir", "skip_bink",
+    "frame_rate", "hdr10", "present_vsync", "in_process", "import_routing",
+    "tls_slot0_redirect", "headless", "guest_cpu_topology", "package_drive",
+    "require_drive", "safe_mode", "capture_frames", "d3d12x_extended_slots",
+    "d3d12x_format_parity",
     "d3d12x_translate", "deferred_cmd_lists", "deferred_release_queue",
     "descriptor_mirror", "frame_log_gpu_us", "gpu_state_shadow", "hud",
     "input_device_slots", "memory_wait_watcher", "mip_residency_guard", "net_host_sockets",
@@ -95,9 +96,10 @@ TITLE_PROFILE_KEYS = (
 # The version 1 keys before the class B block: they carry no class B profile
 # binding, so the docs/ENV_SWITCHES.md class B key paragraph names only the rest.
 TITLE_PROFILE_NON_CLASS_B_KEYS = (
-    "prefer_warp", "gpu_backend", "shader_override_dir", "skip_bink", "frame_rate",
-    "hdr10", "present_vsync", "in_process", "import_routing", "tls_slot0_redirect",
-    "headless", "guest_cpu_topology", "package_drive", "require_drive", "safe_mode",
+    "prefer_warp", "gpu_backend", "shader_override_dir", "cache_dir", "skip_bink",
+    "frame_rate", "hdr10", "present_vsync", "in_process", "import_routing",
+    "tls_slot0_redirect", "headless", "guest_cpu_topology", "package_drive",
+    "require_drive", "safe_mode",
 )
 ENV_SWITCHES_DOC = "docs/ENV_SWITCHES.md"
 TITLE_PROFILE_SOURCE = "src/runtime/title_profile.cpp"

@@ -132,6 +132,17 @@ void DescribeAdapter(const XMemRuntime& runtime, AdapterMeasurement& out) {
     out.shared_system_memory = adapter.shared_system_memory;
 }
 
+// Issue #1158: stamp the adapter row's driver and runtime identity from the
+// existing device and module probes. Runs after the device has been created so
+// the loaded D3D12Core module can answer; a probe that cannot answer leaves its
+// field empty rather than guessed.
+void StampAdapterHostIdentity(AdapterMeasurement& out) {
+    const detail::HostRuntimeIdentity identity = detail::ProbeHostRuntimeIdentity(out.description);
+    out.driver_version = identity.driver_version;
+    out.d3d12_core_version = identity.d3d12_core_version;
+    out.agility_sdk_version = identity.agility_sdk_version;
+}
+
 // The descriptor of one range the harness puts on the policy. The size, class,
 // shape and cross-adapter flag are arguments because an ADR 0004 arm varies
 // exactly those and nothing else.
@@ -673,6 +684,13 @@ std::vector<XMemAdapterMemoryInfo> EnumerateAdapters() {
     return adapters;
 }
 
+void FillAdapterHostIdentity(AdapterMeasurement& out) {
+    const detail::HostRuntimeIdentity identity = detail::ProbeHostRuntimeIdentity(out.description);
+    out.driver_version = identity.driver_version;
+    out.d3d12_core_version = identity.d3d12_core_version;
+    out.agility_sdk_version = identity.agility_sdk_version;
+}
+
 Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
                              AdapterMeasurement& out) {
     out = AdapterMeasurement{};
@@ -701,6 +719,7 @@ Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
         return ran;
     }
 
+    StampAdapterHostIdentity(out);
     out.r2_rung = result.rung;
     out.output_resolution = options.output_resolution;
     out.cache_mode = CacheModeName(options.cache_mode);
@@ -782,6 +801,7 @@ Status RunResolutionLadder(XMemRuntime& runtime, const BenchOptions& options,
         }
     }
 
+    StampAdapterHostIdentity(out);
     out.r2_rung = primary.rung;
     out.cache = primary.cache;
     out.memory = primary.memory;

@@ -250,6 +250,11 @@ BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
     switches.cores = config.core_selection;
     switches.reserved_cores = config.reserved_cores;
     switches.guest_cpu_topology = config.guest_cpu_topology;
+    // Issue #1155: an existing BLACKWALL_PIPELINE_BOOK value is the caller's
+    // directory; the boot publishes a resolved profile or run directory before
+    // this helper is called.
+    const char* warm_cache_dir = std::getenv("BLACKWALL_PIPELINE_BOOK");
+    switches.warm_cache_dir = warm_cache_dir != nullptr ? warm_cache_dir : "";
     return switches;
 }
 
@@ -398,7 +403,12 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
     out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";
     out += "    \"reserved_cores\": " + JsonEscape(sw.reserved_cores) + ",\n";
-    out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + "\n";
+    if (sw.warm_cache_dir.empty()) {
+        out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + "\n";
+    } else {
+        out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + ",\n";
+        out += "    \"warm_cache_dir\": " + JsonEscape(sw.warm_cache_dir) + "\n";
+    }
     out += "  }\n";
     out += "}\n";
     return out;
@@ -634,6 +644,7 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
         if (!read_string(switches, "cores", &sw.cores)) return false;
         if (!read_string(switches, "reserved_cores", &sw.reserved_cores)) return false;
         if (!read_string(switches, "guest_cpu_topology", &sw.guest_cpu_topology)) return false;
+        if (!read_string(switches, "warm_cache_dir", &sw.warm_cache_dir)) return false;
 
         const diag::Json* fps = switches->Find("fps_cap");
         if (fps != nullptr) {

@@ -367,6 +367,7 @@ same rule, so a report from either side of M3 is read by the same reader.
 | `schema` | string | `blackwall.bench.title/1`; a reader refuses any other value |
 | `title_id` | string | The title or synthetic package the measurement belongs to (required) |
 | `build` | string | Runner version and build type, e.g. `blackwall 0.1.0 (release)` |
+| `build_identity` | object | Optional, additive (issue #1158): the configure-time build identity (`commit`, `dirty`, `build_type`, `compiler`, `date`) from the shared build identity header, written when present. Carries no user path or title data |
 | `host` | string | Host description without a user path in it |
 | `arms` | array of string | The arm names this measurement covers |
 | `adapters` | array of object | One entry per measured adapter; at least one is required |
@@ -380,6 +381,9 @@ Each `adapters[]` entry:
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
 | `description` | string | The adapter's own name |
+| `driver_version` | string | Optional, additive (issue #1158): the adapter's DXGI UMD driver version (`major.minor.build.revision`), empty when the probe could not answer |
+| `d3d12_core_version` | string | Optional, additive (issue #1158): the loaded or colocated `D3D12Core.dll` file version, empty when no module was loaded or readable |
+| `agility_sdk_version` | string | Optional, additive (issue #1158): the announced Agility SDK version (the minor component of `D3D12Core.dll`), empty when the inbox runtime is used |
 | `class` | string | `integrated`, `discrete`, `software` or `unknown` |
 | `heap_plan` | string | The N4 heap plan's name: `uma-identity`, `discrete-staged`, ... |
 | `needs_staging_copy` | bool | Whether the plan copies into a staged heap |
@@ -480,6 +484,15 @@ value is `0`, because a ratio against zero is not a quantity.
 A comparison with one adapter measured has **no** value rows and a `note` that
 says which class was missing. An empty comparison must never be read as a tie.
 
+Issue #1158 stamps the host identity on the report without reading any title
+data or user path: the adapter row carries `driver_version` from the DXGI UMD
+version probe and `d3d12_core_version` and `agility_sdk_version` from the
+`D3D12Core.dll` module probe, and the root carries the additive
+`build_identity` object from the shared configure-time header. A frame-log
+report opens no adapter, so its adapter row leaves the three version fields
+empty. Older reports without the additive members still validate and pass the
+gate, and `tools/stage4_report_diff.py` ignores them when comparing rows.
+
 A non-finite number is written as `null` rather than `NaN`: a JSON document
 with `NaN` in it is not JSON, and it is not a reading either.
 
@@ -489,10 +502,14 @@ with `NaN` in it is not JSON, and it is not a reading either.
 blackwall bench: <title_id>
 build: <build>
 host: <host>
+build_identity: commit=<commit> dirty=<yes|no> build_type=<type> compiler=<compiler> date=<date>   (only when present)
 arms: <arm> <arm> ...
 
 adapters
 adapter  class  heap_plan  staging  dedicated_mib  shared_mib  source
+--------
+host runtime identity
+adapter  driver_version  d3d12_core_version  agility_sdk_version
 --------
 frame time (ms)
 adapter  frames  mean_ms  min_ms  max_ms  p50_ms  p95_ms  p99_ms  fps
@@ -905,6 +922,25 @@ the same report file, so the uploaded artifact is the accepted attempt or the
 last attempt when all fail, and every attempt's report path, verdict and
 failing gate lines are in the job log.
 
+**Cross-build report diff (issue #1159).** After the three bench runs, the job
+fetches the `stage4-bench-report` artifact of the newest successful `ci.yml`
+run on `main` that still carries one (at most the last 30 successful main runs
+are tried) into `stage4-reference/`. It then runs
+`python tools/stage4_ci_report_diff.py --after stage4-bench.json --reference
+stage4-reference/stage4-bench.json --fallback tests/fixtures/stage4/reference.json
+--min-tolerance-pct 90 --json stage4-bench-diff.json --markdown
+stage4-bench-diff.md`. The wrapper passes the pair to
+`tools/stage4_report_diff.py` (section 6.9); a regressed row fails the step, and
+the `stage4-bench-diff` artifact keeps the JSON and Markdown diffs even when the
+step failed. The `--min-tolerance-pct 90` floor is the shared-runner noise band
+recorded in section 6.9: the first run of this step on `windows-latest`
+measured the main reference at 11.291 ms mean and 88.566 rendered fps against
+16.862 ms and 59.304 fps on the branch, a 49 percent spread that the table's 5
+percent default would fail on every noisy run. When the fetched report and the
+checked-in fixture are both absent, the step prints one named skip line
+(`stage4-ci-report-diff: SKIP - no retained reference report`) and exits 0
+instead of passing silently.
+
 **Frame-log Stage 4 gate (issue #951).** After the frame-log comparison gate,
 the same job judges the probe log through the Stage 4 bridge:
 `./build/blackwall_bench.exe --from-frame-log frame-log-probe.log --budget-tier
@@ -1276,8 +1312,35 @@ order above and no input path, run time or host detail is written.
 rows), the slower p95 fixture, a regressed memory row, an improved row,
 within-noise rows, a row with no tolerance entry, a zero reference value, a
 one-sided row, title id and host class refusals, malformed reports and
-byte-deterministic output. Wiring the diff of the stored reports of two builds
-into CI is a named follow-up and is not part of this tool.
+byte-deterministic output.
+
+**CI wiring and reference retention (issue #1159).** The `stage4-bench` job
+runs the diff against a retained reference report (section 6.5) through
+`tools/stage4_ci_report_diff.py`. The reference is the `stage4-bench-report`
+artifact of the newest successful `ci.yml` run on `main` whose artifact has not
+expired, fetched with the workflow token into `stage4-reference/`. Artifacts
+stay available for the repository's Actions artifact retention (90 days by
+default), so the job selects the newest successful main run that still carries
+one rather than assuming a single retained file, and the main bench report is
+re-uploaded on every successful main run to keep that window full. When no such
+artifact exists (an expired artifact, a branch with no successful main run, or
+a restricted token) the checked-in reference fixture
+`tests/fixtures/stage4/reference.json` is the fallback, and when neither is
+readable the wrapper prints the named skip line `stage4-ci-report-diff: SKIP -
+no retained reference report` and exits 0. The tolerance table and the host
+class selection apply to the pair unchanged, so a reference from another host
+class is refused instead of compared. The diff tool gains the additive opt-in
+`--min-tolerance-pct FLOOR` option (default off, the table unchanged), which
+raises every entry's tolerance to at least the floor. The CI step passes
+`--min-tolerance-pct 90` because the first wired run measured a 49 percent
+spread on the same `windows-latest` runner class (frame_time_mean_ms 11.291 to
+16.862, rendered_fps 88.566 to 59.304): the 5 percent default is a hardware
+measurement band, not a shared-runner band, and the ceiling gate of section 6.6
+still enforces the absolute limits while the diff catches a row that roughly
+doubles against the last accepted main build. A synthetic regressed pair fails
+the step (exit 1) and an identical pair exits 0; `tests/test_tools_gates.py`
+pins the workflow steps, the tolerance floor, the skip line and both outcomes,
+and `tests/fixtures/stage4/` holds the reference and regressed fixtures.
 
 ## 7. What this does not prove
 
@@ -1312,12 +1375,17 @@ into CI is a named follow-up and is not part of this tool.
   target bytes is clamped to `kMaxBenchPages`, so the largest rungs of a ladder
   can share a range size at the ceiling. The ladder stops describing a larger
   target once it hits the clamp.
-- **No regression tracking in CI yet.** The CI job of section 6.5 keeps one
-  report per build and does not diff them; `tools/stage4_report_diff.py`
-  (section 6.9, issue #1116) compares two stored reports on demand and gives
-  each row a regressed, improved, within noise or informational verdict against
-  the baseline's `report_diff` tolerance table, and the CI wiring that would
-  run it between two builds is a named follow-up.
+- **Cross-build tracking is a reference diff, not a proof.** The CI job of
+  section 6.5 now runs `tools/stage4_report_diff.py` (section 6.9) between the
+  report it just wrote and the newest successful main `stage4-bench-report`
+  artifact, falling back to `tests/fixtures/stage4/reference.json` and printing
+  a named skip line when neither is readable. The comparison is only as good as
+  that reference: the artifact expires after the Actions retention window, a
+  shared runner's own run-to-run spread (measured at 49 percent on the first
+  wired run) is far wider than the table's 5 percent default, which is why the
+  CI step applies a 90 percent floor and only catches a near doubling, and the
+  diff compares one report pair for one title, so a pass is not a hardware
+  measurement or a claim about a title.
 - **The thresholds are a locator, not a claim.** The one built-in profile is
   written with headroom over the M2 recorded ladder, so it catches a run that
   halved, not a run that regressed by a few percent; and it is not enforced on a

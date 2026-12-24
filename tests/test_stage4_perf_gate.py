@@ -561,6 +561,35 @@ class TestStage4PerfGate(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("PASS", result.stdout)
 
+    def test_host_identity_and_build_identity_fields_are_tolerated(self):
+        # Issue #1158: the additive adapter version fields and the root build
+        # identity object validate and pass the gate, and an older report
+        # without them still passes.
+        base = write_json(self.tmp, "baseline.json", baseline())
+        row = adapter("WARP", 8.0, 12.0)
+        row["driver_version"] = "32.0.31013.0"
+        row["d3d12_core_version"] = "10.0.22621.1"
+        row["agility_sdk_version"] = "620"
+        content = report([row])
+        content["build_identity"] = {
+            "commit": "ec46cd86",
+            "dirty": False,
+            "build_type": "Release",
+            "compiler": "MSVC 19.44.35230",
+            "date": "2026-12-24T00:00:00Z",
+        }
+        rep = write_json(self.tmp, "report.json", content)
+        validated = stage4_perf_gate.validate_report(content)
+        self.assertEqual(len(validated), 1)
+        result = self.run_cli(rep, base)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PASS", result.stdout)
+
+        older = write_json(self.tmp, "older.json", report([adapter("WARP", 8.0, 12.0)]))
+        older_result = self.run_cli(older, base)
+        self.assertEqual(older_result.returncode, 0)
+        self.assertIn("PASS", older_result.stdout)
+
     def test_failing_cli_exits_nonzero(self):
         base = write_json(self.tmp, "baseline.json", baseline())
         # ceiling = 16.667 * 1.25 = 20.83375; 21.0 regresses.
