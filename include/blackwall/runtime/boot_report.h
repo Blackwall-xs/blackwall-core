@@ -27,6 +27,7 @@
 #include "blackwall/core/config.h"
 #include "blackwall/core/status.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/version.hpp"
 
 namespace blackwall::runtime {
 
@@ -164,6 +165,9 @@ struct BootUncleanEnd {
 struct BootReport {
     std::string schema = kBootReportSchema;
     std::string runner_version;  // blackwall::kVersionString
+    // Issue #1105: additive build identity, emitted as the "build" object when
+    // present. An older document without it parses with present false.
+    BuildIdentity build;
     BootExitClass exit_class = BootExitClass::BootError;
     BootFrameCounts frames;
     // Issue #834: how many times the published maximum-frames cap stopped the
