@@ -166,6 +166,9 @@ Status ResolveBootPlan(const std::string& package_dir, const EmulatorConfig& con
     // publishes nothing.
     out->switches = EffectiveBootSwitches(config, out->mode);
     out->switches.gpu_backend = ResolveGpuBackendName(cli_vulkan, profile);
+    // Issue #1155: publish nothing, but report the same warm cache directory a
+    // boot publishes: caller value, then profile cache_dir, then run directory.
+    out->switches.warm_cache_dir = ResolveWarmCacheDirectory(profile, config.run_dir);
 
     return Status::Ok();
 }
@@ -254,7 +257,12 @@ std::string FormatBootPlanJson(const BootPlan& plan,
     out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
     out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";
     out += "    \"reserved_cores\": " + JsonEscape(sw.reserved_cores) + ",\n";
-    out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + "\n";
+    if (sw.warm_cache_dir.empty()) {
+        out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + "\n";
+    } else {
+        out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + ",\n";
+        out += "    \"warm_cache_dir\": " + JsonEscape(sw.warm_cache_dir) + "\n";
+    }
     out += "  },\n";
 
     std::string command = "blackwall";
