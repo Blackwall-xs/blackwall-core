@@ -801,6 +801,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #996: the constant-specialized PSO twins are built beside the
         // generic state at draw time and change no cached bytes or cache identity.
         {"BLACKWALL_PIPELINE_CONST_SPECIALIZATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1147: the VS digest skip and dump switches are diagnostics;
+        // they change no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_DUMP_VS_DIGEST", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #593: the per-frame compile wait budget and the free-memory gate
@@ -811,6 +814,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PIPELINE_MEMORY_RESERVE_MB", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_SKIP_VS_DIGEST", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #576: the in-run preload reads the recorded book at device creation;
