@@ -12452,8 +12452,15 @@ Status LiftRdna2ToDxil(
                                                            mod.I32(1u)),
                                                mod.I32(0u));
                         };
+                        auto pick_exec_word = [&]() -> dxil::V {
+                            dxil::V word = exec_dword_at(cur, 0u);
+                            if (mask_dwords > 1u) {
+                                word = mod.EmitSelect(cur, upper, exec_dword_at(cur, 1u), word);
+                            }
+                            return word;
+                        };
                         const dxil::V own = lane_bit_of(pick_word(kOperandVcc));
-                        const dxil::V active_bit = lane_bit_of(pick_word(kOperandExec));
+                        const dxil::V active_bit = lane_bit_of(pick_exec_word());
                         const dxil::V helper = mod.EmitBin(
                             cur, dxil::Bin::And, own,
                             mod.EmitBin(cur, dxil::Bin::Xor, active_bit, mod.Bool(true)));
