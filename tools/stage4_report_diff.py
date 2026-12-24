@@ -46,8 +46,8 @@ and so is a row only one report carries or a row whose reference value is zero
 The JSON document (`blackwall.stage4-report-diff/1`) and the Markdown table
 are byte-deterministic for the same reports and baseline: rows are sorted in
 the fixed order this tool lists them and no input path, run time or host
-detail is written. The CI wiring that would diff the stored reports of two
-builds is left as a named follow-up.
+detail is written. The CI wiring that diffs the stored reports of two builds
+lives in tools/stage4_ci_report_diff.py (issue #1159).
 
 Exit status:
   0 - the reports were compared and no row regressed

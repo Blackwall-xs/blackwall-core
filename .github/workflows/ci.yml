@@ -378,6 +378,46 @@ jobs:
           --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json"
           --gate "python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps"
 
+      # Issue #1159: the ceiling gate above judges one report in isolation, so a
+      # small slowdown against the last accepted main build passes it silently.
+      # Fetch the stage4-bench-report artifact of the newest successful main run
+      # that still carries one (the retention rule is in docs/BENCHMARKS.md
+      # section 6.9). A fork-like or fresh checkout with no artifact leaves the
+      # directory empty and the diff step falls back to the checked-in fixture.
+      - name: Fetch the last successful main bench report reference
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage4-reference
+          for run_id in $(gh run list --workflow ci.yml --branch main --status success --limit 30 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run_id" --name stage4-bench-report --dir stage4-reference; then
+              echo "Retained reference: stage4-bench-report artifact from main run $run_id"
+              exit 0
+            fi
+          done
+          echo "No retained main bench report artifact is available; the checked-in fixture is the fallback"
+
+      # Issue #1159: compare this run's report against the retained reference and
+      # keep the JSON and Markdown diffs. A regressed row fails this step, and a
+      # run with no retained reference prints one named skip line instead of
+      # passing silently. The step runs after a failed ceiling gate too, because
+      # the diff is the evidence that explains the failure.
+      - name: Diff the Stage 4 bench report against the retained reference
+        if: ${{ !cancelled() && steps.changes.outputs.docs_only != 'true' && hashFiles('stage4-bench.json') != '' }}
+        shell: bash
+        run: >
+          python tools/stage4_ci_report_diff.py
+          --after stage4-bench.json
+          --reference stage4-reference/stage4-bench.json
+          --fallback tests/fixtures/stage4/reference.json
+          --json stage4-bench-diff.json
+          --markdown stage4-bench-diff.md
+
       # Issue #841: verify warm-cache coverage over the synthetic pipeline book
       # (the checked-in warm-cache fixture, materialised into stage4-warm-cache)
       # and gate its hot set floor against the baseline's warm_cache block.
@@ -447,6 +487,18 @@ jobs:
           name: stage4-warm-cache-coverage
           path: warm-cache-coverage.json
           if-no-files-found: error
+
+      # Issue #1159: the diff pair is kept even when the step failed on a
+      # regressed row, since the Markdown table names the row and the delta.
+      - name: Keep the bench report diff
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-bench-diff
+          path: |
+            stage4-bench-diff.json
+            stage4-bench-diff.md
+          if-no-files-found: warn
 
   cpu-shader-linux:
     runs-on: ubuntu-latest
