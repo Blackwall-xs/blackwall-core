@@ -367,6 +367,7 @@ same rule, so a report from either side of M3 is read by the same reader.
 | `schema` | string | `blackwall.bench.title/1`; a reader refuses any other value |
 | `title_id` | string | The title or synthetic package the measurement belongs to (required) |
 | `build` | string | Runner version and build type, e.g. `blackwall 0.1.0 (release)` |
+| `build_identity` | object | Optional, additive (issue #1158): the configure-time build identity (`commit`, `dirty`, `build_type`, `compiler`, `date`) from the shared build identity header, written when present. Carries no user path or title data |
 | `host` | string | Host description without a user path in it |
 | `arms` | array of string | The arm names this measurement covers |
 | `adapters` | array of object | One entry per measured adapter; at least one is required |
@@ -380,6 +381,9 @@ Each `adapters[]` entry:
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
 | `description` | string | The adapter's own name |
+| `driver_version` | string | Optional, additive (issue #1158): the adapter's DXGI UMD driver version (`major.minor.build.revision`), empty when the probe could not answer |
+| `d3d12_core_version` | string | Optional, additive (issue #1158): the loaded or colocated `D3D12Core.dll` file version, empty when no module was loaded or readable |
+| `agility_sdk_version` | string | Optional, additive (issue #1158): the announced Agility SDK version (the minor component of `D3D12Core.dll`), empty when the inbox runtime is used |
 | `class` | string | `integrated`, `discrete`, `software` or `unknown` |
 | `heap_plan` | string | The N4 heap plan's name: `uma-identity`, `discrete-staged`, ... |
 | `needs_staging_copy` | bool | Whether the plan copies into a staged heap |
@@ -480,6 +484,15 @@ value is `0`, because a ratio against zero is not a quantity.
 A comparison with one adapter measured has **no** value rows and a `note` that
 says which class was missing. An empty comparison must never be read as a tie.
 
+Issue #1158 stamps the host identity on the report without reading any title
+data or user path: the adapter row carries `driver_version` from the DXGI UMD
+version probe and `d3d12_core_version` and `agility_sdk_version` from the
+`D3D12Core.dll` module probe, and the root carries the additive
+`build_identity` object from the shared configure-time header. A frame-log
+report opens no adapter, so its adapter row leaves the three version fields
+empty. Older reports without the additive members still validate and pass the
+gate, and `tools/stage4_report_diff.py` ignores them when comparing rows.
+
 A non-finite number is written as `null` rather than `NaN`: a JSON document
 with `NaN` in it is not JSON, and it is not a reading either.
 
@@ -489,10 +502,14 @@ with `NaN` in it is not JSON, and it is not a reading either.
 blackwall bench: <title_id>
 build: <build>
 host: <host>
+build_identity: commit=<commit> dirty=<yes|no> build_type=<type> compiler=<compiler> date=<date>   (only when present)
 arms: <arm> <arm> ...
 
 adapters
 adapter  class  heap_plan  staging  dedicated_mib  shared_mib  source
+--------
+host runtime identity
+adapter  driver_version  d3d12_core_version  agility_sdk_version
 --------
 frame time (ms)
 adapter  frames  mean_ms  min_ms  max_ms  p50_ms  p95_ms  p99_ms  fps
