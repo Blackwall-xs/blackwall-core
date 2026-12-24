@@ -2038,6 +2038,33 @@ int main() {
     // Issue #857: the machine-readable findings summary, one JSON line beside
     // the human log, carrying the adapter class and the per-case outcome.
     std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";
+    // Issue #1161: record-baseline mode writes the recorded findings document
+    // in baseline shape keyed by adapter class to the named path. The diff is
+    // printed first and an existing baseline is never overwritten without the
+    // overwrite switch; with the record switch unset nothing below runs.
+    {
+        char* record_env = nullptr;
+        size_t record_len = 0;
+        std::string record_path;
+        if (_dupenv_s(&record_env, &record_len, "BLACKWALL_CONFORMANCE_RECORD_BASELINE") == 0 &&
+            record_env != nullptr) {
+            if (record_env[0] != '\0') record_path = record_env;
+            free(record_env);
+        }
+        if (!record_path.empty()) {
+            const conf::RecordBaselineResult recorded_baseline = conf::RecordFindingsBaseline(
+                summary, record_path, EnvStartsOne("BLACKWALL_CONFORMANCE_RECORD_OVERWRITE"));
+            for (const std::string& line : recorded_baseline.diff) {
+                std::cout << line << "\n";
+            }
+            if (!recorded_baseline.written) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: " << recorded_baseline.error
+                          << "\n";
+                return 1;
+            }
+            std::cout << "[blackwall-conformance-record-baseline] wrote " << record_path << "\n";
+        }
+    }
     // A live mismatch is a finding the run reports in full (the adapter, the
     // case, the pattern and every differing dword), not a silent pass and not
     // a skipped case. The exit stays 0 so the suite keeps measuring every

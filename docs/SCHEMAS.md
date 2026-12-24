@@ -800,3 +800,9 @@ that class (a class the baseline lacks included), `fixed` a baseline finding
 the run records as a pass, and `changed` any other outcome difference. The
 baseline update rule is in
 [`RDNA2_GPU_CONFORMANCE.md`](RDNA2_GPU_CONFORMANCE.md#findings-baseline-and-triage).
+Record-baseline mode (`BLACKWALL_CONFORMANCE_RECORD_BASELINE=<path>`) writes a
+recorded summary in the checked-in baseline shape, keyed by adapter class, as
+this same document: the same schema tag and the same members in the same
+order, one adapter per block and one case per line. The shape adds no member
+and changes no value, so `ParseFindingsSummary` reads a recorded baseline
+unchanged.

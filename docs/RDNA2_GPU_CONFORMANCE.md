@@ -151,6 +151,12 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
   (default `tests/fixtures/conformance/baseline.json` under the source tree).
 - `BLACKWALL_CONFORMANCE_ALLOW_NEW=1` - keep a new finding reported in triage
   mode without failing the run.
+- `BLACKWALL_CONFORMANCE_RECORD_BASELINE=<path>` - record-baseline mode:
+  write the recorded findings document in baseline shape keyed by adapter
+  class to the path, printing the diff against an existing baseline first.
+- `BLACKWALL_CONFORMANCE_RECORD_OVERWRITE=1` - let record-baseline mode
+  replace an existing baseline; without it an existing target is refused with
+  a named error.
 - `BLACKWALL_CONFORMANCE_ATTRIBUTE=1` - attribution mode: print one
   `[blackwall-conformance-attribution]` line per shape run and the
   `[blackwall-conformance-attribution-summary]` totals; the shapes still run
@@ -437,6 +443,21 @@ A baseline entry changes only in a reviewed pull request, and the rule is:
 5. Keep the fixtures under `tests/fixtures/conformance/` in the schema and
    member order [SCHEMAS.md](SCHEMAS.md) section 11 states; neither
    `test_conformance_triage` nor `test_schema_docs` rewrites them.
+
+### Record-baseline mode
+
+`BLACKWALL_CONFORMANCE_RECORD_BASELINE=<path>` writes the run's recorded
+findings document in the checked-in baseline shape, keyed by adapter class, to
+the named path. The mode prints one `[blackwall-conformance-baseline-diff]`
+line per outcome that differs from an existing baseline at that path, and
+`[blackwall-conformance-record-baseline] wrote <path>` once the file is
+written; the live exit rules are unchanged. An existing target is refused with
+a named error unless `BLACKWALL_CONFORMANCE_RECORD_OVERWRITE=1` is set, and a
+target that exists but cannot be read or parsed is refused with a named error
+and left untouched. The mode writes the whole recorded document; whether a
+changed outcome belongs in the reviewed baseline is still the rule above, so
+review the printed diff before committing the file. `test_conformance_triage`
+covers the writer and its refusals device-free over the recorded fixtures.
 
 ## Encoding coverage
 

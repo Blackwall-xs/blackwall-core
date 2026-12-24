@@ -24,7 +24,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -352,6 +356,204 @@ inline std::string TriageSummaryLine(const TriageReport& report) {
            " new=" + std::to_string(report.new_findings) +
            " fixed=" + std::to_string(report.fixed) +
            " changed=" + std::to_string(report.changed);
+}
+
+// Issue #1161: record-baseline mode. The baseline text carries the same
+// `blackwall.conformance-findings/1` document as FindingsSummaryJson, keyed by
+// adapter class, written in the checked-in baseline shape: one adapter per
+// block, one case per line, members in declared order, so a recorded run can
+// regenerate tests/fixtures/conformance/baseline.json.
+inline std::string BaselineEscape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20u) {
+                    char buffer[8] = {};
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x",
+                                  static_cast<unsigned int>(static_cast<unsigned char>(c)));
+                    out += buffer;
+                } else {
+                    out += c;
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+inline std::string FindingsBaselineText(const FindingsSummary& summary) {
+    std::string out = "{\n";
+    out += "  \"schema\": \"" + std::string(kFindingsSchema) + "\",\n";
+    if (summary.adapters.empty()) {
+        out += "  \"adapters\": []\n";
+        out += "}\n";
+        return out;
+    }
+    out += "  \"adapters\": [\n";
+    for (size_t adapter_index = 0; adapter_index < summary.adapters.size(); ++adapter_index) {
+        const AdapterRecord& adapter = summary.adapters[adapter_index];
+        out += "    {\n";
+        out += "      \"vendor\": \"" + BaselineEscape(adapter.vendor) + "\",\n";
+        out += "      \"device_family_class\": \"" +
+               BaselineEscape(adapter.device_family_class) + "\",\n";
+        out += "      \"driver_version_class\": \"" +
+               BaselineEscape(adapter.driver_version_class) + "\",\n";
+        if (adapter.cases.empty()) {
+            out += "      \"cases\": []\n";
+        } else {
+            out += "      \"cases\": [\n";
+            for (size_t case_index = 0; case_index < adapter.cases.size(); ++case_index) {
+                const CaseRecord& record = adapter.cases[case_index];
+                out += "        {\"case\": \"" + BaselineEscape(record.case_name) +
+                       "\", \"outcome\": \"" + std::string(OutcomeName(record.outcome)) + "\"}";
+                if (case_index + 1u != adapter.cases.size()) out += ",";
+                out += "\n";
+            }
+            out += "      ]\n";
+        }
+        out += "    }";
+        if (adapter_index + 1u != summary.adapters.size()) out += ",";
+        out += "\n";
+    }
+    out += "  ]\n";
+    out += "}\n";
+    return out;
+}
+
+// One line per (adapter class, case) whose outcome differs between the
+// existing baseline and the recorded document, plus a line for a case or an
+// adapter class that only one of the two documents carries. The diff is keyed
+// by adapter class, the same key the baseline is written in.
+inline std::vector<std::string> BaselineDiffLines(const FindingsSummary& existing,
+                                                  const FindingsSummary& recorded) {
+    const auto line_for = [](const char* kind, const AdapterRecord& adapter,
+                             const std::string& case_name, const std::string& baseline_text,
+                             const std::string& recorded_text) {
+        std::string line = "[blackwall-conformance-baseline-diff] kind=";
+        line += kind;
+        line += " vendor=" + adapter.vendor;
+        line += " device_family_class=\"" + adapter.device_family_class + "\"";
+        line += " driver_version_class=" + adapter.driver_version_class;
+        line += " case=" + case_name;
+        line += " baseline=" + baseline_text;
+        line += " recorded=" + recorded_text;
+        return line;
+    };
+    std::vector<std::string> lines;
+    for (const AdapterRecord& recorded_adapter : recorded.adapters) {
+        const AdapterRecord* existing_adapter = detail::FindAdapter(existing, recorded_adapter);
+        for (const CaseRecord& record : recorded_adapter.cases) {
+            const CaseRecord* base_case =
+                existing_adapter == nullptr ? nullptr
+                                            : detail::FindCase(*existing_adapter, record.case_name);
+            const std::string recorded_text = OutcomeName(record.outcome);
+            if (base_case == nullptr) {
+                lines.push_back(line_for("added", recorded_adapter, record.case_name, "none",
+                                         recorded_text));
+            } else if (base_case->outcome != record.outcome) {
+                lines.push_back(line_for("changed", recorded_adapter, record.case_name,
+                                         OutcomeName(base_case->outcome), recorded_text));
+            }
+        }
+        if (existing_adapter != nullptr) {
+            for (const CaseRecord& base : existing_adapter->cases) {
+                if (detail::FindCase(recorded_adapter, base.case_name) == nullptr) {
+                    lines.push_back(line_for("removed", recorded_adapter, base.case_name,
+                                             OutcomeName(base.outcome), "none"));
+                }
+            }
+        }
+    }
+    for (const AdapterRecord& existing_adapter : existing.adapters) {
+        if (detail::FindAdapter(recorded, existing_adapter) != nullptr) continue;
+        for (const CaseRecord& base : existing_adapter.cases) {
+            lines.push_back(line_for("removed", existing_adapter, base.case_name,
+                                     OutcomeName(base.outcome), "none"));
+        }
+    }
+    return lines;
+}
+
+struct RecordBaselineResult {
+    bool written = false;
+    bool refused_existing = false;
+    std::vector<std::string> diff;
+    std::string error;
+};
+
+// Writes the recorded findings document to `target_path` in baseline shape.
+// An existing target is never overwritten without `overwrite`: the diff
+// against it is filled in `diff` and the write is refused with a named error.
+// A target that exists but cannot be read or parsed is refused with a named
+// error and left untouched.
+inline RecordBaselineResult RecordFindingsBaseline(const FindingsSummary& recorded,
+                                                   const std::string& target_path,
+                                                   bool overwrite) {
+    RecordBaselineResult result;
+    bool has_existing = false;
+    FindingsSummary existing;
+    {
+        std::ifstream reader(target_path, std::ios::binary);
+        if (reader.good()) {
+            std::ostringstream text;
+            text << reader.rdbuf();
+            if (reader.bad()) {
+                result.error = "existing baseline '" + target_path + "' cannot be read";
+                return result;
+            }
+            has_existing = true;
+            std::string reason;
+            if (!ParseFindingsSummary(text.str(), &existing, &reason)) {
+                result.error =
+                    "existing baseline '" + target_path + "' is unreadable: " + reason;
+                return result;
+            }
+        } else {
+            std::error_code probe_error;
+            if (std::filesystem::exists(target_path, probe_error) || probe_error) {
+                result.error = "existing baseline '" + target_path + "' cannot be opened";
+                return result;
+            }
+        }
+    }
+    if (has_existing) {
+        result.diff = BaselineDiffLines(existing, recorded);
+        if (!overwrite) {
+            result.refused_existing = true;
+            result.error = "existing baseline '" + target_path +
+                           "' is refused without the overwrite flag";
+            return result;
+        }
+    }
+    const std::string text = FindingsBaselineText(recorded);
+    {
+        std::ofstream writer(target_path, std::ios::binary | std::ios::trunc);
+        if (!writer.good()) {
+            result.error =
+                "baseline target '" + target_path + "' cannot be opened for writing";
+            return result;
+        }
+        writer.write(text.data(), static_cast<std::streamsize>(text.size()));
+        writer.flush();
+        if (!writer.good()) {
+            result.error = "baseline target '" + target_path + "' could not be written";
+            return result;
+        }
+        writer.close();
+        if (writer.fail()) {
+            result.error = "baseline target '" + target_path + "' could not be written";
+            return result;
+        }
+    }
+    result.written = true;
+    return result;
 }
 
 }  // namespace blackwall::gpu::conformance
