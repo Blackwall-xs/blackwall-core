@@ -877,21 +877,22 @@ int main() {
         SX_CHECK(temporal_trace.find("IGameInput::GetTemporalReading (slot 7,") == std::string::npos);
         if (temporal && temporal != reinterpret_cast<void*>(0x1)) Call(temporal, 2);
 
-        void* pad_device = nullptr;
-        Call(live_reading, kReadGetDevice, &pad_device);
-        SX_CHECK(pad_device != nullptr);
-        const auto* pad_info = reinterpret_cast<const uint8_t*>(Call(pad_device, kDevGetDeviceInfo));
-        SX_CHECK(pad_info != nullptr);
+        void* default_pad_device = nullptr;
+        Call(live_reading, kReadGetDevice, &default_pad_device);
+        SX_CHECK(default_pad_device != nullptr);
+        const auto* default_pad_info =
+            reinterpret_cast<const uint8_t*>(Call(default_pad_device, kDevGetDeviceInfo));
+        SX_CHECK(default_pad_info != nullptr);
         alignas(8) uint8_t pad_id_bytes[32] = {};
-        std::memcpy(pad_id_bytes, pad_info + 0x20, sizeof(pad_id_bytes));
+        std::memcpy(pad_id_bytes, default_pad_info + 0x20, sizeof(pad_id_bytes));
         void* found_by_id = reinterpret_cast<void*>(0x1);
         const std::string find_trace = CaptureStderr([&] {
             Call(input, kGiFindDeviceFromId, static_cast<void*>(pad_id_bytes), &found_by_id);
         });
-        SX_CHECK(found_by_id == pad_device);
+        SX_CHECK(found_by_id == default_pad_device);
         SX_CHECK(find_trace.find("IGameInput::FindDeviceFromId (slot 16,") == std::string::npos);
         if (found_by_id && found_by_id != reinterpret_cast<void*>(0x1)) Call(found_by_id, 2);
-        if (pad_device) Call(pad_device, 2);
+        if (default_pad_device) Call(default_pad_device, 2);
         Call(live_reading, 2);
 
         // Dispatcher creation and the aggregate device query answer objects
