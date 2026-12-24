@@ -30,7 +30,19 @@
 #  include "blackwall/gdk/xgameruntime_abi.h"
 #endif
 
+#include "blackwall/runtime/hle_api.h"
+#include "blackwall/runtime/save_journal.h"
 #include "blackwall/runtime/save_roots.h"
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
@@ -567,6 +579,160 @@ bool ShimPlsReadsFilesystem(const fs::path& sandbox) {
     return true;
 }
 
+
+// Issue #1151: a title write through the Win32 file APIs under the package root
+// lands in the per-user save root and is journaled, a read of an existing save
+// keeps the current translation, and a non-writable root or a malformed path
+// leaves the open unchanged and counts a refusal.
+bool Win32WriteRedirect(const fs::path& sandbox) {
+#if defined(_WIN32)
+    const fs::path local = sandbox / "redirect_local";
+    const fs::path package = sandbox / "redirect_pkg";
+    std::error_code ec;
+    fs::create_directories(local, ec);
+    fs::create_directories(package / "Saves", ec);
+    if (ec) {
+        return false;
+    }
+
+    SetEnvVar("BLACKWALL_SAVE_ROOT", nullptr);
+    SetEnvVar("LOCALAPPDATA", local.string().c_str());
+    SetEnvVar("BLACKWALL_USER_XUID", "0x00090000005ca002");
+    SetEnvVar("BLACKWALL_TITLE_ID", "0x11510001");
+    SetEnvVar("BLACKWALL_PACKAGE_ROOT", package.string().c_str());
+    SetEnvVar("BLACKWALL_WIN32_WRITE_SAVE_ROOT", "1");
+    blackwall::hle::UnmountAll();
+    blackwall::hle::MountDriveAt('Q', package.wstring());
+    blackwall::ResetSaveJournal();
+
+    using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD,
+                                           DWORD, HANDLE);
+    using WriteFileFn = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+    using CloseHandleFn = BOOL(WINAPI*)(HANDLE);
+    auto create_w = reinterpret_cast<CreateFileWFn>(
+        blackwall::hle::LookupOverride("kernel32.dll", "CreateFileW", false, 0));
+    auto write_f = reinterpret_cast<WriteFileFn>(
+        blackwall::hle::LookupOverride("kernel32.dll", "WriteFile", false, 0));
+    auto close_f = reinterpret_cast<CloseHandleFn>(
+        blackwall::hle::LookupOverride("kernel32.dll", "CloseHandle", false, 0));
+    CHECK(create_w != nullptr);
+    CHECK(write_f != nullptr);
+    CHECK(close_f != nullptr);
+    if (!create_w || !write_f || !close_f) {
+        return false;
+    }
+
+    const fs::path save_root = local / "Blackwall" / "saves" / "00090000005ca002" / "0x11510001";
+    const fs::path redirected = save_root / "Saves" / "slot1.dat";
+    const fs::path journal_path = save_root / blackwall::kSaveIoJournalFileName;
+
+    // A write open through a mounted package root lands under the save root.
+    HANDLE handle = create_w(L"Q:\\Saves\\slot1.dat", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(handle != INVALID_HANDLE_VALUE);
+    CHECK(fs::exists(redirected));
+    CHECK(!fs::exists(package / "Saves" / "slot1.dat"));
+    const std::string payload = "redirected-bytes";
+    DWORD written = 0;
+    CHECK(write_f(handle, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr));
+    CHECK(written == payload.size());
+    CHECK(close_f(handle));
+    std::string readback;
+    CHECK(ReadFileText(redirected, &readback) && readback == payload);
+
+    // The journal records the open, the write and the close of that handle.
+    std::vector<blackwall::SaveIoJournalRecord> records;
+    CHECK(blackwall::ReadSaveIoJournalFile(journal_path, &records));
+    CHECK(records.size() == 3u);
+    if (records.size() == 3u) {
+        CHECK(records[0].kind == blackwall::SaveIoJournalKind::kOpen);
+        CHECK(records[0].name == "Saves/slot1.dat");
+        CHECK(records[0].access == GENERIC_WRITE);
+        CHECK(records[0].disposition == CREATE_ALWAYS);
+        CHECK(records[1].kind == blackwall::SaveIoJournalKind::kWrite);
+        CHECK(records[1].name == "Saves/slot1.dat");
+        CHECK(records[1].bytes == payload.size());
+        CHECK(records[2].kind == blackwall::SaveIoJournalKind::kClose);
+        CHECK(records[2].name == "Saves/slot1.dat");
+    }
+    blackwall::SaveJournalStats stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_redirected == 1u);
+    CHECK(stats.io_writes == 1u);
+    CHECK(stats.io_closes == 1u);
+    CHECK(stats.io_refused == 0u);
+
+    // A read-only open of an existing save keeps the current translation.
+    PlantFile(package / "Saves" / "existing.dat", "read-back");
+    HANDLE read_handle = create_w(L"Q:\\Saves\\existing.dat", GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(read_handle != INVALID_HANDLE_VALUE);
+    CHECK(close_f(read_handle));
+    CHECK(fs::exists(package / "Saves" / "existing.dat"));
+    CHECK(!fs::exists(save_root / "Saves" / "existing.dat"));
+    CHECK(blackwall::ReadSaveIoJournalFile(journal_path, &records));
+    CHECK(records.size() == 3u);
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_redirected == 1u);
+    CHECK(stats.io_refused == 0u);
+
+    // A non-writable save root refuses the redirect and leaves the open on the
+    // current translation.
+    const fs::path blocked_root = sandbox / "redirect_blocked_root";
+    PlantFile(blocked_root, "not-a-directory");
+    SetEnvVar("BLACKWALL_SAVE_ROOT", blocked_root.string().c_str());
+    HANDLE refused_handle = create_w(L"Q:\\Saves\\refused.dat", GENERIC_WRITE, 0, nullptr,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(refused_handle != INVALID_HANDLE_VALUE);
+    if (refused_handle != INVALID_HANDLE_VALUE) {
+        CHECK(close_f(refused_handle));
+    }
+    CHECK(fs::exists(package / "Saves" / "refused.dat"));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_refused == 1u);
+    CHECK(stats.io_redirected == 1u);
+    SetEnvVar("BLACKWALL_SAVE_ROOT", nullptr);
+
+    // A malformed tail refuses the redirect and leaves the open unchanged.
+    HANDLE escape_handle = create_w(L"Q:\\..\\escape.dat", GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(escape_handle != INVALID_HANDLE_VALUE);
+    if (escape_handle != INVALID_HANDLE_VALUE) {
+        CHECK(close_f(escape_handle));
+    }
+    CHECK(fs::exists(sandbox / "escape.dat"));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_refused == 2u);
+    CHECK(stats.io_redirected == 1u);
+
+    // With the switch off every write keeps the current translation and moves
+    // no counter.
+    SetEnvVar("BLACKWALL_WIN32_WRITE_SAVE_ROOT", "0");
+    HANDLE off_handle = create_w(L"Q:\\Saves\\off.dat", GENERIC_WRITE, 0, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(off_handle != INVALID_HANDLE_VALUE);
+    if (off_handle != INVALID_HANDLE_VALUE) {
+        CHECK(close_f(off_handle));
+    }
+    CHECK(fs::exists(package / "Saves" / "off.dat"));
+    CHECK(!fs::exists(save_root / "Saves" / "off.dat"));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.io_redirected == 1u);
+    CHECK(stats.io_refused == 2u);
+    CHECK(stats.io_writes == 1u);
+    CHECK(stats.io_closes == 1u);
+
+    SetEnvVar("BLACKWALL_WIN32_WRITE_SAVE_ROOT", nullptr);
+    SetEnvVar("BLACKWALL_PACKAGE_ROOT", nullptr);
+    SetEnvVar("BLACKWALL_TITLE_ID", nullptr);
+    SetEnvVar("BLACKWALL_USER_XUID", nullptr);
+    blackwall::hle::UnmountAll();
+    return true;
+#else
+    (void)sandbox;
+    return true;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -608,6 +774,7 @@ int main() {
 
     ShimSavesUsePerUserRoots(sandbox, queue);
     ShimPlsReadsFilesystem(sandbox);
+    Win32WriteRedirect(sandbox);
 
     XTaskQueueCloseHandle(queue);
     XGameRuntimeUninitialize();

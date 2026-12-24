@@ -9,6 +9,8 @@
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/save_journal.h"
+#include "blackwall/runtime/save_roots.h"
 #include "blackwall/runtime/unbuffered_file.h"
 
 #include <algorithm>
@@ -486,6 +488,7 @@ using FindFirstFileExWFn = HANDLE(WINAPI*)(LPCWSTR, FINDEX_INFO_LEVELS, LPVOID, 
 using MoveFileExWFn = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
 using SetCurrentDirectoryAFn = BOOL(WINAPI*)(LPCSTR);
 using ReadFileFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+using WriteFileFn = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 
 CreateFileWFn HostCreateFileW() {
     static CreateFileWFn fn = Proc<CreateFileWFn>("kernel32.dll", "CreateFileW");
@@ -557,6 +560,117 @@ ReadFileFn HostReadFile() {
     static ReadFileFn fn = Proc<ReadFileFn>("kernel32.dll", "ReadFile");
     return fn;
 }
+WriteFileFn HostWriteFile() {
+    static WriteFileFn fn = Proc<WriteFileFn>("kernel32.dll", "WriteFile");
+    return fn;
+}
+
+// Issue #1151: handles opened by a redirected title write, so a write and the
+// close are recorded in the save journal beside the open. The mutex guards
+// the table only; journal appends happen outside it.
+struct RedirectedWriteHandle {
+    std::string name;
+    std::filesystem::path journal_path;
+};
+
+std::mutex g_redirected_write_mutex;
+std::unordered_map<HANDLE, RedirectedWriteHandle> g_redirected_write_handles;
+
+std::filesystem::path Win32WriteJournalPath() {
+    const std::filesystem::path save_root = blackwall::ResolveSaveRoot(
+        blackwall::Win32WriteConfigurationId(), blackwall::ConfiguredSaveUserXuid(),
+        blackwall::EnvSaveRoot());
+    return save_root / blackwall::kSaveIoJournalFileName;
+}
+
+// The redirected host path of a title write open, or empty when the open keeps
+// the current translation. `name` receives the `/`-separated path below the
+// save root when the open is redirected.
+std::wstring RedirectWin32Write(const wchar_t* path, DWORD access, DWORD disposition,
+                                std::string* name) {
+    if (!(blackwall::Win32AccessWrites(access) ||
+          blackwall::Win32DispositionWrites(disposition))) {
+        return std::wstring();
+    }
+    if (!path) {
+        return std::wstring();
+    }
+    std::wstring host = TranslateOnto(std::wstring(path));
+    if (host.empty()) {
+        host = std::wstring(path);
+    }
+    std::wstring destination;
+    std::string relative;
+    const blackwall::Win32WriteRoute route = blackwall::RouteWin32WriteOpen(
+        host, blackwall::ConfiguredSaveUserXuid(), blackwall::Win32WriteConfigurationId(),
+        &destination, &relative);
+    if (route != blackwall::Win32WriteRoute::kRedirected) {
+        return std::wstring();
+    }
+    if (name != nullptr) {
+        *name = relative;
+    }
+    return destination;
+}
+
+void NoteRedirectedWriteOpen(HANDLE handle, const std::string& name, uint32_t access,
+                             uint32_t disposition) {
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr) {
+        return;
+    }
+    const std::filesystem::path journal = Win32WriteJournalPath();
+    {
+        std::lock_guard<std::mutex> lock(g_redirected_write_mutex);
+        g_redirected_write_handles[handle] = RedirectedWriteHandle{name, journal};
+    }
+    blackwall::SaveIoJournalRecord record;
+    record.kind = blackwall::SaveIoJournalKind::kOpen;
+    record.name = name;
+    record.access = access;
+    record.disposition = disposition;
+    blackwall::AppendSaveIoJournalRecords(journal, {record});
+    blackwall::SaveJournalNoteIoRedirected();
+}
+
+void NoteRedirectedWrite(HANDLE handle, uint64_t bytes) {
+    std::string name;
+    std::filesystem::path journal;
+    {
+        std::lock_guard<std::mutex> lock(g_redirected_write_mutex);
+        const auto it = g_redirected_write_handles.find(handle);
+        if (it == g_redirected_write_handles.end()) {
+            return;
+        }
+        name = it->second.name;
+        journal = it->second.journal_path;
+    }
+    blackwall::SaveIoJournalRecord record;
+    record.kind = blackwall::SaveIoJournalKind::kWrite;
+    record.name = name;
+    record.bytes = bytes;
+    blackwall::AppendSaveIoJournalRecords(journal, {record});
+    blackwall::SaveJournalNoteIoWrite();
+}
+
+void NoteRedirectedClose(HANDLE handle) {
+    std::string name;
+    std::filesystem::path journal;
+    {
+        std::lock_guard<std::mutex> lock(g_redirected_write_mutex);
+        const auto it = g_redirected_write_handles.find(handle);
+        if (it == g_redirected_write_handles.end()) {
+            return;
+        }
+        name = it->second.name;
+        journal = it->second.journal_path;
+        g_redirected_write_handles.erase(it);
+    }
+    blackwall::SaveIoJournalRecord record;
+    record.kind = blackwall::SaveIoJournalKind::kClose;
+    record.name = name;
+    blackwall::AppendSaveIoJournalRecords(journal, {record});
+    blackwall::SaveJournalNoteIoClose();
+}
 
 #endif  // _WIN32
 
@@ -593,6 +707,21 @@ std::wstring WidenAnsi(const char* text) {
 extern "C" HANDLE WINAPI HleCreateFileW(LPCWSTR path, DWORD access, DWORD share,
                                          LPSECURITY_ATTRIBUTES security, DWORD disposition,
                                          DWORD flags, HANDLE template_file) {
+    std::string redirected_name;
+    const std::wstring redirected =
+        RedirectWin32Write(path, access, disposition, &redirected_name);
+    if (!redirected.empty()) {
+        CreateFileWFn fn = HostCreateFileW();
+        const HANDLE handle =
+            fn ? fn(redirected.c_str(), access, share, security, disposition, flags, template_file)
+               : INVALID_HANDLE_VALUE;
+        TraceFileOpen(path, handle);
+        if (handle != INVALID_HANDLE_VALUE) {
+            NoteRedirectedWriteOpen(handle, redirected_name, access, disposition);
+            runtime::unbuffered_file::NoteGuestOpen(handle, access, share, flags);
+        }
+        return handle;
+    }
     const HostPath host = HostPathOf(path);
     CreateFileWFn fn = HostCreateFileW();
     const HANDLE handle =
@@ -636,20 +765,30 @@ extern "C" HANDLE WINAPI HleCreateFileA(LPCSTR path, DWORD access, DWORD share,
 
 extern "C" HANDLE WINAPI HleCreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disposition,
                                          LPVOID params) {
+    std::string redirected_name;
+    const std::wstring redirected =
+        RedirectWin32Write(path, access, disposition, &redirected_name);
+    const bool use_redirect = !redirected.empty();
     const HostPath host = HostPathOf(path);
     CreateFile2Fn fn = HostCreateFile2();
     const HANDLE handle =
-        fn ? fn(host.c_str(), access, share, disposition, params) : INVALID_HANDLE_VALUE;
+        fn ? fn(use_redirect ? redirected.c_str() : host.c_str(), access, share, disposition, params)
+           : INVALID_HANDLE_VALUE;
     TraceFileOpen(path, handle);
-    if (handle != INVALID_HANDLE_VALUE && params != nullptr) {
-        // CreateFile2 carries the buffering flags in `dwFileFlags`, the third
-        // DWORD of the caller's parameter block (after the size and the file
-        // attributes). Only that field is read, and only when the block is
-        // large enough to hold it.
-        const auto* parameters = static_cast<const CREATEFILE2_EXTENDED_PARAMETERS*>(params);
-        if (parameters->dwSize >= sizeof(CREATEFILE2_EXTENDED_PARAMETERS)) {
-            runtime::unbuffered_file::NoteGuestOpen(handle, access, share,
-                                           parameters->dwFileFlags);
+    if (handle != INVALID_HANDLE_VALUE) {
+        if (use_redirect) {
+            NoteRedirectedWriteOpen(handle, redirected_name, access, disposition);
+        }
+        if (params != nullptr) {
+            // CreateFile2 carries the buffering flags in `dwFileFlags`, the
+            // third DWORD of the caller's parameter block (after the size and
+            // the file attributes). Only that field is read, and only when the
+            // block is large enough to hold it.
+            const auto* parameters = static_cast<const CREATEFILE2_EXTENDED_PARAMETERS*>(params);
+            if (parameters->dwSize >= sizeof(CREATEFILE2_EXTENDED_PARAMETERS)) {
+                runtime::unbuffered_file::NoteGuestOpen(handle, access, share,
+                                               parameters->dwFileFlags);
+            }
         }
     }
     return handle;
@@ -787,10 +926,22 @@ extern "C" BOOL WINAPI HleReadFile(HANDLE file, LPVOID buffer, DWORD length, LPD
     return FALSE;
 }
 
+extern "C" BOOL WINAPI HleWriteFile(HANDLE handle, LPCVOID buffer, DWORD length, LPDWORD written,
+                                    LPOVERLAPPED overlapped) {
+    WriteFileFn fn = HostWriteFile();
+    const BOOL ok = fn ? fn(handle, buffer, length, written, overlapped) : FALSE;
+    if (ok) {
+        NoteRedirectedWrite(handle, written != nullptr ? *written : length);
+    }
+    return ok;
+}
+
 extern "C" BOOL WINAPI HleCloseHandle(HANDLE handle) {
     // A guest handle this runner recorded (a FILE_FLAG_NO_BUFFERING open)
-    // takes its buffered reopen with it, so neither outlives the file.
+    // takes its buffered reopen with it, so neither outlives the file. A
+    // redirected title write records its close in the save journal first.
     runtime::unbuffered_file::NoteGuestClose(handle);
+    NoteRedirectedClose(handle);
     using CloseHandleFn = BOOL(WINAPI*)(HANDLE);
     static CloseHandleFn fn = Proc<CloseHandleFn>("kernel32.dll", "CloseHandle");
     return fn ? fn(handle) : FALSE;
@@ -2995,6 +3146,7 @@ const Entry* Entries(size_t* count) {
         {"kernel32.dll", "MoveFileExW", reinterpret_cast<void*>(&HleMoveFileExW)},
         {"kernel32.dll", "SetCurrentDirectoryA", reinterpret_cast<void*>(&HleSetCurrentDirectoryA)},
         {"kernel32.dll", "ReadFile", reinterpret_cast<void*>(&HleReadFile)},
+        {"kernel32.dll", "WriteFile", reinterpret_cast<void*>(&HleWriteFile)},
         {"kernel32.dll", "CloseHandle", reinterpret_cast<void*>(&HleCloseHandle)},
         {"kernel32.dll", "RtlPcToFileHeader", reinterpret_cast<void*>(&HleRtlPcToFileHeader)},
 #if defined(_WIN32)

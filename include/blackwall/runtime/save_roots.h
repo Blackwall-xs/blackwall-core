@@ -132,4 +132,46 @@ struct PlsSpaceFigures {
 // Measures the PLS folder and the host volume that backs it.
 bool ComputePlsSpace(const std::filesystem::path& pls_root, PlsSpaceFigures* out);
 
+// Issue #1151: Win32 file write redirection into the per-user save root.
+//
+// The switch BLACKWALL_WIN32_WRITE_SAVE_ROOT (exact `1`) arms the redirection;
+// any other value or unset leaves every open unchanged and moves no counter.
+// With the switch on, a title write open (an access mask with a write bit, or
+// a disposition that creates or overwrites) whose translated host path falls
+// under the published package root BLACKWALL_PACKAGE_ROOT is redirected to the
+// per-user save root of the configured user (BLACKWALL_USER_XUID, the default
+// signed-in user when unset) under the configuration id BLACKWALL_TITLE_ID
+// (sanitized, `win32` when unset). The redirected path keeps the tail below the
+// package root. A read of an existing save is not a write open and keeps the
+// current translation. A write path under the package root is refused (open
+// unchanged, io_refused counted) when its tail is malformed or when the save
+// destination directory cannot be created.
+enum class Win32WriteRoute {
+    kUnchanged,   // switch off, or the path is not a write open under the package root
+    kRedirected,  // open the redirected path instead
+    kRefused,     // a title write under the package root that was not redirected
+};
+
+// Decides one Win32 write open. `host_path` is the translated host path of the
+// title's open. On kRedirected, `out_path` receives the host path under the
+// per-user save root and `out_name` the `/`-separated path below that root.
+Win32WriteRoute RouteWin32WriteOpen(const std::wstring& host_path, uint64_t xuid,
+                                    const std::string& configuration_id,
+                                    std::wstring* out_path, std::string* out_name);
+
+// True for an access mask that includes a write or append bit.
+bool Win32AccessWrites(uint32_t access);
+
+// True for a creation disposition that creates or overwrites (CREATE_NEW,
+// CREATE_ALWAYS, OPEN_ALWAYS, TRUNCATE_EXISTING).
+bool Win32DispositionWrites(uint32_t disposition);
+
+// The configured save user id: BLACKWALL_USER_XUID (plain decimal or 0x hex)
+// when set and non-zero, else kDefaultSaveUserXuid.
+uint64_t ConfiguredSaveUserXuid();
+
+// The configuration id for the Win32 write save root: the sanitized
+// BLACKWALL_TITLE_ID value, or `win32` when unset or empty.
+std::string Win32WriteConfigurationId();
+
 }  // namespace blackwall

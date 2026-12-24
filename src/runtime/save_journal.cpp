@@ -350,4 +350,263 @@ SaveJournalParseResult ReadSaveJournalFile(const std::filesystem::path& path,
     return ParseSaveJournalText(text, out);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1151: the Win32 file IO journal (append-only record log).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A relative path below the save root, `/` separators: no absolute path, no
+// empty or dots-only segment, no drive or stream separator and no metadata
+// marker. A planted or corrupted journal therefore cannot name anything
+// outside the save root or shadow the shim's own files.
+bool ValidSaveIoRelativeName(const std::string& name) {
+    if (name.empty() || name.front() == '/' || name.back() == '/') {
+        return false;
+    }
+    size_t at = 0;
+    while (at <= name.size()) {
+        size_t end = name.find('/', at);
+        if (end == std::string::npos) end = name.size();
+        const std::string segment = name.substr(at, end - at);
+        if (segment.empty() || segment == "." || segment == ".." ||
+            segment.find_first_not_of('.') == std::string::npos ||
+            segment.find(':') != std::string::npos || segment.find('\\') != std::string::npos ||
+            IsSaveMetadataName(segment)) {
+            return false;
+        }
+        if (end >= name.size()) {
+            break;
+        }
+        at = end + 1;
+    }
+    return true;
+}
+
+bool DecodeSaveIoName(const std::string& token, std::string* out) {
+    if (token.empty() || (token.size() % 2) != 0) {
+        return false;
+    }
+    std::string decoded;
+    decoded.reserve(token.size() / 2);
+    for (size_t i = 0; i < token.size(); i += 2) {
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+        if (!HexNibble(token[i], &hi) || !HexNibble(token[i + 1], &lo)) {
+            return false;
+        }
+        decoded.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    if (!ValidSaveIoRelativeName(decoded)) {
+        return false;
+    }
+    *out = decoded;
+    return true;
+}
+
+// Splits `line` after `prefix` into exactly `expected` space-separated tokens,
+// none empty.
+bool SplitIoRecordTokens(const std::string& line, const char* prefix, size_t expected,
+                         std::vector<std::string>* tokens) {
+    const std::string head(prefix);
+    if (line.rfind(head, 0) != 0) {
+        return false;
+    }
+    const std::string rest = line.substr(head.size());
+    tokens->clear();
+    size_t at = 0;
+    while (at <= rest.size()) {
+        const size_t space = rest.find(' ', at);
+        const std::string token =
+            (space == std::string::npos) ? rest.substr(at) : rest.substr(at, space - at);
+        if (token.empty()) {
+            return false;
+        }
+        tokens->push_back(token);
+        if (space == std::string::npos) {
+            break;
+        }
+        at = space + 1;
+    }
+    return tokens->size() == expected;
+}
+
+}  // namespace
+
+std::string FormatSaveIoJournalRecord(const SaveIoJournalRecord& record) {
+    std::string line;
+    switch (record.kind) {
+        case SaveIoJournalKind::kOpen:
+            line = "open ";
+            line += EncodeName(record.name);
+            line += ' ';
+            line += std::to_string(record.access);
+            line += ' ';
+            line += std::to_string(record.disposition);
+            break;
+        case SaveIoJournalKind::kWrite:
+            line = "write ";
+            line += EncodeName(record.name);
+            line += ' ';
+            line += std::to_string(record.bytes);
+            break;
+        case SaveIoJournalKind::kClose:
+            line = "close ";
+            line += EncodeName(record.name);
+            break;
+    }
+    line += '\n';
+    return line;
+}
+
+bool AppendSaveIoJournalRecords(const std::filesystem::path& path,
+                                const std::vector<SaveIoJournalRecord>& records) {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) {
+        return false;
+    }
+    std::string payload;
+    if (!exists) {
+        payload = kSaveIoJournalHeader;
+        payload += '\n';
+    }
+    for (const SaveIoJournalRecord& record : records) {
+        payload += FormatSaveIoJournalRecord(record);
+    }
+    std::FILE* file = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&file, path.wstring().c_str(), L"ab") != 0 || !file) {
+        return false;
+    }
+#else
+    file = std::fopen(path.string().c_str(), "ab");
+    if (!file) {
+        return false;
+    }
+#endif
+    bool ok = payload.empty() ||
+              std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
+    if (std::fflush(file) != 0) {
+        ok = false;
+    }
+#if defined(_WIN32)
+    if (ok && _commit(_fileno(file)) != 0) {
+        ok = false;
+    }
+#endif
+    if (std::fclose(file) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+bool ReadSaveIoJournalFile(const std::filesystem::path& path,
+                           std::vector<SaveIoJournalRecord>* out) {
+    if (out != nullptr) {
+        out->clear();
+    }
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec || !exists) {
+        return false;
+    }
+    const std::uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec || size > kSaveIoJournalMaxBytes) {
+        return false;
+    }
+    std::FILE* file = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&file, path.wstring().c_str(), L"rb") != 0) {
+        file = nullptr;
+    }
+#else
+    file = std::fopen(path.string().c_str(), "rb");
+#endif
+    if (!file) {
+        return false;
+    }
+    std::string text;
+    text.resize(static_cast<size_t>(size));
+    size_t read = 0;
+    if (!text.empty()) {
+        read = std::fread(&text[0], 1, text.size(), file);
+    }
+    const bool failed = std::ferror(file) != 0;
+    std::fclose(file);
+    if (failed || read != text.size()) {
+        return false;
+    }
+
+    std::vector<SaveIoJournalRecord> records;
+    size_t pos = 0;
+    bool first = true;
+    while (pos < text.size()) {
+        const size_t newline = text.find('\n', pos);
+        if (newline == std::string::npos) {
+            break;  // a torn trailing append without its newline is ignored
+        }
+        std::string line = text.substr(pos, newline - pos);
+        pos = newline + 1;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (first) {
+            first = false;
+            if (line != kSaveIoJournalHeader) {
+                return false;
+            }
+            continue;
+        }
+        if (line.empty()) {
+            continue;
+        }
+        SaveIoJournalRecord record;
+        std::vector<std::string> tokens;
+        if (line.rfind("open ", 0) == 0) {
+            if (!SplitIoRecordTokens(line, "open ", 3, &tokens) ||
+                !DecodeSaveIoName(tokens[0], &record.name)) {
+                return false;
+            }
+            uint64_t access = 0;
+            uint64_t disposition = 0;
+            if (!ParseDecimalToken(tokens[1], &access) ||
+                !ParseDecimalToken(tokens[2], &disposition) ||
+                access > std::numeric_limits<uint32_t>::max() ||
+                disposition > std::numeric_limits<uint32_t>::max()) {
+                return false;
+            }
+            record.kind = SaveIoJournalKind::kOpen;
+            record.access = static_cast<uint32_t>(access);
+            record.disposition = static_cast<uint32_t>(disposition);
+        } else if (line.rfind("write ", 0) == 0) {
+            if (!SplitIoRecordTokens(line, "write ", 2, &tokens) ||
+                !DecodeSaveIoName(tokens[0], &record.name) ||
+                !ParseDecimalToken(tokens[1], &record.bytes)) {
+                return false;
+            }
+            record.kind = SaveIoJournalKind::kWrite;
+        } else if (line.rfind("close ", 0) == 0) {
+            if (!SplitIoRecordTokens(line, "close ", 1, &tokens) ||
+                !DecodeSaveIoName(tokens[0], &record.name)) {
+                return false;
+            }
+            record.kind = SaveIoJournalKind::kClose;
+        } else {
+            return false;
+        }
+        records.push_back(std::move(record));
+    }
+    if (first) {
+        return false;  // an empty file carries no header
+    }
+    if (out != nullptr) {
+        *out = std::move(records);
+    }
+    return true;
+}
+
 }  // namespace blackwall
