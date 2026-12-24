@@ -126,7 +126,9 @@ twenty-four-field `p` record whose layout the manifest verifies; a record with
 none of them keeps the twelve-field or fourteen-field line and digest it always
 had. A recorded compute state created through either compute entry writes the
 root signature blob beside its compute shader blob and records its translation
-certificate.
+certificate. Since issue #1149 the handle graphics recorder also writes the
+state shape, the root signature blob and the translation certificate for every
+graphics state it records.
 
 ## Verify mode
 
@@ -231,37 +233,98 @@ and the frame's own compute creation adopts it instead of compiling the state
 again. A header that names another adapter, driver or lifting ABI refuses every
 entry before the bad set, the memory gate or the ceiling is asked, counts each
 unique entry in `identity_refused` (inside `refused`), and builds no host PSO.
-Graphics entries stay lift-only in every case.
+Issue #1149 extends the same host build to graphics entries as described below.
 
 One line is logged at device creation:
 
 ```
-[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve> host_built=N identity_refused=N
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve> host_built=N host_refused=N identity_refused=N
 ```
 
 `D3D12XboxGetPipelineCacheStats` reports this device's own run in the
 `PsoPreloadEntries`, `PsoPreloadUnique`, `PsoPreloadAdmitted`,
 `PsoPreloadSubmitted`, `PsoPreloaded`, `PsoPreloadDeferred`,
 `PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes`,
-`PsoPreloadStopReason`, `PsoPreloadHostBuilt` and
-`PsoPreloadIdentityRefused` fields, plus the device lift cache's
-`LiftCacheHits` and `LiftCacheMisses`. A state refused by the ceiling or by a
-bad record is left to on-demand loading and never fails the device creation.
-The synthetic harness API `BlackwallGetProxyLiftCacheStats` exposes a COM device
-proxy's lift cache hit and miss counts to the tests.
+`PsoPreloadStopReason`, `PsoPreloadHostBuilt`, `PsoPreloadHostRefused`,
+`PsoPreloadHostAdopted` and `PsoPreloadIdentityRefused` fields, plus the device
+lift cache's `LiftCacheHits` and `LiftCacheMisses`. A state refused by the
+ceiling or by a bad record is left to on-demand loading and never fails the
+device creation. The synthetic harness API `BlackwallGetProxyLiftCacheStats`
+exposes a COM device proxy's lift cache hit and miss counts to the tests.
 
-Limits: the preload lifts recorded shader modules and builds host compute PSOs
-only for compute entries whose full description and certificate are present;
-graphics entries stay lift-only, because the host graphics state needs the full
-graphics description and is left to the frame path. A host whose widest wave is
-narrower than the lifted module's wave refuses the driver compile of that
-state, and the WARP software adapter on this host reports a widest wave of 4
-lanes, so the driver compile half of `test_pipeline_preload_warp` and of the
-real-device host PSO build is refused while the lift cache reuse and the
-identity gate are proved. The driver identity in the header is the runtime
-module's file identity (the same value the blob cache stores as
-`driver_version`), not a version string reported by a driver call. A book with
-no header line is trusted for lifting only and builds no host PSO.
+Limits: the preload lifts recorded shader modules and builds host PSOs only for
+entries whose full description and certificate are present (compute entries
+since issue #1107, graphics entries with their recorded state shape since issue
+#1149). A host whose widest wave is narrower than the lifted module's wave
+refuses the driver compile of that state, and the WARP software adapter on this
+host reports a widest wave of 4 lanes, so the driver compile half of
+`test_pipeline_preload_warp` and of the real-device host PSO build is refused
+while the lift cache reuse and the identity gate are proved. The driver
+identity in the header is the runtime module's file identity (the same value
+the blob cache stores as `driver_version`), not a version string reported by a
+driver call. A book with no header line is trusted for lifting only and builds
+no host PSO.
+
+## Graphics host PSOs at device creation (issue #1149)
+
+The handle graphics creation path (`D3D12XboxCreateGraphicsPipelineState`)
+already records every state it builds in the book. Since issue #1149 the
+recorded entry also carries the full graphics state shape, the serialized root
+signature blob and the translation certificate, so a later preload on the same
+host rebuilds the host graphics PSO at device creation instead of paying the
+driver compile on the title thread.
+
+**What the writer records.** `RecordGraphicsPipelineInBook` writes the additive
+state-shape fields (`topology`, `blend`, `rasterizer`, `depth_stencil`,
+`input_layout`, `sample_mask`, `dsv`) from the built description, the
+translation certificate (`cert_lift`, `cert_ir`) folded over the vertex and
+pixel stages, and `rs_blob` naming the serialized root signature written beside
+the book as `rs-<16 hex>.bin`. The blend, rasterizer, depth-stencil and
+input-layout digests are the 64-bit FNV-1a digest
+(`PipelineBookStateShapeDigest`) of the block fields flattened to 32-bit words.
+
+**What the preload does.** With a matching book header and a graphics entry
+whose `HasGraphicsHostPsoDescription()` holds (vertex shader blob, pixel shader
+blob when the entry names one, root signature blob, state shape, render-target
+format, shader bytes and both certificate members), the sink reads and
+verifies the recorded blobs, rebuilds the canonical description the frame's
+handle graphics creation path uses (blend, rasterizer and depth-stencil state,
+topology, sample mask, depth-stencil format, render-target format and sample
+count), checks its block digests against the recorded shape, checks the
+translation certificate against the translation this build produced, and calls
+the same guarded graphics compile the live frame path uses
+(`GuardedCreateGraphicsPipeline`) under one compile-job gate slot. The built
+PSO is kept under the book key. An entry missing any of those fields, a header
+naming another host, or a shape or certificate this build cannot reproduce
+leaves the state lift-only.
+
+**How the frame adopts it.** The handle graphics creation path computes the
+same book key (`GraphicsManifestPipelineKey`) and adopts the preloaded PSO
+under its state key instead of compiling the state again. The COM graphics
+creation path looks up the manifest key and adopts only when the title's
+description matches the recorded state shape (topology, sample mask, formats,
+sample count and the four block digests). The adopted state counts in
+`PsoPreloadHostAdopted`.
+
+**Counters and the teardown line.** `host_pso_built` (ABI `PsoPreloadHostBuilt`)
+counts every host PSO the sink built, compute and graphics, and
+`host_pso_refused` (ABI `PsoPreloadHostRefused`, also `host_refused=` on the
+preload line) counts build attempts the sink refused. When the device or COM
+proxy is released, one line names all three host-PSO counts:
+
+```
+[Blackwall][d3d12_xs] pipeline preload host PSOs: built=N adopted=N refused=N identity_refused=N
+```
+
+Limits: the graphics host build covers the canonical description the handle
+creation path builds; a graphics state whose blend, rasterizer, depth-stencil
+or input layout differs from that canonical description is refused by the shape
+check and stays lift-only. The graphics host build does not run the VS-PS
+linkage repair or the runtime-coverage twin retry of the live path, so a state
+that needs either is refused by the build and compiled by the frame path as
+before. The host build and its adoption were proved on the WARP software
+adapter with a synthetic book and a trivial host shader pair; no hardware
+adapter or retail title was run.
 
 ## Compile gate on the warm-up and the preload
 
