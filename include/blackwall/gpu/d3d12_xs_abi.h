@@ -1624,6 +1624,14 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // stay zero with the switch off or on a book without a header line.
     uint64_t PsoPreloadHostBuilt;
     uint64_t PsoPreloadIdentityRefused;
+    // Issue #1147: opt-in VS digest diagnostics. `PsoVsDigestSkipped` counts
+    // guarded graphics compiles answered E_FAIL before the driver call because
+    // BLACKWALL_PIPELINE_SKIP_VS_DIGEST matched the state's VS digest;
+    // `PsoVsDigestDumped` counts the matching states whose pre-call blobs and
+    // root signature were written once by BLACKWALL_PIPELINE_DUMP_VS_DIGEST.
+    // Both stay zero while the switches are unset.
+    uint64_t PsoVsDigestSkipped;
+    uint64_t PsoVsDigestDumped;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

@@ -57,6 +57,7 @@
 #include "blackwall/gpu/mip_residency_guard.h"
 #include "blackwall/gpu/residency_policy.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
+#include "blackwall/gpu/pipeline_digest_diagnostics.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_stall.h"
 #include "blackwall/gpu/pipeline_warmup.h"
@@ -6209,6 +6210,28 @@ std::atomic<uint64_t> g_pso_compiler_faults{0};
 std::atomic<uint64_t> g_pso_compile_failures{0};
 std::atomic<uint64_t> g_pso_compile_removals{0};
 
+// Issue #1147: the process-lifetime state of the opt-in VS digest skip/dump
+// switches and the switch values read once per process. Both switches are class
+// B and unset leaves every compile unchanged.
+blackwall::gpu::PipelineVsDigestState& ShimPipelineVsDigestState() {
+    static auto* state = new blackwall::gpu::PipelineVsDigestState();
+    return *state;
+}
+
+const blackwall::gpu::PipelineVsDigestSwitches& ShimPipelineVsDigestSwitches() {
+    static const blackwall::gpu::PipelineVsDigestSwitches switches =
+        blackwall::gpu::ReadPipelineVsDigestSwitchesFromEnv();
+    return switches;
+}
+
+// The digest dump lands in the existing PSO dump directory when one is named,
+// otherwise in the documented directory beside the process working directory.
+std::string ShimPipelineVsDigestDumpDirectory() {
+    const char* dir = std::getenv("BLACKWALL_PSO_DUMP_DIR");
+    if (dir != nullptr && dir[0] != '\0') return dir;
+    return blackwall::gpu::kPipelineDigestDumpDir;
+}
+
 // Issue #1104: called only after a guarded graphics or compute pipeline compile
 // failed or caught a driver fault, with an already-queried removal reason so
 // callers that already asked GetDeviceRemovedReason() never ask twice.
@@ -6655,10 +6678,50 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                       ID3D12PipelineState** out, uint64_t state_digest,
                                       uint64_t shader_hash, bool count_compile = true,
-                                      TdrTracker* tdr = nullptr) {
+                                      TdrTracker* tdr = nullptr, uint64_t vs_digest = 0,
+                                      const std::vector<uint8_t>* root_sig_blob = nullptr) {
     if (out == nullptr) return E_INVALIDARG;
     if (count_compile) {
         g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Issue #1147: class B diagnostic switches. A matched skip digest answers
+    // E_FAIL before the driver is called and logs one capped skip line; a
+    // matched dump digest writes the pre-call blobs and root signature once and
+    // then leaves control flow untouched. With both switches unset this block
+    // does nothing.
+    if (vs_digest != 0) {
+        const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
+            ShimPipelineVsDigestSwitches();
+        blackwall::gpu::PipelineVsDigestState& digest_state = ShimPipelineVsDigestState();
+        const blackwall::gpu::PipelineVsDigestState::SkipDecision skip =
+            digest_state.DecideSkip(digest_switches, vs_digest);
+        if (skip.skip) {
+            if (skip.emit_log) {
+                std::fprintf(
+                    stderr,
+                    "[Blackwall][pipeline] vs_digest_skip digest=%016llx count=%llu\n",
+                    static_cast<unsigned long long>(vs_digest),
+                    static_cast<unsigned long long>(skip.skip_count));
+                std::fflush(stderr);
+            }
+            *out = nullptr;
+            return E_FAIL;
+        }
+        const blackwall::gpu::PipelineVsDigestState::DumpDecision dump =
+            digest_state.ClaimDump(digest_switches, vs_digest);
+        if (dump.dump) {
+            const std::string dump_dir = ShimPipelineVsDigestDumpDirectory();
+            const bool dumped = blackwall::gpu::WritePipelineVsDigestDump(
+                dump_dir, vs_digest, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
+                desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+                root_sig_blob != nullptr ? root_sig_blob->data() : nullptr,
+                root_sig_blob != nullptr ? root_sig_blob->size() : 0);
+            std::fprintf(stderr,
+                         "[Blackwall][pipeline] vs_digest_dump digest=%016llx status=%s dir=%s\n",
+                         static_cast<unsigned long long>(vs_digest), dumped ? "ok" : "failed",
+                         dump_dir.c_str());
+            std::fflush(stderr);
+        }
     }
     // Issue #616: with the stall bound armed the guarded call is the bounded
     // dispatcher's job; with the switch at its default zero this is the call it
@@ -7013,6 +7076,11 @@ struct DeferredGraphicsPipeline {
     // compile under the same reservation takes it over, and a holder that goes
     // away without a state gives it back.
     std::uint64_t shader_heap_bytes = 0;
+    // Issue #1147: the console vertex shader digest and the serialized root
+    // signature bytes travel with the holder so the guarded worker compile sees
+    // the same skip/dump diagnostic switches as the caller-thread compile.
+    uint64_t vs_digest = 0;
+    std::vector<uint8_t> root_sig_blob;
     ID3D12PipelineState* result = nullptr;
     HRESULT hr = E_FAIL;
     ~DeferredGraphicsPipeline() {
@@ -7067,7 +7135,8 @@ HRESULT CompileGraphicsPipelineWithPool(
     ID3D12Device* native_dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t key,
     ID3D12PipelineState** out,
     const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {},
-    uint64_t family_key = 0, TdrTracker* tdr = nullptr) {
+    uint64_t family_key = 0, TdrTracker* tdr = nullptr, uint64_t vs_digest = 0,
+    const std::vector<uint8_t>* root_sig_blob = nullptr) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
     // Issue #997: tag a cull-chain state on the pool and consult the bounded
@@ -7142,6 +7211,10 @@ HRESULT CompileGraphicsPipelineWithPool(
         };
         deferred = std::make_shared<DeferredGraphicsPipeline>();
         deferred->shader_heap_bytes = ceiling_bytes;
+        deferred->vs_digest = vs_digest;
+        if (root_sig_blob != nullptr && !root_sig_blob->empty()) {
+            deferred->root_sig_blob = *root_sig_blob;
+        }
         deferred->desc = desc;
         deferred->vs = stage(desc.VS);
         deferred->ps = stage(desc.PS);
@@ -7183,8 +7256,9 @@ HRESULT CompileGraphicsPipelineWithPool(
             // F29: the worker's compile is guarded like the caller's, because a
             // driver compiler fault on a worker thread ends the process just as
             // surely.
-            const HRESULT hr =
-                GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
+            const HRESULT hr = GuardedCreateGraphicsPipeline(
+                native_dev, deferred->desc, &built, key, 0, true, nullptr, deferred->vs_digest,
+                &deferred->root_sig_blob);
             {
                 std::lock_guard<std::mutex> lock(deferred->mutex);
                 deferred->hr = hr;
@@ -7327,8 +7401,8 @@ HRESULT CompileGraphicsPipelineWithPool(
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
-    const HRESULT inline_hr =
-        GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0, true, tdr);
+    const HRESULT inline_hr = GuardedCreateGraphicsPipeline(
+        native_dev, desc, out, key, 0, true, tdr, vs_digest, root_sig_blob);
     // Issue #1016: a fresh holder's ceiling reservation pays for this inline
     // build too. When a state was built it moves to the state (the proxy carries
     // it); when nothing was built the holder gives it back when it goes.
@@ -15507,6 +15581,22 @@ void MaybePrintStats(uint64_t frame) {
                               static_cast<unsigned long long>(gate_stats.gate_refusals));
             }
         }
+        // Issue #1147: the opt-in VS digest skip and dump counters, printed
+        // only while one of the two switches is armed, so the line with both
+        // switches off is the one it was.
+        char vs_digest_fields[96] = {};
+        {
+            const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
+                ShimPipelineVsDigestSwitches();
+            if (digest_switches.skip_armed || digest_switches.dump_armed) {
+                const blackwall::gpu::PipelineVsDigestState::Stats digest_stats =
+                    ShimPipelineVsDigestState().ReadStats();
+                std::snprintf(vs_digest_fields, sizeof(vs_digest_fields),
+                              "vsdigest_skipped=%llu vsdigest_dumped=%llu ",
+                              static_cast<unsigned long long>(digest_stats.skipped),
+                              static_cast<unsigned long long>(digest_stats.dumped));
+            }
+        }
         // Issue #578: the residency priority policy counters, printed only while
         // BLACKWALL_RESIDENCY_PRIORITY_POLICY arms the policy, so the line with
         // the switch off is the one it was.
@@ -15695,7 +15785,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -15716,9 +15806,9 @@ void MaybePrintStats(uint64_t frame) {
                      frame_gpu_fields, command_allocator_fields, compile_removal_fields,
                      descriptor_handle_fields, resolve_plan_fields, host_exception_fields,
                      guest_call_site_fields, stall_fields, frame_gate_fields,
-                     mip_residency_fields, residency_policy_fields, shadow_slab_fields,
-                     deferred_cmd_fields, spill_guard_fields, deferred_release_fields,
-                     hazard_gate_fields, sampler_slot_fields,
+                     vs_digest_fields, mip_residency_fields, residency_policy_fields,
+                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
+                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -23490,8 +23580,10 @@ intptr_t CreateGraphicsPipelineStateBody(
         desc.pRootSignature = state_rs_proxy->pc_obj_extended;
         desc.CachedPSO.pCachedBlob = nullptr;
         desc.CachedPSO.CachedBlobSizeInBytes = 0;
-        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0, true,
-                                           compile_tdr);
+        hr = GuardedCreateGraphicsPipeline(
+            obj->pc_device, desc, &pc_pso, state_digest, 0, true, compile_tdr,
+            family_shader_identity,
+            state_rs_proxy != nullptr ? &state_rs_proxy->root_sig_blob : nullptr);
         twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
     };
     // F9/i378: with the pool armed, the compile goes to the pool and is waited
@@ -23528,7 +23620,9 @@ intptr_t CreateGraphicsPipelineStateBody(
         // E_OUTOFMEMORY without submitting anything.
         hr = CompileGraphicsPipelineWithPool(
             obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
-            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key, compile_tdr);
+            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key, compile_tdr,
+            family_shader_identity,
+            state_rs_proxy != nullptr ? &state_rs_proxy->root_sig_blob : nullptr);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
             // Issue #1016: the pool's compile gave its own ceiling reservation
@@ -23560,8 +23654,10 @@ intptr_t CreateGraphicsPipelineStateBody(
         const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
             shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
-                hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0,
-                                                   true, compile_tdr);
+                hr = GuardedCreateGraphicsPipeline(
+                    obj->pc_device, desc, &pc_pso, state_digest, 0, true, compile_tdr,
+                    family_shader_identity,
+                    state_rs_proxy != nullptr ? &state_rs_proxy->root_sig_blob : nullptr);
                 if (FAILED(hr) || !pc_pso) {
                     // The driver built nothing: the ceiling gives the reservation
                     // back and this answers with the driver's own failure, not
@@ -23578,8 +23674,10 @@ intptr_t CreateGraphicsPipelineStateBody(
             &hr);
         if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
     } else {
-        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0, true,
-                                           compile_tdr);
+        hr = GuardedCreateGraphicsPipeline(
+            obj->pc_device, desc, &pc_pso, state_digest, 0, true, compile_tdr,
+            family_shader_identity,
+            state_rs_proxy != nullptr ? &state_rs_proxy->root_sig_blob : nullptr);
     }
     if (pc_pso != nullptr && !twin_built && !answered_by_library &&
         library.library != nullptr && library.library->native != nullptr) {
@@ -34853,9 +34951,10 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         HRESULT hr = E_FAIL;
         const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
             // F29: the one driver compile, under the fault guard.
-            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native, library_digest,
-                                               vs_tr.translated_hash ^ ps_tr.translated_hash, true,
-                                               &dev.tdr);
+            hr = GuardedCreateGraphicsPipeline(
+                native_dev, pso_desc, &entry->native, library_digest,
+                vs_tr.translated_hash ^ ps_tr.translated_hash, true, &dev.tdr,
+                family_shader_identity, &rs_it->second->serialized);
             if (FAILED(hr) || !entry->native) {
                 return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                 "CreateGraphicsPipelineState failed");
@@ -34883,10 +34982,10 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
             pso_desc.pRootSignature = rs_it->second->native_extended;
             pso_desc.CachedPSO.pCachedBlob = nullptr;
             pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
-            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native,
-                                               library_digest,
-                                               vs_tr.translated_hash ^ ps_tr.translated_hash, true,
-                                               &dev.tdr);
+            hr = GuardedCreateGraphicsPipeline(
+                native_dev, pso_desc, &entry->native, library_digest,
+                vs_tr.translated_hash ^ ps_tr.translated_hash, true, &dev.tdr,
+                family_shader_identity, &rs_it->second->serialized);
             twin_built = SUCCEEDED(hr) && entry->native != nullptr;
         };
         if (entry->native) {
@@ -34905,7 +35004,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
             }
             hr = CompileGraphicsPipelineWithPool(
                 native_dev, pso_desc, library_digest, &entry->native,
-                ShimFamilyCompileFactory(family_lift_cache), 0, &dev.tdr);
+                ShimFamilyCompileFactory(family_lift_cache), 0, &dev.tdr,
+                family_shader_identity, &rs_it->second->serialized);
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
                 retry_under_twin();
@@ -36230,6 +36330,11 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoPreloadStopReason = static_cast<uint64_t>(preload.stop);
     out_stats->PsoPreloadHostBuilt = preload.host_pso_built;
     out_stats->PsoPreloadIdentityRefused = preload.identity_refused;
+    // Issue #1147: the opt-in VS digest skip and dump counters.
+    const blackwall::gpu::PipelineVsDigestState::Stats digest_stats =
+        ShimPipelineVsDigestState().ReadStats();
+    out_stats->PsoVsDigestSkipped = digest_stats.skipped;
+    out_stats->PsoVsDigestDumped = digest_stats.dumped;
     if (dev.backend != nullptr) {
         const blackwall::rdna2::LiftCache* lift_cache = dev.backend->LiftCacheIfCreated();
         if (lift_cache != nullptr) {

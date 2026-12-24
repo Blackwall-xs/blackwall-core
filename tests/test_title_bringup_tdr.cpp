@@ -57,6 +57,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,7 @@
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/pipeline_digest_diagnostics.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -1560,6 +1562,92 @@ int TestAmdAdapterClassification() {
     return 0;
 }
 
+// Issue #1147: the VS digest skip and dump switches, device-free. The parser
+// refuses malformed values, the skip decision counts every match and caps its
+// log lines, the dump is claimed once per matching digest, and the dump writer
+// lands the blobs and metadata in the named directory.
+int TestPipelineVsDigestDiagnostics() {
+    using blackwall::gpu::ParsePipelineVsDigestHex;
+    using blackwall::gpu::PipelineVsDigestState;
+    using blackwall::gpu::PipelineVsDigestSwitches;
+
+    uint64_t parsed = 0;
+    SX_CHECK(ParsePipelineVsDigestHex("86379279b597c354", &parsed));
+    SX_CHECK_EQ(parsed, 0x86379279b597c354ull);
+    uint64_t parsed_upper = 0;
+    SX_CHECK(ParsePipelineVsDigestHex("86379279B597C354", &parsed_upper));
+    SX_CHECK_EQ(parsed_upper, parsed);
+    SX_CHECK(!ParsePipelineVsDigestHex(nullptr, &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("", &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("0x86379279b597c354", &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("86379279b597c35", &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("86379279b597c3540", &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("86379279b597c35g", &parsed));
+    SX_CHECK(!ParsePipelineVsDigestHex("0000000000000000", &parsed));
+
+    PipelineVsDigestSwitches switches;
+    switches.skip_armed = true;
+    switches.skip_digest = 0x86379279b597c354ull;
+    switches.dump_armed = true;
+    switches.dump_digest = 0x86379279b597c354ull;
+    PipelineVsDigestState state;
+    state.Reset();
+
+    // No match: no skip and no dump, and no counter moves.
+    SX_CHECK(!state.DecideSkip(switches, 0x1111111111111111ull).skip);
+    SX_CHECK(!state.ClaimDump(switches, 0x1111111111111111ull).dump);
+    SX_CHECK_EQ(state.ReadStats().skipped, 0ull);
+    SX_CHECK_EQ(state.ReadStats().dumped, 0ull);
+
+    // A match skips every time, counts every skip and emits at most the cap.
+    for (uint64_t i = 0; i < PipelineVsDigestState::kSkipLogCap + 3u; ++i) {
+        const auto decision = state.DecideSkip(switches, switches.skip_digest);
+        SX_CHECK(decision.skip);
+        SX_CHECK_EQ(decision.skip_count, i + 1u);
+        SX_CHECK_EQ(decision.emit_log ? 1u : 0u,
+                    i < PipelineVsDigestState::kSkipLogCap ? 1u : 0u);
+    }
+    SX_CHECK_EQ(state.ReadStats().skipped, PipelineVsDigestState::kSkipLogCap + 3u);
+
+    // A matching dump is claimed once; the second match is a no-op.
+    const auto first_dump = state.ClaimDump(switches, switches.dump_digest);
+    SX_CHECK(first_dump.dump);
+    SX_CHECK_EQ(first_dump.dump_count, 1ull);
+    SX_CHECK(!state.ClaimDump(switches, switches.dump_digest).dump);
+    SX_CHECK_EQ(state.ReadStats().dumped, 1ull);
+
+    // The writer lands VS, PS, root signature and metadata in the directory.
+    const std::filesystem::path dump_dir =
+        std::filesystem::temp_directory_path() / "blackwall-vs-digest-dump-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dump_dir, ec);
+    const uint8_t vs[] = {1, 2, 3, 4};
+    const uint8_t ps[] = {5, 6, 7};
+    const uint8_t root_sig[] = {8, 9};
+    SX_CHECK(blackwall::gpu::WritePipelineVsDigestDump(
+        dump_dir.string(), switches.dump_digest, vs, sizeof(vs), ps, sizeof(ps), root_sig,
+        sizeof(root_sig)));
+    const std::string prefix = dump_dir.string() + "/vsdigest-86379279b597c354";
+    SX_CHECK(std::filesystem::exists(prefix + "-vs.bin"));
+    SX_CHECK(std::filesystem::exists(prefix + "-ps.bin"));
+    SX_CHECK(std::filesystem::exists(prefix + "-rootsig.bin"));
+    SX_CHECK(std::filesystem::exists(prefix + "-meta.txt"));
+    SX_CHECK_EQ(std::filesystem::file_size(prefix + "-vs.bin"), 4ull);
+    SX_CHECK_EQ(std::filesystem::file_size(prefix + "-ps.bin"), 3ull);
+    SX_CHECK_EQ(std::filesystem::file_size(prefix + "-rootsig.bin"), 2ull);
+    std::ifstream meta(prefix + "-meta.txt");
+    const std::string meta_text((std::istreambuf_iterator<char>(meta)),
+                                std::istreambuf_iterator<char>());
+    SX_CHECK(meta_text.find("vs_digest=86379279b597c354") != std::string::npos);
+    SX_CHECK(meta_text.find("root_sig_bytes=2") != std::string::npos);
+    std::filesystem::remove_all(dump_dir, ec);
+
+    std::cout << "[test_title_bringup_tdr] issue #1147 VS digest switch: "
+              << state.ReadStats().skipped << " skips, " << state.ReadStats().dumped
+              << " dumps\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1568,6 +1656,7 @@ int main() {
     if (TestDredForensics() != 0) return 1;
     if (TestLearnedShaderFallback() != 0) return 1;
     if (TestAmdAdapterClassification() != 0) return 1;
+    if (TestPipelineVsDigestDiagnostics() != 0) return 1;
 #if defined(_WIN32)
     if (TestValidatedStageReachesTheGpu() != 0) return 1;
     if (TestSyntheticFrameBringUp() != 0) return 1;
