@@ -245,6 +245,7 @@ Status ApplyField(const std::string& key, const std::string& value, TitleProfile
     }
     if (key == "gpu_backend") { profile.gpu_backend = value; return Status::Ok(); }
     if (key == "shader_override_dir") { profile.shader_override_dir = value; return Status::Ok(); }
+    if (key == "cache_dir") { profile.cache_dir = value; return Status::Ok(); }
     if (key == "skip_bink") {
         bool parsed = false;
         if (!ParseBool(value, parsed)) return invalid();
@@ -605,6 +606,31 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
                           std::optional<std::string>(*value ? "1" : "0"));
         }
     }
+}
+
+std::string ResolveWarmCacheDirectory(const TitleProfile& profile,
+                                      const std::string& run_dir) {
+    const char* env_value = std::getenv("BLACKWALL_PIPELINE_BOOK");
+    if (env_value != nullptr && env_value[0] != '\0') return std::string(env_value);
+    if (profile.cache_dir.has_value() && !profile.cache_dir->empty()) {
+        return *profile.cache_dir;
+    }
+    if (!run_dir.empty()) return run_dir;
+    return std::string();
+}
+
+bool PublishWarmCacheDirectory(const TitleProfile& profile,
+                               const std::string& run_dir) noexcept {
+    const std::string resolved = ResolveWarmCacheDirectory(profile, run_dir);
+    if (resolved.empty()) return false;
+#if defined(_WIN32)
+    if (GetEnvironmentVariableA("BLACKWALL_PIPELINE_BOOK", nullptr, 0) != 0) return false;
+    _putenv_s("BLACKWALL_PIPELINE_BOOK", resolved.c_str());
+#else
+    if (getenv("BLACKWALL_PIPELINE_BOOK") != nullptr) return false;
+    setenv("BLACKWALL_PIPELINE_BOOK", resolved.c_str(), 1);
+#endif
+    return true;
 }
 
 BootModeSettings ResolveBootModeSettings(const EmulatorConfig& config,
