@@ -3,6 +3,7 @@
   "prefer_warp": true,
   "gpu_backend": "vulkan",
   "shader_override_dir": "overrides/shaders",
+  "cache_dir": "warm-cache",
   "skip_bink": false,
   "frame_rate": 60,
   "hdr10": false,

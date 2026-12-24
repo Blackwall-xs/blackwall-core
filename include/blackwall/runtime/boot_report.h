@@ -123,7 +123,9 @@ struct BootStageTiming {
 
 // The switches the boot actually ran with: the four resolved boot-mode
 // switches and the runner configuration fields that shape a run. Every value
-// is a switch name, a bool, a small number or a short token; no path is here.
+// is a switch name, a bool, a small number or a short token, except the
+// resolved warm cache directory (issue #1155), which is emitted only when a
+// profile cache_dir or run directory supplied one.
 struct BootSwitches {
     bool headless = false;
     bool in_process = true;
@@ -145,6 +147,9 @@ struct BootSwitches {
     std::string cores;
     std::string reserved_cores;
     std::string guest_cpu_topology;
+    // Issue #1155: the resolved warm cache and pipeline book directory, empty
+    // when no caller value, profile cache_dir or run directory supplied one.
+    std::string warm_cache_dir;
 };
 
 // Issue #759: the unclean-end marker the boot found when it started, from the
