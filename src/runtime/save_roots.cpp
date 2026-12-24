@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <system_error>
 #include <vector>
@@ -47,7 +48,8 @@ bool EnsureDirectory(const fs::path& dir) {
 // journal. Neither is a blob.
 bool IsReservedSaveMetadataName(const std::string& name) {
     return name.find(kSaveStagingMarker) != std::string::npos ||
-           name.find(kSaveJournalMarker) != std::string::npos;
+           name.find(kSaveJournalMarker) != std::string::npos ||
+           name.find(kSaveIoJournalMarker) != std::string::npos;
 }
 
 // Reads an environment variable without the CRT's deprecated getenv (this
@@ -467,6 +469,11 @@ struct SharedSaveEvidence {
     uint64_t journal_replayed;
     uint64_t journal_rolled_back;
     uint64_t journal_refused;
+    // Issue #1151: Win32 write redirection counters.
+    uint64_t io_redirected;
+    uint64_t io_refused;
+    uint64_t io_writes;
+    uint64_t io_closes;
     uint32_t present;
     uint32_t readback_ok;
     uint32_t restart_ok;
@@ -487,6 +494,10 @@ void ResetPage(SharedSaveEvidence& page) {
     page.journal_replayed = 0;
     page.journal_rolled_back = 0;
     page.journal_refused = 0;
+    page.io_redirected = 0;
+    page.io_refused = 0;
+    page.io_writes = 0;
+    page.io_closes = 0;
     page.present = 0;
     page.readback_ok = 0;
     page.restart_ok = 0;
@@ -1129,6 +1140,34 @@ void SaveJournalNoteRefused() {
     save_evidence::UnlockPage(page);
 }
 
+void SaveJournalNoteIoRedirected() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.io_redirected += 1;
+    save_evidence::UnlockPage(page);
+}
+
+void SaveJournalNoteIoRefused() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.io_refused += 1;
+    save_evidence::UnlockPage(page);
+}
+
+void SaveJournalNoteIoWrite() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.io_writes += 1;
+    save_evidence::UnlockPage(page);
+}
+
+void SaveJournalNoteIoClose() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.io_closes += 1;
+    save_evidence::UnlockPage(page);
+}
+
 SaveJournalStats SnapshotSaveJournal() {
     SaveJournalStats out;
     auto& page = *save_evidence::SharedPage();
@@ -1136,6 +1175,10 @@ SaveJournalStats SnapshotSaveJournal() {
     out.replayed = page.journal_replayed;
     out.rolled_back = page.journal_rolled_back;
     out.refused = page.journal_refused;
+    out.io_redirected = page.io_redirected;
+    out.io_refused = page.io_refused;
+    out.io_writes = page.io_writes;
+    out.io_closes = page.io_closes;
     save_evidence::UnlockPage(page);
     return out;
 }
@@ -1146,7 +1189,249 @@ void ResetSaveJournal() {
     page.journal_replayed = 0;
     page.journal_rolled_back = 0;
     page.journal_refused = 0;
+    page.io_redirected = 0;
+    page.io_refused = 0;
+    page.io_writes = 0;
+    page.io_closes = 0;
     save_evidence::UnlockPage(page);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1151: Win32 write redirection into the per-user save root.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool Win32WriteSwitchEnabled() {
+    std::string raw;
+    return ReadEnvValue("BLACKWALL_WIN32_WRITE_SAVE_ROOT", &raw) && raw == "1";
+}
+
+wchar_t LowerAsciiWide(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+}
+
+bool IsSeparatorWide(wchar_t c) { return c == L'\\' || c == L'/'; }
+
+// The path without the `\\?\` prefix and without trailing separators, so a
+// package root published with or without either compares the same.
+std::wstring ComparableWide(const std::wstring& raw) {
+    std::wstring path = raw;
+    if (path.rfind(L"\\\\?\\", 0) == 0) {
+        path.erase(0, 4);
+    }
+    while (path.size() > 1 && IsSeparatorWide(path.back())) {
+        path.pop_back();
+    }
+    return path;
+}
+
+bool StartsWithNoCase(const std::wstring& path, const std::wstring& prefix, size_t* tail_at) {
+    if (path.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (LowerAsciiWide(path[i]) != LowerAsciiWide(prefix[i])) {
+            return false;
+        }
+    }
+    *tail_at = prefix.size();
+    return true;
+}
+
+std::wstring WidenUtf8(const std::string& text) {
+#if defined(_WIN32)
+    if (text.empty()) {
+        return std::wstring();
+    }
+    const int len = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                        nullptr, 0);
+    if (len <= 0) {
+        return std::wstring();
+    }
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), len);
+    return wide;
+#else
+    std::wstring wide;
+    wide.reserve(text.size());
+    for (char ch : text) {
+        wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    return wide;
+#endif
+}
+
+std::string NarrowUtf8(const std::wstring& wide) {
+#if defined(_WIN32)
+    if (wide.empty()) {
+        return std::string();
+    }
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return std::string();
+    }
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), len,
+                        nullptr, nullptr);
+    return out;
+#else
+    std::string out;
+    out.reserve(wide.size());
+    for (wchar_t ch : wide) {
+        out.push_back(static_cast<char>(ch & 0x7f));
+    }
+    return out;
+#endif
+}
+
+// Splits the path below the package root into clean segments. False when the
+// tail is empty or carries a segment the redirect refuses: empty, a dot
+// segment, a segment ending in a dot or a space (Windows strips the trailing
+// character on resolution, so ".. " would walk out of the save root), a
+// segment with a drive, stream or foreign separator character, or a name the
+// save shim reserves as metadata.
+bool CleanRelativeSegments(const std::wstring& tail, std::vector<std::wstring>* segments) {
+    if (tail.empty()) {
+        return false;
+    }
+    segments->clear();
+    size_t at = 0;
+    while (at <= tail.size()) {
+        size_t end = tail.find_first_of(L"\\/", at);
+        if (end == std::wstring::npos) end = tail.size();
+        const std::wstring segment = tail.substr(at, end - at);
+        if (segment.empty() || segment == L"." || segment == L".." ||
+            segment.back() == L'.' || segment.back() == L' ' ||
+            segment.find(L':') != std::wstring::npos ||
+            segment.find_first_not_of(L'.') == std::wstring::npos) {
+            return false;
+        }
+        if (IsSaveMetadataName(NarrowUtf8(segment))) {
+            return false;
+        }
+        segments->push_back(segment);
+        if (end >= tail.size()) {
+            break;
+        }
+        at = end + 1;
+    }
+    return !segments->empty();
+}
+
+}  // namespace
+
+bool Win32AccessWrites(uint32_t access) {
+    constexpr uint32_t kWriteBits = 0x40000000u /*GENERIC_WRITE*/ | 0x00000002u /*FILE_WRITE_DATA*/ |
+                                    0x00000004u /*FILE_APPEND_DATA*/ | 0x00000100u /*FILE_WRITE_ATTRIBUTES*/ |
+                                    0x00000010u /*FILE_WRITE_EA*/;
+    return (access & kWriteBits) != 0;
+}
+
+bool Win32DispositionWrites(uint32_t disposition) {
+    return disposition == 1u /*CREATE_NEW*/ || disposition == 2u /*CREATE_ALWAYS*/ ||
+           disposition == 4u /*OPEN_ALWAYS*/ || disposition == 5u /*TRUNCATE_EXISTING*/;
+}
+
+uint64_t ConfiguredSaveUserXuid() {
+    std::string raw;
+    if (!ReadEnvValue("BLACKWALL_USER_XUID", &raw) || raw.empty()) {
+        return kDefaultSaveUserXuid;
+    }
+    uint64_t value = 0;
+    size_t at = 0;
+    int base = 10;
+    if (raw.size() > 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        base = 16;
+        at = 2;
+    }
+    if (at >= raw.size()) {
+        return kDefaultSaveUserXuid;
+    }
+    for (; at < raw.size(); ++at) {
+        const char ch = raw[at];
+        uint64_t digit = 0;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (base == 16 && ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(ch - 'a') + 10u;
+        } else if (base == 16 && ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(ch - 'A') + 10u;
+        } else {
+            return kDefaultSaveUserXuid;
+        }
+        if (value > (std::numeric_limits<uint64_t>::max() - digit) / static_cast<uint64_t>(base)) {
+            return kDefaultSaveUserXuid;
+        }
+        value = value * static_cast<uint64_t>(base) + digit;
+    }
+    return value == 0 ? kDefaultSaveUserXuid : value;
+}
+
+std::string Win32WriteConfigurationId() {
+    std::string raw;
+    if (!ReadEnvValue("BLACKWALL_TITLE_ID", &raw) || raw.empty()) {
+        return "win32";
+    }
+    return SanitizeSaveName(raw);
+}
+
+Win32WriteRoute RouteWin32WriteOpen(const std::wstring& host_path, uint64_t xuid,
+                                    const std::string& configuration_id,
+                                    std::wstring* out_path, std::string* out_name) {
+    if (!Win32WriteSwitchEnabled()) {
+        return Win32WriteRoute::kUnchanged;
+    }
+    std::string package_root_raw;
+    if (!ReadEnvValue("BLACKWALL_PACKAGE_ROOT", &package_root_raw) || package_root_raw.empty()) {
+        return Win32WriteRoute::kUnchanged;
+    }
+    const std::wstring package_root = ComparableWide(WidenUtf8(package_root_raw));
+    const std::wstring host = ComparableWide(host_path);
+    if (package_root.empty()) {
+        return Win32WriteRoute::kUnchanged;
+    }
+    size_t tail_at = 0;
+    if (!StartsWithNoCase(host, package_root, &tail_at)) {
+        return Win32WriteRoute::kUnchanged;
+    }
+    // The path must sit below the root: either the root itself (a directory
+    // write, refused) or a path whose next character is a separator.
+    std::wstring tail;
+    if (host.size() > tail_at) {
+        if (!IsSeparatorWide(host[tail_at])) {
+            return Win32WriteRoute::kUnchanged;
+        }
+        tail = host.substr(tail_at + 1);
+    }
+    std::vector<std::wstring> segments;
+    if (!CleanRelativeSegments(tail, &segments)) {
+        SaveJournalNoteIoRefused();
+        return Win32WriteRoute::kRefused;
+    }
+    const fs::path save_root =
+        ResolveSaveRoot(configuration_id, xuid, EnvSaveRoot());
+    fs::path destination = save_root;
+    std::string relative_name;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        destination /= segments[i];
+        if (i != 0) {
+            relative_name += '/';
+        }
+        relative_name += NarrowUtf8(segments[i]);
+    }
+    if (!EnsureDirectory(destination.parent_path())) {
+        SaveJournalNoteIoRefused();
+        return Win32WriteRoute::kRefused;
+    }
+    if (out_path != nullptr) {
+        *out_path = destination.wstring();
+    }
+    if (out_name != nullptr) {
+        *out_name = relative_name;
+    }
+    return Win32WriteRoute::kRedirected;
 }
 
 }  // namespace blackwall

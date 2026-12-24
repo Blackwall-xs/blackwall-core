@@ -944,6 +944,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_THRESHOLD_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1151: the Win32 write redirection changes which path an open
+        // lands on and writes its journal; no cached shader or pipeline bytes
+        // and no warm-cache identity change.
+        {"BLACKWALL_WIN32_WRITE_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XAUDIO2_SILENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XGR_DISCOVER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMA_NO_AVX2", WarmEnvCacheClass::kRuntimeOnly},

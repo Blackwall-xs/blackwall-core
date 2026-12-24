@@ -521,6 +521,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_WATCHDOG", "bool"},
     {"BLACKWALL_WATCHDOG_POLL_MS", "uint"},
     {"BLACKWALL_WATCHDOG_THRESHOLD_MS", "uint"},
+    {"BLACKWALL_WIN32_WRITE_SAVE_ROOT", "bool"},
     {"BLACKWALL_XAUDIO2_SILENT", "bool"},
     {"BLACKWALL_XGR_DISCOVER", "bool"},
     {"BLACKWALL_XMA_NO_AVX2", "bool"},
