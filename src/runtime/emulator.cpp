@@ -850,6 +850,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({"BLACKWALL_IMPORT_ROUTING", false, {}});
             saved.push_back({"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}});
             saved.push_back({"BLACKWALL_PACKAGE_DRIVE", false, {}});
+            // Issue #1155: the resolved warm cache directory is published for
+            // one boot and the caller's value is restored when the boot returns.
+            saved.push_back({"BLACKWALL_PIPELINE_BOOK", false, {}});
             // Issue #836: the run evidence directory arms the frame log, input
             // and save evidence producers for one boot and restores them here.
             saved.push_back({blackwall::kFrameLogSwitchName, false, {}});
@@ -938,6 +941,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(true);
 
     blackwall::PublishProfileEnvironment(profile);
+    // Issue #1155: resolve the warm cache and pipeline book directory from the
+    // caller's environment, the profile cache_dir key or the run directory,
+    // publishing BLACKWALL_PIPELINE_BOOK only when the caller set no value.
+    (void)blackwall::PublishWarmCacheDirectory(profile, config_.run_dir);
 
     // Issue #588: resolve the safe-mode switch with the documented precedence
     // (explicit CLI override > environment > profile key > off) and publish
@@ -1232,6 +1239,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // The warm-cache measurement reads and hashes the book, so it runs only
     // when a report was asked for (review N2).
     last_boot_report_.switches = runtime::EffectiveBootSwitches(config_, boot_mode);
+    last_boot_report_.switches.warm_cache_dir =
+        blackwall::ResolveWarmCacheDirectory(profile, config_.run_dir);
     if (boot_report_guard.wanted) {
         const char* pipeline_book = std::getenv("BLACKWALL_PIPELINE_BOOK");
         last_boot_report_.warm_cache =

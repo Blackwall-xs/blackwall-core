@@ -8,7 +8,13 @@ cache classification of the runner switches.
 
 A run with `BLACKWALL_PIPELINE_BOOK` set leaves a pipeline book
 (`pipeline-book.jsonl`) and console shader blobs (`shader-<hex>.bin`) in its
-cache directory. The per-state driver blob cache writes `psoblob-<hex>.bin`
+cache directory. Since issue #1155 a boot resolves that directory by default:
+the caller's `BLACKWALL_PIPELINE_BOOK` value wins, then the title profile
+`cache_dir` key, then the boot run directory (`--run-dir`). The boot publishes
+the resolved directory to `BLACKWALL_PIPELINE_BOOK` only when the caller set
+no value and records it as `switches.warm_cache_dir` in the boot plan and the
+boot report; with no caller value, profile key or run directory the switch
+stays unset and the warm-start surfaces behave as before. The per-state driver blob cache writes `psoblob-<hex>.bin`
 there, and the lifted DXIL cache writes `<hex>.dxilcache`.
 
 The warm manifest is one versioned text file, `warm-manifest.txt`, in that
