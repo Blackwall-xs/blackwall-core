@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package release artifacts without publishing a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      dry_run: ${{ steps.ver.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION and tag alignment (PKG-1)
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d ' \t\r\n' < VERSION)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION v${VERSION}"
+              exit 1
+            fi
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "${{ inputs.dry_run }}" == "false" ]]; then
+              echo "dry_run=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "dry_run=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Run repository gates (G1-G7)
+        run: python3 tools/check_gates.py
+
+  build-windows-x64:
+    needs: verify-version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (Release, Warnings as Errors)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build blackwall, lilith, and lilith tests
+        run: cmake --build build --target blackwall lilith test_lilith_scaffold
+
+      - name: Run Lilith unit tests
+        run: ctest --test-dir build -R "^test_lilith_scaffold$" --output-on-failure
+
+      - name: Package Windows x64 release archive
+        run: python tools/package_release.py --platform windows-x64 --build-dir build --out-dir dist
+
+      - name: Upload Windows x64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/blackwall-v*-windows-x64.zip
+
+  build-linux-x86_64:
+    needs: verify-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux X11/Wayland/SDL3 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+            libxi-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libgl-dev pkg-config
+
+      - name: Configure CMake (Release, Warnings as Errors)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build lilith and lilith tests
+        run: cmake --build build --target lilith test_lilith_scaffold
+
+      - name: Run Lilith unit tests
+        run: ctest --test-dir build -R "^test_lilith_scaffold$" --output-on-failure
+
+      - name: Package Linux x86_64 release archive
+        run: python3 tools/package_release.py --platform linux-x86_64 --build-dir build --out-dir dist
+
+      - name: Upload Linux x86_64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/blackwall-v*-linux-x86_64.tar.gz
+
+  publish-release:
+    needs: [verify-version, build-windows-x64, build-linux-x86_64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows x64 archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x64
+          path: release-artifacts
+
+      - name: Download Linux x86_64 archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: release-artifacts
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          python3 tools/package_release.py --write-checksums release-artifacts
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          ls -lh release-artifacts
+
+      - name: Upload dry-run release bundle artifact
+        if: needs.verify-version.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-bundle
+          path: release-artifacts/*
+
+      - name: Publish GitHub Release
+        if: needs.verify-version.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.verify-version.outputs.version }}
+          name: Blackwall & Lilith v${{ needs.verify-version.outputs.version }}
+          files: |
+            release-artifacts/blackwall-v*.zip
+            release-artifacts/blackwall-v*.tar.gz
+            release-artifacts/SHA256SUMS.txt

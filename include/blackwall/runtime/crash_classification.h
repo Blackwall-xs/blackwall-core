@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Issue #758: one ordered rule table that classifies crash evidence.
 //
@@ -18,7 +19,8 @@
 //
 // The table is documented in docs/CRASH_EVIDENCE.md. The order there is the
 // order here: the first matching row wins, so an input that fits two rows
-// answers the earlier one.
+// answers the earlier one. Issue #1106 keeps every matched class in an additive
+// `events` list while the primary alias still answers that first row.
 
 namespace blackwall::runtime {
 
@@ -82,12 +84,26 @@ struct CrashClassificationInput {
     std::string device_lost_reason;
 };
 
-// One match: the class, its confidence label and the evidence that matched.
+// One matched event: the class, its confidence label, the evidence that
+// matched and the 1-based row number in the documented table.
+struct CrashClassificationEvent {
+    size_t row = 0;  // 1-based row number in docs/CRASH_EVIDENCE.md
+    CrashClass crash_class = CrashClass::None;
+    CrashConfidence confidence = CrashConfidence::Low;
+    std::string evidence;  // one line naming the matched evidence and its value
+};
+
+// One classification: the legacy first-match members plus the ordered events
+// list. `crash_class`, `confidence` and `evidence` are the alias of the first
+// event, byte-identical to the pre-#1106 first-match answer.
 struct CrashClassification {
     bool matched = false;
     CrashClass crash_class = CrashClass::None;
     CrashConfidence confidence = CrashConfidence::Low;
     std::string evidence;  // one line naming the matched evidence and its value
+    // Issue #1106: every distinct class that matched, in table order, with the
+    // first matching row for that class. Empty when `matched` is false.
+    std::vector<CrashClassificationEvent> events;
 };
 
 // One row of the ordered table, for tests and documentation checks.
@@ -101,7 +117,10 @@ struct CrashRuleRow {
 const CrashRuleRow* CrashRuleTable(size_t* count) noexcept;
 
 // Classifies one run's crash evidence. Pure: reads the input value only, no
-// file, device or title. The first matching row in the documented order wins.
+// file, device or title. The legacy members answer the first matching row in
+// the documented order; `events` lists every distinct matched class in table
+// order, one event per class, with the fallback rows (unclean end, clean exit,
+// catch-all other-fault) emitted only when no specific row matched.
 CrashClassification ClassifyCrashEvidence(const CrashClassificationInput& input);
 
 }  // namespace blackwall::runtime
