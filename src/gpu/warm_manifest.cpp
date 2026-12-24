@@ -28,6 +28,7 @@ namespace {
 constexpr uint64_t kFnvOffset = 1469598103934665603ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
 constexpr std::string_view kShaderPrefix = kPipelineShaderPrefix;
+constexpr std::string_view kRootSignaturePrefix = kPipelineRootSignaturePrefix;
 constexpr std::string_view kPsoPrefix = kPsoBlobPrefix;
 constexpr std::string_view kPackfilePrefix = kPsoPackfilePrefix;
 constexpr std::string_view kBinSuffix = ".bin";
@@ -104,8 +105,13 @@ bool IsShaderBlobName(std::string_view name) {
     return IsHexName(name, kShaderPrefix, kBinSuffix);
 }
 
+bool IsRootSignatureBlobName(std::string_view name) {
+    return IsHexName(name, kRootSignaturePrefix, kBinSuffix);
+}
+
 std::string ArtifactKind(std::string_view name) {
     if (IsHexName(name, kShaderPrefix, kBinSuffix)) return "shader";
+    if (IsRootSignatureBlobName(name)) return "rsblob";
     if (IsHexName(name, kPsoPrefix, kBinSuffix)) return "psoblob";
     if (IsHexName(name, kPackfilePrefix, kBinSuffix)) return "psopack";
     if (IsLiftCacheName(name)) return "dxilcache";
@@ -116,6 +122,8 @@ uint64_t ArtifactIdentity(std::string_view name) {
     uint64_t key = 0;
     if (IsHexName(name, kShaderPrefix, kBinSuffix)) {
         ParseHex16(name.substr(kShaderPrefix.size(), 16), &key);
+    } else if (IsRootSignatureBlobName(name)) {
+        ParseHex16(name.substr(kRootSignaturePrefix.size(), 16), &key);
     } else if (IsHexName(name, kPsoPrefix, kBinSuffix)) {
         ParseHex16(name.substr(kPsoPrefix.size(), 16), &key);
     } else if (IsHexName(name, kPackfilePrefix, kBinSuffix)) {
@@ -196,6 +204,22 @@ uint64_t PipelineDigest(const PipelineBookEntry& entry,
         hash = FoldU64(hash, entry.cs_digest);
         fold_blob(entry.cs_blob);
     }
+    // Issue #1107: the state-shape, root-signature blob and translation
+    // certificate members are folded only when the record carries any of them,
+    // so an older record keeps the digest it always had.
+    if (!entry.rs_blob.empty() || entry.HasStateShape() || entry.HasLiftCertificate()) {
+        hash = FoldU64(hash, 1);
+        fold_blob(entry.rs_blob);
+        hash = FoldU64(hash, entry.topology);
+        hash = FoldU64(hash, entry.blend_state_hash);
+        hash = FoldU64(hash, entry.rasterizer_state_hash);
+        hash = FoldU64(hash, entry.depth_stencil_state_hash);
+        hash = FoldU64(hash, entry.input_layout_hash);
+        hash = FoldU64(hash, entry.sample_mask);
+        hash = FoldU64(hash, entry.dsv_format);
+        hash = FoldU64(hash, entry.lift_options_digest);
+        hash = FoldU64(hash, entry.shader_ir_digest);
+    }
     return hash;
 }
 
@@ -229,11 +253,24 @@ std::string PipelineLine(const PipelineRecord& record) {
         Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
         std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
         vs_blob + " " + ps_blob;
+    const bool extended =
+        !entry.rs_blob.empty() || entry.HasStateShape() || entry.HasLiftCertificate();
     // Issue #746: a record with a compute shader slot carries two more fields;
     // a graphics record keeps the twelve-field line it always had.
-    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty() || extended) {
         const std::string cs_blob = entry.cs_blob.empty() ? "-" : entry.cs_blob;
         line += " " + Hex16(entry.cs_digest) + " " + cs_blob;
+    }
+    // Issue #1107: the extended form adds ten fields after the compute slot,
+    // and only a record carrying one of them is written extended, so an older
+    // line keeps its twelve or fourteen fields and verifies unchanged.
+    if (extended) {
+        const std::string rs_blob = entry.rs_blob.empty() ? "-" : entry.rs_blob;
+        line += " " + rs_blob + " " + std::to_string(entry.topology) + " " +
+                Hex16(entry.blend_state_hash) + " " + Hex16(entry.rasterizer_state_hash) + " " +
+                Hex16(entry.depth_stencil_state_hash) + " " + Hex16(entry.input_layout_hash) +
+                " " + std::to_string(entry.sample_mask) + " " + std::to_string(entry.dsv_format) +
+                " " + Hex16(entry.lift_options_digest) + " " + Hex16(entry.shader_ir_digest);
     }
     return line;
 }
@@ -250,7 +287,9 @@ bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* o
 }
 
 bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
-    if ((fields.size() != 12 && fields.size() != 14) || fields[0] != "p") return false;
+    if ((fields.size() != 12 && fields.size() != 14 && fields.size() != 24) || fields[0] != "p") {
+        return false;
+    }
     if (!ParseHex16(fields[1], &out->key)) return false;
     if (!ParseHex16(fields[2], &out->digest)) return false;
     if (!KindValid(fields[3])) return false;
@@ -277,13 +316,33 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
     } else {
         entry.ps_blob = fields[11];
     }
-    if (fields.size() == 14) {
+    if (fields.size() == 14 || fields.size() == 24) {
         if (!ParseHex16(fields[12], &entry.cs_digest)) return false;
         if (fields[13] == "-") {
             entry.cs_blob.clear();
         } else {
             entry.cs_blob = fields[13];
         }
+    }
+    if (fields.size() == 24) {
+        if (fields[14] == "-") {
+            entry.rs_blob.clear();
+        } else {
+            entry.rs_blob = fields[14];
+        }
+        uint64_t value = 0;
+        if (!ParseDecimal(fields[15], &value) || value > 0xFFFFFFFFull) return false;
+        entry.topology = static_cast<uint32_t>(value);
+        if (!ParseHex16(fields[16], &entry.blend_state_hash)) return false;
+        if (!ParseHex16(fields[17], &entry.rasterizer_state_hash)) return false;
+        if (!ParseHex16(fields[18], &entry.depth_stencil_state_hash)) return false;
+        if (!ParseHex16(fields[19], &entry.input_layout_hash)) return false;
+        if (!ParseDecimal(fields[20], &value) || value > 0xFFFFFFFFull) return false;
+        entry.sample_mask = static_cast<uint32_t>(value);
+        if (!ParseDecimal(fields[21], &value) || value > 0xFFFFFFFFull) return false;
+        entry.dsv_format = static_cast<uint32_t>(value);
+        if (!ParseHex16(fields[22], &entry.lift_options_digest)) return false;
+        if (!ParseHex16(fields[23], &entry.shader_ir_digest)) return false;
     }
     return true;
 }
@@ -365,6 +424,11 @@ WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
                 covered = false;
                 break;
             }
+        }
+        if (covered && !entry.rs_blob.empty() &&
+            (!IsRootSignatureBlobName(entry.rs_blob) ||
+             artifacts.find(entry.rs_blob) == artifacts.end())) {
+            covered = false;
         }
         if (!covered) {
             ++result.skipped_entries;
@@ -507,6 +571,11 @@ WarmManifestVerify VerifyWarmManifest(const std::string& directory) {
                 ok = false;
                 break;
             }
+        }
+        if (ok && !record.entry.rs_blob.empty() &&
+            (!IsRootSignatureBlobName(record.entry.rs_blob) ||
+             artifacts.find(record.entry.rs_blob) == artifacts.end())) {
+            ok = false;
         }
         if (!ok) {
             ++summary.mismatched;

@@ -1609,6 +1609,15 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoCompileGraceHeld;
     uint64_t PsoCompileGracePromoted;
     uint64_t PsoCompileGraceExpired;
+    // Issue #1107: the book header identity check and the compute host PSOs
+    // built at device creation. `PsoPreloadIdentityRefused` counts the book
+    // entries refused because the book header named another adapter, driver or
+    // lifting ABI, included in `PsoPreloadRefused`. `PsoPreloadHostBuilt`
+    // counts the compute host PSOs the preload sink built at device creation
+    // after the header identity and the translation certificate matched. Both
+    // stay zero with the switch off or on a book without a header line.
+    uint64_t PsoPreloadHostBuilt;
+    uint64_t PsoPreloadIdentityRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
