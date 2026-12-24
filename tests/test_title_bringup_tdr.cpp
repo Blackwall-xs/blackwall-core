@@ -822,6 +822,15 @@ int TestPipelineCompileRemovalLatch() {
     SX_CHECK_EQ(healthy_diag.DredFailed, uint32_t{0});
     SX_CHECK_EQ(healthy_diag.DredSkippedAlreadyCaptured, uint32_t{0});
 
+    // A second compute root signature, created while the device is healthy so
+    // the later removed-device compile below misses the PSO cache on a handle
+    // the shim accepts.
+    D3D12XBOX_ROOT_SIGNATURE_DESC second_compute_rs{};
+    second_compute_rs.NumRootConstants32Bit = 4;
+    second_compute_rs.NumUavs = 1;
+    uint64_t compute_root_2 = 0;
+    SX_CHECK_EQ(D3D12XboxCreateRootSignature(device, &second_compute_rs, &compute_root_2), 0);
+
     // 2. Remove the isolated WARP device before a graphics compile. Do NOT call
     //    PresentX: the compile path itself must query, latch, capture once and
     //    publish the removal reason.
@@ -871,11 +880,6 @@ int TestPipelineCompileRemovalLatch() {
     // 3. A second failed compile (compute, different root signature handle so
     //    it misses the PSO cache) counts the failure and removal but must NOT
     //    capture DRED a second time.
-    D3D12XBOX_ROOT_SIGNATURE_DESC second_compute_rs{};
-    second_compute_rs.NumRootConstants32Bit = 4;
-    second_compute_rs.NumUavs = 1;
-    uint64_t compute_root_2 = 0;
-    SX_CHECK_EQ(D3D12XboxCreateRootSignature(device, &second_compute_rs, &compute_root_2), 0);
     D3D12XBOX_COMPUTE_PSO_DESC cs_removed{};
     cs_removed.RootSignatureHandle = compute_root_2;
     cs_removed.CS = {compute.data(), compute.size()};
