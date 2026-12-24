@@ -243,7 +243,8 @@ The runner writes the line at boot when the class B switch `--frame-log-session`
 is on (off by default, also reported as `switches.frame_log_session` in the boot
 report and the boot plan). The metadata is built once, after the title profile,
 safe mode and boot mode have published their switches and before the guest can
-close frame 0: `build_id` is the sanitized version banner, `adapter` comes from
+close frame 0: `build_id` is the sanitized build commit (with a `-dirty` suffix
+when the worktree was dirty at configure time, issue #1105), `adapter` comes from
 the device probe, `target_fps` and `switches` are read from the published
 environment (`BLACKWALL_FCAP`, `BLACKWALL_FRAME_LOG` and the cache-affecting
 warm-manifest entries), and `session_start_utc` is the system clock.

@@ -149,8 +149,12 @@ FrameLogSessionUpdate TakePendingFrameLogSessionUpdate() noexcept {
 }
 
 std::string SessionBuildId() {
-    const std::string id = SanitizeSessionValue(kVersionBanner);
-    return id.empty() ? std::string("0.1.0") : id;
+    // Issue #1105: the session build id is the configure-time commit, with a
+    // "-dirty" suffix when the worktree was dirty at configure time.
+    std::string id(kBuildCommit);
+    if (kBuildDirty) id += "-dirty";
+    const std::string sanitized = SanitizeSessionValue(id);
+    return sanitized.empty() ? std::string("unknown") : sanitized;
 }
 
 std::string SessionStartUtc() {

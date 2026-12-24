@@ -1001,7 +1001,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // CreateProcessA child spawn further down, so the child inherits the
     // variable with the rest of the runner environment. The line is written
     // right after the version header, before frame 0.
-    //   * build_id: kVersionBanner sanitized to the session charset.
+    //   * build_id: the configure-time commit, with -dirty when dirty.
     //   * adapter: the device probe description, or "unknown" when the probe
     //     names none. The description is the adapter, not a title or a path.
     //   * resolution: the runner holds no render target size at boot; the guest
