@@ -68,6 +68,7 @@
 #include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/pipeline_digest_diagnostics.h"
+#include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -755,10 +756,11 @@ int TestTdrCapture() {
 
 int TestPipelineCompileRemovalLatch() {
     // 0. The [STATS] line formatter matches the contract.
-    char stats_fields[96] = {};
-    FormatPipelineCompileRemovalStatsFields(stats_fields, sizeof(stats_fields), 3, 2);
+    char stats_fields[144] = {};
+    FormatPipelineCompileRemovalStatsFields(stats_fields, sizeof(stats_fields), 3, 2, 5);
     SX_CHECK_EQ(std::string(stats_fields),
-                std::string("pso_compile_failures=3 pso_compile_removals=2 "));
+                std::string("pso_compile_failures=3 pso_compile_removals=2 "
+                            "pso_compile_removal_skips=5 "));
 
     // Create an isolated WARP device (never the host GPU).
     std::string saved_env;
@@ -810,6 +812,7 @@ int TestPipelineCompileRemovalLatch() {
     SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &after_clean), 0);
     SX_CHECK_EQ(after_clean.PsoCompileFailures, before_clean.PsoCompileFailures);
     SX_CHECK_EQ(after_clean.PsoCompileRemovals, before_clean.PsoCompileRemovals);
+    SX_CHECK_EQ(after_clean.PsoCompileRemovalSkips, before_clean.PsoCompileRemovalSkips);
 
     blackwall::gpu::DeviceRemovalStateFixed healthy_removal;
     blackwall::gpu::ReadDeviceRemovalStateFixed(&healthy_removal);
@@ -879,22 +882,38 @@ int TestPipelineCompileRemovalLatch() {
         SX_CHECK_EQ(diag_first.DredFailed, uint32_t{1});
     }
 
-    // 3. A second failed compile (compute, different root signature handle so
-    //    it misses the PSO cache) counts the failure and removal but must NOT
-    //    capture DRED a second time.
+    // 3. Issue #1122: after the removal latch is set, N further compile calls
+    //    are answered from the stored removal reason without a host call. They
+    //    raise the removal-compile skip counter by N and leave the failure and
+    //    removal counts and the single DRED capture alone.
     D3D12XBOX_COMPUTE_PSO_DESC cs_removed{};
     cs_removed.RootSignatureHandle = compute_root_2;
     cs_removed.CS = {compute.data(), compute.size()};
     uint64_t removed_cs_pso = 0;
     const int32_t cs_status =
         D3D12XboxCreateComputePipelineState(device, &cs_removed, &removed_cs_pso);
-    SX_CHECK(cs_status != 0);
+    SX_CHECK_EQ(cs_status, static_cast<int32_t>(0x887A0005u));
     SX_CHECK_EQ(removed_cs_pso, uint64_t{0});
+
+    D3D12XBOX_GRAPHICS_PSO_DESC gfx_removed_2 = gfx_clean;
+    gfx_removed_2.RtvFormat = 87;
+    uint64_t latch_skipped_pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(device, &gfx_removed_2, &latch_skipped_pso),
+                static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(latch_skipped_pso, uint64_t{0});
+
+    D3D12XBOX_COMPUTE_PSO_DESC cs_removed_2 = cs_removed;
+    cs_removed_2.RootSignatureHandle = compute_root;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &cs_removed_2, &latch_skipped_pso),
+                static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(latch_skipped_pso, uint64_t{0});
 
     D3D12XBOX_PIPELINE_CACHE_STATS after_second{};
     SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &after_second), 0);
-    SX_CHECK_EQ(after_second.PsoCompileFailures, before_clean.PsoCompileFailures + 2);
-    SX_CHECK_EQ(after_second.PsoCompileRemovals, before_clean.PsoCompileRemovals + 2);
+    SX_CHECK_EQ(after_second.PsoCompileFailures, before_clean.PsoCompileFailures + 1);
+    SX_CHECK_EQ(after_second.PsoCompileRemovals, before_clean.PsoCompileRemovals + 1);
+    SX_CHECK_EQ(after_second.PsoCompileRemovalSkips,
+                before_clean.PsoCompileRemovalSkips + 3);
 
     D3D12XBOX_TDR_DIAGNOSTICS diag_second{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &diag_second), 0);
@@ -902,8 +921,10 @@ int TestPipelineCompileRemovalLatch() {
     SX_CHECK_EQ(diag_second.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
     SX_CHECK_EQ(diag_second.DredCaptured, diag_first.DredCaptured);
     SX_CHECK_EQ(diag_second.DredFailed, diag_first.DredFailed);
-    // +1 skipped by the second failed compile, +1 skipped by this diagnostics read.
-    SX_CHECK_EQ(diag_second.DredSkippedAlreadyCaptured, uint32_t{3});
+    // Only this diagnostics read claims the capture again: the three latched
+    // compiles never reached the tracker or the host.
+    SX_CHECK_EQ(diag_second.DredSkippedAlreadyCaptured,
+                diag_first.DredSkippedAlreadyCaptured + 1);
 
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
 
@@ -992,9 +1013,10 @@ int TestPipelineCompileRemovalLatch() {
     SX_CHECK_EQ(D3D12XboxDestroyDevice(proxy_owner), 0);
     blackwall::gpu::ResetDeviceRemovalState();
 
-    std::cout << "[test_title_bringup_tdr] issue #1104 compile removal latch: healthy compiles "
-                 "counted nothing, removed handle/COM compiles latched 0x887A0005 once with one "
-                 "DRED capture and skipped the second failed compile\n";
+    std::cout << "[test_title_bringup_tdr] issue #1104/#1122 compile removal latch: healthy "
+                 "compiles counted nothing, removed handle/COM compiles latched 0x887A0005 once "
+                 "with one DRED capture and answered 3 later compiles from the latch without a "
+                 "host call\n";
     return 0;
 }
 
@@ -1648,6 +1670,61 @@ int TestPipelineVsDigestDiagnostics() {
     return 0;
 }
 
+// Issue #1122: the removal latch answer a guarded compile takes before any
+// host call, driven device-free with a stub compile port. With the latch clear
+// the port is called once and its HRESULT is the answer; with the latch set the
+// stored removal reason is the answer and the port is never called, so a dead
+// device takes no host call.
+int TestCompileRemovalLatchPort() {
+    using blackwall::gpu::CompileLatchAnswer;
+    using blackwall::gpu::CompileThroughRemovalLatch;
+
+    // HRESULT values as the shim sees them, spelled out so this check runs on
+    // every host.
+    const int32_t kOk = 0;
+    const int32_t kFail = static_cast<int32_t>(0x80004005u);         // E_FAIL
+    const int32_t kOutOfMemory = static_cast<int32_t>(0x8007000Eu);  // E_OUTOFMEMORY
+
+    int port_calls = 0;
+    int32_t port_hr = kOk;
+    const auto stub_port = [&]() -> int32_t {
+        ++port_calls;
+        return port_hr;
+    };
+
+    // Healthy device: the port answers the compile.
+    const CompileLatchAnswer healthy = CompileThroughRemovalLatch(false, 0, stub_port);
+    SX_CHECK(!healthy.from_latch);
+    SX_CHECK_EQ(healthy.hr, kOk);
+    SX_CHECK_EQ(port_calls, 1);
+
+    // A failed port HRESULT is handed back unchanged when the latch is clear.
+    port_hr = kFail;
+    const CompileLatchAnswer failed = CompileThroughRemovalLatch(false, 0, stub_port);
+    SX_CHECK(!failed.from_latch);
+    SX_CHECK_EQ(failed.hr, kFail);
+    SX_CHECK_EQ(port_calls, 2);
+
+    // Removed device: the stored removal reason answers and the port is not
+    // called, so no host call happens after the latch.
+    const int32_t removal = static_cast<int32_t>(0x887A0005u);
+    const CompileLatchAnswer latched = CompileThroughRemovalLatch(true, removal, stub_port);
+    SX_CHECK(latched.from_latch);
+    SX_CHECK_EQ(latched.hr, removal);
+    SX_CHECK_EQ(port_calls, 2);
+
+    // A removed flag with no stored reason is not a latch and runs the port.
+    port_hr = kOutOfMemory;
+    const CompileLatchAnswer no_reason = CompileThroughRemovalLatch(true, 0, stub_port);
+    SX_CHECK(!no_reason.from_latch);
+    SX_CHECK_EQ(no_reason.hr, kOutOfMemory);
+    SX_CHECK_EQ(port_calls, 3);
+
+    std::cout << "[test_title_bringup_tdr] issue #1122 removal latch compile port: "
+              << port_calls << " host port calls across four decisions, none after the latch\n";
+    return 0;
+}
+
 #if defined(_WIN32)
 // Issue #1189: the root-signature serializer exports run under the PSO compiler
 // guard. A clean serialize still succeeds and leaves the contained serializer
@@ -1731,6 +1808,7 @@ int main() {
     if (TestLearnedShaderFallback() != 0) return 1;
     if (TestAmdAdapterClassification() != 0) return 1;
     if (TestPipelineVsDigestDiagnostics() != 0) return 1;
+    if (TestCompileRemovalLatchPort() != 0) return 1;
 #if defined(_WIN32)
     if (TestRootSignatureSerializeGuard() != 0) return 1;
     if (TestValidatedStageReachesTheGpu() != 0) return 1;

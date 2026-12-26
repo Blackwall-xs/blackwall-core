@@ -2231,4 +2231,35 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
                                     const std::function<bool(uint64_t)>& persist,
                                     const std::function<void(uint64_t)>& evict);
 
+// ---------------------------------------------------------------------------
+// Issue #1122: answering a compile from the removal latch
+// ---------------------------------------------------------------------------
+//
+// Once a device's removal latch is set, every guarded graphics and compute
+// compile that follows is answered from the stored removal reason instead of
+// calling the host driver on a dead device. The first failing call still goes
+// through removal detection and latches the reason itself. `removed` and
+// `stored_reason` are the latch as the shim's compile entry points read it, and
+// `compile_port` is whatever would call the host: with the latch set it is
+// never called. The device-free test drives this helper with a stub port to
+// prove no host call happens after the latch.
+
+struct CompileLatchAnswer {
+    int32_t hr = 0;           // the compile result the caller hands back
+    bool from_latch = false;  // true when the latch answered and the port was not called
+};
+
+template <typename CompilePort>
+inline CompileLatchAnswer CompileThroughRemovalLatch(bool removed, int32_t stored_reason,
+                                                     CompilePort&& compile_port) {
+    CompileLatchAnswer answer;
+    if (removed && stored_reason != 0) {
+        answer.hr = stored_reason;
+        answer.from_latch = true;
+        return answer;
+    }
+    answer.hr = static_cast<int32_t>(compile_port());
+    return answer;
+}
+
 }  // namespace blackwall::gpu

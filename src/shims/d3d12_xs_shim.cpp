@@ -874,6 +874,17 @@ struct TdrTracker {
         }
     }
 
+    // Issue #1122: the stored removal latch as a pipeline compile entry point
+    // reads it. True when the latch is set, with the stored reason in
+    // `out_reason`; the reason the first failing compile latched is what every
+    // later compile is answered with instead of a host call.
+    bool RemovalLatchReason(int32_t* out_reason) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (removed == 0) return false;
+        if (out_reason != nullptr) *out_reason = removed_reason;
+        return true;
+    }
+
     // Issue #837: the once-flag that guards the DRED capture, under the tracker
     // mutex. The first caller claims it; every later removal report counts a
     // skip and issues no DRED query and writes nothing to `dred`.
@@ -6293,6 +6304,11 @@ std::atomic<uint64_t> g_pso_compiler_faults{0};
 std::atomic<uint64_t> g_pso_compile_failures{0};
 std::atomic<uint64_t> g_pso_compile_removals{0};
 
+// Issue #1122: guarded graphics and compute compiles answered from the removal
+// latch without a host call, with the stored removal reason. Cumulative since
+// process start; zero while the device is healthy or before any removal.
+std::atomic<uint64_t> g_pso_compile_removal_skips{0};
+
 // Issue #1147: the process-lifetime state of the opt-in VS digest skip/dump
 // switches and the switch values read once per process. Both switches are class
 // B and unset leaves every compile unchanged.
@@ -6876,74 +6892,91 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     if (count_compile) {
         g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
     }
-    // Issue #1147: class B diagnostic switches. A matched skip digest answers
-    // E_FAIL before the driver is called and logs one capped skip line; a
-    // matched dump digest writes the pre-call blobs and root signature once and
-    // then leaves control flow untouched. With both switches unset this block
-    // does nothing.
-    if (vs_digest != 0) {
-        const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
-            ShimPipelineVsDigestSwitches();
-        blackwall::gpu::PipelineVsDigestState& digest_state = ShimPipelineVsDigestState();
-        const blackwall::gpu::PipelineVsDigestState::SkipDecision skip =
-            digest_state.DecideSkip(digest_switches, vs_digest);
-        if (skip.skip) {
-            if (skip.emit_log) {
-                std::fprintf(
-                    stderr,
-                    "[Blackwall][pipeline] vs_digest_skip digest=%016llx count=%llu\n",
-                    static_cast<unsigned long long>(vs_digest),
-                    static_cast<unsigned long long>(skip.skip_count));
+    // Everything that can call the host driver sits inside the compile port, so
+    // the removal latch decides before any of it runs.
+    const auto host_compile = [&]() -> int32_t {
+        // Issue #1147: class B diagnostic switches. A matched skip digest answers
+        // E_FAIL before the driver is called and logs one capped skip line; a
+        // matched dump digest writes the pre-call blobs and root signature once and
+        // then leaves control flow untouched. With both switches unset this block
+        // does nothing.
+        if (vs_digest != 0) {
+            const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
+                ShimPipelineVsDigestSwitches();
+            blackwall::gpu::PipelineVsDigestState& digest_state = ShimPipelineVsDigestState();
+            const blackwall::gpu::PipelineVsDigestState::SkipDecision skip =
+                digest_state.DecideSkip(digest_switches, vs_digest);
+            if (skip.skip) {
+                if (skip.emit_log) {
+                    std::fprintf(
+                        stderr,
+                        "[Blackwall][pipeline] vs_digest_skip digest=%016llx count=%llu\n",
+                        static_cast<unsigned long long>(vs_digest),
+                        static_cast<unsigned long long>(skip.skip_count));
+                    std::fflush(stderr);
+                }
+                *out = nullptr;
+                return static_cast<int32_t>(E_FAIL);
+            }
+            const blackwall::gpu::PipelineVsDigestState::DumpDecision dump =
+                digest_state.ClaimDump(digest_switches, vs_digest);
+            if (dump.dump) {
+                const std::string dump_dir = ShimPipelineVsDigestDumpDirectory();
+                const bool dumped = blackwall::gpu::WritePipelineVsDigestDump(
+                    dump_dir, vs_digest, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
+                    desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+                    root_sig_blob != nullptr ? root_sig_blob->data() : nullptr,
+                    root_sig_blob != nullptr ? root_sig_blob->size() : 0);
+                std::fprintf(stderr,
+                             "[Blackwall][pipeline] vs_digest_dump digest=%016llx status=%s dir=%s\n",
+                             static_cast<unsigned long long>(vs_digest),
+                             dumped ? "ok" : "failed", dump_dir.c_str());
                 std::fflush(stderr);
             }
+        }
+        // Issue #616: with the stall bound armed the guarded call is the bounded
+        // dispatcher's job; with the switch at its default zero this is the call it
+        // always was.
+        if (ShimPipelineStallMs() != 0) {
+            return static_cast<int32_t>(
+                BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash, tdr));
+        }
+        GraphicsCompileCall call;
+        call.device = device;
+        call.desc = &desc;
+        call.out = out;
+        BwPsoCompileFault fault{};
+        const long guarded = RunCompileUnderJobSlot(
+            &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
+            BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
+        if (fault.handled != 0) {
+            g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
             *out = nullptr;
-            return E_FAIL;
+            NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
+                                       /*faulted=*/true);
+            return static_cast<int32_t>(E_FAIL);
         }
-        const blackwall::gpu::PipelineVsDigestState::DumpDecision dump =
-            digest_state.ClaimDump(digest_switches, vs_digest);
-        if (dump.dump) {
-            const std::string dump_dir = ShimPipelineVsDigestDumpDirectory();
-            const bool dumped = blackwall::gpu::WritePipelineVsDigestDump(
-                dump_dir, vs_digest, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
-                desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
-                root_sig_blob != nullptr ? root_sig_blob->data() : nullptr,
-                root_sig_blob != nullptr ? root_sig_blob->size() : 0);
-            std::fprintf(stderr,
-                         "[Blackwall][pipeline] vs_digest_dump digest=%016llx status=%s dir=%s\n",
-                         static_cast<unsigned long long>(vs_digest), dumped ? "ok" : "failed",
-                         dump_dir.c_str());
-            std::fflush(stderr);
+        const HRESULT hr = static_cast<HRESULT>(guarded);
+        if (FAILED(hr) || *out == nullptr) {
+            NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
+                                       /*faulted=*/false);
+            if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
+            RefusedPsoStateDump(desc, hr);
         }
-    }
-    // Issue #616: with the stall bound armed the guarded call is the bounded
-    // dispatcher's job; with the switch at its default zero this is the call it
-    // always was.
-    if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash, tdr);
-    }
-    GraphicsCompileCall call;
-    call.device = device;
-    call.desc = &desc;
-    call.out = out;
-    BwPsoCompileFault fault{};
-    const long guarded = RunCompileUnderJobSlot(
-        &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
-        BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
-    if (fault.handled != 0) {
-        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<int32_t>(hr);
+    };
+    // Issue #1122: once the removal latch is set the compile is answered from the
+    // stored reason and the host is never called. The first failing compile still
+    // ran the port above and latched the reason itself.
+    int32_t latch_reason = 0;
+    const bool latch_removed = tdr != nullptr && tdr->RemovalLatchReason(&latch_reason);
+    const blackwall::gpu::CompileLatchAnswer answer =
+        blackwall::gpu::CompileThroughRemovalLatch(latch_removed, latch_reason, host_compile);
+    if (answer.from_latch) {
         *out = nullptr;
-        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
-                                   /*faulted=*/true);
-        return E_FAIL;
+        g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
     }
-    const HRESULT hr = static_cast<HRESULT>(guarded);
-    if (FAILED(hr) || *out == nullptr) {
-        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
-                                   /*faulted=*/false);
-        if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
-        RefusedPsoStateDump(desc, hr);
-    }
-    return hr;
+    return static_cast<HRESULT>(answer.hr);
 }
 
 // One compute compile, under the same guard and the same compile-job slot, with
@@ -6959,43 +6992,57 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      TdrTracker* tdr = nullptr) {
     if (out == nullptr) return E_INVALIDARG;
     const bool contain = ComputeFaultContainmentEnabled();
-    if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
-        *out = nullptr;
-        return static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT);
-    }
-    // Issue #616: the same bound the graphics call takes, when the switch arms
-    // it; off by default.
-    if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash,
-                                            compute_shape, contain, refused, tdr);
-    }
-    ComputeCompileCall call;
-    call.device = device;
-    call.desc = &desc;
-    call.out = out;
-    BwPsoCompileFault fault{};
-    const long guarded = RunCompileUnderJobSlot(
-        &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
-        compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
-    if (fault.handled != 0) {
-        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
-        *out = nullptr;
-        if (contain && refused != nullptr) {
-            refused->Record(state_digest,
-                            blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+    const auto host_compile = [&]() -> int32_t {
+        if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
+            *out = nullptr;
+            return static_cast<int32_t>(BW_PSO_SEH_E_COMPILE_FAULT);
         }
-        const HRESULT fault_hr =
-            contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
-        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
-                                   /*faulted=*/true);
-        return fault_hr;
+        // Issue #616: the same bound the graphics call takes, when the switch arms
+        // it; off by default.
+        if (ShimPipelineStallMs() != 0) {
+            return static_cast<int32_t>(BoundedCreateComputePipeline(
+                device, desc, out, state_digest, shader_hash, compute_shape, contain, refused,
+                tdr));
+        }
+        ComputeCompileCall call;
+        call.device = device;
+        call.desc = &desc;
+        call.out = out;
+        BwPsoCompileFault fault{};
+        const long guarded = RunCompileUnderJobSlot(
+            &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
+            compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
+        if (fault.handled != 0) {
+            g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+            *out = nullptr;
+            if (contain && refused != nullptr) {
+                refused->Record(state_digest,
+                                blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+            }
+            const HRESULT fault_hr =
+                contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+            NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
+                                       /*faulted=*/true);
+            return static_cast<int32_t>(fault_hr);
+        }
+        const HRESULT hr = static_cast<HRESULT>(guarded);
+        if (FAILED(hr) || *out == nullptr) {
+            NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
+                                       /*faulted=*/false);
+        }
+        return static_cast<int32_t>(hr);
+    };
+    // Issue #1122: once the removal latch is set the compile is answered from the
+    // stored reason and the host is never called.
+    int32_t latch_reason = 0;
+    const bool latch_removed = tdr != nullptr && tdr->RemovalLatchReason(&latch_reason);
+    const blackwall::gpu::CompileLatchAnswer answer =
+        blackwall::gpu::CompileThroughRemovalLatch(latch_removed, latch_reason, host_compile);
+    if (answer.from_latch) {
+        *out = nullptr;
+        g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
     }
-    const HRESULT hr = static_cast<HRESULT>(guarded);
-    if (FAILED(hr) || *out == nullptr) {
-        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
-                                   /*faulted=*/false);
-    }
-    return hr;
+    return static_cast<HRESULT>(answer.hr);
 }
 
 // N7: the one shader-heap ceiling decision, shared by the graphics and the
@@ -16224,11 +16271,12 @@ void MaybePrintStats(uint64_t frame) {
         // Issue #1104: the guarded pipeline-compile failures and latched
         // removals, always present so a stats run separates a clean compile run
         // from a compile-time device loss.
-        char compile_removal_fields[96] = {};
+        char compile_removal_fields[144] = {};
         FormatPipelineCompileRemovalStatsFields(
             compile_removal_fields, sizeof(compile_removal_fields),
             g_pso_compile_failures.load(std::memory_order_relaxed),
-            g_pso_compile_removals.load(std::memory_order_relaxed));
+            g_pso_compile_removals.load(std::memory_order_relaxed),
+            g_pso_compile_removal_skips.load(std::memory_order_relaxed));
         // Issue #1103: the descriptor handles the write path refused before the
         // host was asked, always present so a stats run states the count.
         char descriptor_handle_fields[48] = {};
@@ -36948,6 +36996,10 @@ int32_t D3D12XboxGetPipelineCacheStats(
     // Issue #1104: guarded pipeline-compile failures and latched removals.
     out_stats->PsoCompileFailures = g_pso_compile_failures.load(std::memory_order_relaxed);
     out_stats->PsoCompileRemovals = g_pso_compile_removals.load(std::memory_order_relaxed);
+    // Issue #1122: guarded compiles answered from the removal latch without a
+    // host call.
+    out_stats->PsoCompileRemovalSkips =
+        g_pso_compile_removal_skips.load(std::memory_order_relaxed);
     // Issue #576: the in-run preload counters and the device lift cache's own
     // hit and miss counts, so a boot reports what was preloaded, deferred and
     // refused and whether a later state reused the preloaded module.
