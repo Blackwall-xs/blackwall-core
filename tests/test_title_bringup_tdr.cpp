@@ -835,6 +835,12 @@ int TestPipelineCompileRemovalLatch() {
     second_compute_rs.NumUavs = 1;
     uint64_t compute_root_2 = 0;
     SX_CHECK_EQ(D3D12XboxCreateRootSignature(device, &second_compute_rs, &compute_root_2), 0);
+    // Issue #1122: a third compute signature so a latch-answered compile names a
+    // state no healthy compile built before the removal.
+    D3D12XBOX_ROOT_SIGNATURE_DESC third_compute_rs = second_compute_rs;
+    third_compute_rs.NumRootConstants32Bit = 8;
+    uint64_t compute_root_3 = 0;
+    SX_CHECK_EQ(D3D12XboxCreateRootSignature(device, &third_compute_rs, &compute_root_3), 0);
 
     // 2. Remove the isolated WARP device before a graphics compile. Do NOT call
     //    PresentX: the compile path itself must query, latch, capture once and
@@ -896,14 +902,14 @@ int TestPipelineCompileRemovalLatch() {
     SX_CHECK_EQ(removed_cs_pso, uint64_t{0});
 
     D3D12XBOX_GRAPHICS_PSO_DESC gfx_removed_2 = gfx_clean;
-    gfx_removed_2.RtvFormat = 87;
+    gfx_removed_2.RtvFormat = 88;  // DXGI_FORMAT_B8G8R8X8_UNORM, a state key the latch answers
     uint64_t latch_skipped_pso = 0;
     SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(device, &gfx_removed_2, &latch_skipped_pso),
                 static_cast<int32_t>(0x887A0005u));
     SX_CHECK_EQ(latch_skipped_pso, uint64_t{0});
 
     D3D12XBOX_COMPUTE_PSO_DESC cs_removed_2 = cs_removed;
-    cs_removed_2.RootSignatureHandle = compute_root;
+    cs_removed_2.RootSignatureHandle = compute_root_3;
     SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &cs_removed_2, &latch_skipped_pso),
                 static_cast<int32_t>(0x887A0005u));
     SX_CHECK_EQ(latch_skipped_pso, uint64_t{0});

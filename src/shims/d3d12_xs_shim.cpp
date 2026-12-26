@@ -7378,6 +7378,16 @@ HRESULT CompileGraphicsPipelineWithPool(
     const std::vector<uint8_t>* root_sig_blob = nullptr) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
+    // Issue #1122: once the removal latch is set the compile is answered from
+    // the stored reason before the pool is asked, because the worker's own
+    // guarded compile carries no tracker to read.
+    if (tdr != nullptr) {
+        int32_t latch_reason = 0;
+        if (tdr->RemovalLatchReason(&latch_reason) && latch_reason != 0) {
+            g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<HRESULT>(latch_reason);
+        }
+    }
     // Issue #997: tag a cull-chain state on the pool and consult the bounded
     // compile grace for a non-lasting draw that is still compiling.
     const blackwall::gpu::PsoChainRole chain_role = GraphicsChainRoleOf(desc);
