@@ -170,13 +170,19 @@ struct BLACKWALL_FX_EQUALIZER_PARAMETERS {
 // guest-side chain (one per pass and voice) and GuestFailures counts the
 // effect calls that failed during them (a refused lock, a fault, a throw or
 // an output channel count above 8). Both stay zero until a host refuses a
-// chain, and no host effect call is made on that fallback path.
+// chain, and no host effect call is made on that fallback path. Issue #1203
+// adds trailing RealBlockPasses (chain passes over the real samples the voice
+// played) and SilenceBlockPasses (chain passes over a block of silence), the
+// quiet output engine and the guest-side fallback combined, so a pass over
+// real samples cannot be confused with a silence fallback pass.
 struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsRun;
     uint64_t EffectsRefused;
     uint64_t EffectsCrashed;
     uint64_t GuestPasses;
     uint64_t GuestFailures;
+    uint64_t RealBlockPasses;
+    uint64_t SilenceBlockPasses;
 };
 
 // Silent XAudio2 output fallback record (issue #768): a run whose host audio
@@ -343,6 +349,17 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2WriteWavFile(
 // did. Fills the counters from a process-wide tally.
 BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2EffectStats(
     XAUDIO2_EFFECT_STATS* out_stats);
+
+// Guest-side effect-chain block readback (issue #1203): copies the block a
+// guest voice's effect chain last produced (the mix block the output path
+// would consume), at most capacity bytes, into out_block and reports the byte
+// count. `voice` is the guest-facing voice object, the same pointer the title
+// created (and the one the test hook drives). Returns 0 on success.
+BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2GuestEffectBlock(
+    void* voice,
+    void* out_block,
+    uint32_t capacity,
+    uint32_t* out_bytes);
 
 // Silent output fallback record (issue #768): whether the silent null output
 // engine was created and how many times, so a boot report or a diagnose run
