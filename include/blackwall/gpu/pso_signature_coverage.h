@@ -64,6 +64,12 @@ bool RootSignatureCoversSpans(const uint8_t* blob, size_t bytes,
 bool BuildRootSignatureCoverage(const uint8_t* blob, size_t bytes,
                                 std::vector<uint8_t>& out_blob);
 
+// Issue #1199 test harness probe (NOT retail ABI): when armed, the next guarded
+// coverage serializer body raises the access-violation class the PSO SEH guard
+// contains instead of calling the host serializer. One-shot, and a normal run
+// never arms it.
+void BwPsoSignatureCoverageArmSerializeFault(int32_t armed);
+
 }  // namespace gpu
 }  // namespace blackwall
 
