@@ -102,6 +102,18 @@ struct SharedDeviceRemovalState {
     volatile long lock;
     volatile long removed;
     volatile long hresult;
+    // Issue #1109: the memory and frame snapshot taken at the first removal.
+    // Fixed-width 64-bit words under the same lock; zero means the host did
+    // not answer that figure.
+    volatile long long tracked_gpu_bytes;
+    volatile long long gpu_budget_bytes;
+    volatile long long gpu_usage_bytes;
+    volatile long long peak_commit_bytes;
+    volatile long long rss_bytes;
+    volatile long long frames_presented;
+    volatile long long in_flight_compiles;
+    volatile long long ms_since_boot;
+    volatile long long compiles_created;
 };
 
 #if defined(_WIN32)
@@ -328,11 +340,26 @@ void ReadDredCaptureStateFixed(DredCaptureStateFixed* out) {
 }
 
 void PublishDeviceRemoval(int32_t hresult) {
+    PublishDeviceRemovalWithSnapshot(hresult, DeviceRemovalSnapshot{});
+}
+
+void PublishDeviceRemovalWithSnapshot(int32_t hresult, const DeviceRemovalSnapshot& snapshot) {
     if (hresult == 0) return;
     SharedDeviceRemovalState& page = *SharedDeviceRemovalPage();
-    LockDeviceRemoval(page);
+    // Issue #1109: a try-lock, so a publish raised on a fault path never waits
+    // on a lock another thread holds and never allocates.
+    if (!TryLockDeviceRemoval(page)) return;
     if (page.removed == 0) {
         page.hresult = static_cast<long>(hresult);
+        page.tracked_gpu_bytes = static_cast<long long>(snapshot.tracked_gpu_bytes);
+        page.gpu_budget_bytes = static_cast<long long>(snapshot.gpu_budget_bytes);
+        page.gpu_usage_bytes = static_cast<long long>(snapshot.gpu_usage_bytes);
+        page.peak_commit_bytes = static_cast<long long>(snapshot.peak_commit_bytes);
+        page.rss_bytes = static_cast<long long>(snapshot.rss_bytes);
+        page.frames_presented = static_cast<long long>(snapshot.frames_presented);
+        page.in_flight_compiles = static_cast<long long>(snapshot.in_flight_compiles);
+        page.ms_since_boot = static_cast<long long>(snapshot.ms_since_boot);
+        page.compiles_created = static_cast<long long>(snapshot.compiles_created);
         page.removed = 1;
     }
     UnlockDeviceRemoval(page);
@@ -348,6 +375,15 @@ void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out) {
     }
     out->removed = page.removed != 0;
     out->hresult = static_cast<int32_t>(page.hresult);
+    out->snapshot.tracked_gpu_bytes = static_cast<uint64_t>(page.tracked_gpu_bytes);
+    out->snapshot.gpu_budget_bytes = static_cast<uint64_t>(page.gpu_budget_bytes);
+    out->snapshot.gpu_usage_bytes = static_cast<uint64_t>(page.gpu_usage_bytes);
+    out->snapshot.peak_commit_bytes = static_cast<uint64_t>(page.peak_commit_bytes);
+    out->snapshot.rss_bytes = static_cast<uint64_t>(page.rss_bytes);
+    out->snapshot.frames_presented = static_cast<uint64_t>(page.frames_presented);
+    out->snapshot.in_flight_compiles = static_cast<uint64_t>(page.in_flight_compiles);
+    out->snapshot.ms_since_boot = static_cast<uint64_t>(page.ms_since_boot);
+    out->snapshot.compiles_created = static_cast<uint64_t>(page.compiles_created);
     UnlockDeviceRemoval(page);
 }
 
@@ -356,7 +392,30 @@ void ResetDeviceRemovalState() {
     LockDeviceRemoval(page);
     page.removed = 0;
     page.hresult = 0;
+    page.tracked_gpu_bytes = 0;
+    page.gpu_budget_bytes = 0;
+    page.gpu_usage_bytes = 0;
+    page.peak_commit_bytes = 0;
+    page.rss_bytes = 0;
+    page.frames_presented = 0;
+    page.in_flight_compiles = 0;
+    page.ms_since_boot = 0;
+    page.compiles_created = 0;
     UnlockDeviceRemoval(page);
+}
+
+std::string FormatDeviceRemovalSnapshot(const DeviceRemovalSnapshot& snapshot) {
+    std::ostringstream out;
+    out << "tracked_gpu_bytes=" << snapshot.tracked_gpu_bytes
+        << " gpu_budget_bytes=" << snapshot.gpu_budget_bytes
+        << " gpu_usage_bytes=" << snapshot.gpu_usage_bytes
+        << " peak_commit_bytes=" << snapshot.peak_commit_bytes
+        << " rss_bytes=" << snapshot.rss_bytes
+        << " frames_presented=" << snapshot.frames_presented
+        << " in_flight_compiles=" << snapshot.in_flight_compiles
+        << " ms_since_boot=" << snapshot.ms_since_boot
+        << " compiles_created=" << snapshot.compiles_created;
+    return out.str();
 }
 
 bool DredForensics::Empty() const {

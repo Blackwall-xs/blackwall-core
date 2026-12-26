@@ -115,6 +115,25 @@ struct BootAudioSilentFallback {
     uint64_t count = 0;
 };
 
+// Issue #1109: the memory and frame snapshot the shim captured at the first
+// device removal, folded into the report as the additive `device_removal`
+// object. `present` is true only when the removal latch answered a non-zero
+// reason and the snapshot was published with it; a healthy run leaves it false
+// and writes no `device_removal` member. Every figure is a byte count, a count
+// or milliseconds, and a figure the host could not answer is zero.
+struct BootDeviceRemovalSnapshot {
+    bool present = false;
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t gpu_budget_bytes = 0;
+    uint64_t gpu_usage_bytes = 0;
+    uint64_t peak_commit_bytes = 0;
+    uint64_t rss_bytes = 0;
+    uint64_t frames_presented = 0;
+    uint64_t in_flight_compiles = 0;
+    uint64_t ms_since_boot = 0;
+    uint64_t compiles_created = 0;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -189,6 +208,9 @@ struct BootReport {
     // Issue #768: emitted as `audio_silent_fallback` only when a fallback
     // occurred; absent from the document when no silent engine was created.
     BootAudioSilentFallback audio_silent_fallback;
+    // Issue #1109: the memory and frame snapshot taken at the first removal,
+    // emitted as `device_removal` only when a removal was recorded.
+    BootDeviceRemovalSnapshot device_removal;
     BootUncleanEnd unclean_end;               // issue #759
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
@@ -220,6 +242,12 @@ void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address);
 // and moves a clean report to HostFault so the evidence states a non-clean exit
 // class. A zero HRESULT (no removal) leaves every field unchanged.
 void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult);
+
+// Issue #1109: attaches the memory and frame snapshot the removal latch
+// published with that same first removal. A zeroed `present` snapshot leaves
+// the report unchanged, so a run that recorded no removal writes nothing new.
+void ApplyBootDeviceRemovalSnapshot(BootReport* report,
+                                    const BootDeviceRemovalSnapshot& snapshot);
 
 // Applies an exception code a child-process guest left behind as its exit
 // code: the exit class becomes GuestFault and the fault fields are filled from

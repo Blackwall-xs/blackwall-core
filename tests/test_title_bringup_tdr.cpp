@@ -71,6 +71,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 #if defined(_WIN32)
@@ -632,6 +633,16 @@ int TestTdrCapture() {
     SX_CHECK(published_removal.readable);
     SX_CHECK(published_removal.removed);
     SX_CHECK_EQ(published_removal.hresult, static_cast<int32_t>(0x887A0005u));
+    // Issue #1109: the removal also published the memory and frame snapshot
+    // taken on that path. The host memory figures are measurable here, nothing
+    // was presented or left in flight in this test, and this test compiled
+    // pipeline states through the shim's own compile gate.
+    SX_CHECK(published_removal.snapshot.rss_bytes > 0);
+    SX_CHECK(published_removal.snapshot.peak_commit_bytes > 0);
+    SX_CHECK(published_removal.snapshot.ms_since_boot > 0);
+    SX_CHECK_EQ(published_removal.snapshot.frames_presented, uint64_t{0});
+    SX_CHECK_EQ(published_removal.snapshot.in_flight_compiles, uint64_t{0});
+    SX_CHECK(published_removal.snapshot.compiles_created > 0);
 
     D3D12XBOX_TDR_DIAGNOSTICS removed{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &removed), 0);
@@ -1328,6 +1339,80 @@ int TestDredForensics() {
         blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
         SX_CHECK(!removal.removed);
         SX_CHECK_EQ(removal.hresult, int32_t{0});
+        // Issue #1109: the reset returns the snapshot to zero as well.
+        SX_CHECK_EQ(removal.snapshot.rss_bytes, uint64_t{0});
+        SX_CHECK_EQ(removal.snapshot.compiles_created, uint64_t{0});
+    }
+
+    // Issue #1109: the first removal publishes its memory and frame snapshot
+    // with the reason, a later removal keeps the first reason and the first
+    // snapshot, and the formatted line names every figure.
+    {
+        blackwall::gpu::ResetDeviceRemovalState();
+        blackwall::gpu::DeviceRemovalSnapshot snapshot;
+        snapshot.tracked_gpu_bytes = 0x1000u;
+        snapshot.gpu_budget_bytes = 0x2000u;
+        snapshot.gpu_usage_bytes = 0x3000u;
+        snapshot.peak_commit_bytes = 0x4000u;
+        snapshot.rss_bytes = 0x5000u;
+        snapshot.frames_presented = 7u;
+        snapshot.in_flight_compiles = 2u;
+        snapshot.ms_since_boot = 1234u;
+        snapshot.compiles_created = 9u;
+        blackwall::gpu::PublishDeviceRemovalWithSnapshot(static_cast<int32_t>(0x887A0005u),
+                                                         snapshot);
+        blackwall::gpu::DeviceRemovalSnapshot later;
+        later.rss_bytes = 0x9000u;
+        later.frames_presented = 99u;
+        blackwall::gpu::PublishDeviceRemovalWithSnapshot(static_cast<int32_t>(0x887A0006u),
+                                                         later);
+        blackwall::gpu::DeviceRemovalStateFixed removal;
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(removal.readable);
+        SX_CHECK(removal.removed);
+        SX_CHECK_EQ(removal.hresult, static_cast<int32_t>(0x887A0005u));
+        SX_CHECK_EQ(removal.snapshot.tracked_gpu_bytes, uint64_t{0x1000u});
+        SX_CHECK_EQ(removal.snapshot.gpu_budget_bytes, uint64_t{0x2000u});
+        SX_CHECK_EQ(removal.snapshot.gpu_usage_bytes, uint64_t{0x3000u});
+        SX_CHECK_EQ(removal.snapshot.peak_commit_bytes, uint64_t{0x4000u});
+        SX_CHECK_EQ(removal.snapshot.rss_bytes, uint64_t{0x5000u});
+        SX_CHECK_EQ(removal.snapshot.frames_presented, uint64_t{7u});
+        SX_CHECK_EQ(removal.snapshot.in_flight_compiles, uint64_t{2u});
+        SX_CHECK_EQ(removal.snapshot.ms_since_boot, uint64_t{1234u});
+        SX_CHECK_EQ(removal.snapshot.compiles_created, uint64_t{9u});
+        const std::string removal_line =
+            blackwall::gpu::FormatDeviceRemovalSnapshot(snapshot);
+        SX_CHECK(removal_line.find("tracked_gpu_bytes=4096") != std::string::npos);
+        SX_CHECK(removal_line.find("gpu_budget_bytes=8192") != std::string::npos);
+        SX_CHECK(removal_line.find("gpu_usage_bytes=12288") != std::string::npos);
+        SX_CHECK(removal_line.find("peak_commit_bytes=16384") != std::string::npos);
+        SX_CHECK(removal_line.find("rss_bytes=20480") != std::string::npos);
+        SX_CHECK(removal_line.find("frames_presented=7") != std::string::npos);
+        SX_CHECK(removal_line.find("in_flight_compiles=2") != std::string::npos);
+        SX_CHECK(removal_line.find("ms_since_boot=1234") != std::string::npos);
+        SX_CHECK(removal_line.find("compiles_created=9") != std::string::npos);
+        // The boot report writes the additive block only when a removal
+        // published a snapshot, so a healthy report carries none.
+        blackwall::runtime::BootReport healthy_report;
+        const std::string healthy_json =
+            blackwall::runtime::FormatBootReportJson(healthy_report);
+        SX_CHECK(healthy_json.find("device_removal") == std::string::npos);
+        blackwall::runtime::BootDeviceRemovalSnapshot boot_snapshot;
+        boot_snapshot.present = true;
+        boot_snapshot.rss_bytes = 0x5000u;
+        boot_snapshot.frames_presented = 7u;
+        blackwall::runtime::ApplyBootDeviceRemovalSnapshot(&healthy_report, boot_snapshot);
+        const std::string removed_json =
+            blackwall::runtime::FormatBootReportJson(healthy_report);
+        SX_CHECK(removed_json.find("\"device_removal\"") != std::string::npos);
+        SX_CHECK(removed_json.find("\"rss_bytes\": 20480") != std::string::npos);
+        blackwall::runtime::BootReport parsed;
+        std::string parse_error;
+        SX_CHECK(blackwall::runtime::ParseBootReportJson(removed_json, &parsed, &parse_error));
+        SX_CHECK(parsed.device_removal.present);
+        SX_CHECK_EQ(parsed.device_removal.rss_bytes, uint64_t{0x5000u});
+        SX_CHECK_EQ(parsed.device_removal.frames_presented, uint64_t{7u});
+        blackwall::gpu::ResetDeviceRemovalState();
     }
 
     // Issue #837: the formatted snapshot ends with the removal reason line.

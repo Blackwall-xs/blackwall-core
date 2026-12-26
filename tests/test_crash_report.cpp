@@ -57,6 +57,7 @@
 #include "skip_report.h"
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/av_trace.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 
@@ -320,6 +321,14 @@ int RunZeroAllocChild(int argc, char** argv) {
     }
     g_counting_page = page;
     InterlockedExchange(&page->armed, 1);
+    // Issue #1109: the removal record's snapshot publish runs on the fault
+    // path, so it is driven here with the counting allocator armed: it is a
+    // try-locked store into the process-shared page and allocates nothing.
+    blackwall::gpu::DeviceRemovalSnapshot removal_snapshot;
+    removal_snapshot.rss_bytes = 1u;
+    removal_snapshot.ms_since_boot = 1u;
+    blackwall::gpu::PublishDeviceRemovalWithSnapshot(static_cast<int32_t>(0x887A0005u),
+                                                     removal_snapshot);
     volatile int* nothing = nullptr;
     *nothing = 1;  // ACCESS_VIOLATION, unhandled
     return 0;
@@ -335,6 +344,72 @@ void TestFormatWithoutException() {
     CHECK(!text.empty() && text.back() == '\n');
     const std::string unnamed = blackwall::FormatCrashReport("", nullptr);
     CHECK_CONTAINS(unnamed, "[Blackwall][crash]");
+}
+
+// Issue #1109: the additive device-removal block of the boot report. A fault
+// report's boot document written before the block existed parses with the
+// members absent, a document that carries the block reads every figure back,
+// and a block of the wrong type is refused rather than guessed at.
+void TestBootReportDeviceRemovalMember() {
+    blackwall::runtime::BootReport healthy;
+    healthy.exit_class = blackwall::runtime::BootExitClass::Clean;
+    const std::string healthy_json = blackwall::runtime::FormatBootReportJson(healthy);
+    CHECK(healthy_json.find("device_removal") == std::string::npos);
+    blackwall::runtime::BootReport parsed;
+    std::string parse_error;
+    CHECK(blackwall::runtime::ParseBootReportJson(healthy_json, &parsed, &parse_error));
+    CHECK(!parsed.device_removal.present);
+    CHECK(parsed.device_removal.rss_bytes == uint64_t{0});
+
+    blackwall::runtime::BootReport removed;
+    removed.exit_class = blackwall::runtime::BootExitClass::HostFault;
+    blackwall::runtime::BootDeviceRemovalSnapshot snapshot;
+    snapshot.present = true;
+    snapshot.tracked_gpu_bytes = 1024u;
+    snapshot.gpu_budget_bytes = 2048u;
+    snapshot.gpu_usage_bytes = 4096u;
+    snapshot.peak_commit_bytes = 8192u;
+    snapshot.rss_bytes = 16384u;
+    snapshot.frames_presented = 12u;
+    snapshot.in_flight_compiles = 3u;
+    snapshot.ms_since_boot = 45000u;
+    snapshot.compiles_created = 21u;
+    blackwall::runtime::ApplyBootDeviceRemovalSnapshot(&removed, snapshot);
+    const std::string removed_json = blackwall::runtime::FormatBootReportJson(removed);
+    CHECK(removed_json.find("\"device_removal\"") != std::string::npos);
+    blackwall::runtime::BootReport read_back;
+    CHECK(blackwall::runtime::ParseBootReportJson(removed_json, &read_back, &parse_error));
+    CHECK(read_back.device_removal.present);
+    CHECK(read_back.device_removal.tracked_gpu_bytes == uint64_t{1024u});
+    CHECK(read_back.device_removal.gpu_budget_bytes == uint64_t{2048u});
+    CHECK(read_back.device_removal.gpu_usage_bytes == uint64_t{4096u});
+    CHECK(read_back.device_removal.peak_commit_bytes == uint64_t{8192u});
+    CHECK(read_back.device_removal.rss_bytes == uint64_t{16384u});
+    CHECK(read_back.device_removal.frames_presented == uint64_t{12u});
+    CHECK(read_back.device_removal.in_flight_compiles == uint64_t{3u});
+    CHECK(read_back.device_removal.ms_since_boot == uint64_t{45000u});
+    CHECK(read_back.device_removal.compiles_created == uint64_t{21u});
+
+    // The members this block added are optional one by one, so a document
+    // written by an earlier build of the block still parses.
+    blackwall::runtime::BootReport partial;
+    CHECK(blackwall::runtime::ParseBootReportJson(
+        healthy_json, &partial, &parse_error));
+    const std::string base = healthy_json;
+    const size_t closing = base.rfind('}');
+    CHECK(closing != std::string::npos);
+    std::string partial_json = base.substr(0, closing);
+    partial_json += ",\n  \"device_removal\": {\n    \"rss_bytes\": 16384\n  }\n}";
+    CHECK(blackwall::runtime::ParseBootReportJson(partial_json, &partial, &parse_error));
+    CHECK(partial.device_removal.present);
+    CHECK(partial.device_removal.rss_bytes == uint64_t{16384u});
+    CHECK(partial.device_removal.frames_presented == uint64_t{0});
+
+    // A block of the wrong type is refused, never guessed at.
+    std::string wrong_type = base.substr(0, closing);
+    wrong_type += ",\n  \"device_removal\": 7\n}";
+    blackwall::runtime::BootReport refused;
+    CHECK(!blackwall::runtime::ParseBootReportJson(wrong_type, &refused, &parse_error));
 }
 
 void TestInstallIsIdempotent() {
@@ -1182,6 +1257,7 @@ int main(int argc, char** argv) {
 #endif
 
     TestFormatWithoutException();
+    TestBootReportDeviceRemovalMember();
     TestInstallIsIdempotent();
 #if defined(_WIN32)
     TestRemoveRestoresCrtHandlers();

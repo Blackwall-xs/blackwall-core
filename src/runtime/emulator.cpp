@@ -1779,6 +1779,20 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         gpu::ReadDeviceRemovalStateFixed(&removal);
         if (removal.readable && removal.removed) {
             runtime::ApplyBootDeviceRemoval(&last_boot_report_, removal.hresult);
+            // Issue #1109: the memory and frame snapshot the latch captured at
+            // that same first removal rides along into the report.
+            runtime::BootDeviceRemovalSnapshot removal_snapshot;
+            removal_snapshot.present = true;
+            removal_snapshot.tracked_gpu_bytes = removal.snapshot.tracked_gpu_bytes;
+            removal_snapshot.gpu_budget_bytes = removal.snapshot.gpu_budget_bytes;
+            removal_snapshot.gpu_usage_bytes = removal.snapshot.gpu_usage_bytes;
+            removal_snapshot.peak_commit_bytes = removal.snapshot.peak_commit_bytes;
+            removal_snapshot.rss_bytes = removal.snapshot.rss_bytes;
+            removal_snapshot.frames_presented = removal.snapshot.frames_presented;
+            removal_snapshot.in_flight_compiles = removal.snapshot.in_flight_compiles;
+            removal_snapshot.ms_since_boot = removal.snapshot.ms_since_boot;
+            removal_snapshot.compiles_created = removal.snapshot.compiles_created;
+            runtime::ApplyBootDeviceRemovalSnapshot(&last_boot_report_, removal_snapshot);
         }
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
             last_boot_report_.device_lost = true;
@@ -1817,9 +1831,33 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             // clean.
             last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
             publish_evidence_exit_class(kRunEvidenceExitDeviceLost);
-            return Status::Error(StatusCode::DeviceError,
-                                 "Device lost during the guest run: " +
-                                     last_boot_report_.device_lost_reason);
+            // Issue #1109: the one device-removal line names the memory and
+            // frame figures captured at that removal, so the run that ended
+            // here states what it held.
+            std::string removal_line =
+                "Device lost during the guest run: " + last_boot_report_.device_lost_reason;
+            if (last_boot_report_.device_removal.present) {
+                const runtime::BootDeviceRemovalSnapshot& snapshot =
+                    last_boot_report_.device_removal;
+                removal_line += " (tracked_gpu_bytes=" +
+                                std::to_string(snapshot.tracked_gpu_bytes) +
+                                " gpu_budget_bytes=" +
+                                std::to_string(snapshot.gpu_budget_bytes) +
+                                " gpu_usage_bytes=" +
+                                std::to_string(snapshot.gpu_usage_bytes) +
+                                " peak_commit_bytes=" +
+                                std::to_string(snapshot.peak_commit_bytes) +
+                                " rss_bytes=" + std::to_string(snapshot.rss_bytes) +
+                                " frames_presented=" +
+                                std::to_string(snapshot.frames_presented) +
+                                " in_flight_compiles=" +
+                                std::to_string(snapshot.in_flight_compiles) +
+                                " ms_since_boot=" +
+                                std::to_string(snapshot.ms_since_boot) +
+                                " compiles_created=" +
+                                std::to_string(snapshot.compiles_created) + ")";
+            }
+            return Status::Error(StatusCode::DeviceError, removal_line);
         }
         last_boot_report_.exit_class = runtime::BootExitClass::Clean;
         publish_evidence_exit_class(kRunEvidenceExitClean);

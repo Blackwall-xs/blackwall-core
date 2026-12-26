@@ -28,6 +28,7 @@
 //
 // Nothing here reads a title, and no value in this header comes from one.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -365,6 +366,17 @@ public:
     uint64_t acquisitions();
     uint64_t contended();
 
+    // Issue #1109: lock-free mirrors of `in_flight_` and `acquisitions_` for a
+    // reader on a device-removal path, which must neither wait on this gate's
+    // mutex nor allocate. They are relaxed reads of an atomic written under
+    // the same lock that guards the counters.
+    uint32_t in_flight_fast() const noexcept {
+        return in_flight_fast_.load(std::memory_order_relaxed);
+    }
+    uint64_t acquisitions_fast() const noexcept {
+        return acquisitions_fast_.load(std::memory_order_relaxed);
+    }
+
 private:
     // Called with `mutex_` held. Takes the lowest free index, which always
     // exists while every holder owns one flag.
@@ -377,6 +389,8 @@ private:
     uint32_t peak_ = 0;
     uint64_t acquisitions_ = 0;
     uint64_t contended_ = 0;
+    std::atomic<uint32_t> in_flight_fast_{0};
+    std::atomic<uint64_t> acquisitions_fast_{0};
     // One flag per slot, grown on the first acquire. Every holder of a slot,
     // numbered or not, owns exactly one true flag.
     std::vector<bool> slot_used_;

@@ -661,10 +661,12 @@ void PipelineCompileJobGate::Acquire() {
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+    in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
     runtime::FrameStallNoteCompileInFlight(1);
 #endif
     ++acquisitions_;
+    acquisitions_fast_.store(acquisitions_, std::memory_order_relaxed);
     if (in_flight_ > peak_) peak_ = in_flight_;
     // An unnumbered holder owns an index too, kept here so Release hands back
     // the one its own Acquire took and the numbered flags never drift from
@@ -681,6 +683,7 @@ void PipelineCompileJobGate::Release() {
             slot_used_[slot] = false;
             if (in_flight_ != 0) {
                 --in_flight_;
+                in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
                 runtime::FrameStallNoteCompileInFlight(-1);
 #endif
@@ -703,10 +706,12 @@ uint32_t PipelineCompileJobGate::AcquireSlot() {
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+    in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
     runtime::FrameStallNoteCompileInFlight(1);
 #endif
     ++acquisitions_;
+    acquisitions_fast_.store(acquisitions_, std::memory_order_relaxed);
     if (in_flight_ > peak_) peak_ = in_flight_;
     return TakeFreeSlotLocked();
 }
@@ -717,6 +722,7 @@ void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
         slot_used_[slot] = false;
         if (in_flight_ != 0) {
             --in_flight_;
+            in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
             runtime::FrameStallNoteCompileInFlight(-1);
 #endif

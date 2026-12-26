@@ -222,6 +222,12 @@ void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult) {
     }
 }
 
+void ApplyBootDeviceRemovalSnapshot(BootReport* report,
+                                    const BootDeviceRemovalSnapshot& snapshot) {
+    if (report == nullptr || !snapshot.present) return;
+    report->device_removal = snapshot;
+}
+
 BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
                                    const BootModeSettings& mode) {
     BootSwitches switches;
@@ -327,6 +333,24 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
+
+    // Issue #1109: additive member, written only when the removal latch
+    // published a memory and frame snapshot with the first removal; a healthy
+    // run writes no device-removal block and keeps the earlier document.
+    if (report.device_removal.present) {
+        const BootDeviceRemovalSnapshot& removal = report.device_removal;
+        out += "  \"device_removal\": {\n";
+        out += "    \"tracked_gpu_bytes\": " + JsonCount(removal.tracked_gpu_bytes) + ",\n";
+        out += "    \"gpu_budget_bytes\": " + JsonCount(removal.gpu_budget_bytes) + ",\n";
+        out += "    \"gpu_usage_bytes\": " + JsonCount(removal.gpu_usage_bytes) + ",\n";
+        out += "    \"peak_commit_bytes\": " + JsonCount(removal.peak_commit_bytes) + ",\n";
+        out += "    \"rss_bytes\": " + JsonCount(removal.rss_bytes) + ",\n";
+        out += "    \"frames_presented\": " + JsonCount(removal.frames_presented) + ",\n";
+        out += "    \"in_flight_compiles\": " + JsonCount(removal.in_flight_compiles) + ",\n";
+        out += "    \"ms_since_boot\": " + JsonCount(removal.ms_since_boot) + ",\n";
+        out += "    \"compiles_created\": " + JsonCount(removal.compiles_created) + "\n";
+        out += "  },\n";
+    }
 
     // Issue #768: additive member, written only when the run fell back to the
     // silent XAudio2 output engine; a run with no fallback keeps the earlier
@@ -540,6 +564,36 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    // Issue #1109: the device-removal snapshot is optional; an older document
+    // without it parses with an absent snapshot and a wrong type is refused.
+    const diag::Json* device_removal = doc.Find("device_removal");
+    if (device_removal != nullptr) {
+        if (device_removal->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"device_removal\" is not an object";
+            return false;
+        }
+        report.device_removal.present = true;
+        if (!read_count(device_removal, "tracked_gpu_bytes",
+                        &report.device_removal.tracked_gpu_bytes)) return false;
+        if (!read_count(device_removal, "gpu_budget_bytes",
+                        &report.device_removal.gpu_budget_bytes)) return false;
+        if (!read_count(device_removal, "gpu_usage_bytes",
+                        &report.device_removal.gpu_usage_bytes)) return false;
+        if (!read_count(device_removal, "peak_commit_bytes",
+                        &report.device_removal.peak_commit_bytes)) return false;
+        if (!read_count(device_removal, "rss_bytes", &report.device_removal.rss_bytes)) {
+            return false;
+        }
+        if (!read_count(device_removal, "frames_presented",
+                        &report.device_removal.frames_presented)) return false;
+        if (!read_count(device_removal, "in_flight_compiles",
+                        &report.device_removal.in_flight_compiles)) return false;
+        if (!read_count(device_removal, "ms_since_boot",
+                        &report.device_removal.ms_since_boot)) return false;
+        if (!read_count(device_removal, "compiles_created",
+                        &report.device_removal.compiles_created)) return false;
+    }
 
     // Issue #768: the silent fallback member is optional; an older document
     // without it reads a false, zero fact.
