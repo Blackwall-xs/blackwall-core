@@ -84,6 +84,10 @@ struct ChildRunStateSnapshot {
     int64_t last_present_tick_ms = 0;
     // Issue #834: maximum-frames cap stops the child shim requested.
     uint64_t max_frames_stops = 0;
+    // Issue #1110: device-removal stops the child shim raised behind the class
+    // B switch, and the removal reason the first one carried.
+    uint64_t device_lost_stops = 0;
+    int32_t device_lost_hresult = 0;
     // Issue #926: the guest input counters the input evidence snapshot reads.
     uint64_t input_devices_connected[kChildRunStateInputKindCount] = {};
     uint64_t input_disconnects[kChildRunStateInputKindCount] = {};
@@ -112,6 +116,10 @@ void ChildRunStateNotePresented();
 void ChildRunStateNoteRefused();
 // Issue #834: one clean stop the maximum-frames cap requested.
 void ChildRunStateNoteFrameCapStop();
+// Issue #1110: one device-removal stop the shim's removal latch raised. The
+// parent reads it to finish the child boot with the device-lost exit class and
+// the mapped reason even when the child's exit code names nothing.
+void ChildRunStateNoteDeviceLostStop(int32_t hresult);
 
 // Issue #926: guest input producers. Each mirrors one input evidence counter
 // into the page while it is armed (one cached switch check and no page write

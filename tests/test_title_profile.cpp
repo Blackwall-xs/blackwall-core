@@ -137,6 +137,7 @@ constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
     {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", "memory allocation policy, armed through its environment switch"},
     {"BLACKWALL_SOFT_CPUSET", "thread scheduling policy, armed through its environment switch"},
     {"BLACKWALL_STANDING_COPY_SLABS", "memory allocation policy, armed through its environment switch"},
+    {"BLACKWALL_STOP_ON_DEVICE_REMOVAL", "runner device-loss exit policy, armed through its environment switch"},
     {"BLACKWALL_SYNC_TRACE", "diagnostic trace, not a title behaviour"},
     {"BLACKWALL_TABLE_INDIRECTION_METADATA", "translation option, armed through its environment switch"},
     {"BLACKWALL_TASK_GRAPH_JOIN_WAKE", "thread scheduling policy, armed through its environment switch"},

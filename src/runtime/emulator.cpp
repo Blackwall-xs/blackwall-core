@@ -142,6 +142,21 @@ bool FrameCapArmedInEnvironment() {
     return end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull;
 }
 
+// Issue #1110: the class B device-removal stop switch. Exact 1 only, the same
+// spelling the shim reads. It shares the frame-cap guest-thread handshake and
+// the in-process stop monitor, so a removal stop on a title-created presenting
+// thread is observed through D3D12XboxGetFrameCapStats the same way.
+bool DeviceRemovalStopArmedInEnvironment() {
+    const char* value = std::getenv("BLACKWALL_STOP_ON_DEVICE_REMOVAL");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+// True when a stop the shim raises at the present boundary needs the in-process
+// monitor: the frame cap or the first device removal.
+bool CleanStopMonitorArmedInEnvironment() {
+    return FrameCapArmedInEnvironment() || DeviceRemovalStopArmedInEnvironment();
+}
+
 // Issue #1070: release every device the run left open (and the COM-held shim
 // state that hangs off it) while d3d10warp.dll and the rest of the host
 // graphics stack are still loaded and the Windows loader lock is not held.
@@ -726,7 +741,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // sample taken here, because the process ends before the runner entry
     // point can finish the session. With --evidence-out unset it does nothing.
     auto flush_evidence_exit = [&](const char* exit_class, uint64_t frames_presented,
-                                   const char* fault = nullptr) {
+                                   const char* fault = nullptr, bool device_lost = false) {
         if (config_.evidence_out_path.empty()) {
             return;
         }
@@ -735,7 +750,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         observation.observed_frames_presented = frames_presented;
         observation.has_memory_sample = true;
         observation.memory_sample = SampleMemoryTelemetry();
-        observation.device_lost = g_device_lost_observed.load(std::memory_order_acquire);
+        observation.device_lost =
+            device_lost || g_device_lost_observed.load(std::memory_order_acquire);
         if (fault != nullptr) {
             observation.fault = fault;
         }
@@ -1349,14 +1365,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // claim never calls this and never touches the report.
     const auto finalize_terminated_exit = [&](const char* exit_class,
                                               uint64_t frames_presented,
-                                              const char* unclean_reason) {
+                                              const char* unclean_reason,
+                                              bool device_lost = false) {
         save_evidence_guard.Finish();
         av_sync_evidence_guard.Finish();
         input_evidence_guard.Finish();
         publish_evidence_exit_class(exit_class);
-        flush_evidence_exit(exit_class, frames_presented);
+        flush_evidence_exit(exit_class, frames_presented, nullptr, device_lost);
         boot_report_guard.Finish();
-        unclean_end_guard.Clear(unclean_reason);
+        // A null reason leaves the unclean-end marker in place: the end was not
+        // a clean one (issue #1110: a device-removal stop).
+        if (unclean_reason != nullptr) unclean_end_guard.Clear(unclean_reason);
         run_evidence_dir_guard.Finish();
         std::cout.flush();
         std::cerr.flush();
@@ -1575,7 +1594,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         } frame_cap_monitor_guard{&frame_cap_monitor_stop, &frame_cap_monitor_thread};
         (void)frame_cap_monitor_guard;
-        if (FrameCapArmedInEnvironment()) {
+        if (CleanStopMonitorArmedInEnvironment()) {
             HMODULE d3d12_shim = GetModuleHandleA("d3d12_xs.dll");
             if (d3d12_shim != nullptr) {
                 using SetGuestThreadFn = void (*)(uint32_t);
@@ -1588,7 +1607,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             frame_cap_monitor_thread = std::thread([&]() {
                 while (!frame_cap_monitor_stop.load(std::memory_order_acquire)) {
                     D3D12XBOX_FRAME_CAP_STATS stats{};
-                    if (QueryShimFrameCapStats(&stats) && stats.MaxFramesStops > 0) {
+                    const bool queried = QueryShimFrameCapStats(&stats);
+                    // Issue #1110: the removal latch raises one stop request at
+                    // the first removal; the counters name it apart from a
+                    // frame-cap stop so the finish below can state the loss.
+                    const bool removal_stop = queried && stats.DeviceLostStops > 0;
+                    if (queried && (stats.MaxFramesStops > 0 || removal_stop)) {
                         bool returned = false;
                         for (int i = 0; i < 100; ++i) {
                             if (frame_cap_monitor_stop.load(std::memory_order_acquire) ||
@@ -1612,6 +1636,31 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                             break;
                         }
                         frame_cap_offthread_stop.store(true, std::memory_order_release);
+                        if (removal_stop) {
+                            // Issue #1110: the removal stop raised on a
+                            // title-created presenting thread. The report states
+                            // the loss and the mapped reason, the evidence class
+                            // is the device-lost one and the unclean-end marker
+                            // stays because the end was not a clean one.
+                            gpu::DeviceRemovalStateFixed removal;
+                            gpu::ReadDeviceRemovalStateFixed(&removal);
+                            const int32_t reason =
+                                removal.readable && removal.removed
+                                    ? removal.hresult
+                                    : (stats.DeviceLostHresult != 0
+                                           ? stats.DeviceLostHresult
+                                           : static_cast<int32_t>(0x887A0005u));
+                            runtime::ApplyBootDeviceRemoval(&last_boot_report_, reason);
+                            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
+                            const runtime::BootFrameCounts counts = QueryShimFrameCounts();
+                            last_boot_report_.frames = counts;
+                            finalize_terminated_exit(kRunEvidenceExitDeviceLost, counts.presented,
+                                                     nullptr, true);
+                            vfs::UnmapPackageDrive();
+                            ::TerminateProcess(::GetCurrentProcess(), 1);
+                            ::ExitProcess(1);
+                            break;
+                        }
                         D3D12XBOX_FRAME_CAP_STATS latest{};
                         if (QueryShimFrameCapStats(&latest) && latest.MaxFramesStops > 0) {
                             stats = latest;
@@ -1991,6 +2040,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         publish_evidence_exit_class(kRunEvidenceExitGuestTimeout);
         finalize_child_evidence(kRunEvidenceExitGuestTimeout);
         return Status::Error(StatusCode::DeviceError, "Guest process did not exit within 60 seconds and was stopped");
+    }
+
+    // Issue #1110: the removal stop the child shim mirrored into the run-state
+    // page. The parent states the loss from the page, so the boot finishes with
+    // the device-lost exit class and the mapped reason even when the child's
+    // own exit code names nothing.
+    if (child_run_state.present && child_run_state.device_lost_stops > 0) {
+        const int32_t stop_reason = child_run_state.device_lost_hresult != 0
+                                        ? child_run_state.device_lost_hresult
+                                        : static_cast<int32_t>(static_cast<uint32_t>(exit_code));
+        runtime::ApplyBootDeviceRemoval(&last_boot_report_, stop_reason);
+        last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
+        publish_evidence_exit_class(kRunEvidenceExitDeviceLost);
+        finalize_child_evidence(kRunEvidenceExitDeviceLost);
+        return Status::Error(StatusCode::DeviceError,
+                             "Device lost during the guest run: " +
+                                 last_boot_report_.device_lost_reason);
     }
 
     if (exit_code != 0) {

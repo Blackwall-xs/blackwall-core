@@ -1181,12 +1181,20 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
     LearnFromTdrRemoval(tdr);
 }
 
+// Issue #1110: raises the one device-removal stop request the class B switch
+// BLACKWALL_STOP_ON_DEVICE_REMOVAL arms. Defined beside the frame-cap stop
+// code below; this declaration lets the removal latch call it.
+void DeviceLostStopRequest(int32_t reason);
+
 // Issue #837: the removal latch. The first failure report records the reason,
 // publishes it process-wide and claims the one DRED capture; every later report
 // from any caller (another draw, a fence, a present or the diagnostics read)
 // counts a skipped capture and overwrites nothing.
 void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
     if (reason == 0) return;
+    // Issue #1110: the first removal report raises the one stop request when
+    // the class B switch is armed; with the switch off this is one cached check.
+    DeviceLostStopRequest(reason);
     if (tdr == nullptr) {
         blackwall::gpu::PublishDeviceRemoval(reason);
         return;
@@ -2424,6 +2432,25 @@ FrameCapStop FrameCapNotePresented() {
     return event;
 }
 
+#if defined(_WIN32)
+// Issue #834 and issue #1110: the clean stop wind-down the frame cap and the
+// device-removal stop share. Every device the run's frames left open is torn
+// down before the clean stop unwinds the guest call, the way a synthetic
+// title's own wind-down calls D3D12XboxDestroyDevice before returning 0, so no
+// device outlives its process-wide pool in static teardown. The caller must
+// hold no shim lock: the SEH unwind runs no destructor.
+void CleanStopUnwindGuestCall() {
+    std::vector<uint64_t> handles;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        handles.reserve(DeviceTable().size());
+        for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
+    }
+    for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+    RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+}
+#endif
+
 void FrameCapApplyStop(const FrameCapStop& stop) {
     if (!stop.requested) return;
     blackwall::runtime::ChildRunStateNoteFrameCapStop();
@@ -2436,18 +2463,7 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
         const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
         const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
         if (guest_thread != 0 && guest_thread == self) {
-            // Tear down every device the run's frames left open before the clean
-            // stop unwinds the guest call, the way a synthetic title's own wind-down
-            // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
-            // its process-wide pool in static teardown.
-            std::vector<uint64_t> handles;
-            {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                handles.reserve(DeviceTable().size());
-                for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
-            }
-            for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
-            RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+            CleanStopUnwindGuestCall();
             return;
         }
         // Issue #834 review: the present happened on a thread the guest entry's
@@ -2479,6 +2495,114 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
         return;
     }
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1110: the device-removal stop.
+//
+// The class B switch BLACKWALL_STOP_ON_DEVICE_REMOVAL is read once per shim
+// module and accepts only the exact spelling 1. With it armed the removal
+// latch raises one stop request at the first removal report; the request is
+// applied at the next present boundary, after the shim's locks are released,
+// through the same clean wind-down the frame cap uses. The guest entry thread
+// tears its devices down and raises kGuestCleanStopExceptionCode so the guest
+// call returns 0, a title-created presenting thread is held at the stop point
+// for the runner's monitor, and a child-process run notes the stop on the
+// run-state page and ends with the removal code. The runner then finishes with
+// the boot report device_lost flag set, the mapped reason, the device-lost run
+// evidence exit class and the frames presented so far. With the switch unset
+// every hook is one cached false check and the paths are unchanged.
+// ---------------------------------------------------------------------------
+std::atomic<int> g_device_lost_stop_armed{-1};  // -1 unread, 0 off, 1 armed
+std::atomic<bool> g_device_lost_stop_raised{false};
+std::atomic<bool> g_device_lost_stop_pending{false};
+std::atomic<int32_t> g_device_lost_stop_hresult{0};
+std::atomic<uint64_t> g_device_lost_stops{0};
+
+bool DeviceLostStopEnabled() {
+    const int cached = g_device_lost_stop_armed.load(std::memory_order_acquire);
+    if (cached >= 0) return cached == 1;
+    const char* value = std::getenv("BLACKWALL_STOP_ON_DEVICE_REMOVAL");
+    const bool armed = value != nullptr && std::strcmp(value, "1") == 0;
+    g_device_lost_stop_armed.store(armed ? 1 : 0, std::memory_order_release);
+    return armed;
+}
+
+// The latch calls this on every removal report; only the first raises the one
+// request and moves the counter.
+void DeviceLostStopRequest(int32_t reason) {
+    if (reason == 0) return;
+    if (!DeviceLostStopEnabled()) return;
+    bool expected = false;
+    if (!g_device_lost_stop_raised.compare_exchange_strong(expected, true,
+                                                          std::memory_order_acq_rel)) {
+        return;
+    }
+    g_device_lost_stop_hresult.store(reason, std::memory_order_relaxed);
+    g_device_lost_stops.fetch_add(1, std::memory_order_relaxed);
+    g_device_lost_stop_pending.store(true, std::memory_order_release);
+}
+
+// The presented frames so far, from the counters the runner reports as frames.
+uint64_t PresentedFramesForStop() {
+    D3D12XBOX_PRESENT_PACING_STATS stats{};
+    if (D3D12XboxGetPresentPacingStats(&stats) != 0) return 0;
+    return stats.FramesPresented;
+}
+
+void DeviceLostStopApply(int32_t reason) {
+    blackwall::runtime::ChildRunStateNoteDeviceLostStop(reason);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t frames = PresentedFramesForStop();
+    char hex_reason[16] = {};
+    std::snprintf(hex_reason, sizeof(hex_reason), "0x%08X",
+                  static_cast<unsigned>(static_cast<uint32_t>(reason)));
+    std::cerr << "[Blackwall][device-lost] stop_requested reason=" << hex_reason
+              << " frames_presented=" << frames << std::endl;
+#if defined(_WIN32)
+    const char* in_process = std::getenv("BLACKWALL_IN_PROCESS");
+    if (in_process != nullptr && std::strcmp(in_process, "1") == 0) {
+        const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
+        // No runner handshake leaves the request counted only, so a host that
+        // never stated its guest thread never holds or unwinds.
+        if (guest_thread == 0) return;
+        if (guest_thread == static_cast<uint32_t>(GetCurrentThreadId())) {
+            CleanStopUnwindGuestCall();
+            return;
+        }
+        // A present on a thread the guest entry's SEH frame does not cover: hold
+        // this thread at the stop point; the runner observes DeviceLostStops
+        // through D3D12XboxGetFrameCapStats and ends the boot with the
+        // device-lost exit class.
+        for (;;) ::Sleep(1000);
+    }
+    if (in_process != nullptr && std::strcmp(in_process, "0") == 0) {
+        // Child-process run: the stop is already on the run-state page. Flush
+        // the live evidence session with the device-lost class and end with the
+        // removal code so the parent's own exit mapping agrees.
+        blackwall::RunEvidenceExitFlush evidence;
+        evidence.exit_class = blackwall::kRunEvidenceExitDeviceLost;
+        evidence.observed_frames_presented = frames;
+        evidence.has_memory_sample = true;
+        evidence.memory_sample = blackwall::SampleMemoryTelemetry();
+        evidence.device_lost = true;
+        evidence.fault = std::string("device lost: ") + hex_reason;
+        (void)blackwall::FlushRunEvidenceOnExit(evidence);
+        std::fflush(nullptr);
+        const UINT code = static_cast<UINT>(static_cast<uint32_t>(reason));
+        ::TerminateProcess(::GetCurrentProcess(), code);
+        ::ExitProcess(code);
+        return;
+    }
+#endif
+}
+
+// Called at the present boundary, after the shim's locks are released.
+void DeviceLostStopApplyPending() {
+    if (!DeviceLostStopEnabled()) return;
+    if (!g_device_lost_stop_pending.load(std::memory_order_acquire)) return;
+    if (!g_device_lost_stop_pending.exchange(false, std::memory_order_acq_rel)) return;
+    DeviceLostStopApply(g_device_lost_stop_hresult.load(std::memory_order_relaxed));
 }
 
 // The console-to-PC translation layer is a class B change: off unless a run
@@ -21026,6 +21150,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
         if (removed != S_OK) {
             MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
             PresentPacingEndFrame(false, true);
+            // Issue #1110: a removal stop the latch raised is applied here, with
+            // the frame slot closed and no shim lock held.
+            DeviceLostStopApplyPending();
             return static_cast<intptr_t>(removed);
         }
         // Issue #578: a frame boundary consults the card-memory residency
@@ -21378,6 +21505,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
     if (presented) FrameCapApplyStop(FrameCapNotePresented());
+    // Issue #1110: a removal stop the latch raised ends the run at this frame
+    // boundary, whether or not the frame was presented.
+    DeviceLostStopApplyPending();
     return 0;
 }
 
@@ -31547,6 +31677,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     const FrameCapStop cap_stop = FrameCapNotePresented();
     lock.unlock();
     FrameCapApplyStop(cap_stop);
+    // Issue #1110: a removal stop the latch raised ends the run here.
+    DeviceLostStopApplyPending();
     return 0;
 #endif
 }
@@ -31712,6 +31844,11 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
             if (removed != S_OK) {
                 MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
                 PresentPacingEndFrame(false);
+                // Issue #1110: apply a removal stop the latch raised once the
+                // device table lock and the wait reference are released.
+                dev_ref.reset();
+                lock.unlock();
+                DeviceLostStopApplyPending();
                 return static_cast<int32_t>(removed);
             }
             // Issue #578: the handle-based present is a frame boundary too.
@@ -31802,6 +31939,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev_ref.reset();
     lock.unlock();
     FrameCapApplyStop(cap_stop);
+    // Issue #1110: a removal stop the latch raised ends the run here.
+    DeviceLostStopApplyPending();
     return 0;
 }
 
@@ -31846,6 +31985,9 @@ int32_t D3D12XboxGetFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
     out_stats->FramesPresented =
         g_frame_cap_presented.load(std::memory_order_relaxed);
     out_stats->MaxFramesStops = g_frame_cap_stops.load(std::memory_order_relaxed);
+    // Issue #1110: the device-removal stop counters, zero with the switch off.
+    out_stats->DeviceLostStops = g_device_lost_stops.load(std::memory_order_relaxed);
+    out_stats->DeviceLostHresult = g_device_lost_stop_hresult.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -31859,6 +32001,12 @@ void BlackwallResetFrameCapForTest(void) {
     g_frame_cap_stops.store(0, std::memory_order_relaxed);
     g_frame_cap_stop_requested.store(false, std::memory_order_release);
     g_frame_cap_guest_thread.store(0, std::memory_order_release);
+    // Issue #1110: the removal stop's cached switch answer and counters too.
+    g_device_lost_stop_armed.store(-1, std::memory_order_release);
+    g_device_lost_stop_raised.store(false, std::memory_order_release);
+    g_device_lost_stop_pending.store(false, std::memory_order_release);
+    g_device_lost_stop_hresult.store(0, std::memory_order_relaxed);
+    g_device_lost_stops.store(0, std::memory_order_relaxed);
 }
 
 // Issue #625: the in-process synchronisation point of the diagnostic HUD. A
