@@ -1598,6 +1598,11 @@ if(NOT WIN32)
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
         src/gpu/pipeline_pool.cpp
+        # Issue #1173: the pooled compile callback now runs under the same
+        # structured-exception guard the driver call uses, and the guard is
+        # portable (a plain call on a host with no SEH), so the host library
+        # links it beside the pool that calls it.
+        src/gpu/pso_seh_guard.cpp
         # Issue #753: the faulted-pipeline store beside the warm manifest uses
         # WarmCacheIdentity and WarmManifestDigest64 from warm_manifest.cpp.
         src/gpu/warm_manifest.cpp
