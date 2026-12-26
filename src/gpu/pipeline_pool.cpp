@@ -22,6 +22,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -29,6 +30,8 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
@@ -37,6 +40,65 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #endif
+
+// Issue #1173: the pooled compile fault boundary.
+//
+// A worker runs a caller-supplied compile callback, and the callback may
+// translate a state and call the driver: code that can fault with an access
+// violation, which no C++ handler on this toolchain catches, and code that can
+// throw. A fault or a throw that escaped the worker would leave every thread
+// parked on that key with nothing left to wake it. The body below is the
+// callback half of the guard the driver call already uses: plain C linkage,
+// one `void*` context, no C++ object in the guarded frame. The guard itself
+// contains the access-violation class; a throw is caught here and recorded in
+// the context, so no C++ unwinding crosses the guarded frame either way.
+namespace blackwall::gpu {
+
+// True once per arm and consumes it. Declared here so the C body below can ask
+// before the hook definitions further down in this file.
+bool PooledCompileThrowArmedForTest();
+bool PooledCompileFaultArmedForTest();
+
+// The context one guarded pooled compile runs with. Plain data: the guard frame
+// owns nothing that needs unwinding.
+struct PooledCompileCall {
+    const PipelineWorkerPool::Compile* compile = nullptr;
+    Status status;
+    int32_t threw = 0;
+};
+
+}  // namespace blackwall::gpu
+
+extern "C" long BW_PSO_SEH_CALL BwPooledCompileBody(void* context) {
+    auto* call = static_cast<blackwall::gpu::PooledCompileCall*>(context);
+    if (call == nullptr || call->compile == nullptr || !(*call->compile)) {
+        if (call != nullptr) {
+            call->status = blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                                    "no compile was supplied");
+        }
+        return 0;
+    }
+    try {
+#if defined(_WIN32)
+        if (blackwall::gpu::PooledCompileFaultArmedForTest()) {
+            // A write through a null pointer: the shape of the driver fault the
+            // guard contains, so the boundary is provable with no device.
+            *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 1;
+        }
+#endif
+        if (blackwall::gpu::PooledCompileThrowArmedForTest()) {
+            throw std::runtime_error("pooled pipeline compile test hook");
+        }
+        call->status = (*call->compile)();
+    } catch (...) {
+        // A callback that threw is counted and remembered bad by the caller, the
+        // same answer a contained fault gets.
+        call->threw = 1;
+        call->status = blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                                "pooled pipeline compile threw");
+    }
+    return 0;
+}
 
 namespace blackwall::gpu {
 namespace {
@@ -1318,6 +1380,50 @@ uint64_t PipelineDeferredBuilds::evicted() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1173: the pooled compile fault boundary hooks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::atomic<int32_t> g_pooled_compile_throw_arm{0};
+std::atomic<int32_t> g_pooled_compile_fault_arm{0};
+
+}  // namespace
+
+bool PooledCompileThrowArmedForTest() {
+    return g_pooled_compile_throw_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+bool PooledCompileFaultArmedForTest() {
+    return g_pooled_compile_fault_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+void ArmPooledCompileThrowForTest() {
+    g_pooled_compile_throw_arm.store(1, std::memory_order_relaxed);
+}
+
+void ArmPooledCompileFaultForTest() {
+    g_pooled_compile_fault_arm.store(1, std::memory_order_relaxed);
+}
+
+namespace {
+
+// Issue #1173: whether a pooled compile callback runs under the structured
+// exception guard. The switch is the one the driver call already reads, so
+// `off` leaves the boundary the bare call it was before this issue and the
+// guard on (the default) contains a fault in a translate or compile callback
+// the way it contains one inside the driver. A throw is caught either way.
+bool PoolCompileGuardEnabled() {
+    static const bool enabled = []() {
+        const std::string name(kPsoCompilerGuardEnvVar);
+        return BwPsoGuardPolicyFromValue(std::getenv(name.c_str())).enabled != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // PipelineWorkerPool
 // ---------------------------------------------------------------------------
 
@@ -1429,8 +1535,18 @@ struct PipelineWorkerPool::Impl {
         }
     }
 
+    // Issue #1173: a compile that faulted or threw is remembered bad on the
+    // first one, whatever the strike count, so a key whose callback cannot run
+    // is refused on the next submission instead of parking a gate again.
+    void ForceBadLocked(uint64_t key) {
+        if (bad.insert(key).second) {
+            bad_marks.fetch_add(1, std::memory_order_relaxed);
+            if (faulted.armed()) faulted.Add(key);
+        }
+    }
+
     void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us,
-                      PipelineCompileFailure failure) {
+                      PipelineCompileFailure failure, bool compile_faulted = false) {
         job.state = status.ok() ? State::kDone : State::kFailed;
         job.status = status;
         job.compile = nullptr;
@@ -1451,7 +1567,9 @@ struct PipelineWorkerPool::Impl {
                 }
             } else {
                 pipeline_faults.fetch_add(1, std::memory_order_relaxed);
-                NoteFailureLocked(key);
+                // Issue #1173: the faulting or throwing compile already forced
+                // the key bad; the plain failure path keeps its strike policy.
+                if (!compile_faulted) NoteFailureLocked(key);
             }
         }
         if (failure != PipelineCompileFailure::kDeviceLost && elapsed_us >= slow_micros) {
@@ -1463,20 +1581,47 @@ struct PipelineWorkerPool::Impl {
     void DoCompile(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost) {
         const Clock::time_point start = Clock::now();
         Status status;
-        try {
-            status = compile ? compile() : Status::Error(StatusCode::NotImplemented,
-                                                         "no compile was supplied");
-        } catch (...) {
-            status = Status::Error(StatusCode::NotImplemented, "pipeline compile threw");
+        bool compile_faulted = false;
+        if (!compile) {
+            status = Status::Error(StatusCode::NotImplemented, "no compile was supplied");
+        } else {
+            // Issue #1173: the callback runs with the guard's plain-C context
+            // shape, so a fault in the callback is contained and a throw from
+            // it is caught in the body instead of stranding the waiters.
+            PooledCompileCall call;
+            call.compile = &compile;
+            BwPsoCompileFault fault{};
+            if (PoolCompileGuardEnabled()) {
+                BwPsoGuardedCompile(&::BwPooledCompileBody, &call, "pooled pipeline compile", key,
+                                    0, &fault);
+            } else {
+                ::BwPooledCompileBody(&call);
+            }
+            status = call.status;
+            compile_faulted = fault.handled != 0 || call.threw != 0;
+            if (fault.handled != 0) {
+                status = Status::Error(StatusCode::DeviceError,
+                                       "pooled pipeline compile faulted");
+            }
         }
         const uint64_t elapsed = MicrosSince(start);
         // The query runs outside the lock: it asks the device object, not the
         // pool, and a device query that blocks must not hold the pool's mutex.
-        const PipelineCompileFailure failure = ClassifyPipelineCompileFailure(status, device_lost);
+        // A compile that faulted or threw is charged to the pipeline, never to
+        // a lost device, and the query is not asked for it.
+        const PipelineCompileFailure failure =
+            compile_faulted ? PipelineCompileFailure::kPipelineFault
+                            : ClassifyPipelineCompileFailure(status, device_lost);
         std::lock_guard<std::mutex> lock(mutex);
+        if (compile_faulted) {
+            // Issue #1173: count the throw or fault once and mark the key bad
+            // at once, whether or not the job record still exists.
+            compile_throws.fetch_add(1, std::memory_order_relaxed);
+            ForceBadLocked(key);
+        }
         auto it = jobs.find(key);
         if (it == jobs.end()) return;
-        FinishLocked(key, it->second, status, elapsed, failure);
+        FinishLocked(key, it->second, status, elapsed, failure, compile_faulted);
     }
 
     void WorkerLoop() {
@@ -1595,6 +1740,8 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> family_queued{0};
     std::atomic<uint64_t> family_queue_refused{0};
     std::atomic<uint64_t> family_cap_spilled{0};
+    // Issue #1173: the pooled compiles that faulted or threw.
+    std::atomic<uint64_t> compile_throws{0};
 };
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
@@ -1624,6 +1771,10 @@ PipelineWorkerPool::~PipelineWorkerPool() = default;
 
 bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
                                 PipelineDeviceLostQuery device_lost) {
+    // Issue #1173: a submission with no compile is refused here, not queued.
+    // A queued job with a null callback would be skipped as already claimed by
+    // a caller compile and would never finish, parking every waiter on the key.
+    if (!compile) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->bad.count(key) != 0 && !impl_->ProtectedLocked(key)) {
         impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
@@ -1726,7 +1877,14 @@ bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
     std::vector<std::pair<uint64_t, Compile>> ready;
     ready.reserve(siblings.size());
     for (uint64_t sibling : siblings) {
-        Compile built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        Compile built;
+        // Issue #1173: a factory that throws refuses that sibling and leaves
+        // every other one queued; the throwing key is never left half-built.
+        try {
+            built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        } catch (...) {
+            built = Compile{};
+        }
         if (!built) {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
@@ -2079,6 +2237,7 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.family_queued = impl_->family_queued.load(std::memory_order_relaxed);
     stats.family_queue_refused = impl_->family_queue_refused.load(std::memory_order_relaxed);
     stats.family_cap_spilled = impl_->family_cap_spilled.load(std::memory_order_relaxed);
+    stats.pipeline_compile_throws = impl_->compile_throws.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
