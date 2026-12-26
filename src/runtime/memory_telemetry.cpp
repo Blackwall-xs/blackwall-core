@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstdio>
 
+#include "blackwall/gpu/coherence.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #if defined(_WIN32)
@@ -83,6 +84,11 @@ MemoryTelemetry SampleMemoryTelemetry() {
     // The portable fallback has no host memory telemetry; leave the figures zero.
 #endif
     telemetry.tracked_gpu_bytes = SampleTrackedGpuAllocationBytes();
+    // Issue #1206: the counted upload bytes the coherence give-back returned
+    // to the upload queue, and the releases that returned them.
+    const gpu::UploadByteGiveBackTotals give_back = gpu::SampleUploadByteGiveBackTotals();
+    telemetry.upload_bytes_returned = give_back.upload_bytes_returned;
+    telemetry.upload_release_returns = give_back.upload_release_returns;
     return telemetry;
 }
 
@@ -98,7 +104,19 @@ std::string FormatMemoryTelemetry(const MemoryTelemetry& telemetry) {
                   static_cast<unsigned long long>(telemetry.committed_mb),
                   static_cast<unsigned long long>(telemetry.pc_ram_free_mb),
                   static_cast<unsigned long long>(telemetry.pc_commit_free_mb));
-    return std::string(line);
+    std::string fragment(line);
+    // Issue #1206: the give-back fields appear only once a release returned
+    // counted upload bytes, so a run with no give-back prints the line it
+    // printed before.
+    if (telemetry.upload_bytes_returned != 0 || telemetry.upload_release_returns != 0) {
+        char give_back[128] = {};
+        std::snprintf(give_back, sizeof(give_back),
+                      " upload_bytes_returned=%llu upload_release_returns=%llu",
+                      static_cast<unsigned long long>(telemetry.upload_bytes_returned),
+                      static_cast<unsigned long long>(telemetry.upload_release_returns));
+        fragment += give_back;
+    }
+    return fragment;
 }
 
 bool DetectMonotonicGrowth(const std::vector<uint64_t>& samples, uint64_t tolerance_bytes,

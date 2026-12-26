@@ -2449,6 +2449,144 @@ UavWriteTracker::Stats UavWriteTracker::GetStats() const {
 }
 
 // ---------------------------------------------------------------------------
+// Counted upload bytes and the mid-read give-back (issue #1206)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The process-wide give-back totals. Relaxed increments: the totals are
+// counters read for the stats line and never guard a decision.
+std::atomic<uint64_t> g_upload_bytes_returned{0};
+std::atomic<uint64_t> g_upload_release_returns{0};
+
+void AddUploadByteGiveBackTotals(uint64_t bytes_returned) {
+    g_upload_bytes_returned.fetch_add(bytes_returned, std::memory_order_relaxed);
+    g_upload_release_returns.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+UploadByteGiveBackTotals SampleUploadByteGiveBackTotals() {
+    UploadByteGiveBackTotals totals;
+    totals.upload_bytes_returned = g_upload_bytes_returned.load(std::memory_order_relaxed);
+    totals.upload_release_returns = g_upload_release_returns.load(std::memory_order_relaxed);
+    return totals;
+}
+
+CountedUploadRecord* CountedUploadStore::Find(uint64_t texture_id) {
+    auto it = records_.find(texture_id);
+    return it == records_.end() ? nullptr : &it->second;
+}
+
+const CountedUploadRecord* CountedUploadStore::Find(uint64_t texture_id) const {
+    auto it = records_.find(texture_id);
+    return it == records_.end() ? nullptr : &it->second;
+}
+
+CountedUploadRecord& CountedUploadStore::GetOrCreate(uint64_t texture_id) {
+    return records_[texture_id];
+}
+
+UploadByteGiveBack::UploadByteGiveBack(CountedUploadStore& store) : store_(store) {}
+
+void UploadByteGiveBack::Charge(uint64_t texture_id, uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    CountedUploadRecord& record = store_.GetOrCreate(texture_id);
+    if (record.released) {
+        // The id was released and is now charged again: it names a new
+        // resource, so the record starts over.
+        record = CountedUploadRecord{};
+    }
+    record.counted_bytes += bytes;
+    queue_bytes_ += bytes;
+    if (queue_bytes_ > peak_queue_bytes_) {
+        peak_queue_bytes_ = queue_bytes_;
+    }
+    ++stats_.charges;
+    stats_.charged_bytes += bytes;
+}
+
+void UploadByteGiveBack::BeginRead(uint64_t texture_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CountedUploadRecord& record = store_.GetOrCreate(texture_id);
+    ++record.reads_in_flight;
+    ++stats_.reads_begun;
+}
+
+uint64_t UploadByteGiveBack::CompleteRead(uint64_t texture_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CountedUploadRecord* record = store_.Find(texture_id);
+    if (record == nullptr || record->reads_in_flight == 0) {
+        return 0;
+    }
+    --record->reads_in_flight;
+    ++stats_.reads_completed;
+    if (record->reads_in_flight != 0) {
+        // Another read of the texture is still in flight: the counted bytes
+        // stay on the queue for it.
+        return 0;
+    }
+    // The last read of the texture completed: its counted bytes were consumed
+    // by the read and leave the queue. This is a drain, never a give-back.
+    const uint64_t drained = std::min(record->counted_bytes, queue_bytes_);
+    record->counted_bytes -= drained;
+    queue_bytes_ -= drained;
+    stats_.drained_bytes += drained;
+    return drained;
+}
+
+uint64_t UploadByteGiveBack::Release(uint64_t texture_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CountedUploadRecord* record = store_.Find(texture_id);
+    if (record == nullptr) {
+        ++stats_.unknown_releases;
+        return 0;
+    }
+    if (record->released) {
+        // A record is released once: a double release gives nothing back.
+        ++stats_.double_releases;
+        return 0;
+    }
+    record->released = true;
+    if (record->reads_in_flight == 0) {
+        // No read in flight, so there is nothing to give back: whatever the
+        // record still counted leaves the queue as a drain.
+        const uint64_t drained = std::min(record->counted_bytes, queue_bytes_);
+        record->counted_bytes -= drained;
+        queue_bytes_ -= drained;
+        stats_.drained_bytes += drained;
+        return 0;
+    }
+    // Mid-read release: the remaining counted bytes go back to the queue,
+    // clamped so the queue never goes negative.
+    uint64_t give_back = record->counted_bytes;
+    if (give_back > queue_bytes_) {
+        stats_.clamped_bytes += give_back - queue_bytes_;
+        ++stats_.clamped_returns;
+        give_back = queue_bytes_;
+    }
+    record->counted_bytes -= give_back;
+    queue_bytes_ -= give_back;
+    stats_.returned_bytes += give_back;
+    ++stats_.release_returns;
+    AddUploadByteGiveBackTotals(give_back);
+    return give_back;
+}
+
+void UploadByteGiveBack::RollFrame() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_bytes_ = 0;
+}
+
+UploadByteGiveBack::Stats UploadByteGiveBack::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
 // The multi-pool VRAM texture allocator (stage F48)
 // ---------------------------------------------------------------------------
 
@@ -3099,9 +3237,20 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
 }
 
 bool TexturePoolAllocator::Free(uint64_t id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    uint64_t freed = 0;
-    return FreeLocked(id, freed);
+    bool released = false;
+    UploadByteGiveBack* ledger = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        uint64_t freed = 0;
+        released = FreeLocked(id, freed);
+        ledger = upload_ledger_;
+    }
+    // The ledger is called with the pool lock dropped, so a give-back never
+    // runs inside the pool's critical section.
+    if (released && ledger != nullptr) {
+        ledger->Release(id);
+    }
+    return released;
 }
 
 bool TexturePoolAllocator::FreeLocked(uint64_t id, uint64_t& out_bytes) {
@@ -3130,17 +3279,30 @@ bool TexturePoolAllocator::FreeLocked(uint64_t id, uint64_t& out_bytes) {
 
 uint64_t TexturePoolAllocator::Evict(const blackwall::VramBudgetPlan& plan,
                                      TexturePoolTrimStats* trimmed) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint64_t> released_ids;
     uint64_t freed = 0;
-    for (const blackwall::VramEvictedReservation& evicted : plan.evicted) {
-        uint64_t bytes = 0;
-        if (FreeLocked(evicted.id, bytes)) {
-            freed += bytes;
+    UploadByteGiveBack* ledger = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const blackwall::VramEvictedReservation& evicted : plan.evicted) {
+            uint64_t bytes = 0;
+            if (FreeLocked(evicted.id, bytes)) {
+                freed += bytes;
+                released_ids.push_back(evicted.id);
+            }
         }
+        const TexturePoolTrimStats released = TrimLocked();
+        if (trimmed != nullptr) {
+            *trimmed = released;
+        }
+        ledger = upload_ledger_;
     }
-    const TexturePoolTrimStats released = TrimLocked();
-    if (trimmed != nullptr) {
-        *trimmed = released;
+    // Issue #1206: every texture the eviction released is handed to the
+    // counted upload byte ledger once the pool lock is dropped.
+    if (ledger != nullptr) {
+        for (const uint64_t id : released_ids) {
+            ledger->Release(id);
+        }
     }
     return freed;
 }
@@ -3273,6 +3435,16 @@ void TexturePoolAllocator::SetSpillGuard(SharedMemorySpillGuard* guard) {
 SharedMemorySpillGuard* TexturePoolAllocator::GetSpillGuard() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return spill_guard_;
+}
+
+void TexturePoolAllocator::SetUploadByteLedger(UploadByteGiveBack* ledger) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    upload_ledger_ = ledger;
+}
+
+UploadByteGiveBack* TexturePoolAllocator::GetUploadByteLedger() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return upload_ledger_;
 }
 
 bool UavDiffVectorizedPathAvailable() noexcept {
