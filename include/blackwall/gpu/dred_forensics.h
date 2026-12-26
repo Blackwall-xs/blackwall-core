@@ -144,7 +144,32 @@ void ReadDredCaptureStateFixed(DredCaptureStateFixed* out);
 // end through a fixed snapshot of the shared page every module of the process
 // maps, so a lost device reaches the boot report without the opt-in debug-print
 // trap.
+//
+// Issue #1109: the record also carries a memory and frame snapshot taken at
+// that same first removal, so a removal after thousands of pipeline states can
+// be separated into VRAM exhaustion, commit pressure, a hang or a driver fault.
+// Every field is a byte count, a count or milliseconds; a figure the host could
+// not answer is zero. The capture is allocation-free and try-locked, so a
+// removal raised from a fault path never blocks on the page or allocates.
+struct DeviceRemovalSnapshot {
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t gpu_budget_bytes = 0;
+    uint64_t gpu_usage_bytes = 0;
+    uint64_t peak_commit_bytes = 0;
+    uint64_t rss_bytes = 0;
+    uint64_t frames_presented = 0;
+    uint64_t in_flight_compiles = 0;
+    uint64_t ms_since_boot = 0;
+    uint64_t compiles_created = 0;
+};
+
 void PublishDeviceRemoval(int32_t hresult);
+
+// Publishes the first removal together with the snapshot taken at that moment.
+// A later call with the same or another reason keeps the first reason and the
+// first snapshot. When the page lock is held the publish is dropped rather than
+// blocking, and the record stays as it was.
+void PublishDeviceRemovalWithSnapshot(int32_t hresult, const DeviceRemovalSnapshot& snapshot);
 
 struct DeviceRemovalStateFixed {
     // False when the page lock was held at the read; the fields below are then
@@ -152,6 +177,7 @@ struct DeviceRemovalStateFixed {
     bool readable = true;
     bool removed = false;
     int32_t hresult = 0;
+    DeviceRemovalSnapshot snapshot;
 };
 
 void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out);
@@ -166,6 +192,11 @@ void ResetDeviceRemovalState();
 // command list and the command the GPU stopped on, then the page-fault
 // allocations. It ends without a trailing newline.
 std::string FormatDredForensics(const DredForensics& forensics);
+
+// Issue #1109: the removal snapshot as one key=value line, every figure named
+// in the record's own words, so the boot log line and the diagnose finding
+// state the same values.
+std::string FormatDeviceRemovalSnapshot(const DeviceRemovalSnapshot& snapshot);
 
 // Issue #1078: structured enrichment of a device-removed crash dump beside the
 // DRED breadcrumbs. The enrichment carries the removal latch's reason and the

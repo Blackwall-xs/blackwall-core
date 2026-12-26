@@ -727,6 +727,16 @@ void RecordSlotImpact(const char* interface_name, uint32_t slot, uint32_t result
     RecordSlotImpactNamed(std::string(interface_name), slot, result, caller_address, a1, a2, a3);
 }
 
+// Issue #1109: every successful presented frame the shim counted, always on
+// so the memory and frame snapshot the first device removal publishes can name
+// the frame the run had reached.
+std::atomic<uint64_t> g_frames_presented_total{0};
+
+// Issue #1109: the memory and frame snapshot taken at the first removal. It is
+// defined below beside the compile gate and the guarded compile counter it
+// reads, and forward declared here for the removal latch.
+blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device* device);
+
 // One command the runner recorded, in the shape the ABI hands out. It is kept
 // beside the public struct so the ring can carry the counters a report needs
 // without them leaking into the ABI.
@@ -854,19 +864,25 @@ struct TdrTracker {
         return last_submit_sequence;
     }
 
-    void MarkRemoved(int32_t reason) {
+    void MarkRemoved(int32_t reason, ID3D12Device* device = nullptr) {
+        bool first = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (removed == 0) {
                 removed = 1;
                 removed_reason = reason;
+                first = true;
             }
         }
         // Issue #837: the first removal reason is published process-wide so the
         // runner reads it at boot end without the debug-print trap; a later
-        // reason never overwrites the first.
+        // reason never overwrites the first. Issue #1109: the first removal
+        // also captures the memory and frame snapshot taken at that moment.
         if (reason != 0) {
-            blackwall::gpu::PublishDeviceRemoval(reason);
+            if (first) {
+                blackwall::gpu::PublishDeviceRemovalWithSnapshot(
+                    reason, CaptureDeviceRemovalSnapshot(device));
+            }
             char fault_line[96];
             std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
                           static_cast<unsigned>(static_cast<uint32_t>(reason)));
@@ -1188,10 +1204,11 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
 void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
     if (reason == 0) return;
     if (tdr == nullptr) {
-        blackwall::gpu::PublishDeviceRemoval(reason);
+        blackwall::gpu::PublishDeviceRemovalWithSnapshot(reason,
+                                                         CaptureDeviceRemovalSnapshot(device));
         return;
     }
-    tdr->MarkRemoved(reason);
+    tdr->MarkRemoved(reason, device);
     if (device == nullptr) return;
     if (!tdr->ClaimDredCapture()) return;
     CaptureDredOutput(device, *tdr);
@@ -6450,6 +6467,34 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
     }();
     (void)logged;
     return gate;
+}
+
+// Issue #1109: the memory and frame snapshot the first removal publishes. Every
+// figure is read without allocating; the removal record's own publish uses a
+// try-lock on its page. A figure the host does not answer stays zero.
+blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device* device) {
+    blackwall::gpu::DeviceRemovalSnapshot snapshot;
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    snapshot.rss_bytes = memory.rss_bytes;
+    snapshot.peak_commit_bytes = memory.peak_commit_bytes;
+    snapshot.tracked_gpu_bytes = memory.tracked_gpu_bytes;
+    snapshot.frames_presented = g_frames_presented_total.load(std::memory_order_relaxed);
+    snapshot.in_flight_compiles = DriverCompileGate().in_flight_fast();
+    snapshot.compiles_created = DriverCompileGate().acquisitions_fast();
+#if defined(_WIN32)
+    // Milliseconds since the host booted, the clock the memory telemetry and
+    // the log timestamps share.
+    snapshot.ms_since_boot = static_cast<uint64_t>(GetTickCount64());
+#endif
+    if (device != nullptr) {
+        uint64_t budget = 0;
+        uint64_t used = 0;
+        if (QueryResidencyPolicyBudget(device, &budget, &used)) {
+            snapshot.gpu_budget_bytes = budget;
+            snapshot.gpu_usage_bytes = used;
+        }
+    }
+    return snapshot;
 }
 
 // Issue #616: the driver call itself - under the exception guard when the
@@ -23509,7 +23554,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         }
         tracker->RecordAllocatorRefusal(static_cast<uint32_t>(type), static_cast<int32_t>(refusal));
         if (blackwall::runtime::BootCodeNamesDeviceLost(refusal_code)) {
-            tracker->MarkRemoved(static_cast<int32_t>(refusal));
+            tracker->MarkRemoved(static_cast<int32_t>(refusal), obj->pc_device);
             char fault_line[96];
             std::snprintf(fault_line, sizeof(fault_line),
                           "device lost: CreateCommandAllocator returned 0x%08X",
