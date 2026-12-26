@@ -857,6 +857,11 @@ struct PipelinePoolStats {
     uint64_t family_queued = 0;
     uint64_t family_queue_refused = 0;
     uint64_t family_cap_spilled = 0;
+    // Issue #1173: `pipeline_compile_throws` counts the pooled compiles that
+    // faulted (the access-violation class the guard contains) or threw a C++
+    // exception. Each one answers its parked waiters with the bad status and
+    // marks its key bad at once; a clean compile never moves the counter.
+    uint64_t pipeline_compile_throws = 0;
 };
 
 // Issue #642: one pipeline key and the shader identity whose family it belongs
@@ -1126,9 +1131,16 @@ public:
     PipelineWorkerPool& operator=(const PipelineWorkerPool&) = delete;
 
     // Starts a compile for `key`. False when the key is already queued or
-    // finished, is remembered as bad, or was excluded for this run by device
-    // loss (nothing is started for it). `device_lost` is asked only when the
-    // compile fails; empty means every failure is a pipeline fault.
+    // finished, is remembered as bad, was excluded for this run by device loss,
+    // or names no compile at all (nothing is started for it). `device_lost` is
+    // asked only when the compile fails; empty means every failure is a
+    // pipeline fault.
+    //
+    // Issue #1173: the queued compile runs under the structured-exception guard
+    // the driver call uses, and a throw from inside it is caught there. Either
+    // one is counted in `pipeline_compile_throws`, marks `key` bad at once and
+    // answers every parked waiter with the bad status, so a gate waiting on a
+    // state whose callback faulted is released instead of staying parked.
     bool Submit(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost = {});
 
     // Issue #642: the shader-family pre-request. RecordFamily files a pipeline
@@ -1243,6 +1255,15 @@ private:
     std::unique_ptr<Impl> impl_;
     uint32_t wait_ms_ = kDefaultPipelineWaitMs;
 };
+
+// Issue #1173: the test hooks for the pooled compile fault boundary. Arming the
+// throw hook makes the next pooled compile raise a C++ exception from inside
+// the guarded callback body instead of running the compile, and arming the
+// fault hook makes it raise the access-violation class the guard contains. Both
+// arms are one-shot, both are read by the workers of every pool, and a normal
+// run never arms either one.
+void ArmPooledCompileThrowForTest();
+void ArmPooledCompileFaultForTest();
 
 // Issue #1107: the lifting ABI version this build lifts under. It is the core
 // lowering version of the translator identity the lift cache keys entries by,
