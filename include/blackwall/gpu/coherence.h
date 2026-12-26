@@ -1537,6 +1537,130 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Counted upload bytes and the mid-read give-back (issue #1206)
+// ---------------------------------------------------------------------------
+//
+// The runner counts the upload bytes a frame hands to the upload queue and
+// every consumption decision reads that count. A streamed texture whose
+// counted bytes stayed on the queue after its resource was released while a
+// read of it was still in flight inflated the count until the next frame
+// drain, so the per-frame cap, the streaming pressure and the commit valve saw
+// pressure that was not there.
+//
+// Each texture's counted upload bytes live in one record. A release of the
+// texture while a read of it is still in flight returns the record's remaining
+// counted bytes to the queue, clamped to the bytes the queue holds so the
+// queue never goes negative. A record is released once: a second release of
+// the same texture returns nothing, and so does a release with no read in
+// flight, because the read already consumed those bytes. The store the
+// records live in is injected, so the whole ledger runs without a device.
+
+// One texture's counted upload bytes: what the upload queue counts for the
+// texture right now, and the reads of it that have begun and not completed.
+struct CountedUploadRecord {
+    uint64_t counted_bytes = 0;
+    uint32_t reads_in_flight = 0;
+    bool released = false;
+};
+
+// The per-texture counted-bytes store the ledger records into. The runner
+// keeps one beside its upload queue; a device-free test injects its own,
+// empty or pre-filled. The ledger owns the lock the store is used under.
+class CountedUploadStore {
+public:
+    // The record of `texture_id`, or null when the store holds none.
+    CountedUploadRecord* Find(uint64_t texture_id);
+    const CountedUploadRecord* Find(uint64_t texture_id) const;
+    // The record of `texture_id`, made empty when the store holds none.
+    CountedUploadRecord& GetOrCreate(uint64_t texture_id);
+    size_t Size() const noexcept { return records_.size(); }
+    void Clear() { records_.clear(); }
+
+private:
+    std::unordered_map<uint64_t, CountedUploadRecord> records_;
+};
+
+// The counted upload byte ledger of one upload queue.
+//
+// `queue_bytes()` is the count the consumption decisions read. `Charge` adds a
+// texture's upload bytes to it, a completed read that leaves no read of the
+// texture in flight lets the texture's counted bytes leave it (they were
+// consumed, not returned), and `RollFrame` starts the next frame at zero.
+// `Release` is the give-back: a texture released while a read of it is still
+// in flight returns the bytes it still has counted to the queue.
+class UploadByteGiveBack {
+public:
+    explicit UploadByteGiveBack(CountedUploadStore& store);
+    UploadByteGiveBack(const UploadByteGiveBack&) = delete;
+    UploadByteGiveBack& operator=(const UploadByteGiveBack&) = delete;
+
+    // The upload queue counts `bytes` more for `texture_id`. A charge on an id
+    // whose record was already released starts a fresh record, because the id
+    // now names a new resource.
+    void Charge(uint64_t texture_id, uint64_t bytes);
+
+    // A read of the texture begins. A read that completes and leaves no read
+    // of the texture in flight lets the texture's counted bytes leave the
+    // queue; the answer is the bytes that left.
+    void BeginRead(uint64_t texture_id);
+    uint64_t CompleteRead(uint64_t texture_id);
+
+    // The texture's resource is released. With a read of the texture still in
+    // flight the remaining counted bytes go back to the queue, clamped to the
+    // bytes the queue holds, and the answer is the bytes returned. A release
+    // with no read in flight, an id the store does not hold, and a second
+    // release of the same texture answer zero.
+    uint64_t Release(uint64_t texture_id);
+
+    // Closes the frame: the queue's counted bytes start the next frame at
+    // zero. The texture records stay, because reads can still be in flight.
+    void RollFrame();
+
+    uint64_t queue_bytes() const noexcept { return queue_bytes_; }
+    uint64_t peak_queue_bytes() const noexcept { return peak_queue_bytes_; }
+
+    struct Stats {
+        uint64_t charges = 0;
+        uint64_t charged_bytes = 0;
+        uint64_t reads_begun = 0;
+        uint64_t reads_completed = 0;
+        // Bytes a completed read or a release with no read in flight let leave
+        // the queue. Neither is a give-back.
+        uint64_t drained_bytes = 0;
+        // The releases that ran the mid-read give-back, whether or not the
+        // clamp left any bytes to return, and the bytes they returned.
+        uint64_t release_returns = 0;
+        uint64_t returned_bytes = 0;
+        // The give-backs a short queue clamped, and the bytes the clamp kept
+        // back from the queue.
+        uint64_t clamped_returns = 0;
+        uint64_t clamped_bytes = 0;
+        // Releases of a record already released, and of an id the store does
+        // not hold.
+        uint64_t double_releases = 0;
+        uint64_t unknown_releases = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    CountedUploadStore& store_;
+    uint64_t queue_bytes_ = 0;
+    uint64_t peak_queue_bytes_ = 0;
+    Stats stats_{};
+    mutable std::mutex mutex_;
+};
+
+// The process-wide give-back totals. Every ledger's give-back adds to them and
+// the memory telemetry samples them for its `upload_bytes_returned` and
+// `upload_release_returns` fields, which the `[STATS]` line carries.
+struct UploadByteGiveBackTotals {
+    uint64_t upload_bytes_returned = 0;
+    uint64_t upload_release_returns = 0;
+};
+
+UploadByteGiveBackTotals SampleUploadByteGiveBackTotals();
+
+// ---------------------------------------------------------------------------
 // The multi-pool VRAM texture allocator (stage F48)
 // ---------------------------------------------------------------------------
 //
@@ -1700,6 +1824,14 @@ public:
     // block is committed. Null (the default) leaves the pool unchanged.
     void SetSpillGuard(SharedMemorySpillGuard* guard);
     SharedMemorySpillGuard* GetSpillGuard() const;
+    // Issue #1206: attaches the counted upload byte ledger a released texture
+    // gives its counted bytes back to. Every placement `Free` or `Evict`
+    // releases is handed to the ledger after the pool lock drops, so a texture
+    // released while a read of it is still in flight returns its remaining
+    // counted bytes to the upload queue. Null (the default) leaves the release
+    // path exactly as it was.
+    void SetUploadByteLedger(UploadByteGiveBack* ledger);
+    UploadByteGiveBack* GetUploadByteLedger() const;
     bool Contains(uint64_t id) const;
     size_t AllocationCount() const;
 
@@ -1782,6 +1914,7 @@ private:
     std::vector<Live> live_;
     Stats stats_{};
     SharedMemorySpillGuard* spill_guard_ = nullptr;
+    UploadByteGiveBack* upload_ledger_ = nullptr;
     mutable std::mutex mutex_;
 };
 

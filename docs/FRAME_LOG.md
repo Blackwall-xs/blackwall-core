@@ -844,4 +844,33 @@ kinds and resource keys, no title, package or capture name. The `BLACKWALL_CPU_F
 and `BLACKWALL_GPU_FLIGHT_RECORDER` rows in `docs/ENV_SWITCHES.md` and
 `src/runtime/settings_catalog.cpp` carry the switches, and both are classified
 runtime-only in `WarmEnvSwitchClassifications`.
+## Counted upload byte give-back on a mid-read texture release (issue #1206)
+
+The memory telemetry fragment the `[STATS]` line carries (`FormatMemoryTelemetry`)
+gains two fields: `upload_bytes_returned` and `upload_release_returns`. They are
+printed only once a texture release returned counted upload bytes to the upload
+queue, so a run with no give-back prints the line it printed before.
+
+The figures come from the counted upload byte ledger of the coherence module
+(`blackwall::gpu::UploadByteGiveBack`, `include/blackwall/gpu/coherence.h`,
+`src/gpu/coherence.cpp`). Each texture's counted upload bytes live in one
+`CountedUploadRecord` in an injected `CountedUploadStore`: the bytes the queue
+counts for the texture, the reads of it still in flight, and whether its release
+already ran. `Charge` adds a texture's upload bytes to the queue, `BeginRead`
+and `CompleteRead` follow its reads (the last read to complete lets the
+texture's bytes leave the queue as a drain, not a give-back), `RollFrame` starts
+the next frame's count at zero while the records stay for reads still in
+flight, and `Release` returns the remaining counted bytes to the queue when a
+read of the texture is still in flight. The give-back is clamped to the bytes
+the queue holds, so the queue never goes negative; a double release, a release
+with no read in flight and an unknown id return nothing and count no give-back.
+
+`TexturePoolAllocator::SetUploadByteLedger` binds the ledger to the texture
+release path, so every placement `Free` or `Evict` releases is handed to the
+ledger after the pool lock drops. With no ledger bound the release path is
+unchanged. There is no switch, no settings catalog row and no warm cache row:
+the give-back is the correct accounting and adds nothing to the line until a
+release returns bytes. `upload_bytes_returned` is the process-wide total of
+bytes returned and `upload_release_returns` the number of mid-read releases that
+ran the give-back.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->
