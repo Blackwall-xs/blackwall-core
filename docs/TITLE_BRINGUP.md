@@ -780,7 +780,12 @@ shared page, the runner reads it at boot end to fill `device_lost` and
 `device_lost_reason` with the mapped reason without the opt-in debug-print
 trap, and a lost device publishes the `device_lost` exit class. With the evidence
 writer unset the flag is inert, the page is never mapped and the record is the
-one it was.
+one it was. Since issue #1194 the committed, placed, reserved and address-slot
+resource creations latch a non-zero removal reason from their failure paths
+through that same helper: one `GetDeviceRemovedReason()` query on the failed
+call, one log line naming the call, the result code and the removal code, and
+one counted failure on the `[STATS]` line as `res_create_failures=` and
+`res_create_removals=`; a successful creation makes no extra device call.
 
 Every schema tag above is indexed in [SCHEMAS.md](SCHEMAS.md) section 4 with
 its producer, reader and first-member rule, beside every other versioned

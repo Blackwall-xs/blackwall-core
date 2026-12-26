@@ -1204,6 +1204,20 @@ BLACKWALL_D3D12_API int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle);
 // the same count appears on the shim [STATS] line as deschandle_refused=.
 BLACKWALL_D3D12_API uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void);
 
+// Issue #1194: the failed resource-creation counters the [STATS] line carries,
+// cumulative since process start, and the device-free entry point the latch test
+// drives. A failed committed, placed, reserved or address-slot creation counts
+// one failure; when the device-removal reason was non-zero the call latches it
+// through the removal tracker, logs one line naming the call and the codes and
+// counts one removal. The entry point injects the call name, the failure code
+// and the removal reason a host device would have answered, so the latch shape
+// is fixed without a device.
+BLACKWALL_D3D12_API int32_t D3D12XboxNoteResourceCreateFailure(const char* call_name,
+                                                              int32_t call_hresult,
+                                                              int32_t removal_reason);
+BLACKWALL_D3D12_API uint64_t D3D12XboxGetResourceCreateFailureCount(void);
+BLACKWALL_D3D12_API uint64_t D3D12XboxGetResourceCreateRemovalCount(void);
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
 // software command-breadcrumb ring
@@ -1653,6 +1667,12 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // Cumulative since process start; zero while the device is healthy or
     // before any removal.
     uint64_t PsoCompileRemovalSkips;
+    // Issue #1194: failed committed, placed, reserved and address-slot resource
+    // creations and the subset where the device-removal reason was non-zero and
+    // latched through the removal tracker. Cumulative since process start; zero
+    // while every creation succeeds.
+    uint64_t ResourceCreateFailures;
+    uint64_t ResourceCreateRemovals;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -2339,5 +2359,40 @@ inline void FormatDescriptorHandleRefusedStatsField(char* out, size_t capacity,
     if (out == nullptr || capacity == 0) return;
     const int written = std::snprintf(out, capacity, "deschandle_refused=%llu ",
                                       static_cast<unsigned long long>(refused));
+    if (written < 0) out[0] = '\0';
+}
+
+// Issue #1194: formats the failed resource-creation fields the shim [STATS] line
+// carries ("res_create_failures=<n> res_create_removals=<n> "), so the stats
+// line and the device-free test read the same text. `failures` counts every
+// committed, placed, reserved and address-slot creation the host refused, and
+// `removals` the subset whose device-removal reason was non-zero and latched
+// through the removal tracker. Both stay zero while every creation succeeds.
+inline void FormatResourceCreateRemovalStatsFields(char* out, size_t capacity,
+                                                   uint64_t failures,
+                                                   uint64_t removals) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "res_create_failures=%llu res_create_removals=%llu ",
+        static_cast<unsigned long long>(failures),
+        static_cast<unsigned long long>(removals));
+    if (written < 0) out[0] = '\0';
+}
+
+// Issue #1194: the one line the shim logs when a failed resource creation
+// latched a device removal. It names the console call, the failure code the
+// call returned and the device-removal reason the latch stored, so a boot log
+// states which creation failed and why. The text is the same the shim prints
+// and the device-free test reads.
+inline void FormatResourceCreateRemovalLog(char* out, size_t capacity, const char* call_name,
+                                           uint32_t call_hresult,
+                                           uint32_t removal_reason) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity,
+        "[Blackwall][d3d12_xs] %s failed (hr=0x%08X) saw device removed "
+        "(reason=0x%08X)\n",
+        call_name != nullptr ? call_name : "resource-create",
+        static_cast<unsigned>(call_hresult), static_cast<unsigned>(removal_reason));
     if (written < 0) out[0] = '\0';
 }

@@ -6384,6 +6384,45 @@ void NotePipelineCompileFailure(ID3D12Device* device, TdrTracker* tdr,
     NotePipelineCompileFailureWithReason(device, tdr, compile_name, call_hr, reason, faulted);
 }
 
+// Issue #1194: failed committed, placed, reserved and address-slot resource
+// creations and the subset where the device-removal reason was non-zero and
+// latched through the removal tracker. Cumulative since process start; zero
+// while every creation succeeds.
+std::atomic<uint64_t> g_resource_create_failures{0};
+std::atomic<uint64_t> g_resource_create_removals{0};
+
+// Issue #1194: called only after a resource creation the shim placed on the
+// host failed, with an already-queried removal reason so a caller that already
+// asked GetDeviceRemovedReason() never asks twice. One failure is counted for
+// the call; when the reason is non-zero the removal is latched through the
+// existing removal tracker (one-time DRED capture and process-wide removal
+// page), one log line names the call, its result code and the removal code,
+// and the removal counter rises by one. A successful creation never reaches
+// this helper and never queries GetDeviceRemovedReason.
+void NoteResourceCreateFailureWithReason(ID3D12Device* device, TdrTracker* tdr,
+                                         const char* call_name, HRESULT call_hr,
+                                         HRESULT reason) {
+    g_resource_create_failures.fetch_add(1, std::memory_order_relaxed);
+    if (reason == S_OK) return;
+    g_resource_create_removals.fetch_add(1, std::memory_order_relaxed);
+    MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
+    char line[192];
+    FormatResourceCreateRemovalLog(line, sizeof(line), call_name, static_cast<uint32_t>(call_hr),
+                                   static_cast<uint32_t>(reason));
+    std::fprintf(stderr, "%s", line);
+    std::fflush(stderr);
+}
+
+// Issue #1194: the resource-creation failure latch. Asks the device for its
+// removal reason once; when non-zero, latches it through the existing removal
+// tracker and logs one line naming the call, call result and removal code. A
+// clean creation never reaches this helper.
+void NoteResourceCreateFailure(ID3D12Device* device, TdrTracker* tdr,
+                               const char* call_name, HRESULT call_hr) {
+    const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+    NoteResourceCreateFailureWithReason(device, tdr, call_name, call_hr, reason);
+}
+
 // i378: every guarded graphics compile this process asked for, pool workers
 // included. A diagnostic the tests read through the exports below: with the
 // pool armed and the ceiling off, one unique state is one compile, so a count
@@ -16335,6 +16374,13 @@ void MaybePrintStats(uint64_t frame) {
             g_pso_compile_failures.load(std::memory_order_relaxed),
             g_pso_compile_removals.load(std::memory_order_relaxed),
             g_pso_compile_removal_skips.load(std::memory_order_relaxed));
+        // Issue #1194: the failed resource creations and the latched removals
+        // among them, always present so a stats run states both even at zero.
+        char resource_create_fields[96] = {};
+        FormatResourceCreateRemovalStatsFields(
+            resource_create_fields, sizeof(resource_create_fields),
+            g_resource_create_failures.load(std::memory_order_relaxed),
+            g_resource_create_removals.load(std::memory_order_relaxed));
         // Issue #1103: the descriptor handles the write path refused before the
         // host was asked, always present so a stats run states the count.
         char descriptor_handle_fields[48] = {};
@@ -16423,7 +16469,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -16442,7 +16488,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      frame_gpu_fields, command_allocator_fields, compile_removal_fields,
-                     descriptor_handle_fields, resolve_plan_fields, host_exception_fields,
+                     resource_create_fields, descriptor_handle_fields, resolve_plan_fields,
+                     host_exception_fields,
                      guest_call_site_fields, stall_fields, frame_gate_fields,
                      vs_digest_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
@@ -26668,9 +26715,26 @@ void AttachXmemBacking(XboxD3D12DeviceProxy* obj, XboxD3D12ResourceProxy* proxy,
     }
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
+// Issue #1194: the tracker a failed resource creation latches into. A guest COM
+// device over a handle device reports into the owner's tracker, the one the
+// compile path and the TDR diagnostics read, so a removal latched here reaches
+// the boot report and the diagnostic export alike.
+TdrTracker* ResourceCreateTrackerOf(XboxD3D12DeviceProxy* obj) {
+    if (obj == nullptr) return nullptr;
+    if (obj->owner_device_handle != 0) {
+        if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) return owner;
+    }
+    return &obj->tdr;
+}
+
+// Issue #1194: the committed-resource creation body, shared by the committed
+// callback and the placed path's fallback. `call_name` is the console call a
+// host failure is latched and logged under, so the placed path reports its own
+// failure once and never double counts the committed creation it falls back to.
+intptr_t CreateCommittedResourceNamed(
     void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
-    uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes) {
+    uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes,
+    const char* call_name) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppvRes);
@@ -26812,7 +26876,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
                   << "->" << static_cast<uint32_t>(desc.Format)
                   << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: a host refusal is counted and, when the device was
+        // removed, latched and logged under the call that failed.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj), call_name, hr);
+        return static_cast<intptr_t>(hr);
+    }
     // Issue #310: this resource was served from PC memory, not through the
     // title's allocator window; report it to the zero-progress diagnostic.
     ReportDeviceResourceServed();
@@ -26827,8 +26896,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     *out = proxy;
     return 0;
 #else
+    (void)self; (void)pHeapProps; (void)heapFlags; (void)pDesc; (void)initialState;
+    (void)pClearVal; (void)ppvRes; (void)call_name;
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// ID3D12Device::CreateCommittedResource. The host failure is latched under this
+// call's own name (issue #1194).
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
+    void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
+    uintptr_t initialState, uintptr_t pClearVal, uintptr_t riid, uintptr_t ppvRes) {
+    return CreateCommittedResourceNamed(self, pHeapProps, heapFlags, pDesc, initialState,
+                                        pClearVal, riid, ppvRes, "CreateCommittedResource");
 }
 
 // ID3D12Device::CreatePlacedResource. `pHeap` is a heap proxy from CreateHeap,
@@ -26956,9 +27036,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     const uint32_t category_flags = D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
                                     D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
     const uintptr_t heap_flags = static_cast<uint32_t>(heap->desc.Flags) & ~category_flags;
-    const intptr_t hr = ProxyCreateCommittedResource(
+    // Issue #1194: the fallback creation reports a host failure under the placed
+    // call's own name, so the placed path shares the one latch helper and never
+    // counts the same failure twice.
+    const intptr_t hr = CreateCommittedResourceNamed(
         self, reinterpret_cast<uintptr_t>(&heap->desc.Properties), heap_flags, pDesc, initialState,
-        pClearVal, riid, ppvRes);
+        pClearVal, riid, ppvRes, "CreatePlacedResource");
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap
                   << ", offset=0x" << std::hex << heapOffset << std::dec
@@ -27465,7 +27548,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
                   << ", state=0x" << static_cast<uint32_t>(initialState) << ") -> 0x"
                   << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the reserved creation shares the one resource create latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateReservedResource", hr);
+        return static_cast<intptr_t>(hr);
+    }
     // A reserved resource is the title's own object, with a tile mapping that is
     // tracked, so the tiles it backs are known before the host is asked to map
     // one it does not have.
@@ -29467,7 +29555,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
         }
     }
     device4->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended committed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateCommittedResource1", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
@@ -29527,7 +29620,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource2(
         }
     }
     device8->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended committed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateCommittedResource2", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
@@ -29577,6 +29675,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
     if (FAILED(hr) || !pc_res) {
         std::cerr << "[Blackwall][d3d12_xs] Placed1 host hr=0x" << std::hex
                   << static_cast<uint32_t>(hr) << " res=" << pc_res << std::dec << "\n";
+        // Issue #1194: the extended placed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreatePlacedResource1", hr);
         return static_cast<intptr_t>(hr);
     }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
@@ -29621,7 +29722,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
         reinterpret_cast<const DXGI_FORMAT*>(pCastableFormats), iid,
         reinterpret_cast<void**>(&pc_res));
     device10->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended placed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreatePlacedResource2", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
                               static_cast<uint32_t>(desc.Flags));
@@ -30036,6 +30142,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
     const HRESULT hr = obj->pc_device->CreateCommittedResource(
         &create_hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
         nullptr, IID_PPV_ARGS(&pc_res));
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the address-slot creation shares the one resource create
+        // latch helper, so a removed device is recorded under this call's name.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateResourceAtAddressX", hr);
+    }
     if (TraceEnabled()) {
         AddressResourcePool pool;
         const bool known = FindAddressPool(address, &pool);
@@ -34700,6 +34812,41 @@ uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void) {
     return g_descriptor_handle_refused.load(std::memory_order_relaxed);
 }
 
+// Issue #1194: the device-free seam the resource-creation removal latch test
+// drives. It runs the same latch helper the creation paths call with the call
+// name, failure code and removal reason a host device would have answered, so
+// the latch, the log line and the counters are exercised with no device.
+int32_t D3D12XboxNoteResourceCreateFailure(const char* call_name, int32_t call_hresult,
+                                           int32_t removal_reason) {
+#if defined(_WIN32)
+    NoteResourceCreateFailureWithReason(nullptr, nullptr, call_name,
+                                        static_cast<HRESULT>(call_hresult),
+                                        static_cast<HRESULT>(removal_reason));
+    return 0;
+#else
+    (void)call_name; (void)call_hresult; (void)removal_reason;
+    return -1;
+#endif
+}
+
+// Issue #1194: the failed resource-creation counters the [STATS] line carries as
+// res_create_failures= and res_create_removals=, cumulative since process start.
+uint64_t D3D12XboxGetResourceCreateFailureCount(void) {
+#if defined(_WIN32)
+    return g_resource_create_failures.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+uint64_t D3D12XboxGetResourceCreateRemovalCount(void) {
+#if defined(_WIN32)
+    return g_resource_create_removals.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
 int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
     const D3D12XBOX_DESCRIPTOR_HEAP_DESC* desc,
     uint64_t* out_heap_handle) {
@@ -37060,6 +37207,11 @@ int32_t D3D12XboxGetPipelineCacheStats(
     // host call.
     out_stats->PsoCompileRemovalSkips =
         g_pso_compile_removal_skips.load(std::memory_order_relaxed);
+    // Issue #1194: failed resource creations and the latched removals among them.
+    out_stats->ResourceCreateFailures =
+        g_resource_create_failures.load(std::memory_order_relaxed);
+    out_stats->ResourceCreateRemovals =
+        g_resource_create_removals.load(std::memory_order_relaxed);
     // Issue #576: the in-run preload counters and the device lift cache's own
     // hit and miss counts, so a boot reports what was preloaded, deferred and
     // refused and whether a later state reused the preloaded module.
