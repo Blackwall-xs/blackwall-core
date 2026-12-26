@@ -744,6 +744,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_GUEST_REGPROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1204: the host memory class changes memory policy only and
+        // no cached shader bytes or cache identity.
+        {"BLACKWALL_HOST_MEMORY_CLASS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
         // Issue #625: the diagnostic HUD observes the present path only; it
         // changes no cached bytes and no cache identity.
