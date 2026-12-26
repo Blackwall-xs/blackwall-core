@@ -1648,6 +1648,11 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // with the switch off or on a book whose header matches no host PSO build.
     uint64_t PsoPreloadHostRefused;
     uint64_t PsoPreloadHostAdopted;
+    // Issue #1122: guarded graphics and compute compiles answered from the
+    // removal latch without a host call, with the stored removal reason.
+    // Cumulative since process start; zero while the device is healthy or
+    // before any removal.
+    uint64_t PsoCompileRemovalSkips;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -2304,17 +2309,23 @@ inline void FormatFrameGpuTickStatsFields(char* out, size_t capacity, uint64_t r
     if (written < 0) out[0] = 0;
 }
 
-// Issue #1104: formats the two guarded pipeline-compile outcome fields the shim
+// Issue #1104: formats the guarded pipeline-compile outcome fields the shim
 // [STATS] line carries ("pso_compile_failures=<n> pso_compile_removals=<n> "),
-// so the stats line and tests read the same text.
+// so the stats line and tests read the same text. Issue #1122 adds
+// "pso_compile_removal_skips=<n> ", the compiles answered from the removal
+// latch without a host call.
 inline void FormatPipelineCompileRemovalStatsFields(char* out, size_t capacity,
                                                     uint64_t failures,
-                                                    uint64_t removals) noexcept {
+                                                    uint64_t removals,
+                                                    uint64_t skips = 0) noexcept {
     if (out == nullptr || capacity == 0) return;
     const int written = std::snprintf(
-        out, capacity, "pso_compile_failures=%llu pso_compile_removals=%llu ",
+        out, capacity,
+        "pso_compile_failures=%llu pso_compile_removals=%llu "
+        "pso_compile_removal_skips=%llu ",
         static_cast<unsigned long long>(failures),
-        static_cast<unsigned long long>(removals));
+        static_cast<unsigned long long>(removals),
+        static_cast<unsigned long long>(skips));
     if (written < 0) out[0] = '\0';
 }
 
