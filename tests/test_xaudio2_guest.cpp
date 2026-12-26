@@ -170,6 +170,11 @@ struct SyntheticEffect {
     std::atomic<int> frames_ok{1};
     std::atomic<uint32_t> param_bytes{0};
     uint8_t observed_parameters[16] = {};
+    // Issue #1203: when marker_value is non-zero the effect writes it over the
+    // first bytes of its output block and counts the write, so a readback of
+    // the mix block can prove the chain output reached it.
+    std::atomic<uint32_t> marker_value{0};
+    std::atomic<int> marker_writes{0};
 
     SyntheticEffect() : vtbl(SyntheticEffectVtbl()) {
         parameters_face.vtbl = SyntheticParametersVtbl();
@@ -255,6 +260,11 @@ void WINAPI FxProcess(SyntheticEffect* fx, uint32_t in_count, const XapoProcessP
     // way out, as an XAPO may.
     out[0].flags = 0;  // XAPO_BUFFER_SILENT
     out[0].valid_frames = in[0].valid_frames;
+    const uint32_t marker = fx->marker_value.load();
+    if (marker != 0 && out[0].buffer != nullptr) {
+        std::memcpy(out[0].buffer, &marker, sizeof(marker));
+        fx->marker_writes.fetch_add(1);
+    }
 }
 
 uint32_t WINAPI FxCalcInputFrames(SyntheticEffect*, uint32_t frames) { return frames; }
@@ -1459,6 +1469,90 @@ int RunGuestEffectChainFallback() {
         SX_CHECK(after.EffectsRun == before.EffectsRun);
         SX_CHECK(after.EffectsRefused == before.EffectsRefused);
         SX_CHECK(after.EffectsCrashed == before.EffectsCrashed);
+    }
+
+    // 3. Issue #1203: the guest-side chain runs over the real pass block when
+    //    the output path has samples. An effect that writes a marker sample
+    //    into its output block proves the marker reached the mix buffer, and
+    //    real-block passes are counted beside the silence-block passes a voice
+    //    with no queued samples still runs.
+    {
+        XAUDIO2_EFFECT_STATS before{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&before) == 0);
+
+        SyntheticEffect marker;
+        SyntheticEffect silent_fx;
+        marker.expected_frames = 480;
+        silent_fx.expected_frames = 480;
+        marker.marker_value = 0x5A5AA5A5u;
+
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+        const EffectDescriptorLocal desc{&marker, 1, 2};
+        const EffectChainLocal chain{1, const_cast<EffectDescriptorLocal*>(&desc)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+
+        // A second source voice with a refused chain and no queued samples:
+        // its chain keeps the silence-block pass every pass.
+        VoiceCallback silent_cb{kVoiceCallbackVtbl};
+        void* silent_source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &silent_source, &format, 0u, 2.0f, &silent_cb, nullptr, nullptr) == 0);
+        const EffectDescriptorLocal silent_desc{&silent_fx, 1, 2};
+        const EffectChainLocal silent_chain{1, const_cast<EffectDescriptorLocal*>(&silent_desc)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(silent_source, 2, &silent_chain) == 0);
+
+        // 100 ms of real PCM16 stereo with a non-zero pattern.
+        std::vector<uint8_t> pcm(4800 * 4, 0);
+        for (size_t i = 0; i + 1 < pcm.size(); i += 2) {
+            pcm[i] = 0x34;
+            pcm[i + 1] = 0x12;
+        }
+        Buffer buffer{};
+        buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+        buffer.audio_data = pcm.data();
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);          // Start the real voice
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(silent_source, 19, 0u, 0u) == 0);   // Start the silent voice
+        SX_CHECK(WaitFor([&] { return marker.process_calls.load() >= 3 && silent_fx.process_calls.load() >= 3; }));
+
+        // Readback of the chain's output block: the marker the effect wrote is
+        // at the start of the mix block the output path would consume.
+        std::vector<uint8_t> mix(480 * 4, 0);
+        uint32_t mix_bytes = 0;
+        SX_CHECK(BlackwallXAudio2GuestEffectBlock(source, mix.data(), static_cast<uint32_t>(mix.size()),
+                                                 &mix_bytes) == 0);
+        SX_CHECK(mix_bytes == 480u * 4u);
+        uint32_t first = 0;
+        std::memcpy(&first, mix.data(), sizeof(first));
+        SX_CHECK(first == marker.marker_value.load());
+        SX_CHECK(marker.marker_writes.load() >= 1);
+
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);         // Stop the real voice
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(silent_source, 20, 0u, 0u) == 0);   // Stop the silent voice
+
+        VCall<void>(source, 18);
+        VCall<void>(silent_source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+        XAUDIO2_EFFECT_STATS after{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&after) == 0);
+        const uint64_t real_passes = after.RealBlockPasses - before.RealBlockPasses;
+        const uint64_t silence_passes = after.SilenceBlockPasses - before.SilenceBlockPasses;
+        SX_CHECK(real_passes >= 3u);
+        SX_CHECK(silence_passes >= 3u);
+        SX_CHECK(after.GuestPasses - before.GuestPasses == real_passes + silence_passes);
+        SX_CHECK(after.GuestFailures == before.GuestFailures);
     }
 
     _putenv_s("BLACKWALL_XAUDIO2_TEST_REFUSE_CHAIN", "");

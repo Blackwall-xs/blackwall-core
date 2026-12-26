@@ -91,6 +91,11 @@ struct EffectWaveFormat {
 std::atomic<uint64_t> g_effect_runs{0};
 std::atomic<uint64_t> g_effect_refusals{0};
 std::atomic<uint64_t> g_effect_crashes{0};
+// Issue #1203: passes of an effect chain over the real block a voice played
+// versus passes over a block of silence, counted apart so the two cannot be
+// confused. The guest-side fallback adds its own pair in BlackwallXAudio2EffectStats.
+std::atomic<uint64_t> g_effect_real_blocks{0};
+std::atomic<uint64_t> g_effect_silence_blocks{0};
 
 // Issue #768: process-wide record of the silent output fallback. Every null
 // engine created here is one fallback (the host engine create failed, the
@@ -173,6 +178,13 @@ struct NullVoice {
         bool failed = false;  // a call failed: the slot stays out of the chain from now on
     };
     std::vector<EffectSlot> effects;
+    // Issue #1203: the real samples this voice consumed in the last 10 ms pass,
+    // in the voice's creation format. ProcessVoice fills it from the front
+    // queued buffer, ProcessEffects runs the chain over it and writes the
+    // chain's output back into it, so it is the mix block the output path
+    // would consume instead of a discarded block of silence. Empty when no
+    // samples exist for the pass (the silence-block fallback).
+    std::vector<uint8_t> pass_block;
 };
 
 struct NullEngine {
@@ -222,6 +234,12 @@ Region RegionOf(const NullVoice& v, const Buffer& b) {
 
 // One processing pass of a started source voice. Engine lock held.
 void ProcessVoice(NullVoice& v, uint32_t quantum_ms) {
+    // Issue #1203: start the pass with an empty pass block. The frames this
+    // pass consumes from the queued buffer are kept here as the real block the
+    // effect chain runs over (ProcessEffects copies them in and writes the
+    // chain output back); a pass with no queued samples leaves it empty and
+    // the chain keeps the silence-block fallback.
+    v.pass_block.clear();
     // F61: the voice consumes at its own rate stretched by the engine's
     // adaptive ratio, which is what walks the queue depth back to the target.
     const double rate = static_cast<double>(v.rate) * static_cast<double>(v.frequency_ratio) *
@@ -245,6 +263,18 @@ void ProcessVoice(NullVoice& v, uint32_t quantum_ms) {
         const uint64_t target = looping ? r.loop_end : r.play_end;
         const uint64_t left = target > v.front_pos ? target - v.front_pos : 0;
         const uint64_t take = left < remaining ? left : remaining;
+        // Issue #1203: keep the real frames this pass consumes, bounded by the
+        // chain's block ceiling and by the buffer the title submitted.
+        const size_t max_block_bytes = static_cast<size_t>(kMaxEffectBlockFrames) * v.block_align;
+        if (v.block_align != 0 && b.audio_data != nullptr && v.pass_block.size() < max_block_bytes) {
+            const size_t offset = static_cast<size_t>(v.front_pos) * v.block_align;
+            size_t bytes = static_cast<size_t>(take) * v.block_align;
+            if (offset < b.audio_bytes) {
+                if (bytes > b.audio_bytes - offset) bytes = b.audio_bytes - offset;
+                if (v.pass_block.size() + bytes > max_block_bytes) bytes = max_block_bytes - v.pass_block.size();
+                v.pass_block.insert(v.pass_block.end(), b.audio_data + offset, b.audio_data + offset + bytes);
+            }
+        }
         v.front_pos += take;
         v.samples_played += take;
         remaining -= take;
@@ -387,14 +417,17 @@ void DeliverEffectParameters(NullVoice::EffectSlot& slot, const uint8_t* bytes, 
     if (release_faulted) g_effect_crashes.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Runs the title's effect chain over one 10 ms pass's block. The silent engine
-// reads no samples, so the block handed to the chain is silence with the pass's
-// frame count and the voice's format; what runs is the title's own objects, in
-// the chain's order, honouring each slot's enabled state, output channel count
-// and stored parameters, bounded by the console ceiling of 8 slots and the
-// block and channel ceilings above. A slot whose lock is refused or whose call
-// faults is left out of the chain from then on and the block passes through it
-// unchanged, which is the fallback the quiet path promises. Engine lock held.
+// Runs the title's effect chain over one 10 ms pass's block. When the voice
+// played real samples this pass, the block is the pass block ProcessVoice kept
+// (the voice's creation format) and the chain's final output is written back
+// into it, the mix block the output path would consume; otherwise the block is
+// silence and the output is discarded, which is the silence fallback. What
+// runs is the title's own objects, in the chain's order, honouring each slot's
+// enabled state, output channel count and stored parameters, bounded by the
+// console ceiling of 8 slots and the block and channel ceilings above. A slot
+// whose lock is refused or whose call faults is left out of the chain from
+// then on and the block passes through it unchanged, which is the fallback the
+// quiet path promises. Engine lock held.
 void ProcessEffects(NullVoice& v, uint32_t quantum_ms) {
     bool any_enabled = false;
     for (const NullVoice::EffectSlot& slot : v.effects) {
@@ -415,7 +448,18 @@ void ProcessEffects(NullVoice& v, uint32_t quantum_ms) {
     std::vector<uint8_t>* out = &second_block;
     uint32_t in_channels = v.channels;
     if (in_channels == 0 || in_channels > kMaxEffectChannels) return;
-    first_block.assign(static_cast<size_t>(frames) * in_channels * sample_bytes, 0);
+    const size_t block_bytes = static_cast<size_t>(frames) * in_channels * sample_bytes;
+    first_block.assign(block_bytes, 0);
+    // Issue #1203: real samples when the pass has them, silence when it does
+    // not, and the two pass kinds counted apart.
+    const bool real_block = !v.pass_block.empty();
+    if (real_block) {
+        const size_t copy = v.pass_block.size() < block_bytes ? v.pass_block.size() : block_bytes;
+        std::memcpy(first_block.data(), v.pass_block.data(), copy);
+        g_effect_real_blocks.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_effect_silence_blocks.fetch_add(1, std::memory_order_relaxed);
+    }
 
     for (NullVoice::EffectSlot& slot : v.effects) {
         if (!slot.enabled || slot.effect == nullptr || slot.failed) continue;
@@ -461,6 +505,11 @@ void ProcessEffects(NullVoice& v, uint32_t quantum_ms) {
         g_effect_runs.fetch_add(1, std::memory_order_relaxed);
         std::swap(in, out);
         in_channels = out_channels;
+    }
+    if (real_block) {
+        // Issue #1203: write the chain's output back into the mix block the
+        // output path would consume instead of discarding it.
+        v.pass_block = *in;
     }
 }
 
@@ -892,8 +941,35 @@ void* const kNullEngineVtbl[13] = {
 }  // namespace
 
 // xaudio2_guest.cpp: process-wide counters of the guest-side effect chain that
-// runs when the host engine refuses a voice's chain (issue #1114).
-extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures);
+// runs when the host engine refuses a voice's chain (issue #1114), and its
+// real-block and silence-block pass pair (issue #1203).
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures,
+                                                 uint64_t* out_real_passes,
+                                                 uint64_t* out_silence_passes);
+
+// Issue #1203: the real pass block a silent output voice played in the last
+// 10 ms pass, and the writeback of a chain's output into the same mix block.
+// The guest-side effect chain reads the block here when its host is the silent
+// output engine and the output path has samples. Returns the bytes copied.
+extern "C" uint32_t BlackwallNullVoiceMixBlock(void* host_voice, void* out_block, uint32_t capacity) {
+    if (host_voice == nullptr || out_block == nullptr || capacity == 0) return 0;
+    auto* v = static_cast<NullVoice*>(host_voice);
+    std::lock_guard<std::recursive_mutex> lock(v->engine->mu);
+    const size_t copy = v->pass_block.size() < capacity ? v->pass_block.size() : capacity;
+    if (copy != 0) std::memcpy(out_block, v->pass_block.data(), copy);
+    return static_cast<uint32_t>(copy);
+}
+
+// Issue #1203: writes a guest-side chain's output back into the voice's mix
+// block (the pass block the output path would consume). Returns the bytes kept.
+extern "C" uint32_t BlackwallNullVoiceWriteMixBlock(void* host_voice, const void* in_block, uint32_t bytes) {
+    if (host_voice == nullptr || in_block == nullptr) return 0;
+    auto* v = static_cast<NullVoice*>(host_voice);
+    std::lock_guard<std::recursive_mutex> lock(v->engine->mu);
+    v->pass_block.assign(static_cast<const uint8_t*>(in_block),
+                         static_cast<const uint8_t*>(in_block) + bytes);
+    return bytes;
+}
 
 extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) {
     if (!out_stats) return kInvalidArg;
@@ -902,9 +978,16 @@ extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) 
     out_stats->EffectsCrashed = g_effect_crashes.load(std::memory_order_relaxed);
     uint64_t guest_passes = 0;
     uint64_t guest_failures = 0;
-    BlackwallGuestXAudio2EffectStats(&guest_passes, &guest_failures);
+    uint64_t guest_real_passes = 0;
+    uint64_t guest_silence_passes = 0;
+    BlackwallGuestXAudio2EffectStats(&guest_passes, &guest_failures, &guest_real_passes,
+                                     &guest_silence_passes);
     out_stats->GuestPasses = guest_passes;
     out_stats->GuestFailures = guest_failures;
+    out_stats->RealBlockPasses =
+        g_effect_real_blocks.load(std::memory_order_relaxed) + guest_real_passes;
+    out_stats->SilenceBlockPasses =
+        g_effect_silence_blocks.load(std::memory_order_relaxed) + guest_silence_passes;
     return 0;
 }
 
@@ -955,6 +1038,8 @@ extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) 
         out_stats->EffectsCrashed = 0;
         out_stats->GuestPasses = 0;
         out_stats->GuestFailures = 0;
+        out_stats->RealBlockPasses = 0;
+        out_stats->SilenceBlockPasses = 0;
     }
     return 0;
 }

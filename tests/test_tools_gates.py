@@ -518,8 +518,8 @@ class TestGenerateStatusIssue1024(unittest.TestCase):
         by_name = {subsystem.short_name: subsystem for subsystem in subsystems}
         self.assertIn("42 exports (28 xgameruntime + 14 xmem.dll forwarded)", by_name["XMem"].notes)
         self.assertIn("32 exports (27 DStorage + 5 xcrdapi COM)", by_name["DStor"].notes)
-        self.assertIn("61 exports", by_name["Audio"].notes)
-        self.assertEqual(total_exports, 600)
+        self.assertIn("62 exports", by_name["Audio"].notes)
+        self.assertEqual(total_exports, 601)
 
     def test_xaudio2_def_parity_passes_and_reports_mismatches(self):
         self.assertEqual(generate_status.check_def_parity(), [])
