@@ -39,11 +39,17 @@
 #include "blackwall/gpu/pso_signature_coverage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
+
+#include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 
 namespace blackwall {
 namespace gpu {
@@ -59,6 +65,33 @@ constexpr uint32_t kCoverageRegisters = 4096u;
 constexpr uint32_t kStaticSamplerCap = 2032u;
 // D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND.
 constexpr uint32_t kRangeOffsetAppend = 0xFFFFFFFFu;
+
+// Issue #1199: the coverage repair's serializer call runs under the same PSO
+// SEH guard the shim's root-signature helpers use. The guard switch is the same
+// published policy value: unset, empty, auto and unparseable are on, the false
+// words are off, and off makes the bare system call this path made before.
+bool PsoCoverageGuardEnabled() {
+    const std::string name(blackwall::gpu::kPsoCompilerGuardEnvVar);
+    const BwPsoGuardPolicy policy =
+        BwPsoGuardPolicyFromValue(std::getenv(name.c_str()));
+    return policy.enabled != 0;
+}
+
+// Issue #1199 test harness probe (NOT retail ABI): when armed, the next guarded
+// serializer body raises the access-violation class the guard contains instead
+// of calling the host serializer. The arm is one-shot.
+std::atomic<int32_t> g_coverage_serialize_fault_arm{0};
+
+bool CoverageSerializeFaultArmed() {
+    return g_coverage_serialize_fault_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+struct CoverageSerializeCall {
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
+    ID3DBlob** blob = nullptr;
+    ID3DBlob** err = nullptr;
+    HRESULT hr = E_FAIL;
+};
 
 D3D12_SHADER_VISIBILITY VisibilityOfStage(uint32_t stage_visibility) {
     return static_cast<D3D12_SHADER_VISIBILITY>(stage_visibility);
@@ -230,6 +263,8 @@ void ComplementGaps(const std::vector<std::pair<uint32_t, uint32_t>>& taken,
 }
 
 }  // namespace
+
+extern "C" long BW_PSO_SEH_CALL CoverageSerializeVersionedRootSigBody(void* context);
 
 void DeclaredSpansFromUsedRows(const rdna2::UsedResourceEntry* rows, size_t count,
                                uint32_t stage_visibility,
@@ -544,7 +579,34 @@ bool BuildRootSignatureCoverage(const uint8_t* blob, size_t bytes,
     versioned.Desc_1_1 = desc;
     ID3DBlob* serialized = nullptr;
     ID3DBlob* errors = nullptr;
-    const HRESULT hr = D3D12SerializeVersionedRootSignature(&versioned, &serialized, &errors);
+    HRESULT hr = E_FAIL;
+    if (PsoCoverageGuardEnabled()) {
+        CoverageSerializeCall call;
+        call.desc = &versioned;
+        call.blob = &serialized;
+        call.err = &errors;
+        BwPsoCompileFault fault{};
+        const long answer = BwPsoGuardedCompile(&CoverageSerializeVersionedRootSigBody, &call,
+                                                "CoverageRootSignatureSerialize", 0, 0, &fault);
+        if (fault.handled != 0) {
+            // The serializer may have published a blob before it faulted. Release
+            // and clear both out pointers so no half-built blob survives and the
+            // caller answers the same refusal a failed serialize gives.
+            if (serialized != nullptr) {
+                serialized->Release();
+                serialized = nullptr;
+            }
+            if (errors != nullptr) {
+                errors->Release();
+                errors = nullptr;
+            }
+            out_blob.clear();
+            return false;
+        }
+        hr = static_cast<HRESULT>(answer);
+    } else {
+        hr = D3D12SerializeVersionedRootSignature(&versioned, &serialized, &errors);
+    }
     if (errors != nullptr) errors->Release();
     if (FAILED(hr) || serialized == nullptr) return false;
     out_blob.assign(static_cast<const uint8_t*>(serialized->GetBufferPointer()),
@@ -552,6 +614,22 @@ bool BuildRootSignatureCoverage(const uint8_t* blob, size_t bytes,
                         serialized->GetBufferSize());
     serialized->Release();
     return !out_blob.empty();
+}
+
+extern "C" long BW_PSO_SEH_CALL CoverageSerializeVersionedRootSigBody(void* context) {
+    auto* call = static_cast<CoverageSerializeCall*>(context);
+    if (CoverageSerializeFaultArmed()) {
+        // A write through a null pointer the serializer cannot check: the shape
+        // of the driver fault the guard contains.
+        *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 1;
+    }
+    call->hr = D3D12SerializeVersionedRootSignature(
+        call->desc, call->blob, call->err);
+    return static_cast<long>(call->hr);
+}
+
+void BwPsoSignatureCoverageArmSerializeFault(int32_t armed) {
+    g_coverage_serialize_fault_arm.store(armed != 0 ? 1 : 0, std::memory_order_relaxed);
 }
 
 }  // namespace gpu
