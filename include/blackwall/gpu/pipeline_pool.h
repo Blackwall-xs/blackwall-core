@@ -287,6 +287,72 @@ struct PipelinePoolMachine {
 // reports and the physical RAM `GlobalMemoryStatusEx` answers.
 PipelinePoolMachine QueryPipelinePoolMachine();
 
+// ---------------------------------------------------------------------------
+// Issue #1204: the low-RAM host class
+// ---------------------------------------------------------------------------
+//
+// A host with little physical RAM needs a shorter idle release window, the
+// spare-heap trimmer armed without asking, and a ceiling on the pipeline state
+// bytes the book preload may hold. The class is keyed on the measured host
+// physical RAM and derives all three limits; the switch is class B and accepts
+// auto, on or off (default auto). With off, or on a host that is not low RAM,
+// every derived limit keeps today's constants.
+
+inline constexpr std::string_view kHostMemoryClassEnvVar = "BLACKWALL_HOST_MEMORY_CLASS";
+// A host whose measured physical RAM is below 24 GiB is the low-RAM class. A
+// 16 GiB host reports a little under 16 GiB, and 24 GiB is the next band the
+// pool's RAM sizing uses. Zero (unreadable) stays the standard class.
+inline constexpr uint64_t kHostMemoryLowRamThresholdBytes =
+    24ull * 1024ull * 1024ull * 1024ull;
+// Today's idle release window: the spare-heap trimmer's idle age, in seconds.
+inline constexpr uint32_t kDefaultHostIdleReleaseSeconds = 5;
+// The low-RAM class shortens the idle release window to two seconds.
+inline constexpr uint32_t kLowRamHostIdleReleaseSeconds = 2;
+// Today's held pipeline state byte ceiling is absent (zero, no class ceiling);
+// the low-RAM class holds at most 512 MiB of the pipeline book's shader-bytes
+// proxy.
+inline constexpr uint64_t kDefaultHeldPipelineStateCeilingBytes = 0;
+inline constexpr uint64_t kLowRamHeldPipelineStateCeilingBytes =
+    512ull * 1024ull * 1024ull;
+
+enum class HostMemoryClass : uint8_t { kStandard = 0, kLowRam = 1 };
+// "standard" or "low-ram".
+const char* HostMemoryClassName(HostMemoryClass host_class) noexcept;
+
+enum class HostMemoryClassMode : uint8_t { kAuto = 0, kOn = 1, kOff = 2 };
+// "auto", "on" or "off".
+const char* HostMemoryClassModeName(HostMemoryClassMode mode) noexcept;
+// auto, on or off, case-insensitive; unset, empty or any other value is auto.
+HostMemoryClassMode HostMemoryClassModeFromValue(const char* value);
+// The class the measured RAM describes: low RAM below the threshold.
+HostMemoryClass ClassifyHostMemoryClass(uint64_t physical_ram_bytes) noexcept;
+
+// The derived limits of one run.
+struct HostMemoryClassLimits {
+    HostMemoryClassMode mode = HostMemoryClassMode::kAuto;
+    HostMemoryClass host_class = HostMemoryClass::kStandard;
+    bool armed = false;  // the low-RAM class is applied
+    uint32_t idle_release_seconds = kDefaultHostIdleReleaseSeconds;
+    bool spare_heap_trim_arms = false;
+    uint64_t held_pipeline_state_ceiling_bytes = kDefaultHeldPipelineStateCeilingBytes;
+};
+
+// Pure: on and off ignore the host and derive the low-RAM or today's limits;
+// auto derives today's limits on a standard host and the tightened limits on a
+// low-RAM one. Off on any host is today's constants.
+HostMemoryClassLimits DeriveHostMemoryClassLimits(HostMemoryClassMode mode,
+                                                  uint64_t physical_ram_bytes) noexcept;
+// The same derivation from the switch text, read fresh.
+HostMemoryClassLimits ResolveHostMemoryClassLimits(const char* switch_value,
+                                                   uint64_t physical_ram_bytes);
+// The host's physical RAM from GlobalMemoryStatusEx on Windows, zero elsewhere.
+uint64_t QueryHostPhysicalRamBytes() noexcept;
+// Reads the switch and the host RAM for this process and logs one
+// `[Blackwall][host-memory]` line the first time it resolves.
+HostMemoryClassLimits ResolveHostMemoryClassForProcess();
+// One line naming the class and the derived limits.
+std::string FormatHostMemoryClassLine(const HostMemoryClassLimits& limits);
+
 // The worker count a run gets: an explicit, non-empty `override_value` (the
 // text of `kPipelineWorkersEnvVar`) wins over the machine, with the clamps
 // `PipelineWorkersFromValue` applies; an unreadable override falls to
@@ -1502,6 +1568,9 @@ const char* PipelinePreloadIdentityName(PipelinePreloadIdentity identity) noexce
 struct PreloadCeilingLimits {
     uint32_t card_tenths = kDefaultPreloadCardTenths;
     uint64_t ram_floor_bytes = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
+    // Issue #1204: the low-RAM host class ceiling on the bytes the book holds.
+    // Zero keeps today's behaviour and applies no class ceiling.
+    uint64_t held_state_ceiling_bytes = kDefaultHeldPipelineStateCeilingBytes;
 };
 
 // The raw values of the two ceiling switches, parsed.
@@ -1537,6 +1606,12 @@ public:
     uint64_t admitted_count() const noexcept { return admitted_count_; }
     uint64_t deferred_bytes() const noexcept { return deferred_bytes_; }
     uint64_t deferred_count() const noexcept { return deferred_count_; }
+    // Issue #1204: states the class ceiling refused and the bytes they held.
+    uint64_t held_state_refused() const noexcept { return held_state_refused_; }
+    uint64_t held_state_refused_bytes() const noexcept { return held_state_refused_bytes_; }
+    uint64_t held_state_ceiling_bytes() const noexcept {
+        return limits_.held_state_ceiling_bytes;
+    }
 
     // One line naming the ceiling, what was kept and what was left to load on
     // demand.
@@ -1551,6 +1626,8 @@ private:
     uint64_t admitted_count_ = 0;
     uint64_t deferred_bytes_ = 0;
     uint64_t deferred_count_ = 0;
+    uint64_t held_state_refused_ = 0;
+    uint64_t held_state_refused_bytes_ = 0;
     PreloadStopReason stop_ = PreloadStopReason::kNone;
 };
 

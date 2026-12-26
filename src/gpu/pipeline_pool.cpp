@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -588,6 +589,126 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1204: the low-RAM host class
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string LowerAsciiText(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+}  // namespace
+
+const char* HostMemoryClassName(HostMemoryClass host_class) noexcept {
+    switch (host_class) {
+        case HostMemoryClass::kLowRam: return "low-ram";
+        case HostMemoryClass::kStandard: return "standard";
+    }
+    return "standard";
+}
+
+const char* HostMemoryClassModeName(HostMemoryClassMode mode) noexcept {
+    switch (mode) {
+        case HostMemoryClassMode::kOn: return "on";
+        case HostMemoryClassMode::kOff: return "off";
+        case HostMemoryClassMode::kAuto: return "auto";
+    }
+    return "auto";
+}
+
+HostMemoryClassMode HostMemoryClassModeFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return HostMemoryClassMode::kAuto;
+    const std::string text = LowerAsciiText(value);
+    if (text == "on" || text == "1" || text == "true" || text == "yes") {
+        return HostMemoryClassMode::kOn;
+    }
+    if (text == "off" || text == "0" || text == "false" || text == "no") {
+        return HostMemoryClassMode::kOff;
+    }
+    return HostMemoryClassMode::kAuto;
+}
+
+HostMemoryClass ClassifyHostMemoryClass(uint64_t physical_ram_bytes) noexcept {
+    if (physical_ram_bytes != 0 && physical_ram_bytes < kHostMemoryLowRamThresholdBytes) {
+        return HostMemoryClass::kLowRam;
+    }
+    return HostMemoryClass::kStandard;
+}
+
+HostMemoryClassLimits DeriveHostMemoryClassLimits(HostMemoryClassMode mode,
+                                                  uint64_t physical_ram_bytes) noexcept {
+    HostMemoryClassLimits limits;
+    limits.mode = mode;
+    if (mode == HostMemoryClassMode::kOff) {
+        // Today's constants on every host.
+        limits.host_class = HostMemoryClass::kStandard;
+        limits.armed = false;
+        return limits;
+    }
+    if (mode == HostMemoryClassMode::kOn) {
+        limits.host_class = HostMemoryClass::kLowRam;
+        limits.armed = true;
+    } else {
+        limits.host_class = ClassifyHostMemoryClass(physical_ram_bytes);
+        limits.armed = limits.host_class == HostMemoryClass::kLowRam;
+    }
+    if (limits.armed) {
+        limits.idle_release_seconds = kLowRamHostIdleReleaseSeconds;
+        limits.spare_heap_trim_arms = true;
+        limits.held_pipeline_state_ceiling_bytes = kLowRamHeldPipelineStateCeilingBytes;
+    }
+    return limits;
+}
+
+HostMemoryClassLimits ResolveHostMemoryClassLimits(const char* switch_value,
+                                                   uint64_t physical_ram_bytes) {
+    return DeriveHostMemoryClassLimits(HostMemoryClassModeFromValue(switch_value),
+                                       physical_ram_bytes);
+}
+
+uint64_t QueryHostPhysicalRamBytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) return status.ullTotalPhys;
+#endif
+    return 0;
+}
+
+HostMemoryClassLimits ResolveHostMemoryClassForProcess() {
+    const std::string name(kHostMemoryClassEnvVar);
+    const HostMemoryClassLimits limits =
+        ResolveHostMemoryClassLimits(std::getenv(name.c_str()), QueryHostPhysicalRamBytes());
+    static std::atomic<bool> logged{false};
+    bool expected = false;
+    if (logged.compare_exchange_strong(expected, true)) {
+        const std::string line = FormatHostMemoryClassLine(limits);
+        std::fprintf(stderr, "%s\n", line.c_str());
+        std::fflush(stderr);
+    }
+    return limits;
+}
+
+std::string FormatHostMemoryClassLine(const HostMemoryClassLimits& limits) {
+    char text[256] = {};
+    std::snprintf(text, sizeof(text),
+                  "[Blackwall][host-memory] class=%s switch=%s armed=%d "
+                  "idle_release_seconds=%u spare_heap_trim=%d "
+                  "held_pipeline_state_ceiling_bytes=%llu",
+                  HostMemoryClassName(limits.host_class),
+                  HostMemoryClassModeName(limits.mode), limits.armed ? 1 : 0,
+                  limits.idle_release_seconds, limits.spare_heap_trim_arms ? 1 : 0,
+                  static_cast<unsigned long long>(limits.held_pipeline_state_ceiling_bytes));
+    return std::string(text);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #525: the in-flight compile job cap and the warm-up worker plan
 // ---------------------------------------------------------------------------
 
@@ -902,6 +1023,19 @@ bool WarmStartPreloadCeiling::Admit(uint64_t bytes) {
         ++deferred_count_;
         deferred_bytes_ += bytes;
         return false;
+    }
+    // Issue #1204: the low-RAM host class caps the state the book holds. A
+    // state that would pass the ceiling is refused and counted here; the stop
+    // is not latched, so a later smaller state may still fit.
+    if (limits_.held_state_ceiling_bytes != 0) {
+        const uint64_t ceiling = limits_.held_state_ceiling_bytes;
+        if (admitted_bytes_ > ceiling || bytes > ceiling - admitted_bytes_) {
+            ++held_state_refused_;
+            held_state_refused_bytes_ += bytes;
+            ++deferred_count_;
+            deferred_bytes_ += bytes;
+            return false;
+        }
     }
     admitted_bytes_ += bytes;
     ++admitted_count_;

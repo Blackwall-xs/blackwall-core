@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/pipeline_pool.h"
 
 namespace blackwall::runtime {
 
@@ -52,9 +53,17 @@ public:
     // `[Blackwall][spare-trim]` line to stderr.
     void SetLogSink(LogSink sink);
     uint64_t card_target_bytes() const noexcept { return card_target_bytes_; }
+    // Issue #1204: the host memory class resolved when the pump was built, and
+    // the idle release window it derived (today's 5000 ms unless the low-RAM
+    // class is armed).
+    const gpu::HostMemoryClassLimits& host_memory_limits() const noexcept {
+        return host_memory_limits_;
+    }
+    uint64_t idle_age_ms() const noexcept { return base_.idle_age_ms; }
 
 private:
     uint64_t card_target_bytes_ = 0;
+    gpu::HostMemoryClassLimits host_memory_limits_{};
     gpu::SpareHeapTrimConfig base_{};
     gpu::SpareHeapTrimmer trimmer_;
 };
