@@ -2350,6 +2350,9 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
     // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
     if (presented) blackwall::runtime::FrameStallNotePresented();
+    // Issue #1109: the same one relaxed increment counts the presented frame
+    // for the memory and frame snapshot the first device removal publishes.
+    if (presented) g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
     // Issue #747: a refused present is published to the child-process run-state
     // page. A presented frame is published by InputEvidenceNotePresentedFrame on
     // the present paths that call it, and by the queue present path directly.
@@ -31585,6 +31588,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     blackwall::input::InputEvidenceNotePresentedFrame();
     // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
     blackwall::runtime::FrameStallNotePresented();
+    // Issue #1109: and the removal snapshot's presented frame count.
+    g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);

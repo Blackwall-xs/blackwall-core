@@ -160,6 +160,19 @@ struct BootReportInfo {
     uint64_t frames_presented = 0;
     bool has_max_frames_stops = false;
     uint64_t max_frames_stops = 0;
+    // Issue #1109: the memory and frame snapshot the boot report carries in
+    // its additive `device_removal` object, set only when the document carried
+    // one so an older fixture keeps its shape.
+    bool has_device_removal = false;
+    uint64_t removal_tracked_gpu_bytes = 0;
+    uint64_t removal_gpu_budget_bytes = 0;
+    uint64_t removal_gpu_usage_bytes = 0;
+    uint64_t removal_peak_commit_bytes = 0;
+    uint64_t removal_rss_bytes = 0;
+    uint64_t removal_frames_presented = 0;
+    uint64_t removal_in_flight_compiles = 0;
+    uint64_t removal_ms_since_boot = 0;
+    uint64_t removal_compiles_created = 0;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.
