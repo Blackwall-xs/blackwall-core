@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,7 @@ using blackwall::diagnose::ArtifactSummary;
 using blackwall::diagnose::BootOutcome;
 using blackwall::diagnose::BuildDiagnoseBootArgs;
 using blackwall::diagnose::BuildDiagnoseReport;
+using blackwall::diagnose::DiagnoseFromRunDirectory;
 using blackwall::diagnose::DiagnoseOptions;
 using blackwall::diagnose::DiagnoseReport;
 using blackwall::diagnose::FormatDiagnoseJson;
@@ -1731,6 +1734,209 @@ void TestUncleanEndMarkerMalformed() {
     SX_REQUIRE(markdown.find("Unclean end") == std::string::npos);
 }
 
+int CallDiagnoseCommand(const std::vector<std::string>& args);
+
+// Issue #1200: the offline diagnose entry classifies one saved run directory
+// per row of the rule table, names a missing boot report and a malformed crash
+// record, and refuses an empty directory.
+void TestOfflineDiagnoseFromRunDirectory() {
+    const std::filesystem::path base =
+        std::filesystem::temp_directory_path() / "blackwall_offline_diagnose";
+    auto prepare = [&base](const std::string& name) {
+        const std::filesystem::path dir = base / name;
+        std::error_code error;
+        std::filesystem::remove_all(dir, error);
+        std::filesystem::create_directories(dir, error);
+        SX_REQUIRE(!error);
+        return dir;
+    };
+    auto write = [](const std::filesystem::path& path, const std::string& text) {
+        std::error_code parent_error;
+        std::filesystem::create_directories(path.parent_path(), parent_error);
+        SX_REQUIRE(!parent_error);
+        std::ofstream out(path, std::ios::binary);
+        out << text;
+        out.close();
+        SX_REQUIRE(out.good());
+    };
+    const std::string clean_report =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"clean\","
+        "\"fault_class\":\"none\",\"fault\":null,\"fault_code\":null,"
+        "\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+
+    // Device removed: the boot report carries the removal flag and reason.
+    {
+        const std::filesystem::path dir = prepare("device_removed");
+        write(dir / "boot-report.json",
+              "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"host-fault\","
+              "\"fault_class\":\"other\",\"fault\":null,\"fault_code\":null,"
+              "\"device_lost\":true,\"device_lost_reason\":\"removed\"}");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.matched);
+        SX_REQUIRE(result.report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.report.crash_classification.events.size() == 1u);
+        SX_REQUIRE(result.report.crash_classification.events[0].row == 1u);
+        const std::string json = FormatDiagnoseJson(result.report);
+        SX_REQUIRE(json.find("\"crash_classification\":{\"class\":\"device-removed\","
+                             "\"confidence\":\"high\"") != std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(result.report)
+                       .find("**Crash class.** `device-removed` (confidence high): "
+                             "device-lost flag (reason removed)") != std::string::npos);
+
+        // The command entry writes the same JSON and Markdown into --out.
+        const std::filesystem::path out = prepare("device_removed_out");
+        std::vector<std::string> args = {"blackwall", "diagnose", "--from-run",
+                                         dir.generic_string(), "--out",
+                                         out.generic_string()};
+        std::vector<char*> argv;
+        for (std::string& arg : args) argv.push_back(arg.data());
+        SX_REQUIRE(RunDiagnoseCommand(static_cast<int>(argv.size()), argv.data()) == 0);
+        std::ifstream in(out / "diagnose.json", std::ios::binary);
+        const std::string written((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+        SX_REQUIRE(written == json + "\n");
+        SX_REQUIRE(std::filesystem::exists(out / "diagnose.md"));
+    }
+
+    // Out of memory: the newest crash evidence record carries the code.
+    {
+        const std::filesystem::path dir = prepare("out_of_memory");
+        write(dir / "boot-report.json", clean_report);
+        write(dir / "dumps" / "blackwall-crash-evidence-1-100-unhandled.json",
+              "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+              "\"exception\":{\"code\":\"0xc0000017\",\"name\":\"STATUS_NO_MEMORY\"},"
+              "\"fault\":{\"address_class\":\"unknown\"},\"dump_written\":false,"
+              "\"frames\":[],\"switches\":[]}");
+        write(dir / "dumps" / "blackwall-crash-evidence-1-200-unhandled.json",
+              "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+              "\"exception\":{\"code\":\"0xc0000017\",\"name\":\"STATUS_NO_MEMORY\"},"
+              "\"fault\":{\"address_class\":\"unknown\"},\"dump_written\":false,"
+              "\"frames\":[],\"switches\":[]}");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.report.crash_classification.events.size() == 1u);
+        SX_REQUIRE(result.report.crash_classification.events[0].row == 4u);
+        SX_REQUIRE(FormatDiagnoseMarkdown(result.report)
+                       .find("`out-of-memory` (confidence high): code 0xc0000017") !=
+                   std::string::npos);
+    }
+
+    // Access violation: the boot report fault code names the class.
+    {
+        const std::filesystem::path dir = prepare("access_violation");
+        write(dir / "boot-report.json",
+              "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"guest-fault\","
+              "\"fault_class\":\"access-violation\",\"fault\":\"ACCESS_VIOLATION\","
+              "\"fault_code\":\"0xC0000005\",\"device_lost\":false,"
+              "\"device_lost_reason\":\"none\"}");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.crash_class ==
+                   CrashClass::AccessViolation);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.report.crash_classification.events.size() == 1u);
+        SX_REQUIRE(result.report.crash_classification.events[0].row == 6u);
+    }
+
+    // Stall: the boot report exit class names the hang or watchdog row.
+    {
+        const std::filesystem::path dir = prepare("stall");
+        write(dir / "boot-report.json",
+              "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"stall\","
+              "\"fault_class\":\"none\",\"fault\":null,\"fault_code\":null,"
+              "\"device_lost\":false,\"device_lost_reason\":\"none\"}");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.crash_class ==
+                   CrashClass::HangOrWatchdog);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.report.crash_classification.evidence == "boot class stall");
+        SX_REQUIRE(result.report.crash_classification.events[0].row == 8u);
+    }
+
+    // Clean exit: the offline path prints the clean-exit row the live path
+    // keeps out of its report.
+    {
+        const std::filesystem::path dir = prepare("clean_exit");
+        write(dir / "boot-report.json", clean_report);
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.matched);
+        SX_REQUIRE(result.report.crash_classification.crash_class == CrashClass::CleanExit);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.report.crash_classification.events.size() == 1u);
+        SX_REQUIRE(result.report.crash_classification.events[0].row == 12u);
+        SX_REQUIRE(FormatDiagnoseJson(result.report)
+                       .find("\"class\":\"clean-exit\"") != std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(result.report)
+                       .find("**Crash class.** `clean-exit` (confidence high)") !=
+                   std::string::npos);
+    }
+
+    // The optional run-evidence record folds a device-lost flag the boot
+    // report did not state.
+    {
+        const std::filesystem::path dir = prepare("run_evidence_flag");
+        write(dir / "boot-report.json", clean_report);
+        write(dir / "run-evidence.json",
+              "{\"schema\":\"blackwall.playability.evidence/1\",\"title_id\":\"synthetic\","
+              "\"tier\":\"60fps\",\"boot_report\":{\"exit_class\":\"clean\","
+              "\"device_lost\":true,\"fault\":null}}");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(result.ok);
+        SX_REQUIRE(result.report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.report.crash_classification.confidence == CrashConfidence::Medium);
+    }
+
+    // Empty directory: refused with a usage exit and a named reason.
+    {
+        const std::filesystem::path dir = prepare("empty");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(result.exit_code == 2);
+        SX_REQUIRE(result.error.find("holds no run artifacts") != std::string::npos);
+        SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "--from-run",
+                                        dir.generic_string()}) == 2);
+    }
+
+    // Missing boot report: refused with a named reason.
+    {
+        const std::filesystem::path dir = prepare("missing_boot_report");
+        write(dir / "blackwall-unclean-end.marker",
+              "schema=blackwall.unclean-end/1\n"
+              "boot_id=0x0123456789abcdef\n"
+              "started_unix_ms=1700000000000\n"
+              "safe_mode=0\n");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(result.exit_code == 1);
+        SX_REQUIRE(result.error == "missing boot report: boot-report.json");
+        SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "--from-run",
+                                        dir.generic_string()}) == 1);
+    }
+
+    // Malformed crash evidence record: refused with the file name and reason.
+    {
+        const std::filesystem::path dir = prepare("malformed_crash_record");
+        write(dir / "boot-report.json", clean_report);
+        write(dir / "crash-evidence.json", "{not json");
+        const auto result = DiagnoseFromRunDirectory(dir.generic_string());
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(result.exit_code == 1);
+        SX_REQUIRE(result.error.find("malformed crash evidence record crash-evidence.json") !=
+                   std::string::npos);
+        SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "--from-run",
+                                        dir.generic_string()}) == 1);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(base, cleanup_error);
+}
+
 int CallDiagnoseCommand(const std::vector<std::string>& args) {
     std::vector<std::string> owned = args;
     std::vector<char*> argv;
@@ -1782,6 +1988,7 @@ int main() {
     TestUncleanEndMarkerMissing();
     TestUncleanEndMarkerValid();
     TestUncleanEndMarkerMalformed();
+    TestOfflineDiagnoseFromRunDirectory();
     TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }
