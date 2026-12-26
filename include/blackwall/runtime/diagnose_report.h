@@ -321,6 +321,26 @@ void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
 // report path appends `--report <path>`; empty appends nothing.
 std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
 
+// Issue #1200: the result of classifying a saved run directory offline. The
+// boot report is required; the newest crash-evidence record, the unclean-end
+// marker and the run-evidence record are optional, and an unparsable one is
+// refused with its file name and the reason instead of being guessed.
+struct DiagnoseOfflineResult {
+    bool ok = false;
+    int exit_code = 1;  // 0 ok, 1 missing or unparsable artifact, 2 empty directory
+    std::string error;  // named reason, empty when ok
+    DiagnoseReport report;
+};
+
+// Reads one saved run directory and classifies its crash evidence through the
+// same rule table the live diagnose path calls. Device free: file reads only.
+DiagnoseOfflineResult DiagnoseFromRunDirectory(const std::string& run_dir);
+
+// The offline diagnose entry: `blackwall diagnose --from-run DIR [--out DIR]`.
+// Prints the same JSON document and Markdown report the live path formats and
+// optionally writes them into --out. Answers the process exit code.
+int RunDiagnoseFromRunCommand(int argc, char** argv);
+
 // The report as one JSON document (no trailing newline).
 std::string FormatDiagnoseJson(const DiagnoseReport& report);
 

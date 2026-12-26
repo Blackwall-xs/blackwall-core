@@ -135,6 +135,36 @@ function, and the report keeps that run's JSON and Markdown byte-identical to
 the pre-#758 output by emitting nothing. A malformed record folds nothing, so
 the same rule applies and the command still exits 0.
 
+## Offline classification from a saved run directory (issue #1200)
+
+`blackwall diagnose --from-run DIR [--out DIR]` classifies a saved run
+directory without booting anything. It reads these artifacts from `DIR`:
+
+| Artifact | File in `DIR` | Required |
+| :--- | :--- | :--- |
+| Boot report | `boot-report.json` (`blackwall.boot-report/1`) | yes |
+| Crash evidence record | `crash-evidence.json`, or the newest `blackwall-crash-evidence-*.json` in `DIR` or `DIR/dumps` | no |
+| Unclean-end marker | `blackwall-unclean-end.marker` (`blackwall.unclean-end/1`) | no |
+| Run evidence record | `run-evidence.json` or `evidence.json` (`blackwall.playability.evidence/1`) | no |
+
+The offline entry fills the same `CrashClassificationInput` the live path uses,
+calls `ClassifyCrashEvidence`, and prints the same `crash_classification` JSON
+members (`class`, `confidence`, `evidence`, `events`) and the same Markdown
+lines (`**Crash class.**`, `**Crash classes.**`) the live report formats. The
+JSON document and Markdown report are written to stdout, and with `--out DIR`
+they are also written to `DIR/diagnose.json` and `DIR/diagnose.md`. Unlike the
+live path, the offline path prints the `clean-exit` row so a saved clean run
+still shows its answer.
+
+A missing boot report, a malformed boot report, a malformed crash evidence
+record, a malformed unclean-end marker or a malformed run-evidence record exits
+non-zero (`1`) and names the artifact and the reason on stderr. A directory
+that exists but holds none of the artifacts above is refused with exit `2`.
+The run-evidence record is read additively: its `boot_report.device_lost` flag
+fills a device-lost state the boot report did not state, and its `exit_class`
+fills an absent boot exit class. A missing optional artifact is never guessed
+into evidence.
+
 ## What the table does not do
 
 - It does not read a log for a title name, a store, a package or a guest
