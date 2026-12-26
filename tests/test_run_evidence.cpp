@@ -2252,6 +2252,9 @@ void TestFinalizeChildRunEvidenceRecord() {
 // Issue #926: the page layout version 3 carries the guest input counters and
 // the fixed save-counter block; a version mismatch reads as absent, and the
 // guest input and save paths mirror their counters while the page is armed.
+// Issue #1110: layout version 4 appends the device-removal stop counters after
+// the seqlock, so version 3 now reads as absent and the stop note mirrors the
+// first removal reason.
 // Issue #924: the sibling artifact path beside a live evidence record is
 // derived from the record's own name, and the sibling arming helper fills the
 // AV-sync producer, audio fold, input and save switches only when the caller
@@ -2424,6 +2427,10 @@ void TestChildRunStateGuestCounters() {
     page.SetVersionForTest(3);
     blackwall::runtime::ChildRunStateResetForTest();
     blackwall::runtime::ChildRunStateMarkReady();
+    SX_REQUIRE(!page.Read().present);
+    page.SetVersionForTest(4);
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
     SX_REQUIRE(page.Read().present);
 
     blackwall::input::InputEvidenceNoteDeviceConnected(blackwall::input::InputKind::Gamepad);
@@ -2459,6 +2466,16 @@ void TestChildRunStateGuestCounters() {
     SX_REQUIRE(snapshot.save.readback_ok);
     SX_REQUIRE(snapshot.save.restart_ok);
     SX_REQUIRE(!snapshot.save.restart_cross_process);
+    SX_REQUIRE(snapshot.device_lost_stops == 0);
+    SX_REQUIRE(snapshot.device_lost_hresult == 0);
+
+    // Issue #1110: the first device-removal stop notes its reason, a later
+    // stop counts but keeps the first reason.
+    blackwall::runtime::ChildRunStateNoteDeviceLostStop(static_cast<int32_t>(0x887A0005u));
+    blackwall::runtime::ChildRunStateNoteDeviceLostStop(static_cast<int32_t>(0x887A0006u));
+    const ChildRunStateSnapshot stop_snapshot = page.Read();
+    SX_REQUIRE(stop_snapshot.device_lost_stops == 2);
+    SX_REQUIRE(stop_snapshot.device_lost_hresult == static_cast<int32_t>(0x887A0005u));
 
     const blackwall::input::InputEvidenceSnapshot input_snapshot =
         blackwall::input::SnapshotInputEvidenceForChild(snapshot);

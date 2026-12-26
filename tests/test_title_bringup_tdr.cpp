@@ -740,6 +740,28 @@ int TestTdrCapture() {
     SX_CHECK_EQ(D3D12XboxFormatTdrDiagnostics(device, short_text, sizeof(short_text)), needed);
     SX_CHECK_EQ(std::strlen(short_text), sizeof(short_text) - 1u);
 
+    // Issue #1110: the removal latch raises the device-removal stop only behind
+    // the class B switch. With the switch unset the stop counters stay zero;
+    // armed, one later removal report raises exactly one stop request naming
+    // the removal reason. This runs last because it adds one removal report.
+    D3D12XBOX_FRAME_CAP_STATS cap_off{};
+    SX_CHECK_EQ(D3D12XboxGetFrameCapStats(&cap_off), 0);
+    SX_CHECK_EQ(cap_off.DeviceLostStops, uint64_t{0});
+    SX_CHECK_EQ(cap_off.DeviceLostHresult, int32_t{0});
+    const char* saved_stop_switch = std::getenv("BLACKWALL_STOP_ON_DEVICE_REMOVAL");
+    const bool had_stop_switch = saved_stop_switch != nullptr;
+    const std::string saved_stop_value = had_stop_switch ? saved_stop_switch : "";
+    _putenv_s("BLACKWALL_STOP_ON_DEVICE_REMOVAL", "1");
+    BlackwallResetFrameCapForTest();
+    (void)D3D12XboxDispatchCompute(device, compute_pso, 1, 1, 1, constants, 2, values,
+                                   sizeof(values));
+    D3D12XBOX_FRAME_CAP_STATS cap_on{};
+    SX_CHECK_EQ(D3D12XboxGetFrameCapStats(&cap_on), 0);
+    SX_CHECK_EQ(cap_on.DeviceLostStops, uint64_t{1});
+    SX_CHECK_EQ(cap_on.DeviceLostHresult, static_cast<int32_t>(0x887A0005u));
+    _putenv_s("BLACKWALL_STOP_ON_DEVICE_REMOVAL", saved_stop_value.c_str());
+    BlackwallResetFrameCapForTest();
+
     using ReleaseFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
     GuestSlot<ReleaseFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);

@@ -2021,7 +2021,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         last_boot_report_.max_frames_stops = child_run_state.max_frames_stops;
         std::cout << "[Blackwall][child-run-state] present=yes frames_presented="
                   << child_run_state.frames_presented
-                  << " frames_refused=" << child_run_state.frames_refused << std::endl;
+                  << " frames_refused=" << child_run_state.frames_refused
+                  << " device_lost_stops=" << child_run_state.device_lost_stops << std::endl;
     } else if (child_run_state_created) {
         std::cout << "[Blackwall][child-run-state] present=no" << std::endl;
     }
