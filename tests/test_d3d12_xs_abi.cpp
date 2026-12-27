@@ -23,6 +23,7 @@
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/pipeline_pool.h"
@@ -55,6 +56,8 @@
 #include <d3d12.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <cstdio>
+#include <io.h>
 #endif
 
 // Issue #936: a counting allocator for the non-throwing proxy slot test. The
@@ -743,9 +746,13 @@ int RunComVtableParity() {
     D3D12_HEAP_PROPERTIES target_heap{};
     target_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     void* target = nullptr;
+    // Issue #1194: a successful creation never reaches the latch helper, so the
+    // failed-creation counter the [STATS] line carries stays where it was.
+    const uint64_t create_failures_before = D3D12XboxGetResourceCreateFailureCount();
     ASSERT_OK((CallSlot(device, kDevCreateCommittedResource, &target_heap, uintptr_t{0},
                         &target_desc, uintptr_t{D3D12_RESOURCE_STATE_RENDER_TARGET},
                         static_cast<void*>(nullptr), static_cast<void*>(nullptr), &target)));
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateFailureCount(), create_failures_before);
     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
     rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtv_heap_desc.NumDescriptors = 1;
@@ -1382,6 +1389,120 @@ int RunDescriptorHandleRefusalProbe() {
     SX_CHECK_EQ(std::string(field), std::string("deschandle_refused=1234567890 "));
     FormatDescriptorHandleRefusedStatsField(nullptr, 0, 5);
     SX_CHECK_EQ(D3D12XboxGetDescriptorHandleRefusalCount(), uint64_t{0});
+    return 0;
+}
+
+// Captures what the shim writes to stderr for one call, so the resource-creation
+// latch log line can be checked for its text and its count.
+template <typename Fn>
+std::string CaptureLatchStderr(Fn&& run) {
+    std::fflush(stderr);
+    const int saved_fd = _dup(_fileno(stderr));
+    char path[64];
+    std::snprintf(path, sizeof(path), "bw_rc_latch_%ld.txt", static_cast<long>(_getpid()));
+    std::FILE* file = nullptr;
+    if (fopen_s(&file, path, "w+") != 0) file = nullptr;
+    if (saved_fd < 0 || file == nullptr) return {};
+    _dup2(_fileno(file), _fileno(stderr));
+    run();
+    std::fflush(stderr);
+    _dup2(saved_fd, _fileno(stderr));
+    _close(saved_fd);
+    std::string out;
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    if (size > 0) {
+        out.resize(static_cast<size_t>(size));
+        std::fseek(file, 0, SEEK_SET);
+        out.resize(std::fread(&out[0], 1, out.size(), file));
+    }
+    std::fclose(file);
+    std::remove(path);
+    return out;
+}
+
+// Issue #1194: the resource-creation removal latch, device free. The latch seam
+// takes the call name, the failure code and the removal reason a host device
+// would have answered, so the latch, the single log line, the counted failure
+// and the published device removal are checked without a device.
+int RunResourceCreateRemovalLatchProbe() {
+    // The [STATS] line formatter matches the contract.
+    char stats_fields[96] = {};
+    FormatResourceCreateRemovalStatsFields(stats_fields, sizeof(stats_fields), 3, 2);
+    SX_CHECK_EQ(std::string(stats_fields),
+                std::string("res_create_failures=3 res_create_removals=2 "));
+    FormatResourceCreateRemovalStatsFields(stats_fields, sizeof(stats_fields), 0, 0);
+    SX_CHECK_EQ(std::string(stats_fields),
+                std::string("res_create_failures=0 res_create_removals=0 "));
+    FormatResourceCreateRemovalStatsFields(nullptr, 0, 1, 1);
+
+    // The one log line names the call, the failure code and the removal code.
+    char line[192] = {};
+    FormatResourceCreateRemovalLog(line, sizeof(line), "CreateCommittedResource", 0x887A0005u,
+                                   0x887A0005u);
+    const std::string text(line);
+    SX_CHECK(text.find("CreateCommittedResource") != std::string::npos);
+    SX_CHECK(text.find("hr=0x887A0005") != std::string::npos);
+    SX_CHECK(text.find("reason=0x887A0005") != std::string::npos);
+    FormatResourceCreateRemovalLog(nullptr, 0, "CreatePlacedResource", 1, 2);
+
+    blackwall::gpu::ResetDeviceRemovalState();
+    blackwall::gpu::DeviceRemovalStateFixed before;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&before);
+    SX_CHECK(before.readable);
+    SX_CHECK(!before.removed);
+
+    const uint64_t failures_before = D3D12XboxGetResourceCreateFailureCount();
+    const uint64_t removals_before = D3D12XboxGetResourceCreateRemovalCount();
+
+    // One failed committed creation with a device-removal reason: one counted
+    // failure, one counted removal, one latch, one log line naming the call.
+    int32_t status = -1;
+    const std::string captured = CaptureLatchStderr([&] {
+        status = D3D12XboxNoteResourceCreateFailure(
+            "CreateCommittedResource", static_cast<int32_t>(0x887A0005u),
+            static_cast<int32_t>(0x887A0005u));
+    });
+    SX_CHECK_EQ(status, int32_t{0});
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateFailureCount(), failures_before + 1);
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateRemovalCount(), removals_before + 1);
+    SX_CHECK_EQ(static_cast<size_t>(std::count(captured.begin(), captured.end(), '\n')),
+                size_t{1});
+    SX_CHECK(captured.find("CreateCommittedResource") != std::string::npos);
+    SX_CHECK(captured.find("hr=0x887A0005") != std::string::npos);
+    SX_CHECK(captured.find("reason=0x887A0005") != std::string::npos);
+
+    blackwall::gpu::DeviceRemovalStateFixed latched;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
+    SX_CHECK(latched.readable);
+    SX_CHECK(latched.removed);
+    SX_CHECK_EQ(latched.hresult, static_cast<int32_t>(0x887A0005u));
+
+    // A second failed creation with another removal reason counts its own
+    // failure and removal, but the latch keeps the first reason and a plain
+    // failed creation with a zero reason latches nothing and logs nothing.
+    const std::string second = CaptureLatchStderr([&] {
+        status = D3D12XboxNoteResourceCreateFailure(
+            "CreateResourceAtAddressX", static_cast<int32_t>(0x887A0005u),
+            static_cast<int32_t>(0x887A0006u));
+    });
+    SX_CHECK_EQ(status, int32_t{0});
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateFailureCount(), failures_before + 2);
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateRemovalCount(), removals_before + 2);
+    SX_CHECK(second.find("CreateResourceAtAddressX") != std::string::npos);
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
+    SX_CHECK_EQ(latched.hresult, static_cast<int32_t>(0x887A0005u));
+
+    const std::string plain = CaptureLatchStderr([&] {
+        status = D3D12XboxNoteResourceCreateFailure(
+            "CreatePlacedResource", static_cast<int32_t>(0x8007000Eu), int32_t{0});
+    });
+    SX_CHECK_EQ(status, int32_t{0});
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateFailureCount(), failures_before + 3);
+    SX_CHECK_EQ(D3D12XboxGetResourceCreateRemovalCount(), removals_before + 2);
+    SX_CHECK(plain.empty());
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
+    SX_CHECK_EQ(latched.hresult, static_cast<int32_t>(0x887A0005u));
     return 0;
 }
 
@@ -2582,6 +2703,8 @@ int main() {
     if (RunConsoleSamplerSlotDecodeDeviceFree() != 0) return 1;
     // Issue #1103: the device-free refused-handle stats field and getter.
     if (RunDescriptorHandleRefusalProbe() != 0) return 1;
+    // Issue #1194: the device-free resource-creation removal latch probe.
+    if (RunResourceCreateRemovalLatchProbe() != 0) return 1;
 
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
 #if defined(_WIN32)
