@@ -202,7 +202,12 @@ def _subset(names, labels, total):
     }
 
 
-def select_targets(paths, root="."):
+def event_requires_full_suite(event_name):
+    """True when the CI event must run the full suite (anything but a PR)."""
+    return bool(event_name) and event_name != "pull_request"
+
+
+def select_targets(paths, root=".", event_name=None):
     """Return the selection document for one list of changed paths."""
     cmake_path = os.path.join(root, "CMakeLists.txt")
     with open(cmake_path, "r", encoding="utf-8") as handle:
@@ -212,6 +217,8 @@ def select_targets(paths, root="."):
     total = len(windows)
     if failures:
         return _full("CMakeLists label parse failure", total)
+    if event_requires_full_suite(event_name):
+        return _full("non-pull-request event: %s" % event_name, total)
     if not paths:
         return _full("empty change set", total)
     headers = discover_headers(root)
@@ -289,17 +296,21 @@ def main(argv=None):
     if args.files_from:
         with open(args.files_from, "r", encoding="utf-8") as handle:
             paths = [line.strip() for line in handle if line.strip()]
+        event_name = None
     else:
+        event_name = os.environ.get("EVENT_NAME", "")
         paths = classify_docs_only.changed_files(
-            os.environ.get("EVENT_NAME", ""),
+            event_name,
             os.environ.get("BASE_SHA", ""),
             os.environ.get("PUSH_BEFORE", ""),
             os.environ.get("GITHUB_SHA", ""),
         )
-    if paths is None:
+    if event_requires_full_suite(event_name):
+        result = select_targets([], args.root, event_name=event_name)
+    elif paths is None:
         result = _full("unusable change set", 0)
     else:
-        result = select_targets(paths, args.root)
+        result = select_targets(paths, args.root, event_name=event_name)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(result, handle, indent=2, sort_keys=True)

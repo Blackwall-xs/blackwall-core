@@ -479,6 +479,21 @@ class TestCtestTargetSelector(unittest.TestCase):
         self.assertEqual(result["selection"], "subset")
         self.assertEqual(result["tests"], ["test_version"])
 
+    def test_non_pull_request_events_force_the_full_suite(self):
+        for event in ("push", "workflow_dispatch", "schedule"):
+            with self.subTest(event=event):
+                result = select_ctest_targets.select_targets(
+                    ["tests/test_version.cpp"], REPO_ROOT, event_name=event
+                )
+                self.assertEqual(result["selection"], "full")
+                self.assertEqual(result["cpu_regex"], "")
+                self.assertEqual(result["gpu_regex"], "")
+                self.assertEqual(result["count"], result["total"])
+        narrowed = select_ctest_targets.select_targets(
+            ["tests/test_version.cpp"], REPO_ROOT, event_name="pull_request"
+        )
+        self.assertEqual(narrowed["selection"], "subset")
+
     def test_docs_and_reports_are_ignored_beside_a_code_change(self):
         result = select_ctest_targets.select_targets(
             ["docs/TESTING.md", "reports/pr1216-fix.md", "src/gpu/coherence.cpp"],
@@ -546,6 +561,33 @@ class TestCtestTargetSelector(unittest.TestCase):
             with open(document, encoding="utf-8") as handle:
                 written = json.load(handle)
             self.assertEqual(written["tests"], ["test_version"])
+
+    def test_push_event_cli_writes_full_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, "github-output.txt")
+            document = os.path.join(directory, "selection.json")
+            previous = {name: os.environ.get(name)
+                        for name in ("GITHUB_OUTPUT", "EVENT_NAME")}
+            os.environ["GITHUB_OUTPUT"] = output
+            os.environ["EVENT_NAME"] = "push"
+            try:
+                code = select_ctest_targets.main(
+                    ["--json", document, "--root", REPO_ROOT]
+                )
+            finally:
+                for name, value in previous.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+            self.assertEqual(code, 0)
+            with open(output, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("selection=full\n", text)
+            with open(document, encoding="utf-8") as handle:
+                written = json.load(handle)
+            self.assertEqual(written["selection"], "full")
+            self.assertEqual(written["count"], written["total"])
 
     def test_workflow_uses_the_selector_and_partial_skip_check(self):
         with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
