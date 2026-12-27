@@ -71,6 +71,19 @@ jobs:
         id: changes
         uses: ./.github/actions/classify-docs-only
 
+      # Issue #1217: pull requests with a narrow change set run only the CTest
+      # targets whose test source includes the changed header. Main pushes,
+      # workflow_dispatch, broad shared/runtime/shim changes and anything the
+      # selector cannot place safely keep the full suite.
+      - name: Select PR CTest targets from the changed files
+        id: selection
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python tools/select_ctest_targets.py --json ctest-selection.json
+
       - name: Run sccache-cache
         if: steps.changes.outputs.docs_only != 'true'
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -100,14 +113,28 @@ jobs:
         id: ctest
         if: steps.changes.outputs.docs_only != 'true'
         shell: bash
+        env:
+          CTEST_SELECTION: ${{ steps.selection.outputs.selection }}
+          CTEST_CPU_REGEX: ${{ steps.selection.outputs.cpu_regex }}
+          CTEST_GPU_REGEX: ${{ steps.selection.outputs.gpu_regex }}
         run: |
           status=0
-          ctest --test-dir build -L cpu --output-on-failure --output-junit ctest-cpu.xml || status=$?
-          cp build/ctest-cpu.xml ctest-cpu.xml
-          test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-cpu.log
-          ctest --test-dir build -L gpu --output-on-failure --output-junit ctest-gpu.xml || status=$?
-          cp build/ctest-gpu.xml ctest-gpu.xml
-          test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-gpu.log
+          cpu_args=()
+          gpu_args=()
+          if [ "$CTEST_SELECTION" = "subset" ]; then
+            cpu_args=(-R "$CTEST_CPU_REGEX")
+            gpu_args=(-R "$CTEST_GPU_REGEX")
+          fi
+          if [ "$CTEST_SELECTION" != "subset" ] || [ -n "$CTEST_CPU_REGEX" ]; then
+            ctest --test-dir build -L cpu "${cpu_args[@]}" --output-on-failure --output-junit ctest-cpu.xml || status=$?
+            cp build/ctest-cpu.xml ctest-cpu.xml
+            test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-cpu.log
+          fi
+          if [ "$CTEST_SELECTION" != "subset" ] || [ -n "$CTEST_GPU_REGEX" ]; then
+            ctest --test-dir build -L gpu "${gpu_args[@]}" --output-on-failure --output-junit ctest-gpu.xml || status=$?
+            cp build/ctest-gpu.xml ctest-gpu.xml
+            test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-gpu.log
+          fi
           exit "$status"
 
       # Issue #858: compare the skip markers of both sets against the documented
@@ -117,9 +144,15 @@ jobs:
       - name: Check the CTest skip budget and write duration evidence
         if: always() && steps.ctest.outcome != 'skipped'
         shell: bash
+        env:
+          CTEST_SELECTION: ${{ steps.selection.outputs.selection }}
         run: |
-          python tools/check_ctest_skips.py \
-            --log ctest-cpu.log --log ctest-gpu.log \
+          log_args=()
+          if [ -f ctest-cpu.log ]; then log_args+=(--log ctest-cpu.log); fi
+          if [ -f ctest-gpu.log ]; then log_args+=(--log ctest-gpu.log); fi
+          partial_args=()
+          if [ "$CTEST_SELECTION" = "subset" ]; then partial_args+=(--partial); fi
+          python tools/check_ctest_skips.py "${log_args[@]}" "${partial_args[@]}" \
             --report ctest-skip-report.json \
             --durations ctest-durations.json
 
@@ -150,6 +183,7 @@ jobs:
         with:
           name: windows-ctest-evidence
           path: |
+            ctest-selection.json
             ctest-cpu.xml
             ctest-gpu.xml
             ctest-cpu.log
