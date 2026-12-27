@@ -40,3 +40,4 @@ EXPORTS
     XAudio2VoiceSetFilterParameters @36
     XAudio2VoiceGetOutputVoices @37
     XAudio2VoiceSetOutputVoices @38
+    BlackwallXAudio2GuestEffectBlock @39
