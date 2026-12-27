@@ -41,10 +41,14 @@ void TestModeSpellings() {
     SX_REQUIRE(HostMemoryClassModeFromValue("ON") == HostMemoryClassMode::kOn);
     SX_REQUIRE(HostMemoryClassModeFromValue("1") == HostMemoryClassMode::kOn);
     SX_REQUIRE(HostMemoryClassModeFromValue("true") == HostMemoryClassMode::kOn);
+    SX_REQUIRE(HostMemoryClassModeFromValue("yes") == HostMemoryClassMode::kOn);
+    SX_REQUIRE(HostMemoryClassModeFromValue("YES") == HostMemoryClassMode::kOn);
     SX_REQUIRE(HostMemoryClassModeFromValue("off") == HostMemoryClassMode::kOff);
     SX_REQUIRE(HostMemoryClassModeFromValue("OFF") == HostMemoryClassMode::kOff);
     SX_REQUIRE(HostMemoryClassModeFromValue("0") == HostMemoryClassMode::kOff);
     SX_REQUIRE(HostMemoryClassModeFromValue("false") == HostMemoryClassMode::kOff);
+    SX_REQUIRE(HostMemoryClassModeFromValue("no") == HostMemoryClassMode::kOff);
+    SX_REQUIRE(HostMemoryClassModeFromValue("NO") == HostMemoryClassMode::kOff);
     SX_REQUIRE(HostMemoryClassModeFromValue("unknown") == HostMemoryClassMode::kAuto);
     SX_REQUIRE(std::string(HostMemoryClassName(HostMemoryClass::kStandard)) == "standard");
     SX_REQUIRE(std::string(HostMemoryClassName(HostMemoryClass::kLowRam)) == "low-ram");
@@ -136,6 +140,34 @@ void TestBookHoldRefusesStateAboveClassCeiling() {
     SX_REQUIRE(ceiling.held_state_refused_bytes() == 701u);
 }
 
+void TestInRunPlanKeepsScanningAfterClassCeilingRefusal() {
+    auto make_entry = [](uint64_t key, uint64_t bytes) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = bytes;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x1204ull);
+        return entry;
+    };
+    const std::vector<PipelineBookEntry> book = {
+        make_entry(0x12041ull, 600),
+        make_entry(0x12042ull, 600),
+        make_entry(0x12043ull, 300),
+    };
+    PreloadCeilingLimits limits;
+    limits.held_state_ceiling_bytes = 1000;
+    WarmStartPreloadCeiling ceiling(limits, PreloadMemoryFacts{});
+    PipelineWorkerPool pool(1, 100);
+    const PipelinePreloadPlan plan = PlanPipelinePreload(book, pool, &ceiling);
+    SX_REQUIRE(plan.stats.unique == 3u);
+    SX_REQUIRE(plan.stats.admitted == 2u);
+    SX_REQUIRE(plan.stats.deferred == 1u);
+    SX_REQUIRE(plan.stats.admitted_bytes == 900u);
+    SX_REQUIRE(ceiling.held_state_refused() == 1u);
+    SX_REQUIRE(ceiling.held_state_refused_bytes() == 600u);
+    SX_REQUIRE(plan.stats.stop == PreloadStopReason::kNone);
+}
+
 void TestDerivedSmallHostCeilingAppliesToTheBook() {
     const HostMemoryClassLimits small =
         DeriveHostMemoryClassLimits(HostMemoryClassMode::kAuto, 16ull * kGiB);
@@ -202,6 +234,7 @@ int main() {
     TestExplicitOffKeepsTodaysConstantsOnAnyHost();
     TestExplicitOnArmsTheClassOnAnyHost();
     TestBookHoldRefusesStateAboveClassCeiling();
+    TestInRunPlanKeepsScanningAfterClassCeilingRefusal();
     TestDerivedSmallHostCeilingAppliesToTheBook();
     TestIdleWindowShortensOnlyWhileArmed();
     TestHostMemoryLineNamesClassAndLimits();

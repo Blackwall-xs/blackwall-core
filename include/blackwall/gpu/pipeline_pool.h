@@ -1653,8 +1653,10 @@ struct WarmupReport {
 // skipped before the compile is called, a failure is recorded against its key,
 // and the report says what happened. `compile` is nil in a dry run, where the
 // report is the plan alone. With a non-null `ceiling`, each entry is admitted
-// against it first; the first refusal stops the preload and the remaining
-// entries count as deferred to on-demand loading. Issue #932: with a non-null
+// against it first; a latched stop (card budget, RAM or commit headroom)
+// refuses the remaining entries as deferred to on-demand loading, while a
+// refusal of the low-RAM host class held-state ceiling defers only that state
+// and the loop keeps scanning. Issue #932: with a non-null
 // `frame_gate` whose memory gate is armed, each entry is admitted through the
 // gate's free-memory admission (`AdmitCompile`) before the ceiling charges it;
 // a refused entry is counted in `refused_by_memory_gate` and left for on-demand
@@ -1745,8 +1747,9 @@ struct PipelinePreloadPlan {
 // remembers as bad is refused; an entry that names no recorded blob is
 // refused; `cancelled` is polled before every state and stops the plan when
 // it answers true, with each remaining state counted cancelled; and every
-// remaining state is admitted through `ceiling`, where the first refusal
-// defers that state and every later one to on-demand loading. No state is
+// remaining state is admitted through `ceiling`, where a latched stop defers
+// that state and every later one to on-demand loading, and a refusal of the
+// low-RAM host class held-state ceiling defers only that state. No state is
 // skipped because another pool or another device already built it: every
 // device lifts into its own cache. Issue #932: with a non-null `frame_gate`
 // whose memory gate is armed, each remaining state is first admitted through

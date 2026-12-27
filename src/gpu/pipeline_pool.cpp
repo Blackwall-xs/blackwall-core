@@ -3268,7 +3268,13 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             continue;
         }
         if (!cull_chain_protected && ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
-            stopped_by_ceiling = true;
+            // A latched stop (card budget, RAM or commit headroom) refuses every
+            // later state, so the plan stops asking. A refusal of the low-RAM
+            // host class held-state ceiling does not latch, so only this state
+            // is deferred and a later smaller state may still be admitted.
+            if (ceiling->stop_reason() != PreloadStopReason::kNone) {
+                stopped_by_ceiling = true;
+            }
             ++plan.stats.deferred;
             continue;
         }
