@@ -17,7 +17,7 @@
 
 - `git diff --check`: clean; U+2014 in added lines: 0.
 - `python tools/check_test_labels.py`: PASS (277 managed targets: 262 win32, 15 linux-safe, 97 cpu, 180 gpu, 18 vulkan).
-- `python tools/generate_status.py --check`: up to date (261/261 targets).
+- `python tools/generate_status.py --check`: up to date (262/262 targets).
 - `python tools/check_gates.py G1 G2 G3 G4 G5 G6 G7`: all PASS.
 - `PYTHONDONTWRITEBYTECODE=1 python -m pytest tests/test_tools_gates.py -q -p no:cacheprovider`: 148 passed, 23 subtests passed.
 - Local Release MSVC 19.44.35207 x64 Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`: `test_low_ram_class`, `test_settings_catalog`, `test_i752_spare_heap_trim`, `test_spare_heap_trim`, `test_d3d12_pipeline_worker_pool`, `test_i532_warm_manifest`, `test_pipeline_pool` built and passed. Full CTest not run locally.
