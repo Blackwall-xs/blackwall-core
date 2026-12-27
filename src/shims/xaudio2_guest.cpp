@@ -240,6 +240,16 @@ struct EffectWaveFormat {
 // BlackwallXAudio2EffectStats beside the silent output's counters.
 std::atomic<uint64_t> g_guest_effect_passes{0};
 std::atomic<uint64_t> g_guest_effect_failures{0};
+// Issue #1203: guest-side passes over the real pass block (samples the output
+// path played) versus passes over a block of silence, counted apart.
+std::atomic<uint64_t> g_guest_effect_real_passes{0};
+std::atomic<uint64_t> g_guest_effect_silence_passes{0};
+
+// xaudio2_null_output.cpp: the silent output engine's real pass block read and
+// writeback (issue #1203). Called only when the engine's host is the silent
+// output engine, which is the one host that exposes the samples it played.
+extern "C" uint32_t BlackwallNullVoiceMixBlock(void* host_voice, void* out_block, uint32_t capacity);
+extern "C" uint32_t BlackwallNullVoiceWriteMixBlock(void* host_voice, const void* in_block, uint32_t bytes);
 
 // ---- objects -----------------------------------------------------------------
 
@@ -786,6 +796,9 @@ struct VoiceProxy {
     uint32_t effect_sample_rate = 0;
     uint16_t effect_format_tag = kWaveFormatIeeeFloat;
     uint16_t effect_bits = 32;
+    // Issue #1203: the block the guest-side chain last produced (the mix block
+    // the output path would consume), kept for the effect-block readback.
+    std::vector<uint8_t> mix_block;
 };
 
 struct EngineProxy {
@@ -927,11 +940,14 @@ void DeliverGuestEffectParameters(EffectSlot& slot, const uint8_t* bytes, uintpt
 }
 
 // Runs one voice's guest-side chain over one 10 ms pass's block. The host
-// engine refused the chain, so the block handed to the chain is silence with
-// the pass's frame count and the voice's creation format; what runs is the
-// title's own objects, in chain order, honouring each slot's enabled state,
-// output channel count and stored parameters, bounded by the console ceiling
-// of 8 slots and the block and channel ceilings above. A slot whose lock is
+// engine refused the chain, so the title's own objects run in chain order,
+// honouring each slot's enabled state, output channel count and stored
+// parameters, bounded by the console ceiling of 8 slots and the block and
+// channel ceilings above. When the output path has real samples (a source
+// voice on the silent output engine) the chain runs over the real pass block
+// and its output is written back into the mix block the output path would
+// consume; otherwise the block is silence with the pass's frame count and the
+// voice's creation format, as before (issue #1203). A slot whose lock is
 // refused or whose call faults is left out of the chain from then on and the
 // block passes through it unchanged. The caller holds guest_effects_mu.
 void ProcessGuestEffects(VoiceProxy& v) {
@@ -954,7 +970,22 @@ void ProcessGuestEffects(VoiceProxy& v) {
     std::vector<uint8_t> second_block;
     std::vector<uint8_t>* in = &first_block;
     std::vector<uint8_t>* out = &second_block;
-    first_block.assign(static_cast<size_t>(frames) * in_channels * sample_bytes, 0);
+    const size_t block_bytes = static_cast<size_t>(frames) * in_channels * sample_bytes;
+    first_block.assign(block_bytes, 0);
+    // Issue #1203: read the real pass block from the silent output engine when
+    // the voice is a source on that engine; otherwise the block stays silence.
+    bool real_block = false;
+    if (v.kind == VoiceKind::kSource && v.engine != nullptr && v.host != nullptr &&
+        v.engine->silent.load(std::memory_order_relaxed)) {
+        const uint32_t copied =
+            BlackwallNullVoiceMixBlock(v.host, first_block.data(), static_cast<uint32_t>(block_bytes));
+        real_block = copied != 0;
+    }
+    if (real_block) {
+        g_guest_effect_real_passes.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_guest_effect_silence_passes.fetch_add(1, std::memory_order_relaxed);
+    }
     g_guest_effect_passes.fetch_add(1, std::memory_order_relaxed);
 
     for (EffectSlot& slot : v.effects) {
@@ -1001,12 +1032,20 @@ void ProcessGuestEffects(VoiceProxy& v) {
         std::swap(in, out);
         in_channels = out_channels;
     }
+    // Issue #1203: the chain's final block is the mix block the output path
+    // would consume. Keep it for readback, and write it back into the silent
+    // host voice's block when the pass had real samples.
+    v.mix_block = *in;
+    if (real_block && v.host != nullptr) {
+        BlackwallNullVoiceWriteMixBlock(v.host, in->data(), static_cast<uint32_t>(in->size()));
+    }
 }
 
 // One host processing pass drives every voice whose chain the host refused.
 // A source voice runs its guest-side chain only while started; a submix or
 // mastering voice runs it every pass, matching the silent output engine's
-// quiet path. No host engine call is made from here.
+// quiet path. No host engine call is made from here. Runs at the host's pass
+// end so the silent output engine has already produced this pass's real block.
 void RunGuestEffectPasses(EngineProxy* e) {
     std::lock_guard<std::recursive_mutex> lock(e->guest_effects_mu);
     for (VoiceProxy* v : e->voices) {
@@ -1016,10 +1055,10 @@ void RunGuestEffectPasses(EngineProxy* e) {
     }
 }
 
-void WINAPI GuestEffectPassStart(CallbackBridge* b) {
+void WINAPI GuestEffectPassStart(CallbackBridge*) {}
+void WINAPI GuestEffectPassEnd(CallbackBridge* b) {
     if (b->owner != nullptr) RunGuestEffectPasses(b->owner);
 }
-void WINAPI GuestEffectPassEnd(CallbackBridge*) {}
 void WINAPI GuestEffectPassCriticalError(CallbackBridge*, int32_t) {}
 void* const kGuestEffectPassVtbl[] = {
     reinterpret_cast<void*>(&GuestEffectPassStart),
@@ -2591,10 +2630,35 @@ extern "C" int32_t BlackwallXAudio2Xma2Stats(XAUDIO2_XMA2_DECODE_STATS* out_stat
 }
 
 // Issue #1114: the guest-side effect chain counters read by
-// BlackwallXAudio2EffectStats, which owns the statistics export.
-extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures) {
+// BlackwallXAudio2EffectStats, which owns the statistics export. Issue #1203
+// adds the real-block and silence-block pass pair beside them.
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures,
+                                                 uint64_t* out_real_passes,
+                                                 uint64_t* out_silence_passes) {
     if (out_passes) *out_passes = g_guest_effect_passes.load(std::memory_order_relaxed);
     if (out_failures) *out_failures = g_guest_effect_failures.load(std::memory_order_relaxed);
+    if (out_real_passes) *out_real_passes = g_guest_effect_real_passes.load(std::memory_order_relaxed);
+    if (out_silence_passes) {
+        *out_silence_passes = g_guest_effect_silence_passes.load(std::memory_order_relaxed);
+    }
+}
+
+// Issue #1203: copies the block a guest voice's effect chain last produced
+// (the mix block the output path would consume) for readback. At most
+// capacity bytes, and reports how many were copied.
+extern "C" int32_t BlackwallXAudio2GuestEffectBlock(void* voice, void* out_block, uint32_t capacity,
+                                                    uint32_t* out_bytes) {
+    if (out_bytes == nullptr) return kInvalidArg;
+    *out_bytes = 0;
+    if (capacity != 0 && out_block == nullptr) return kInvalidArg;
+    if (!IsVoiceProxy(voice)) return kInvalidArg;
+    auto* v = static_cast<VoiceProxy*>(voice);
+    if (v->engine == nullptr) return kInvalidArg;
+    std::lock_guard<std::recursive_mutex> lock(v->engine->guest_effects_mu);
+    const size_t copy = v->mix_block.size() < capacity ? v->mix_block.size() : capacity;
+    if (copy != 0) std::memcpy(out_block, v->mix_block.data(), copy);
+    *out_bytes = static_cast<uint32_t>(copy);
+    return kOk;
 }
 
 #else  // !_WIN32
@@ -2610,9 +2674,22 @@ extern "C" int32_t BlackwallXAudio2Xma2Stats(XAUDIO2_XMA2_DECODE_STATS* out_stat
     return 0;
 }
 
-extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures) {
+extern "C" void BlackwallGuestXAudio2EffectStats(uint64_t* out_passes, uint64_t* out_failures,
+                                                 uint64_t* out_real_passes,
+                                                 uint64_t* out_silence_passes) {
     if (out_passes) *out_passes = 0;
     if (out_failures) *out_failures = 0;
+    if (out_real_passes) *out_real_passes = 0;
+    if (out_silence_passes) *out_silence_passes = 0;
+}
+
+extern "C" int32_t BlackwallXAudio2GuestEffectBlock(void* voice, void* out_block, uint32_t capacity,
+                                                    uint32_t* out_bytes) {
+    (void)voice;
+    (void)out_block;
+    (void)capacity;
+    if (out_bytes) *out_bytes = 0;
+    return 0;
 }
 
 #endif
