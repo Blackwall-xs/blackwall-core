@@ -22,10 +22,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
+#include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
 #include "blackwall/gpu/rdna2_native.h"
 
@@ -331,6 +335,51 @@ int TestRangeShapes() {
     return 0;
 }
 
+// Issue #1199: the coverage repair's serializer call runs under the PSO SEH
+// guard. A clean call returns the same bytes as the unguarded call, and an
+// injected fault returns false with an empty output blob and increments the
+// guard's caught-fault counter.
+int TestCoverageSerializerGuard() {
+    const auto under = UnderBindingSignature();
+    const std::string guard_name(blackwall::gpu::kPsoCompilerGuardEnvVar);
+    // Guard on (auto is on) gives the clean guarded result.
+    _putenv_s(guard_name.c_str(), "");
+    std::vector<uint8_t> guarded;
+    SX_CHECK(blackwall::gpu::BuildRootSignatureCoverage(under.data(), under.size(), guarded));
+    SX_CHECK(!guarded.empty());
+    // Guard off makes the bare serializer call, the behavior before the guard.
+    _putenv_s(guard_name.c_str(), "off");
+    std::vector<uint8_t> bare;
+    SX_CHECK(blackwall::gpu::BuildRootSignatureCoverage(under.data(), under.size(), bare));
+    SX_CHECK_EQ(bare.size(), guarded.size());
+    SX_CHECK(std::memcmp(bare.data(), guarded.data(), guarded.size()) == 0);
+#if defined(_WIN32)
+    // Back on: a clean guarded call leaves the caught-fault count unmoved.
+    _putenv_s(guard_name.c_str(), "");
+    const uint64_t count_before = BwPsoGuardFaultCount();
+    std::vector<uint8_t> clean;
+    SX_CHECK(blackwall::gpu::BuildRootSignatureCoverage(under.data(), under.size(), clean));
+    SX_CHECK_EQ(BwPsoGuardFaultCount(), count_before);
+    // Injected fault: false answer, null/empty output blob, counter incremented.
+    blackwall::gpu::BwPsoSignatureCoverageArmSerializeFault(1);
+    std::vector<uint8_t> faulted(4u, 0xAAu);
+    SX_CHECK(!blackwall::gpu::BuildRootSignatureCoverage(under.data(), under.size(), faulted));
+    SX_CHECK(faulted.empty());
+    SX_CHECK_EQ(BwPsoGuardFaultCount(), count_before + 1u);
+    // An unspent arm never leaks into a later call.
+    blackwall::gpu::BwPsoSignatureCoverageArmSerializeFault(1);
+    blackwall::gpu::BwPsoSignatureCoverageArmSerializeFault(0);
+    std::vector<uint8_t> after;
+    SX_CHECK(blackwall::gpu::BuildRootSignatureCoverage(under.data(), under.size(), after));
+    SX_CHECK(!after.empty());
+    SX_CHECK_EQ(BwPsoGuardFaultCount(), count_before + 1u);
+#endif
+    _putenv_s(guard_name.c_str(), "");
+    std::cout << "[test_pso_signature_coverage] the coverage serializer runs under the PSO SEH "
+                 "guard: clean bytes unchanged, fault refused and counted\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -342,6 +391,8 @@ int main() {
     if (c != 0) return c;
     const int d = TestRangeShapes();
     if (d != 0) return d;
+    const int e = TestCoverageSerializerGuard();
+    if (e != 0) return e;
     std::cout << "[test_pso_signature_coverage] all checks passed\n";
     return 0;
 }

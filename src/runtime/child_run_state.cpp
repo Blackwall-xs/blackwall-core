@@ -39,8 +39,10 @@ namespace {
 // counters are visible, so the parent never reads a half-initialised page.
 constexpr uint32_t kChildRunStateMagicValue = 0x53525742u;  // "BWRS"
 // Issue #926: layout version 3 adds the guest input counters and the fixed
-// save-counter block. Version 2 and earlier read as absent.
-constexpr uint32_t kChildRunStateVersionValue = 3u;
+// save-counter block. Issue #1110: layout version 4 appends the device-removal
+// stop counters after the seqlock, so every earlier offset stays where it was.
+// Version 3 and earlier read as absent.
+constexpr uint32_t kChildRunStateVersionValue = 4u;
 
 struct SharedChildRunState {
     std::atomic<uint32_t> magic;
@@ -74,6 +76,10 @@ struct SharedChildRunState {
     // write in progress; see BeginSeqlockWrite/EndSeqlockWrite. Appended after
     // ready so the earlier field offsets stay the same as layout version 3.
     std::atomic<uint64_t> seqlock;
+    // Issue #1110: the removal stops the shim's removal latch raised behind the
+    // class B switch, and the removal reason the first one carried.
+    std::atomic<uint64_t> device_lost_stops;
+    std::atomic<int32_t> device_lost_hresult;
 };
 
 // Issue #1015: the sequence lock around the multi-field blocks. A writer claims
@@ -129,6 +135,8 @@ void InitializeSharedPage(SharedChildRunState* page) noexcept {
         page->save_key[i].store(0u, std::memory_order_relaxed);
     }
     page->seqlock.store(0u, std::memory_order_relaxed);
+    page->device_lost_stops.store(0, std::memory_order_relaxed);
+    page->device_lost_hresult.store(0, std::memory_order_relaxed);
     page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
     page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
 }
@@ -267,6 +275,14 @@ void ChildRunStateNoteFrameCapStop() {
     SharedChildRunState* page = OpenChildPage();
     if (page == nullptr) return;
     page->max_frames_stops.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChildRunStateNoteDeviceLostStop(int32_t hresult) {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    if (page->device_lost_stops.fetch_add(1, std::memory_order_relaxed) == 0u) {
+        page->device_lost_hresult.store(hresult, std::memory_order_relaxed);
+    }
 }
 
 void ChildRunStateNoteInputDeviceConnected(uint32_t kind) {
@@ -477,6 +493,8 @@ void ReadSnapshotFields(const SharedChildRunState* page,
     snapshot->frames_presented = page->frames_presented.load(std::memory_order_relaxed);
     snapshot->frames_refused = page->frames_refused.load(std::memory_order_relaxed);
     snapshot->max_frames_stops = page->max_frames_stops.load(std::memory_order_relaxed);
+    snapshot->device_lost_stops = page->device_lost_stops.load(std::memory_order_relaxed);
+    snapshot->device_lost_hresult = page->device_lost_hresult.load(std::memory_order_relaxed);
     snapshot->last_present_tick_ms =
         page->last_present_tick_ms.load(std::memory_order_relaxed);
     snapshot->input_presented_frames =

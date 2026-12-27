@@ -29,6 +29,7 @@ import check_gates  # noqa: E402
 import classify_docs_only  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
+import select_ctest_targets  # noqa: E402
 import stage4_ci_report_diff  # noqa: E402
 
 
@@ -245,6 +246,8 @@ class TestDocsOnlyClassifier(unittest.TestCase):
         self.assertTrue(classify_docs_only.is_docs_only_path("docs/TESTING.md"))
         self.assertTrue(classify_docs_only.is_docs_only_path("docs/notes/issue-1080.md"))
         self.assertTrue(classify_docs_only.is_docs_only_path("README.md"))
+        self.assertTrue(classify_docs_only.is_docs_only_path("reports/issue-1216-fix.md"))
+        self.assertFalse(classify_docs_only.is_docs_only_path("reports/evidence.json"))
 
     def test_build_inputs_are_not_allowlisted(self):
         for path in (
@@ -359,6 +362,240 @@ class TestDocsOnlyClassifier(unittest.TestCase):
                 "pull_request", "missing-base", "", "head", git=fake_git
             )
         )
+
+    def test_incremental_synchronize_docs_only_needs_a_green_previous_head(self):
+        def fake_git(args):
+            if args[:3] == ["rev-list", "--parents", "-n"]:
+                return 0, "new-sha previous-sha\n"
+            if args[:1] == ["diff"]:
+                return 0, "docs/TIER3_PROGRESS.md\nreports/pr1216-fix.md\n"
+            return 1, ""
+
+        seen = []
+
+        def green(sha, branch, repo, token):
+            seen.append((sha, branch, repo, token))
+            return True
+
+        self.assertTrue(
+            classify_docs_only.classify_incremental_docs_only(
+                "synchronize", "new-sha", "n/branch", "o/r", "token",
+                git=fake_git, successful_run=green,
+            )
+        )
+        self.assertEqual(
+            seen, [("previous-sha", "n/branch", "o/r", "token")]
+        )
+
+        self.assertFalse(
+            classify_docs_only.classify_incremental_docs_only(
+                "synchronize", "new-sha", "n/branch", "o/r", "token",
+                git=fake_git, successful_run=lambda *args: False,
+            )
+        )
+
+    def test_incremental_docs_only_refuses_code_and_non_synchronize_events(self):
+        def fail_git(args):
+            self.fail("a non-synchronize action must not query git: %r" % (args,))
+
+        self.assertFalse(
+            classify_docs_only.classify_incremental_docs_only(
+                "opened", "new-sha", "n/branch", "o/r", "token",
+                git=fail_git, successful_run=lambda *args: True,
+            )
+        )
+
+        def code_git(args):
+            if args[:3] == ["rev-list", "--parents", "-n"]:
+                return 0, "new-sha previous-sha\n"
+            if args[:1] == ["diff"]:
+                return 0, "src/main.cpp\n"
+            return 1, ""
+
+        self.assertFalse(
+            classify_docs_only.classify_incremental_docs_only(
+                "synchronize", "new-sha", "n/branch", "o/r", "token",
+                git=code_git, successful_run=lambda *args: True,
+            )
+        )
+
+    def test_merge_commit_docs_conflict_uses_the_combined_diff(self):
+        calls = []
+
+        def fake_git(args):
+            calls.append(args)
+            if args[:3] == ["rev-list", "--parents", "-n"]:
+                return 0, "merge-sha previous-sha main-sha\n"
+            if args[:1] == ["show"]:
+                return 0, "docs/AAA_READINESS.md\n"
+            return 1, ""
+
+        self.assertTrue(
+            classify_docs_only.classify_incremental_docs_only(
+                "synchronize", "merge-sha", "n/branch", "o/r", "token",
+                git=fake_git, successful_run=lambda *args: True,
+            )
+        )
+        self.assertIn(
+            ["show", "--name-only", "--no-renames", "--format=", "merge-sha"],
+            calls,
+        )
+
+        def clean_merge_git(args):
+            if args[:3] == ["rev-list", "--parents", "-n"]:
+                return 0, "merge-sha previous-sha main-sha\n"
+            if args[:1] == ["show"]:
+                return 0, ""
+            return 1, ""
+
+        self.assertFalse(
+            classify_docs_only.classify_incremental_docs_only(
+                "synchronize", "merge-sha", "n/branch", "o/r", "token",
+                git=clean_merge_git, successful_run=lambda *args: True,
+            )
+        )
+
+
+class TestCtestTargetSelector(unittest.TestCase):
+    """The changed-files to CTest target selector (issue #1217)."""
+
+    def test_narrow_gpu_change_selects_only_its_dependent_targets(self):
+        result = select_ctest_targets.select_targets(
+            ["src/gpu/coherence.cpp", "include/blackwall/gpu/coherence.h"],
+            REPO_ROOT,
+        )
+        self.assertEqual(result["selection"], "subset")
+        self.assertIn("test_coherence", result["tests"])
+        self.assertNotIn("test_version", result["tests"])
+        self.assertLess(result["count"], result["total"])
+        self.assertTrue(result["cpu_regex"])
+        self.assertTrue(result["gpu_regex"])
+        self.assertNotIn("(?:", result["cpu_regex"])
+
+    def test_changed_test_source_selects_its_own_target(self):
+        result = select_ctest_targets.select_targets(
+            ["tests/test_version.cpp"], REPO_ROOT
+        )
+        self.assertEqual(result["selection"], "subset")
+        self.assertEqual(result["tests"], ["test_version"])
+
+    def test_non_pull_request_events_force_the_full_suite(self):
+        for event in ("push", "workflow_dispatch", "schedule"):
+            with self.subTest(event=event):
+                result = select_ctest_targets.select_targets(
+                    ["tests/test_version.cpp"], REPO_ROOT, event_name=event
+                )
+                self.assertEqual(result["selection"], "full")
+                self.assertEqual(result["cpu_regex"], "")
+                self.assertEqual(result["gpu_regex"], "")
+                self.assertEqual(result["count"], result["total"])
+        narrowed = select_ctest_targets.select_targets(
+            ["tests/test_version.cpp"], REPO_ROOT, event_name="pull_request"
+        )
+        self.assertEqual(narrowed["selection"], "subset")
+
+    def test_docs_and_reports_are_ignored_beside_a_code_change(self):
+        result = select_ctest_targets.select_targets(
+            ["docs/TESTING.md", "reports/pr1216-fix.md", "src/gpu/coherence.cpp"],
+            REPO_ROOT,
+        )
+        self.assertEqual(result["selection"], "subset")
+        self.assertIn("test_coherence", result["tests"])
+
+    def test_broad_shared_runtime_shim_and_build_changes_fall_back_to_full(self):
+        for path in (
+            "CMakeLists.txt",
+            ".github/workflows/ci.yml",
+            "tools/check_gates.py",
+            "src/runtime/emulator.cpp",
+            "src/shims/d3d12_xs_shim.cpp",
+            "include/blackwall/core/config.h",
+            "tests/sx_check.h",
+        ):
+            with self.subTest(path=path):
+                result = select_ctest_targets.select_targets([path], REPO_ROOT)
+                self.assertEqual(result["selection"], "full")
+                self.assertEqual(result["cpu_regex"], "")
+
+    def test_unmapped_or_empty_changes_fall_back_to_full(self):
+        self.assertEqual(
+            select_ctest_targets.select_targets([], REPO_ROOT)["selection"],
+            "full",
+        )
+        self.assertEqual(
+            select_ctest_targets.select_targets(
+                ["src/gpu/not_a_real_source.cpp"], REPO_ROOT
+            )["selection"],
+            "full",
+        )
+        self.assertEqual(
+            select_ctest_targets.select_targets(
+                ["src/gpu/coherence.cpp", ".github/workflows/ci.yml"], REPO_ROOT
+            )["selection"],
+            "full",
+        )
+
+    def test_cli_writes_github_output_and_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            files = os.path.join(directory, "files.txt")
+            with open(files, "w", encoding="utf-8") as handle:
+                handle.write("tests/test_version.cpp\n")
+            output = os.path.join(directory, "github-output.txt")
+            document = os.path.join(directory, "selection.json")
+            previous = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = output
+            try:
+                code = select_ctest_targets.main(
+                    ["--files-from", files, "--json", document, "--root", REPO_ROOT]
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = previous
+            self.assertEqual(code, 0)
+            with open(output, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("selection=subset\n", text)
+            self.assertIn("gpu_regex=^(test_version)$\n", text)
+            with open(document, encoding="utf-8") as handle:
+                written = json.load(handle)
+            self.assertEqual(written["tests"], ["test_version"])
+
+    def test_push_event_cli_writes_full_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, "github-output.txt")
+            document = os.path.join(directory, "selection.json")
+            previous = {name: os.environ.get(name)
+                        for name in ("GITHUB_OUTPUT", "EVENT_NAME")}
+            os.environ["GITHUB_OUTPUT"] = output
+            os.environ["EVENT_NAME"] = "push"
+            try:
+                code = select_ctest_targets.main(
+                    ["--json", document, "--root", REPO_ROOT]
+                )
+            finally:
+                for name, value in previous.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+            self.assertEqual(code, 0)
+            with open(output, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("selection=full\n", text)
+            with open(document, encoding="utf-8") as handle:
+                written = json.load(handle)
+            self.assertEqual(written["selection"], "full")
+            self.assertEqual(written["count"], written["total"])
+
+    def test_workflow_uses_the_selector_and_partial_skip_check(self):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn("tools/select_ctest_targets.py", workflow)
+        self.assertIn("ctest-selection.json", workflow)
+        self.assertIn("partial_args+=(--partial)", workflow)
 
     def test_main_writes_the_github_output_line(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -518,8 +755,12 @@ class TestGenerateStatusIssue1024(unittest.TestCase):
         by_name = {subsystem.short_name: subsystem for subsystem in subsystems}
         self.assertIn("42 exports (28 xgameruntime + 14 xmem.dll forwarded)", by_name["XMem"].notes)
         self.assertIn("32 exports (27 DStorage + 5 xcrdapi COM)", by_name["DStor"].notes)
-        self.assertIn("61 exports", by_name["Audio"].notes)
-        self.assertEqual(total_exports, 600)
+        self.assertIn("62 exports", by_name["Audio"].notes)
+        # Issue #1194 adds the resource-creation latch seam and its two count
+        # getters (D3D12XboxNoteResourceCreateFailure,
+        # D3D12XboxGetResourceCreateFailureCount,
+        # D3D12XboxGetResourceCreateRemovalCount).
+        self.assertEqual(total_exports, 604)
 
     def test_xaudio2_def_parity_passes_and_reports_mismatches(self):
         self.assertEqual(generate_status.check_def_parity(), [])
