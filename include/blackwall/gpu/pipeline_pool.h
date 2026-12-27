@@ -2266,6 +2266,87 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
                                     const std::function<bool(uint64_t)>& persist,
                                     const std::function<void(uint64_t)>& evict);
 
+// Issue #1219: the created-state ceiling on the COM cache-record path. A plain
+// positive decimal is the most states the record admits in one run; unset,
+// empty, non-decimal or zero leaves the ceiling off. The class B control is
+// read per call, the same way BLACKWALL_PSO_EVICT is read.
+inline constexpr std::string_view kPsoCreatedCeilingEnvVar =
+    "BLACKWALL_PIPELINE_CREATED_CEILING";
+uint64_t PsoCreatedCeilingFromValue(const char* value);
+
+// Issue #1219: the device-free residency and creation record for the COM
+// cache-record path. The handle path kept its states in the device `pso_cache`
+// and tracked them, while the COM cache-record path only handed each state to
+// the title and forgot it: no sweep, no residency mark and no created-state
+// ceiling. The record tracks every admitted key through the shared
+// PsoResidencyTracker, answers a repeated key from the held set without a new
+// creation, refuses a new key once the created-state ceiling is reached, and
+// sweeps the cold states through a caller-supplied persist and evict pair. The
+// caller keeps the host objects; this type only counts and decides, so a test
+// can drive it without a device.
+struct ComCacheRecordStats {
+    uint64_t created = 0;          // creations admitted since the record was made
+    uint64_t reused = 0;           // requests answered from the held set
+    uint64_t ceiling_refused = 0;  // new creations refused by the created ceiling
+    uint64_t swept = 0;            // held states a sweep released
+    uint64_t persist_failed = 0;   // states a sweep kept because persist answered false
+    uint64_t resident = 0;         // states the record holds now
+};
+
+class ComPsoCacheRecord {
+public:
+    enum class Decision { kCreate, kReuse, kRefused };
+
+    explicit ComPsoCacheRecord(uint64_t resident_ceiling = kDefaultPsoResidentGraphics,
+                               uint64_t created_ceiling = 0,
+                               uint32_t cold_after_sweeps = kDefaultPsoColdSweeps);
+
+    // Sets the created-state ceiling; zero turns it off.
+    void SetCreatedCeiling(uint64_t ceiling);
+    uint64_t created_ceiling() const;
+
+    // Decides one creation request for `key`. A key the record holds is a reuse
+    // and never counts against the ceiling. A new key is refused (and counted)
+    // when a non-zero ceiling is already reached; otherwise the key is tracked
+    // as resident and counted as one creation.
+    Decision Admit(uint64_t key, PsoKind kind = PsoKind::kGraphics,
+                   PsoChainRole role = PsoChainRole::kNone);
+    // Takes back an admitted creation whose host state could not be built, so a
+    // failed compile does not spend the ceiling or stay resident.
+    void Rollback(uint64_t key);
+    bool Holds(uint64_t key) const;
+    bool IsResident(uint64_t key) const;
+    void MarkDrawn(uint64_t key);
+
+    uint64_t created() const;
+    bool CeilingReached() const;
+    // True when the shim should sweep: the resident graphics count is over the
+    // residency ceiling, or the creation cadence (every 64 creations) is due.
+    bool ShouldSweep() const;
+
+    // Releases the cold graphics states: `persist` is asked first for each key
+    // and a false answer keeps the state held; `evict` releases the caller's
+    // host object and is only called after `persist` answered true. Both
+    // callbacks run without the record's lock and must not call back into the
+    // record.
+    PsoEvictionOutcome Sweep(const std::function<bool(uint64_t)>& persist,
+                             const std::function<void(uint64_t)>& evict);
+
+    ComCacheRecordStats Stats() const;
+    const PsoResidencyTracker& residency() const { return residency_; }
+
+private:
+    mutable std::mutex mutex_;
+    PsoResidencyTracker residency_;
+    uint64_t created_ = 0;
+    uint64_t created_ceiling_ = 0;
+    uint64_t reused_ = 0;
+    uint64_t ceiling_refused_ = 0;
+    uint64_t swept_ = 0;
+    uint64_t persist_failed_ = 0;
+    std::unordered_set<uint64_t> held_;
+};
+
 // ---------------------------------------------------------------------------
 // Issue #1122: answering a compile from the removal latch
 // ---------------------------------------------------------------------------

@@ -380,6 +380,17 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
     uint64_t DxilUnvalidated;
     uint64_t SigUnderbound;
     uint64_t SigCoverage;
+    // Issue #1219: the COM cache-record residency record. ComCreated counts
+    // states admitted under the ceiling, ComReused the requests answered from
+    // a held state without a new creation, ComSwept the held states a sweep
+    // released, ComCeilingRefused the new creations the created-state ceiling
+    // refused, and ComResident the states the record holds right now. All zero
+    // while BLACKWALL_PSO_EVICT and BLACKWALL_PIPELINE_CREATED_CEILING are off.
+    uint64_t ComCreated;
+    uint64_t ComReused;
+    uint64_t ComSwept;
+    uint64_t ComCeilingRefused;
+    uint64_t ComResident;
 } D3D12XBOX_PIPELINE_CACHE_DESC_STATS;
 BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);
