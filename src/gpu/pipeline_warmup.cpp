@@ -78,6 +78,9 @@ std::shared_ptr<PipelinePreloadRun> StartPreloadRunWithIdentity(
     PreloadCeilingLimits limits;
     limits.card_tenths = PreloadCardTenthsFromValue(std::getenv(tenths_name.c_str()));
     limits.ram_floor_bytes = PreloadRamFloorBytesFromValue(std::getenv(floor_name.c_str()));
+    // Issue #1204: the low-RAM host class caps the state the book may hold.
+    const HostMemoryClassLimits host_memory = ResolveHostMemoryClassForProcess();
+    limits.held_state_ceiling_bytes = host_memory.held_pipeline_state_ceiling_bytes;
     WarmStartPreloadCeiling ceiling(limits, memory_facts);
     // Issue #932: the in-run preload's plan admits each state through the
     // compile gate's free-memory admission as well, with the same three class B
@@ -166,6 +169,9 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     PreloadCeilingLimits limits;
     limits.card_tenths = PreloadCardTenthsFromValue(std::getenv(tenths_name.c_str()));
     limits.ram_floor_bytes = PreloadRamFloorBytesFromValue(std::getenv(floor_name.c_str()));
+    // Issue #1204: the low-RAM host class caps the state the book may hold.
+    const HostMemoryClassLimits host_memory = ResolveHostMemoryClassForProcess();
+    limits.held_state_ceiling_bytes = host_memory.held_pipeline_state_ceiling_bytes;
     WarmStartPreloadCeiling ceiling(limits, options.preload_memory);
     std::fprintf(stderr, "[Blackwall][warmup] warm-start preload ceiling: %s\n",
                  ceiling.Describe().c_str());

@@ -2143,6 +2143,13 @@ set_tests_properties(test_memory_budget PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_i754_memory_shared_spill_guard tests/test_i754_memory_shared_spill_guard.cpp)
 blackwall_enable_warnings(test_i754_memory_shared_spill_guard)
 set_tests_properties(test_i754_memory_shared_spill_guard PROPERTIES LABELS "win32;cpu")
+# Issue #1204: the low-RAM host class keyed on measured host physical RAM, its
+# auto/on/off switch, the derived idle release window, trim arming and held
+# pipeline state byte ceiling, and the pipeline book's counted refusals above
+# the ceiling. Device-free, so it joins the cpu lane.
+blackwall_add_test(test_low_ram_class tests/test_low_ram_class.cpp)
+blackwall_enable_warnings(test_low_ram_class)
+set_tests_properties(test_low_ram_class PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 blackwall_enable_warnings(test_d3d12x_translate)
 # F71: the retained pipeline descriptor store and the derived-state plan,

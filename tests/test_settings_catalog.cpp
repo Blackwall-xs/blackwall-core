@@ -392,6 +392,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_GUEST_REGPROBE", "hex"},
     {"BLACKWALL_HDR10", "bool"},
     {"BLACKWALL_HEADLESS", "bool"},
+    {"BLACKWALL_HOST_MEMORY_CLASS", "enum"},
     {"BLACKWALL_HOST_WAVE", "enum"},
     {"BLACKWALL_HUD", "uint"},
     {"BLACKWALL_HUD_IMAGE", "path"},

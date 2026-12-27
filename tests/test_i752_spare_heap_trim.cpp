@@ -327,6 +327,9 @@ void TestPoolWithBlocksInFlightKeepsItsSlabs() {
 }
 
 void TestPumpReadsSwitchFresh() {
+    // Issue #1204: pin today's default so the low-RAM host class does not arm
+    // the trimmer on a small test host.
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "off");
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
     SX_REQUIRE(!blackwall::runtime::SpareHeapTrimEnabled());
 
@@ -351,6 +354,7 @@ void TestPumpReadsSwitchFresh() {
     result = pump.Tick(300, 5000, probes);
     SX_REQUIRE(result.gate == SpareHeapTrimGate::kDisabled && slabs.trim_calls == 1);
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "");
 }
 
 void TestFormatLine() {
@@ -377,6 +381,8 @@ void TestFormatLine() {
 }
 
 void TestWorkerStartStop() {
+    // Issue #1204: pin today's default on any host.
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "off");
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
     blackwall::runtime::StopSpareHeapTrimmer();
     SX_REQUIRE(!blackwall::runtime::StartSpareHeapTrimmer(1000));
@@ -391,6 +397,7 @@ void TestWorkerStartStop() {
     SX_REQUIRE(!blackwall::runtime::SpareHeapTrimmerRunning());
     blackwall::runtime::ClearSpareHeapTrimProbes();
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "");
 }
 
 void TestWorkerReadsSpareLive() {
@@ -399,6 +406,7 @@ void TestWorkerReadsSpareLive() {
     // registration: a pool registered empty still trims once it holds slabs.
     blackwall::runtime::StopSpareHeapTrimmer();
     blackwall::runtime::ClearSpareHeapTrimProbes();
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "off");
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "1");
 
     std::atomic<uint64_t> spare{0};
@@ -457,6 +465,7 @@ void TestWorkerReadsSpareLive() {
     SX_REQUIRE(!blackwall::runtime::SpareHeapTrimmerRunning());
     blackwall::runtime::ClearSpareHeapTrimProbes();
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "");
 }
 
 // Issue #1063: Tick snapshots the probe callbacks under the trimmer's mutex and
