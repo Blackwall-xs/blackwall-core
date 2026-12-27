@@ -554,6 +554,23 @@ void ParseLastShimLine(const std::string& line, FaultInfo* info) {
 // Ranking
 // ---------------------------------------------------------------------------
 
+// Issue #1109: the memory and frame figures the first removal captured, in the
+// record's own words, so the removal finding and the boot report line state
+// the same values.
+std::string RemovalSnapshotText(const BootReportInfo& boot) {
+    std::ostringstream out;
+    out << "tracked_gpu_bytes=" << boot.removal_tracked_gpu_bytes
+        << " gpu_budget_bytes=" << boot.removal_gpu_budget_bytes
+        << " gpu_usage_bytes=" << boot.removal_gpu_usage_bytes
+        << " peak_commit_bytes=" << boot.removal_peak_commit_bytes
+        << " rss_bytes=" << boot.removal_rss_bytes
+        << " frames_presented=" << boot.removal_frames_presented
+        << " in_flight_compiles=" << boot.removal_in_flight_compiles
+        << " ms_since_boot=" << boot.removal_ms_since_boot
+        << " compiles_created=" << boot.removal_compiles_created;
+    return out.str();
+}
+
 int64_t ScoreOfCount(uint64_t count, int64_t base, int64_t cap) {
     if (count == 0) return base;
     const int64_t scaled = static_cast<int64_t>(std::log2(static_cast<double>(count) + 1.0) * 4.0);
@@ -639,6 +656,20 @@ void BuildFindings(DiagnoseReport* report) {
         finding.score = 135;
         finding.title = "boot report malformed";
         finding.detail = "the boot report was refused: " + report->boot_report.error;
+        findings.push_back(std::move(finding));
+    }
+    // Issue #1109: the memory and frame snapshot the first device removal
+    // captured is named as its own finding, so the report states which cause
+    // hypothesis the run's own figures fit.
+    if (report->boot_report.present && report->boot_report.has_device_removal) {
+        Finding finding;
+        finding.kind = "device-removal";
+        finding.score = 950;
+        finding.title = "device removal: " +
+                        (report->boot_report.device_lost_reason.empty()
+                             ? std::string("unknown")
+                             : report->boot_report.device_lost_reason);
+        finding.detail = "the first removal captured " + RemovalSnapshotText(report->boot_report);
         findings.push_back(std::move(finding));
     }
     for (const RefusalClass& refusal : report->refusals) {
@@ -1020,6 +1051,27 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                 report.boot_report.has_max_frames_stops = true;
                 report.boot_report.max_frames_stops = parsed.max_frames_stops;
             }
+            // Issue #1109: the memory and frame snapshot the first device
+            // removal captured, carried only when the report states one.
+            if (parsed.device_removal.present) {
+                report.boot_report.has_device_removal = true;
+                report.boot_report.removal_tracked_gpu_bytes =
+                    parsed.device_removal.tracked_gpu_bytes;
+                report.boot_report.removal_gpu_budget_bytes =
+                    parsed.device_removal.gpu_budget_bytes;
+                report.boot_report.removal_gpu_usage_bytes =
+                    parsed.device_removal.gpu_usage_bytes;
+                report.boot_report.removal_peak_commit_bytes =
+                    parsed.device_removal.peak_commit_bytes;
+                report.boot_report.removal_rss_bytes = parsed.device_removal.rss_bytes;
+                report.boot_report.removal_frames_presented =
+                    parsed.device_removal.frames_presented;
+                report.boot_report.removal_in_flight_compiles =
+                    parsed.device_removal.in_flight_compiles;
+                report.boot_report.removal_ms_since_boot = parsed.device_removal.ms_since_boot;
+                report.boot_report.removal_compiles_created =
+                    parsed.device_removal.compiles_created;
+            }
         } else {
             report.boot_report.state = "malformed";
             report.boot_report.error = parse_error.empty()
@@ -1360,6 +1412,38 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
             object.Set("fault_code", Json::MakeString(boot_report.fault_code));
             object.Set("device_lost", Json::MakeBool(boot_report.device_lost));
             object.Set("device_lost_reason", Json::MakeString(boot_report.device_lost_reason));
+            // Issue #1109: the removal snapshot, emitted only when the boot
+            // report carried one, so an older fixture keeps its shape.
+            if (boot_report.has_device_removal) {
+                Json removal = Json::MakeObject();
+                removal.Set("tracked_gpu_bytes",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_tracked_gpu_bytes)));
+                removal.Set("gpu_budget_bytes",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_gpu_budget_bytes)));
+                removal.Set("gpu_usage_bytes",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_gpu_usage_bytes)));
+                removal.Set("peak_commit_bytes",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_peak_commit_bytes)));
+                removal.Set("rss_bytes",
+                            Json::MakeNumber(static_cast<double>(boot_report.removal_rss_bytes)));
+                removal.Set("frames_presented",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_frames_presented)));
+                removal.Set("in_flight_compiles",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_in_flight_compiles)));
+                removal.Set("ms_since_boot",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_ms_since_boot)));
+                removal.Set("compiles_created",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_compiles_created)));
+                object.Set("device_removal", std::move(removal));
+            }
         }
         root.Set("boot_report", std::move(object));
     }
@@ -1513,6 +1597,12 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
                 << "`, fault code `" << code_text << "`, device lost "
                 << (report.boot_report.device_lost ? "yes" : "no") << " ("
                 << CodeText(report.boot_report.device_lost_reason) << ")";
+            // Issue #1109: the same device-removal line names the memory and
+            // frame figures captured at that removal, printed only when the
+            // report carried them.
+            if (report.boot_report.has_device_removal) {
+                out << ", removal snapshot " << RemovalSnapshotText(report.boot_report);
+            }
         } else if (report.boot_report.state == "missing") {
             out << "missing (the bounded boot wrote no report)";
         } else {

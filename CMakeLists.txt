@@ -1598,6 +1598,11 @@ if(NOT WIN32)
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
         src/gpu/pipeline_pool.cpp
+        # Issue #1173: the pooled compile callback now runs under the same
+        # structured-exception guard the driver call uses, and the guard is
+        # portable (a plain call on a host with no SEH), so the host library
+        # links it beside the pool that calls it.
+        src/gpu/pso_seh_guard.cpp
         # Issue #753: the faulted-pipeline store beside the warm manifest uses
         # WarmCacheIdentity and WarmManifestDigest64 from warm_manifest.cpp.
         src/gpu/warm_manifest.cpp
@@ -2248,6 +2253,13 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #1173: the pooled compile fault boundary - a throwing or faulting
+# compile callback answers its parked waiters with the bad status, is counted
+# in the throw counter, marks its key bad at once and leaves the pool building
+# the clean states. Device free, synthetic callbacks only.
+blackwall_add_test(test_pipeline_pool tests/test_pipeline_pool.cpp)
+blackwall_enable_warnings(test_pipeline_pool)
+set_tests_properties(test_pipeline_pool PROPERTIES LABELS "win32;cpu")
 # Issue #593: the per-frame compile wait budget and the free-memory gate for
 # large compiles - the switch parsers, the pure memory gate, a budget expiry
 # that defers a still-compiling state with the key's wait kept for the next
