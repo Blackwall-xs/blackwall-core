@@ -2370,6 +2370,41 @@ struct ComGraphicsCacheKeyInputs {
 };
 uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs);
 
+// Issue #1235: the pre-translation key of one pipeline-cache description record
+// on the COM path. The caller digests the record's raw block bytes (code and
+// copied metadata) and hands over the root signature digest and the record's
+// shape, all before any block is translated or any host description is built,
+// so a repeated record finds the state its first request created and returns
+// the held proxy without translating or allocating. The key is device-free and
+// a test can drive it without a device.
+inline constexpr uint32_t kComCacheDescMaxBlocks = 9;
+struct ComCacheDescKeyInputs {
+    uint64_t root_signature_digest = 0;
+    uint32_t record_size = 0;
+    uint32_t block_count = 0;
+    uint64_t code_digests[kComCacheDescMaxBlocks] = {};
+    uint64_t code_sizes[kComCacheDescMaxBlocks] = {};
+    uint64_t metadata_digests[kComCacheDescMaxBlocks] = {};
+    uint64_t metadata_sizes[kComCacheDescMaxBlocks] = {};
+};
+uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs);
+
+// Issue #1235: how one pipeline-cache description record's answer counts. A
+// record answered from the held COM cache-record proxy created no state and no
+// proxy, so it is counted as a reuse and never as a created cache-desc state;
+// a record the creation path built counts as created and, when the built state
+// is depth-only, as one created depth-only state; a refusal counts as refused
+// only. The shim applies this rule to every record answer and a device-free
+// test drives it.
+struct CacheDescRecordCounts {
+    bool created = false;     // counts as a created cache-desc state
+    bool depth_only = false;  // counts as a created depth-only state
+    bool reused = false;      // answered from the held COM cache-record proxy
+    bool refused = false;     // the record was refused or the state build failed
+};
+CacheDescRecordCounts ClassifyCacheDescRecordAnswer(bool succeeded, bool com_reuse_hit,
+                                                    bool depth_only_shape);
+
 // Issue #1219: the device-free residency and creation record for the COM
 // cache-record path. The handle path kept its states in the device `pso_cache`
 // and tracked them, while the COM cache-record path only handed each state to

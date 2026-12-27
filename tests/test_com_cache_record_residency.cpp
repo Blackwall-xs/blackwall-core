@@ -16,6 +16,11 @@
 //      description and changes when any raw stage digest, target format or
 //      sample field changes, so the early lookup before translation names the
 //      same record the creation admitted.
+//   5. Issue #1235: the pipeline-cache description record's pre-translation key
+//      is stable for one raw record and changes with any block, metadata,
+//      signature or shape word, and the record-answer classifier never counts
+//      a reuse hit as a created cache-desc state while a miss and a refusal
+//      keep their counts.
 
 #include "sx_check.h"
 
@@ -26,6 +31,10 @@
 
 namespace {
 
+using blackwall::gpu::CacheDescRecordCounts;
+using blackwall::gpu::ClassifyCacheDescRecordAnswer;
+using blackwall::gpu::ComCacheDescKeyInputs;
+using blackwall::gpu::ComCacheDescRecordKey;
 using blackwall::gpu::ComCacheRecordStats;
 using blackwall::gpu::ComGraphicsCacheKeyInputs;
 using blackwall::gpu::ComGraphicsCacheRecordKey;
@@ -200,6 +209,107 @@ void TestPreTranslationCacheRecordKey() {
     SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
 }
 
+void TestCacheDescRecordKey() {
+    ComCacheDescKeyInputs base{};
+    base.root_signature_digest = 0x5555u;
+    base.record_size = 0x120u;
+    base.block_count = 3u;
+    base.code_digests[0] = 0x1111u;
+    base.code_sizes[0] = 64u;
+    base.metadata_digests[0] = 0x2222u;
+    base.metadata_sizes[0] = 32u;
+    base.code_digests[1] = 0x3333u;
+    base.code_sizes[1] = 128u;
+    base.code_digests[2] = 0x4444u;
+    base.code_sizes[2] = 96u;
+    base.metadata_digests[2] = 0x6666u;
+    base.metadata_sizes[2] = 16u;
+    const uint64_t key = ComCacheDescRecordKey(base);
+    SX_REQUIRE(key != 0u);
+    SX_REQUIRE(ComCacheDescRecordKey(base) == key);
+
+    // A block past the block count is not part of the record.
+    ComCacheDescKeyInputs extra_block = base;
+    extra_block.code_digests[3] = 0x7777u;
+    extra_block.code_sizes[3] = 4096u;
+    SX_REQUIRE(ComCacheDescRecordKey(extra_block) == key);
+
+    // Every folded input changes the key.
+    ComCacheDescKeyInputs changed = base;
+    changed.root_signature_digest = 0x5556u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.record_size = 0x121u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.block_count = 2u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    for (int block = 0; block < 3; ++block) {
+        changed = base;
+        changed.code_digests[block] ^= 0xFFu;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+        changed = base;
+        changed.code_sizes[block] += 1u;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+        changed = base;
+        changed.metadata_digests[block] ^= 0xFFu;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+        changed = base;
+        changed.metadata_sizes[block] += 1u;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    }
+}
+
+void TestCacheDescRecordAnswerCounts() {
+    // Issue #1235: a reuse hit returns the held proxy and created no state, so
+    // it never counts as a created cache-desc state, depth-only or not.
+    const CacheDescRecordCounts reuse = ClassifyCacheDescRecordAnswer(true, true, false);
+    SX_REQUIRE(!reuse.created);
+    SX_REQUIRE(!reuse.depth_only);
+    SX_REQUIRE(!reuse.refused);
+    SX_REQUIRE(reuse.reused);
+    const CacheDescRecordCounts depth_reuse = ClassifyCacheDescRecordAnswer(true, true, true);
+    SX_REQUIRE(!depth_reuse.created);
+    SX_REQUIRE(!depth_reuse.depth_only);
+    SX_REQUIRE(depth_reuse.reused);
+
+    // A miss that built a state keeps counting as one created record, and a
+    // depth-only state counts as one created depth-only record as well.
+    const CacheDescRecordCounts created = ClassifyCacheDescRecordAnswer(true, false, false);
+    SX_REQUIRE(created.created);
+    SX_REQUIRE(!created.depth_only);
+    SX_REQUIRE(!created.reused);
+    SX_REQUIRE(!created.refused);
+    const CacheDescRecordCounts depth_created =
+        ClassifyCacheDescRecordAnswer(true, false, true);
+    SX_REQUIRE(depth_created.created);
+    SX_REQUIRE(depth_created.depth_only);
+    SX_REQUIRE(!depth_created.reused);
+
+    // A refusal counts as refused only.
+    const CacheDescRecordCounts refused = ClassifyCacheDescRecordAnswer(false, false, false);
+    SX_REQUIRE(refused.refused);
+    SX_REQUIRE(!refused.created);
+    SX_REQUIRE(!refused.depth_only);
+    SX_REQUIRE(!refused.reused);
+    const CacheDescRecordCounts refused_reuse =
+        ClassifyCacheDescRecordAnswer(false, true, true);
+    SX_REQUIRE(refused_reuse.refused);
+    SX_REQUIRE(!refused_reuse.created);
+    SX_REQUIRE(!refused_reuse.depth_only);
+
+    // The record itself counts one creation for a repeated key: the repeat is
+    // a reuse and the created count stays put, which is the rule the shim's
+    // created counter follows.
+    ComPsoCacheRecord record(4u, 8u);
+    const uint64_t key = ComCacheDescRecordKey(ComCacheDescKeyInputs{});
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Stats().reused == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -207,5 +317,7 @@ int main() {
     TestAdmitReuseAndCeiling();
     TestSweepReleasesColdAndKeepsDrawn();
     TestPreTranslationCacheRecordKey();
+    TestCacheDescRecordKey();
+    TestCacheDescRecordAnswerCounts();
     return 0;
 }
