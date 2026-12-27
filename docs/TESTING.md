@@ -319,6 +319,47 @@ Every job in `.github/workflows/ci.yml` sets `timeout-minutes` sized from observ
 | `live-gpu-windows` | `30` | Manual hardware GPU lane; doctor, gpu CTest set, Stage 4 bench at 30 fps and frame-log probe on a self-hosted runner. |
 | `live-vulkan-linux` | `30` | Manual Vulkan lane; eight portable Vulkan host targets run against the host device on a self-hosted runner. |
 
+### Docs-only fast path and PR CTest selection (issues #1080 and #1217)
+
+The heavy jobs call the shared `.github/actions/classify-docs-only` composite
+action, which runs `tools/classify_docs_only.py` and sets `docs_only=true` when
+every changed path is inside the allowlist: `docs/**`, `README.md`, PR report
+markdown under `reports/` and the pure-Python gate tests the `gates` job runs.
+With `docs_only=true` the `build-and-test`, `stage4-bench` and Linux build jobs
+skip their configure, build, test and bench steps while the job status still
+completes; the `gates` job always runs the gates and Python tests.
+
+Issue #1217 extends the classifier to a pull request `synchronize` event whose
+new head differs from its previous head only by allowlisted documentation (a
+generated status block, a PR report or a merge-train docs conflict commit). The
+classifier checks the head commit delta against its parent (for a merge commit,
+the combined diff that lists the conflict resolution files) and accepts it only
+when the previous head already has a completed successful `ci.yml` run for the
+same pull request branch. Without that evidence, or when any changed file is
+outside the allowlist, the full job runs, so a code change is never skipped.
+
+In the `build-and-test` job, `tools/select_ctest_targets.py` narrows a pull
+request run to the CTest targets affected by its changed files:
+
+- a changed `tests/test_<name>.cpp` selects its own `test_<name>` target;
+- a changed header or source under `src/gpu`, `src/bench`,
+  `include/blackwall/gpu` or `include/blackwall/bench` selects the win32
+  targets whose test source includes that header directly or transitively;
+- documentation paths, PR reports and Python tests are ignored beside a code
+  change (the gates job runs the Python gate tests);
+- everything else falls back to the full suite: `CMakeLists.txt`, `.github/**`,
+  `tools/**`, the shared core, runtime, shim, loader, kernel and io areas, test
+  helpers and fixtures, an unknown path, a source whose header cannot be
+  resolved, a header no target includes, or a selection larger than 80 targets.
+
+`push`, `workflow_dispatch` and an unusable change set always run the full
+suite. On a subset the job passes the selected targets to `ctest -L cpu -R`
+and `ctest -L gpu -R` (only when that label set has selected targets), passes
+`--partial` to `tools/check_ctest_skips.py` so an absent expected skip does not
+fail the subset, and uploads `ctest-selection.json` in the
+`windows-ctest-evidence` artifact. The selection is CI-only and adds no runner
+switch, no settings catalog row and no warm cache row.
+
 ### Sanitizer lane (issue #775)
 
 The `sanitizers-linux` job on `ubuntu-latest` builds the portable Linux host
