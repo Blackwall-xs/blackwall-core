@@ -2200,6 +2200,12 @@ blackwall_add_test(test_f57_drawn_pso_hotset tests/test_f57_drawn_pso_hotset.cpp
 blackwall_enable_warnings(test_f57_drawn_pso_hotset)
 blackwall_add_test(test_f57_commit_headroom tests/test_f57_commit_headroom.cpp)
 blackwall_enable_warnings(test_f57_commit_headroom)
+# Issue #1219: the COM cache-record residency record - the created-state
+# ceiling parser, creation and reuse counts, rollback and the cold-state sweep,
+# each proven without a device.
+blackwall_add_test(test_com_cache_record_residency tests/test_com_cache_record_residency.cpp)
+blackwall_enable_warnings(test_com_cache_record_residency)
+set_tests_properties(test_com_cache_record_residency PROPERTIES LABELS "win32;cpu")
 # Issue #526: the low-4 GiB virtual cushion reserved before host D3D12 device
 # creation. Device-free apart from the real host reservation check.
 blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)

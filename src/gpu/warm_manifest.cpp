@@ -801,6 +801,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #996: the constant-specialized PSO twins are built beside the
         // generic state at draw time and change no cached bytes or cache identity.
         {"BLACKWALL_PIPELINE_CONST_SPECIALIZATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1219: the COM cache-record created-state ceiling refuses new
+        // creations; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_CREATED_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #1147: the VS digest skip and dump switches are diagnostics;
         // they change no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_DUMP_VS_DIGEST", WarmEnvCacheClass::kRuntimeOnly},
