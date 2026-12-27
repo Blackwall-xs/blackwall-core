@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/runtime/memory_telemetry.h"
 
 using namespace blackwall;
 using blackwall::gpu::ConsoleDescriptor;
@@ -263,6 +264,169 @@ void TestGpuUploadSmallBufferRoute() {
                            "standalone-commit") == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1206: the counted upload byte ledger and the mid-read give-back.
+// ---------------------------------------------------------------------------
+void TestUploadByteGiveBackMidRead() {
+    using blackwall::gpu::CountedUploadStore;
+    using blackwall::gpu::UploadByteGiveBack;
+
+    CountedUploadStore store;
+    UploadByteGiveBack ledger(store);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+
+    // The upload queue counts two charges for one texture, with two reads of
+    // it in flight.
+    ledger.Charge(7, 64 * kKiB);
+    ledger.Charge(7, 32 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 96 * kKiB);
+    SX_REQUIRE(ledger.peak_queue_bytes() == 96 * kKiB);
+    ledger.BeginRead(7);
+    ledger.BeginRead(7);
+
+    // One read completing leaves the other in flight, so the bytes stay.
+    SX_REQUIRE(ledger.CompleteRead(7) == 0);
+    SX_REQUIRE(ledger.queue_bytes() == 96 * kKiB);
+    SX_REQUIRE(store.Find(7) != nullptr);
+    SX_REQUIRE(store.Find(7)->counted_bytes == 96 * kKiB);
+    SX_REQUIRE(store.Find(7)->reads_in_flight == 1);
+
+    // The texture released mid-read returns exactly its counted bytes once.
+    const blackwall::gpu::UploadByteGiveBackTotals before =
+        blackwall::gpu::SampleUploadByteGiveBackTotals();
+    SX_REQUIRE(ledger.Release(7) == 96 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(store.Find(7)->counted_bytes == 0);
+    SX_REQUIRE(store.Find(7)->released);
+    const UploadByteGiveBack::Stats returned = ledger.GetStats();
+    SX_REQUIRE(returned.release_returns == 1);
+    SX_REQUIRE(returned.returned_bytes == 96 * kKiB);
+    SX_REQUIRE(returned.clamped_bytes == 0);
+
+    // A double release returns nothing and moves no give-back counter.
+    SX_REQUIRE(ledger.Release(7) == 0);
+    const UploadByteGiveBack::Stats doubled = ledger.GetStats();
+    SX_REQUIRE(doubled.double_releases == 1);
+    SX_REQUIRE(doubled.release_returns == 1);
+    SX_REQUIRE(doubled.returned_bytes == 96 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+
+    // The process-wide totals and the memory telemetry carry the give-back,
+    // and the stats-line fragment prints its two fields.
+    const blackwall::gpu::UploadByteGiveBackTotals after =
+        blackwall::gpu::SampleUploadByteGiveBackTotals();
+    SX_REQUIRE(after.upload_bytes_returned - before.upload_bytes_returned == 96 * kKiB);
+    SX_REQUIRE(after.upload_release_returns - before.upload_release_returns == 1);
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    SX_REQUIRE(memory.upload_bytes_returned == after.upload_bytes_returned);
+    SX_REQUIRE(memory.upload_release_returns == after.upload_release_returns);
+    const std::string line = blackwall::FormatMemoryTelemetry(memory);
+    SX_REQUIRE(line.find(" upload_bytes_returned=") != std::string::npos);
+    SX_REQUIRE(line.find(" upload_release_returns=") != std::string::npos);
+
+    // A run with no give-back prints the line it printed before.
+    blackwall::MemoryTelemetry quiet;
+    quiet.ram_mb = 1;
+    SX_REQUIRE(blackwall::FormatMemoryTelemetry(quiet) ==
+               "ram_mb=1 committed_mb=0 pc_ram_free_mb=0 pc_commit_free_mb=0");
+}
+
+void TestUploadByteGiveBackClampAndDrain() {
+    using blackwall::gpu::CountedUploadStore;
+    using blackwall::gpu::UploadByteGiveBack;
+
+    CountedUploadStore store;
+    UploadByteGiveBack ledger(store);
+
+    // A read that completes with no release drains the texture's bytes: no
+    // give-back is counted for it.
+    ledger.Charge(11, 8 * kKiB);
+    ledger.BeginRead(11);
+    SX_REQUIRE(ledger.CompleteRead(11) == 8 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(ledger.GetStats().release_returns == 0);
+    SX_REQUIRE(ledger.GetStats().returned_bytes == 0);
+    SX_REQUIRE(ledger.GetStats().drained_bytes == 8 * kKiB);
+
+    // A release with no read in flight gives nothing back.
+    ledger.Charge(12, 4 * kKiB);
+    SX_REQUIRE(ledger.Release(12) == 0);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(ledger.GetStats().release_returns == 0);
+
+    // An id the store does not hold gives nothing back.
+    SX_REQUIRE(ledger.Release(999) == 0);
+    SX_REQUIRE(ledger.GetStats().unknown_releases == 1);
+
+    // The queue never underflows: a frame roll starts the count at zero, so
+    // the give-back of a texture still mid-read clamps to nothing.
+    ledger.Charge(21, 16 * kKiB);
+    ledger.BeginRead(21);
+    ledger.RollFrame();
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(ledger.Release(21) == 0);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    // The clamped remainder stays on the record: the queue gave back nothing.
+    SX_REQUIRE(store.Find(21)->counted_bytes == 16 * kKiB);
+    SX_REQUIRE(ledger.GetStats().clamped_returns == 1);
+    SX_REQUIRE(ledger.GetStats().clamped_bytes == 16 * kKiB);
+
+    // An injected store whose record counts more than the queue holds is
+    // clamped to what the queue has, and the rest stays on the record.
+    store.Clear();
+    blackwall::gpu::CountedUploadRecord planted;
+    planted.counted_bytes = 12 * kKiB;
+    planted.reads_in_flight = 1;
+    store.GetOrCreate(31) = planted;
+    ledger.Charge(32, 4 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 4 * kKiB);
+    SX_REQUIRE(ledger.Release(31) == 4 * kKiB);
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(store.Find(31)->counted_bytes == 8 * kKiB);
+    SX_REQUIRE(ledger.GetStats().clamped_bytes == 24 * kKiB);
+    SX_REQUIRE(ledger.GetStats().clamped_returns == 2);
+}
+
+void TestTexturePoolReleaseGivesBackCountedBytes() {
+    using blackwall::gpu::CountedUploadStore;
+    using blackwall::gpu::UploadByteGiveBack;
+
+    CountedUploadStore store;
+    UploadByteGiveBack ledger(store);
+    TexturePoolAllocator pool;
+    pool.SetUploadByteLedger(&ledger);
+    SX_REQUIRE(pool.GetUploadByteLedger() == &ledger);
+
+    TexturePoolRequest request;
+    request.id = 100;
+    request.size = 64 * kKiB;
+    TexturePoolAllocation placement;
+    SX_REQUIRE(pool.Allocate(request, placement) == TexturePoolOutcome::Placed);
+
+    // The texture's upload is counted and a read of it is still in flight
+    // when its placement is released.
+    ledger.Charge(100, 128 * kKiB);
+    ledger.BeginRead(100);
+    SX_REQUIRE(pool.Free(100));
+    SX_REQUIRE(ledger.queue_bytes() == 0);
+    SX_REQUIRE(ledger.GetStats().release_returns == 1);
+    SX_REQUIRE(ledger.GetStats().returned_bytes == 128 * kKiB);
+    // A released placement frees nothing a second time.
+    SX_REQUIRE(!pool.Free(100));
+    SX_REQUIRE(ledger.GetStats().release_returns == 1);
+
+    // With no ledger bound the release leaves the counted bytes where they are.
+    TexturePoolAllocator plain;
+    TexturePoolRequest second;
+    second.id = 101;
+    second.size = 64 * kKiB;
+    SX_REQUIRE(plain.Allocate(second, placement) == TexturePoolOutcome::Placed);
+    ledger.Charge(101, 64 * kKiB);
+    ledger.BeginRead(101);
+    SX_REQUIRE(plain.Free(101));
+    SX_REQUIRE(ledger.queue_bytes() == 64 * kKiB);
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +436,9 @@ int main() {
     TestDrainAllDrainsCascades();
     TestWriteWatchScratchReuse();
     TestGpuUploadSmallBufferRoute();
+    TestUploadByteGiveBackMidRead();
+    TestUploadByteGiveBackClampAndDrain();
+    TestTexturePoolReleaseGivesBackCountedBytes();
     std::printf("[test_coherence] descriptor, SRV, pool, drain and write-watch checks passed\n");
     return 0;
 }
