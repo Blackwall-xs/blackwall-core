@@ -2682,6 +2682,11 @@ int RunPipelineCacheDescStatsProbe() {
     SX_CHECK_EQ(stats.DxilUnvalidated, uint64_t{0});
     SX_CHECK_EQ(stats.SigUnderbound, uint64_t{0});
     SX_CHECK_EQ(stats.SigCoverage, uint64_t{0});
+    SX_CHECK_EQ(stats.ComCreated, uint64_t{0});
+    SX_CHECK_EQ(stats.ComReused, uint64_t{0});
+    SX_CHECK_EQ(stats.ComSwept, uint64_t{0});
+    SX_CHECK_EQ(stats.ComCeilingRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.ComResident, uint64_t{0});
     return 0;
 }
 

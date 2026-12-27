@@ -3626,6 +3626,17 @@ uint32_t PsoResidentCeilingFromValue(const char* value) {
     return static_cast<uint32_t>(parsed);
 }
 
+uint64_t PsoCreatedCeilingFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return 0;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > 10000000ull) return 10000000ull;
+    }
+    return parsed;
+}
+
 PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
 
 PsoBlobCache::~PsoBlobCache() {
@@ -4916,6 +4927,102 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
         ++outcome.evicted;
     }
     return outcome;
+}
+
+ComPsoCacheRecord::ComPsoCacheRecord(uint64_t resident_ceiling, uint64_t created_ceiling,
+                                     uint32_t cold_after_sweeps)
+    : residency_(resident_ceiling, cold_after_sweeps), created_ceiling_(created_ceiling) {}
+
+void ComPsoCacheRecord::SetCreatedCeiling(uint64_t ceiling) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    created_ceiling_ = ceiling;
+}
+
+uint64_t ComPsoCacheRecord::created_ceiling() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_ceiling_;
+}
+
+ComPsoCacheRecord::Decision ComPsoCacheRecord::Admit(uint64_t key, PsoKind kind,
+                                                     PsoChainRole role) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (held_.find(key) != held_.end() && residency_.IsResident(key)) {
+        ++reused_;
+        return Decision::kReuse;
+    }
+    // A held mark whose residency entry is gone is stale; drop it so the key
+    // is created again instead of being reported as held forever.
+    held_.erase(key);
+    if (created_ceiling_ != 0 && created_ >= created_ceiling_) {
+        ++ceiling_refused_;
+        return Decision::kRefused;
+    }
+    residency_.Track(key, kind, role);
+    held_.insert(key);
+    ++created_;
+    return Decision::kCreate;
+}
+
+void ComPsoCacheRecord::Rollback(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (held_.erase(key) == 0) return;
+    residency_.MarkEvicted(key);
+    if (created_ > 0) --created_;
+}
+
+bool ComPsoCacheRecord::Holds(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return held_.find(key) != held_.end() && residency_.IsResident(key);
+}
+
+bool ComPsoCacheRecord::IsResident(uint64_t key) const {
+    return residency_.IsResident(key);
+}
+
+void ComPsoCacheRecord::MarkDrawn(uint64_t key) {
+    residency_.MarkDrawn(key);
+}
+
+uint64_t ComPsoCacheRecord::created() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_;
+}
+
+bool ComPsoCacheRecord::CeilingReached() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_ceiling_ != 0 && created_ >= created_ceiling_;
+}
+
+bool ComPsoCacheRecord::ShouldSweep() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (created_ == 0) return false;
+    return (created_ % 64u == 0u) ||
+           residency_.resident_graphics() > residency_.ceiling_graphics();
+}
+
+PsoEvictionOutcome ComPsoCacheRecord::Sweep(const std::function<bool(uint64_t)>& persist,
+                                            const std::function<void(uint64_t)>& evict) {
+    const std::vector<uint64_t> cold = residency_.ColdGraphics();
+    const PsoEvictionOutcome outcome = PersistThenEvict(residency_, cold, persist, evict);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (uint64_t key : cold) {
+        if (!residency_.IsResident(key)) held_.erase(key);
+    }
+    swept_ += outcome.evicted;
+    persist_failed_ += outcome.persist_failed;
+    return outcome;
+}
+
+ComCacheRecordStats ComPsoCacheRecord::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ComCacheRecordStats stats;
+    stats.created = created_;
+    stats.reused = reused_;
+    stats.ceiling_refused = ceiling_refused_;
+    stats.swept = swept_;
+    stats.persist_failed = persist_failed_;
+    stats.resident = held_.size();
+    return stats;
 }
 
 }  // namespace blackwall::gpu
