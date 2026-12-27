@@ -12,6 +12,10 @@
 //   3. A state a frame draws with survives a sweep while the undrawn cold ones
 //      are released in creation order, a persist refusal keeps its state, and
 //      a released key can be created again under the ceiling.
+//   4. Issue #1221: the pre-translation cache-record key is stable for one raw
+//      description and changes when any raw stage digest, target format or
+//      sample field changes, so the early lookup before translation names the
+//      same record the creation admitted.
 
 #include "sx_check.h"
 
@@ -23,6 +27,8 @@
 namespace {
 
 using blackwall::gpu::ComCacheRecordStats;
+using blackwall::gpu::ComGraphicsCacheKeyInputs;
+using blackwall::gpu::ComGraphicsCacheRecordKey;
 using blackwall::gpu::ComPsoCacheRecord;
 
 void TestCeilingParser() {
@@ -151,11 +157,55 @@ void TestSweepReleasesColdAndKeepsDrawn() {
     SX_REQUIRE(record.Holds(1u));
 }
 
+void TestPreTranslationCacheRecordKey() {
+    ComGraphicsCacheKeyInputs base{};
+    base.stage_digests[0] = 0x1111u;
+    base.stage_digests[1] = 0x2222u;
+    base.render_target_count = 2u;
+    base.rtv_formats[0] = 28u;
+    base.rtv_formats[1] = 10u;
+    base.rtv_formats[2] = 99u;  // past render_target_count, must not be folded
+    base.dsv_format = 40u;
+    base.sample_count = 1u;
+    base.root_signature_digest = 0x3333u;
+    const uint64_t key = ComGraphicsCacheRecordKey(base);
+    SX_REQUIRE(key != 0u);
+    SX_REQUIRE(ComGraphicsCacheRecordKey(base) == key);
+
+    // A target slot past the count is not part of the state.
+    ComGraphicsCacheKeyInputs extra_slot = base;
+    extra_slot.rtv_formats[2] = 123u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(extra_slot) == key);
+
+    // Every folded input changes the key.
+    for (int stage = 0; stage < 5; ++stage) {
+        ComGraphicsCacheKeyInputs changed = base;
+        changed.stage_digests[stage] ^= 0xFF00u;
+        SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    }
+    ComGraphicsCacheKeyInputs changed = base;
+    changed.render_target_count = 1u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.rtv_formats[1] = 11u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.dsv_format = 41u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.sample_count = 2u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.root_signature_digest = 0x4444u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+}
+
 }  // namespace
 
 int main() {
     TestCeilingParser();
     TestAdmitReuseAndCeiling();
     TestSweepReleasesColdAndKeepsDrawn();
+    TestPreTranslationCacheRecordKey();
     return 0;
 }

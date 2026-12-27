@@ -5310,6 +5310,12 @@ struct XboxD3D12SimpleObjectProxy {
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #1221: the pre-translation COM cache-record key of the state, taken
+    // from the raw description before shader translation, so a bind marks the
+    // same key the record admitted and the early reuse lookup consults. Zero on
+    // an object that is not a pipeline state or a state built with both COM
+    // cache-record switches off.
+    uint64_t com_record_key = 0;
     // Issue #852: the manifest pipeline key of the state this proxy wraps, the
     // identity the pipeline book and the warm manifest name it by. Zero on a
     // state whose key is unknown and on every object that is not a pipeline
@@ -9046,7 +9052,7 @@ void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
 // COM device proxy built and holds itself. Defined beside the device proxy that
 // owns the record, declared here because the command list marks the bound state
 // before that definition is reached.
-void MarkComPsoDrawn(void* device_proxy, uint64_t key, uint64_t manifest_key);
+void MarkComPsoDrawn(void* device_proxy, uint64_t record_key, uint64_t key, uint64_t manifest_key);
 #endif
 
 // The vtable slot type. Four payload words is what the widest method here takes
@@ -17469,9 +17475,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
                                  pso->pso_manifest_key);
                 } else if (obj->owner_device_proxy != nullptr) {
                     // Issue #1219: a state a COM device built and holds is marked
-                    // on that device's own cache-record residency.
-                    MarkComPsoDrawn(obj->owner_device_proxy, pso->pso_cache_digest,
-                                    pso->pso_manifest_key);
+                    // on that device's own cache-record residency. Issue #1221:
+                    // the record is keyed by the pre-translation key.
+                    MarkComPsoDrawn(obj->owner_device_proxy, pso->com_record_key,
+                                    pso->pso_cache_digest, pso->pso_manifest_key);
                 }
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
@@ -22197,7 +22204,10 @@ struct XboxD3D12DeviceProxy {
     // creation and released by a sweep or when the device goes. Both switches
     // off leave the map empty and the record unused.
     blackwall::gpu::ComPsoCacheRecord com_pso_record{ShimPsoResidentCeiling(), 0};
-    std::unordered_map<uint64_t, ID3D12PipelineState*> com_pso_cache;
+    // Issue #1221: the held objects are the proxies themselves, keyed by the
+    // pre-translation cache-record key, so a reuse returns the held proxy before
+    // shader translation and proxy allocation.
+    std::unordered_map<uint64_t, XboxD3D12SimpleObjectProxy*> com_pso_cache;
     std::mutex com_pso_mutex;
     // The GPU clamping pass of the indirect arguments (stage D3). Its root
     // signature and pipeline state belong to this device, so it lives and dies
@@ -22437,13 +22447,17 @@ static_assert(offsetof(XboxD3D12DeviceProxy, out_of_line) ==
 #if defined(_WIN32)
 // Issue #1219: marks a COM-created state as drawn or bound on the device that
 // holds it, so a sweep leaves the states the frame uses alone. The hot-set
-// record is the same one MarkPsoDrawn writes for a handle-built state.
-void MarkComPsoDrawn(void* device_proxy, uint64_t key, uint64_t manifest_key) {
+// record is the same one MarkPsoDrawn writes for a handle-built state. Issue
+// #1221: the record is keyed by the pre-translation cache-record key, while the
+// hot set keeps the state digest, so both are handed over.
+void MarkComPsoDrawn(void* device_proxy, uint64_t record_key, uint64_t key,
+                     uint64_t manifest_key) {
     if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
         ShimDrawnHotset().RecordDrawn(key, manifest_key);
     }
-    if (device_proxy == nullptr || key == 0) return;
-    static_cast<XboxD3D12DeviceProxy*>(device_proxy)->com_pso_record.MarkDrawn(key);
+    if (device_proxy == nullptr || record_key == 0) return;
+    static_cast<XboxD3D12DeviceProxy*>(device_proxy)
+        ->com_pso_record.MarkDrawn(record_key);
 }
 
 // Issue #1219: one sweep of a COM device's held cache-record states. A device
@@ -22460,17 +22474,20 @@ void SweepComPsoCacheRecord(XboxD3D12DeviceProxy* obj) {
                 DeviceStateRef(obj->owner_device_handle);
             if (!device_state) return true;
             ID3D12PipelineState* held = nullptr;
+            uint64_t state_digest = 0;
             {
                 std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
                 auto it = obj->com_pso_cache.find(digest);
                 if (it == obj->com_pso_cache.end() || it->second == nullptr) return true;
-                held = it->second;
+                state_digest = it->second->pso_cache_digest;
+                held = static_cast<ID3D12PipelineState*>(it->second->pc_obj);
+                if (held == nullptr) return true;
                 held->AddRef();
             }
             const blackwall::gpu::PsoTranslationCertificate certificate =
-                PsoCertificateOf(*device_state, digest);
+                PsoCertificateOf(*device_state, state_digest);
             const bool persisted = PersistPsoBlob(
-                *device_state, obj->pc_device, digest, held,
+                *device_state, obj->pc_device, state_digest, held,
                 PsoPackfileArmed() ? &certificate : nullptr);
             held->Release();
             return persisted;
@@ -22479,7 +22496,7 @@ void SweepComPsoCacheRecord(XboxD3D12DeviceProxy* obj) {
             std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
             auto it = obj->com_pso_cache.find(digest);
             if (it != obj->com_pso_cache.end()) {
-                if (it->second != nullptr) it->second->Release();
+                if (it->second != nullptr) SimpleObjRelease(it->second, 0u, 0u, 0u);
                 obj->com_pso_cache.erase(it);
             }
         });
@@ -23325,7 +23342,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
             const uint64_t held = static_cast<uint64_t>(obj->com_pso_cache.size());
             for (auto& kv : obj->com_pso_cache) {
-                if (kv.second != nullptr) kv.second->Release();
+                if (kv.second != nullptr) SimpleObjRelease(kv.second, 0u, 0u, 0u);
             }
             obj->com_pso_cache.clear();
             if (held != 0) ComRecordCountSub(g_com_record_resident, held);
@@ -24029,6 +24046,16 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
 // a description against what it holds, so a name two states happen to share costs
 // a refused load and a compile, never a state that is not the one that was asked
 // for.
+// Issue #1221: the raw console-stage digest the pre-translation COM
+// cache-record key folds. The length is folded beside the bytes so two blobs of
+// different sizes cannot share a digest; a stage the description does not name
+// is zero.
+uint64_t ComRawStageDigest(const D3D12_SHADER_BYTECODE& stage) {
+    if (stage.pShaderBytecode == nullptr || stage.BytecodeLength == 0) return 0;
+    return CacheFold(CacheDigest(stage.pShaderBytecode, stage.BytecodeLength),
+                     stage.BytecodeLength);
+}
+
 uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                   const blackwall::ShaderTranslationResult& vs,
                                   const blackwall::ShaderTranslationResult& ps,
@@ -24305,16 +24332,6 @@ intptr_t CreateGraphicsPipelineStateBody(
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = *reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(pDesc);
-    // F8: the description as the title passed it, before the root signature is
-    // translated, because that is the description a derived state has to be
-    // rebuilt from. Kept only while the extended-slot switch is on, so a run
-    // with it off keeps the description of a pipeline state no longer than it
-    // did before.
-    std::shared_ptr<KeptGraphicsState> kept_state;
-    if (ExtendedSlotsEnabled()) {
-        kept_state = std::make_shared<KeptGraphicsState>();
-        kept_state->Keep(desc);
-    }
     // F46, issue #176: the digest of the blob the state's root signature was
     // created from, taken before the pointer is remapped to the host object,
     // is the contract the stages' lifts are keyed by.
@@ -24330,6 +24347,92 @@ intptr_t CreateGraphicsPipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_manifest_digest
             : 0;
+    // Issue #1219: the COM cache-record residency record. With either switch
+    // armed, a state the device still holds is handed back as it is, and a new
+    // state is admitted under the created-state ceiling before the library or
+    // the driver is asked. With both switches off nothing here runs. Issue
+    // #1221: the lookup runs before shader translation, kept-description and
+    // proxy allocation, keyed by the raw description's pre-translation digest,
+    // so a reused record returns the held proxy without doing any of that work.
+    const bool com_record_armed = ComPsoCacheRecordArmed();
+    struct ComRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool admitted = false;
+        bool committed = false;
+        ~ComRecordAdmission() {
+            if (!admitted || committed) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } com_record{obj, 0, false, false};
+    uint64_t com_record_key = 0;
+    if (com_record_armed) {
+        blackwall::gpu::ComGraphicsCacheKeyInputs key_inputs{};
+        key_inputs.stage_digests[0] = ComRawStageDigest(desc.VS);
+        key_inputs.stage_digests[1] = ComRawStageDigest(desc.PS);
+        key_inputs.stage_digests[2] = ComRawStageDigest(desc.GS);
+        key_inputs.stage_digests[3] = ComRawStageDigest(desc.HS);
+        key_inputs.stage_digests[4] = ComRawStageDigest(desc.DS);
+        key_inputs.render_target_count = desc.NumRenderTargets;
+        for (UINT i = 0; i < 8; ++i) {
+            key_inputs.rtv_formats[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+        }
+        key_inputs.dsv_format = static_cast<uint32_t>(desc.DSVFormat);
+        key_inputs.sample_count = desc.SampleDesc.Count;
+        key_inputs.root_signature_digest = root_sig_contract;
+        com_record_key = blackwall::gpu::ComGraphicsCacheRecordKey(key_inputs);
+        com_record.key = com_record_key;
+        const uint64_t ceiling = ShimPsoCreatedCeiling();
+        obj->com_pso_record.SetCreatedCeiling(ceiling);
+        static std::atomic<bool> s_ceiling_armed_logged{false};
+        if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
+                         static_cast<unsigned long long>(ceiling));
+        }
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = obj->com_pso_record.Admit(
+            com_record_key, blackwall::gpu::PsoKind::kGraphics, GraphicsChainRoleOf(desc));
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            static std::atomic<uint32_t> s_ceiling_hits{0};
+            const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
+            if (hit <= 8) {
+                std::fprintf(stderr,
+                             "[Blackwall][pipeline] created_ceiling_exhausted ceiling=%llu "
+                             "created=%llu hit=%u\n",
+                             static_cast<unsigned long long>(ceiling),
+                             static_cast<unsigned long long>(obj->com_pso_record.created()),
+                             hit);
+            }
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
+            g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+            auto held = obj->com_pso_cache.find(com_record_key);
+            if (held != obj->com_pso_cache.end() && held->second != nullptr) {
+                SimpleObjAddRef(held->second, 0u, 0u, 0u);
+                *out = held->second;
+                return 0;
+            }
+        } else {
+            com_record.admitted = true;
+            g_com_record_created.fetch_add(1, std::memory_order_relaxed);
+            g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // F8: the description as the title passed it, before the root signature is
+    // translated, because that is the description a derived state has to be
+    // rebuilt from. Kept only while the extended-slot switch is on, so a run
+    // with it off keeps the description of a pipeline state no longer than it
+    // did before. Issue #1221: allocated after the early reuse return, so a
+    // reused record pays for no kept description.
+    std::shared_ptr<KeptGraphicsState> kept_state;
+    if (ExtendedSlotsEnabled()) {
+        kept_state = std::make_shared<KeptGraphicsState>();
+        kept_state->Keep(desc);
+    }
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -24474,63 +24577,6 @@ intptr_t CreateGraphicsPipelineStateBody(
         manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
-    // Issue #1219: the COM cache-record residency record. With either switch
-    // armed, a state the device still holds is handed back as it is, and a new
-    // state is admitted under the created-state ceiling before the library or
-    // the driver is asked. With both switches off nothing here runs.
-    const bool com_record_armed = ComPsoCacheRecordArmed();
-    struct ComRecordAdmission {
-        XboxD3D12DeviceProxy* device = nullptr;
-        uint64_t key = 0;
-        bool admitted = false;
-        bool committed = false;
-        ~ComRecordAdmission() {
-            if (!admitted || committed) return;
-            device->com_pso_record.Rollback(key);
-            ComRecordCountSub(g_com_record_created, 1);
-            ComRecordCountSub(g_com_record_resident, 1);
-        }
-    } com_record{obj, state_digest, false, false};
-    if (com_record_armed) {
-        const uint64_t ceiling = ShimPsoCreatedCeiling();
-        obj->com_pso_record.SetCreatedCeiling(ceiling);
-        static std::atomic<bool> s_ceiling_armed_logged{false};
-        if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
-                         static_cast<unsigned long long>(ceiling));
-        }
-        const blackwall::gpu::ComPsoCacheRecord::Decision decision = obj->com_pso_record.Admit(
-            state_digest, blackwall::gpu::PsoKind::kGraphics, GraphicsChainRoleOf(desc));
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
-            static std::atomic<uint32_t> s_ceiling_hits{0};
-            const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
-            g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
-            if (hit <= 8) {
-                std::fprintf(stderr,
-                             "[Blackwall][pipeline] created_ceiling_exhausted ceiling=%llu "
-                             "created=%llu hit=%u\n",
-                             static_cast<unsigned long long>(ceiling),
-                             static_cast<unsigned long long>(obj->com_pso_record.created()),
-                             hit);
-            }
-            return static_cast<intptr_t>(E_OUTOFMEMORY);
-        }
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
-            g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
-            auto held = obj->com_pso_cache.find(state_digest);
-            if (held != obj->com_pso_cache.end() && held->second != nullptr) {
-                pc_pso = held->second;
-                pc_pso->AddRef();
-                hr = S_OK;
-                answered_by_library = true;
-            }
-        } else {
-            com_record.admitted = true;
-            g_com_record_created.fetch_add(1, std::memory_order_relaxed);
-            g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
     // Issue #1149: adopt a host graphics PSO the preload built at device
     // creation when the title's description matches the shape it was built
     // for. A description with another blend, rasterizer, depth-stencil or
@@ -24766,6 +24812,7 @@ intptr_t CreateGraphicsPipelineStateBody(
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->com_record_key = com_record_key;
     proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
@@ -24803,13 +24850,15 @@ intptr_t CreateGraphicsPipelineStateBody(
     *out = proxy;
     // Issue #1219: a state the COM cache-record path just built is held by the
     // device so a later creation of the same state is a reuse and a later sweep
-    // can release it. A state the record reused is already held.
+    // can release it. A state the record reused is already held. Issue #1221:
+    // the map holds the proxy itself, keyed by the pre-translation record key,
+    // so the reuse path hands back the same held proxy with no new allocation.
     if (com_record_armed && com_record.admitted && !com_record.committed) {
         {
             std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
-            if (obj->com_pso_cache.find(state_digest) == obj->com_pso_cache.end()) {
-                pc_pso->AddRef();
-                obj->com_pso_cache.emplace(state_digest, pc_pso);
+            if (obj->com_pso_cache.find(com_record_key) == obj->com_pso_cache.end()) {
+                SimpleObjAddRef(proxy, 0u, 0u, 0u);
+                obj->com_pso_cache.emplace(com_record_key, proxy);
             }
         }
         com_record.committed = true;
