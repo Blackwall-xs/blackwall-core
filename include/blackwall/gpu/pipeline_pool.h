@@ -2354,6 +2354,22 @@ inline constexpr std::string_view kPsoCreatedCeilingEnvVar =
     "BLACKWALL_PIPELINE_CREATED_CEILING";
 uint64_t PsoCreatedCeilingFromValue(const char* value);
 
+// Issue #1221: the pre-translation key of a graphics state on the COM
+// cache-record path. The caller supplies the raw console-stage digests and the
+// description's output fields, so the key is known before any shader stage is
+// translated or any proxy is allocated. The stage order is VS, PS, GS, HS, DS;
+// a stage the description does not name is zero. The key is device-free and a
+// test can drive it without a device.
+struct ComGraphicsCacheKeyInputs {
+    uint64_t stage_digests[5] = {};  // raw console-stage digests, VS PS GS HS DS
+    uint32_t render_target_count = 0;
+    uint32_t rtv_formats[8] = {};
+    uint32_t dsv_format = 0;
+    uint32_t sample_count = 0;
+    uint64_t root_signature_digest = 0;
+};
+uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs);
+
 // Issue #1219: the device-free residency and creation record for the COM
 // cache-record path. The handle path kept its states in the device `pso_cache`
 // and tracked them, while the COM cache-record path only handed each state to

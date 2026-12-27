@@ -4929,6 +4929,38 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
     return outcome;
 }
 
+namespace {
+
+uint64_t ComKeyFold(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= 1099511628211ull;
+    return h;
+}
+
+}  // namespace
+
+// Issue #1221: the pre-translation key the COM cache-record path looks up before
+// shader stage translation and proxy allocation. It folds the raw console-stage
+// digests and the description's output fields, the same shape the translated
+// state digest uses, so a repeated raw description answers the held state and a
+// state under another signature or another target layout is a new record.
+uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs) {
+    uint64_t digest = 1469598103934665603ull;
+    for (uint64_t stage : inputs.stage_digests) {
+        digest = ComKeyFold(digest, stage);
+    }
+    digest = ComKeyFold(digest, inputs.render_target_count);
+    const uint32_t count =
+        inputs.render_target_count < 8u ? inputs.render_target_count : 8u;
+    for (uint32_t i = 0; i < count; ++i) {
+        digest = ComKeyFold(digest, inputs.rtv_formats[i]);
+    }
+    digest = ComKeyFold(digest, inputs.dsv_format);
+    digest = ComKeyFold(digest, inputs.sample_count);
+    digest = ComKeyFold(digest, inputs.root_signature_digest);
+    return digest;
+}
+
 ComPsoCacheRecord::ComPsoCacheRecord(uint64_t resident_ceiling, uint64_t created_ceiling,
                                      uint32_t cold_after_sweeps)
     : residency_(resident_ceiling, cold_after_sweeps), created_ceiling_(created_ceiling) {}
