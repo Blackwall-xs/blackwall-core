@@ -7,6 +7,7 @@
 #include "blackwall/runtime/crash_classification.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/unclean_end_marker.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 
@@ -16,6 +17,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
@@ -766,10 +769,9 @@ std::string BuildVerdict(const DiagnoseReport& report) {
 // trap's own log line or a DXGI removal code in the fault or exit code.
 // A run that ended clean with nothing to classify emits nothing new, so its
 // JSON and Markdown stay byte-identical to the pre-#758 report.
-runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& report,
-                                                     const BootOutcome& outcome,
-                                                     const std::string& memory_class,
-                                                     bool device_lost_observed) {
+runtime::CrashClassificationInput BuildCrashClassificationInput(
+    const DiagnoseReport& report, const BootOutcome& outcome, const std::string& memory_class,
+    bool device_lost_observed) {
     runtime::CrashClassificationInput input;
     input.record_present = report.crash_evidence.present;
     input.record_phase = report.crash_evidence.phase;
@@ -824,6 +826,15 @@ runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& repo
                                            : "unknown";
         }
     }
+    return input;
+}
+
+runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& report,
+                                                     const BootOutcome& outcome,
+                                                     const std::string& memory_class,
+                                                     bool device_lost_observed) {
+    const runtime::CrashClassificationInput input =
+        BuildCrashClassificationInput(report, outcome, memory_class, device_lost_observed);
     runtime::CrashClassification result = runtime::ClassifyCrashEvidence(input);
     if (result.matched && result.crash_class == runtime::CrashClass::CleanExit) {
         return runtime::CrashClassification{};
@@ -1833,6 +1844,329 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
         }
     }
     return out.str();
+}
+
+// ---------------------------------------------------------------------------
+// Offline classification from a saved run directory (issue #1200)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool RegularFileExists(const std::filesystem::path& path) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) && !error;
+}
+
+struct CrashEvidenceFile {
+    bool found = false;
+    std::string relative;
+    std::string text;
+};
+
+// The newest blackwall-crash-evidence-<pid>-<tick>-<phase>.json in the run
+// directory or its dumps subfolder, or an explicit crash-evidence.json.
+CrashEvidenceFile FindOfflineCrashEvidence(const std::filesystem::path& dir) {
+    CrashEvidenceFile result;
+    const char* const explicit_names[] = {"crash-evidence.json", "dumps/crash-evidence.json"};
+    for (const char* name : explicit_names) {
+        const std::filesystem::path candidate = dir / name;
+        if (RegularFileExists(candidate)) {
+            result.found = true;
+            result.relative = std::filesystem::path(name).generic_string();
+            result.text = runtime::ReadWholeFile(candidate.generic_string());
+            return result;
+        }
+    }
+    const std::string prefix = "blackwall-crash-evidence-";
+    const std::string suffix = ".json";
+    bool found = false;
+    unsigned long long best_tick = 0;
+    std::string best_name;
+    std::string best_relative;
+    for (const char* sub : {"", "dumps"}) {
+        const std::filesystem::path folder =
+            sub[0] == '\0' ? dir : dir / sub;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(folder, error), end;
+             !error && it != end; it.increment(error)) {
+            if (!it->is_regular_file(error)) continue;
+            const std::string name = it->path().filename().string();
+            if (name.size() <= prefix.size() + suffix.size()) continue;
+            if (name.compare(0, prefix.size(), prefix) != 0) continue;
+            if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+            const std::string stamp =
+                name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+            const size_t first = stamp.find('-');
+            if (first == std::string::npos) continue;
+            const size_t second = stamp.find('-', first + 1);
+            if (second == std::string::npos || second + 1 >= stamp.size()) continue;
+            const std::string tick_text = stamp.substr(first + 1, second - first - 1);
+            if (tick_text.empty()) continue;
+            bool digits = true;
+            for (char c : tick_text) {
+                if (c < '0' || c > '9') {
+                    digits = false;
+                    break;
+                }
+            }
+            if (!digits) continue;
+            const unsigned long long tick = std::strtoull(tick_text.c_str(), nullptr, 10);
+            if (!found || tick > best_tick || (tick == best_tick && name > best_name)) {
+                found = true;
+                best_tick = tick;
+                best_name = name;
+                best_relative = sub[0] == '\0' ? name : std::string(sub) + "/" + name;
+            }
+        }
+    }
+    if (!found) return result;
+    result.found = true;
+    result.relative = best_relative;
+    result.text = runtime::ReadWholeFile((dir / best_relative).generic_string());
+    return result;
+}
+
+struct RunEvidenceRead {
+    bool found = false;
+    std::string relative;
+    std::string exit_class;
+    bool device_lost = false;
+    std::string fault;
+};
+
+std::string ClassifierExitClassFromRunEvidence(const std::string& name) {
+    if (name == "clean") return "clean";
+    if (name == "guest_exit_nonzero") return "guest-exit-nonzero";
+    if (name == "guest_timeout") return "timeout";
+    if (name == "device_lost") return "host-fault";
+    if (name == "boot_error") return "boot-error";
+    if (name == "stall") return "stall";
+    return std::string();
+}
+
+// Parses the optional run-evidence record (`blackwall.playability.evidence/1`).
+// A malformed document is refused with the file name and the reason.
+bool ReadOfflineRunEvidence(const std::filesystem::path& dir, RunEvidenceRead* out,
+                            bool* sought, std::string* error) {
+    *sought = false;
+    for (const char* name : {"run-evidence.json", "evidence.json"}) {
+        const std::filesystem::path candidate = dir / name;
+        if (!RegularFileExists(candidate)) continue;
+        *sought = true;
+        out->found = true;
+        out->relative = name;
+        const std::string text = runtime::ReadWholeFile(candidate.generic_string());
+        blackwall::diag::Json document;
+        std::string parse_error;
+        if (!blackwall::diag::Json::Parse(text, &document, &parse_error)) {
+            *error = "malformed run-evidence record " + out->relative + ": " + parse_error;
+            return false;
+        }
+        if (document.type != blackwall::diag::Json::Type::kObject) {
+            *error = "malformed run-evidence record " + out->relative + ": not a JSON object";
+            return false;
+        }
+        if (JsonStringMember(document, "schema") != kRunEvidenceSchema) {
+            *error = "malformed run-evidence record " + out->relative +
+                     ": unknown schema tag";
+            return false;
+        }
+        const blackwall::diag::Json* boot = document.Find("boot_report");
+        if (boot == nullptr || boot->type != blackwall::diag::Json::Type::kObject) {
+            *error = "malformed run-evidence record " + out->relative +
+                     ": no boot_report object";
+            return false;
+        }
+        const blackwall::diag::Json* exit_class = boot->Find("exit_class");
+        if (exit_class != nullptr && exit_class->type == blackwall::diag::Json::Type::kString) {
+            out->exit_class = exit_class->text;
+        } else if (exit_class != nullptr) {
+            *error = "malformed run-evidence record " + out->relative +
+                     ": boot_report.exit_class is not a string";
+            return false;
+        }
+        const blackwall::diag::Json* device_lost = boot->Find("device_lost");
+        if (device_lost != nullptr && device_lost->type == blackwall::diag::Json::Type::kBool) {
+            out->device_lost = device_lost->boolean;
+        } else if (device_lost != nullptr) {
+            *error = "malformed run-evidence record " + out->relative +
+                     ": boot_report.device_lost is not a boolean";
+            return false;
+        }
+        const blackwall::diag::Json* fault = boot->Find("fault");
+        if (fault != nullptr && fault->type == blackwall::diag::Json::Type::kString) {
+            out->fault = fault->text;
+        }
+        return true;
+    }
+    return true;
+}
+
+std::string OfflineVerdict(const DiagnoseReport& report) {
+    std::ostringstream out;
+    out << "Offline classification of the saved run directory";
+    if (report.boot_report.present) {
+        out << ": boot report exit class " << report.boot_report.exit_class;
+    }
+    out << ".";
+    return out.str();
+}
+
+}  // namespace
+
+DiagnoseOfflineResult DiagnoseFromRunDirectory(const std::string& run_dir) {
+    DiagnoseOfflineResult result;
+    result.exit_code = 1;
+    std::error_code ec;
+    const std::filesystem::path dir(run_dir);
+    if (run_dir.empty() || !std::filesystem::is_directory(dir, ec) || ec) {
+        result.error = "the run directory does not exist or is not a directory: " + run_dir;
+        result.exit_code = 2;
+        return result;
+    }
+
+    const bool boot_present = RegularFileExists(dir / "boot-report.json");
+    const CrashEvidenceFile crash = FindOfflineCrashEvidence(dir);
+    const bool marker_present = RegularFileExists(dir / runtime::kUncleanEndMarkerFileName);
+    RunEvidenceRead run_evidence;
+    bool run_evidence_sought = false;
+    std::string run_evidence_error;
+    const bool run_evidence_ok = ReadOfflineRunEvidence(
+        dir, &run_evidence, &run_evidence_sought, &run_evidence_error);
+    if (!boot_present && !crash.found && !marker_present && !run_evidence_sought) {
+        result.error = "the directory holds no run artifacts: " + run_dir;
+        result.exit_code = 2;
+        return result;
+    }
+    if (!boot_present) {
+        result.error = "missing boot report: boot-report.json";
+        return result;
+    }
+
+    const std::string boot_text = runtime::ReadWholeFile((dir / "boot-report.json").generic_string());
+    runtime::BootReport parsed_boot;
+    std::string boot_error;
+    if (!runtime::ParseBootReportJson(boot_text, &parsed_boot, &boot_error)) {
+        result.error = "malformed boot report boot-report.json: " + boot_error;
+        return result;
+    }
+    if (crash.found) {
+        blackwall::diag::Json document;
+        std::string parse_error;
+        if (!blackwall::diag::Json::Parse(crash.text, &document, &parse_error)) {
+            result.error = "malformed crash evidence record " + crash.relative + ": " +
+                           parse_error;
+            return result;
+        }
+        if (document.type != blackwall::diag::Json::Type::kObject) {
+            result.error = "malformed crash evidence record " + crash.relative +
+                           ": not a JSON object";
+            return result;
+        }
+        if (JsonStringMember(document, "schema") != kCrashEvidenceSchema) {
+            result.error = "malformed crash evidence record " + crash.relative +
+                           ": unknown schema tag";
+            return result;
+        }
+    }
+    std::string marker_text;
+    if (marker_present) {
+        marker_text = runtime::ReadWholeFile((dir / runtime::kUncleanEndMarkerFileName).generic_string());
+        runtime::UncleanEndMarker marker;
+        std::string marker_error;
+        if (!runtime::ParseUncleanEndMarker(marker_text, &marker, &marker_error)) {
+            result.error = std::string("malformed unclean-end marker ") +
+                           runtime::kUncleanEndMarkerFileName + ": " + marker_error;
+            return result;
+        }
+    }
+    if (!run_evidence_ok) {
+        result.error = run_evidence_error;
+        return result;
+    }
+
+    DiagnoseOptions options;
+    options.package = dir.filename().generic_string();
+    options.report_path = "boot-report.json";
+    ArtifactSummary artifacts;
+    artifacts.crash_evidence = crash.found ? crash.text : std::string();
+    artifacts.boot_report = boot_text;
+    artifacts.unclean_end_marker = marker_text;
+    const BootOutcome outcome;
+    DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+
+    runtime::CrashClassificationInput input =
+        BuildCrashClassificationInput(report, outcome, std::string(), false);
+    if (run_evidence.found) {
+        if (input.boot_exit_class.empty()) {
+            input.boot_exit_class = ClassifierExitClassFromRunEvidence(run_evidence.exit_class);
+        }
+        if (run_evidence.device_lost && !input.device_lost) {
+            input.device_lost = true;
+            if (input.device_lost_reason.empty() || input.device_lost_reason == "none") {
+                input.device_lost_reason = "unknown";
+            }
+        }
+    }
+    // The offline path always prints the classifier answer, including the
+    // clean-exit row the live path keeps out of its report.
+    report.crash_classification = runtime::ClassifyCrashEvidence(input);
+    report.verdict = OfflineVerdict(report);
+    result.report = std::move(report);
+    result.error.clear();
+    result.exit_code = 0;
+    result.ok = true;
+    return result;
+}
+
+int RunDiagnoseFromRunCommand(int argc, char** argv) {
+    std::string run_dir;
+    std::string out_dir;
+    if (argc >= 4) run_dir = argv[3];
+    if (run_dir.empty() || run_dir[0] == '-') {
+        std::cerr << "[diagnose] --from-run needs a run directory before the options\n";
+        return 2;
+    }
+    for (int i = 4; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--out" && i + 1 < argc) {
+            out_dir = argv[++i];
+            if (out_dir.empty()) {
+                std::cerr << "[diagnose] --out needs a directory path\n";
+                return 2;
+            }
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: blackwall diagnose --from-run DIR [--out DIR]\n"
+                      << "  Classifies a saved run directory offline (boot-report.json,\n"
+                      << "  newest crash evidence record, unclean-end marker and\n"
+                      << "  run-evidence record) without booting anything.\n";
+            return 0;
+        } else {
+            std::cerr << "[diagnose] unknown option: " << arg << "\n";
+            return 2;
+        }
+    }
+    const DiagnoseOfflineResult result = DiagnoseFromRunDirectory(run_dir);
+    if (!result.ok) {
+        std::cerr << "[diagnose] " << result.error << "\n";
+        return result.exit_code;
+    }
+    const std::string json = FormatDiagnoseJson(result.report);
+    const std::string markdown = FormatDiagnoseMarkdown(result.report);
+    if (!out_dir.empty()) {
+        if (!runtime::EnsureDirectory(out_dir)) {
+            std::cerr << "[diagnose] cannot create the artifact directory " << out_dir << "\n";
+            return 1;
+        }
+        const std::filesystem::path out(out_dir);
+        if (!runtime::WriteWholeFile((out / "diagnose.json").generic_string(), json) ||
+            !runtime::WriteWholeFile((out / "diagnose.md").generic_string(), markdown)) {
+            std::cerr << "[diagnose] cannot write the report under " << out_dir << "\n";
+            return 1;
+        }
+    }
+    std::cout << json << "\n" << markdown << "\n";
+    return 0;
 }
 
 }  // namespace blackwall::diagnose

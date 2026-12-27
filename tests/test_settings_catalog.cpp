@@ -492,6 +492,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_SPLIT_SUBMISSIONS", "bool"},
     {"BLACKWALL_STANDING_COPY_SLABS", "bool"},
     {"BLACKWALL_STATS", "bool"},
+    {"BLACKWALL_STOP_ON_DEVICE_REMOVAL", "bool"},
     {"BLACKWALL_STRUCTURAL_POLICY", "enum"},
     {"BLACKWALL_SYNC_TRACE", "bool"},
     {"BLACKWALL_TABLE_INDIRECTION_METADATA", "bool"},
