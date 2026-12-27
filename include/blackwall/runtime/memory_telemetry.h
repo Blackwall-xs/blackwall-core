@@ -44,6 +44,13 @@ struct MemoryTelemetry {
     // run. A sampler that keeps no running maximum leaves it zero and the
     // memory document falls back to the instantaneous reading.
     uint64_t peak_tracked_gpu_bytes = 0;
+
+    // Issue #1206: the counted upload bytes a texture released mid-read
+    // returned to the upload queue, and the releases that returned them. Both
+    // are process-wide totals sampled from the coherence ledger and stay zero
+    // until a release gives bytes back.
+    uint64_t upload_bytes_returned = 0;
+    uint64_t upload_release_returns = 0;
 };
 
 // Samples the host figures from the operating system. A figure the host cannot
@@ -57,6 +64,9 @@ uint64_t SampleTrackedGpuAllocationBytes();
 // Formats the four whole-MiB figures as one line fragment, unchanged from the
 // pre-#582 format:
 //   ram_mb=N committed_mb=N pc_ram_free_mb=N pc_commit_free_mb=N
+// Issue #1206: a give-back adds ` upload_bytes_returned=N
+// upload_release_returns=M` to the fragment. A run with no give-back prints
+// neither field, so its line is the one it was.
 std::string FormatMemoryTelemetry(const MemoryTelemetry& telemetry);
 
 // ---------------------------------------------------------------------------
