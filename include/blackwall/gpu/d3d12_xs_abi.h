@@ -583,22 +583,31 @@ BLACKWALL_D3D12_API int32_t D3D12XboxResetPresentPacingStats(void);
 // invalid), FramesPresented counts presented frames while the cap is set and
 // MaxFramesStops counts the stop requests the cap raised. A run with the
 // switch unset keeps every counter at zero.
+// Issue #1110: DeviceLostStops counts the stop requests the removal latch
+// raised behind BLACKWALL_STOP_ON_DEVICE_REMOVAL and DeviceLostHresult carries
+// the removal reason the first one named, so the runner's stop monitor can
+// tell a device-removal stop from a frame-cap stop. Both stay zero with the
+// switch unset.
 typedef struct D3D12XBOX_FRAME_CAP_STATS {
     uint32_t MaxFrames;
     uint32_t Reserved;
     uint64_t FramesPresented;
     uint64_t MaxFramesStops;
+    uint64_t DeviceLostStops;
+    int32_t DeviceLostHresult;
+    uint32_t DeviceLostReserved;
 } D3D12XBOX_FRAME_CAP_STATS;
 BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameCapStats(
     D3D12XBOX_FRAME_CAP_STATS* out_stats);
-// Test-only: clears the cached switch answer and the cap counters so a test
-// can exercise a second cap value in the same process.
+// Test-only: clears the cached switch answers and the stop counters so a test
+// can exercise a second cap value or arm the removal stop in the same process.
 BLACKWALL_D3D12_API void BlackwallResetFrameCapForTest(void);
 // Issue #834: the runner states which thread entered the guest so the present
 // path can tell a stop on the guest entry thread (unwound through the guest
 // call's SEH frame) from one on a title-created thread (held at the stop point
 // until the runner observes the stop and ends the boot cleanly). Called once
-// after the shim module loads; zero means the thread is unknown.
+// after the shim module loads; zero means the thread is unknown. Issue #1110:
+// the device-removal stop shares this handshake.
 BLACKWALL_D3D12_API void BlackwallSetFrameCapGuestThread(uint32_t thread_id);
 
 // Issue #625: the diagnostic HUD the present path feeds at frame end behind the

@@ -105,7 +105,9 @@ void PrintUsage() {
         << "  --profile PATH  pass --profile PATH to the boot (a title profile file)\n"
         << "  --package-drive L  pass --package-drive with one letter A-Z to the boot\n"
         << "  The bounded boot also writes boot-report.json beside the other artifacts;\n"
-        << "  the report reads it as the crash classifier's preferred input.\n";
+        << "  the report reads it as the crash classifier's preferred input.\n"
+        << "Usage: blackwall diagnose --from-run DIR [--out DIR]\n"
+        << "  Classifies a saved run directory offline instead of booting.\n";
 }
 
 bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
@@ -134,6 +136,12 @@ int RunDiagnoseCommand(int argc, char** argv) {
     if (argc < 3) {
         PrintUsage();
         return 2;
+    }
+
+    // Issue #1200: the offline entry reads a saved run directory instead of
+    // booting; the live path below is unchanged.
+    if (std::string(argv[2]) == "--from-run") {
+        return RunDiagnoseFromRunCommand(argc, argv);
     }
 
     // The package comes first; an option in that position is a mistake, not a
