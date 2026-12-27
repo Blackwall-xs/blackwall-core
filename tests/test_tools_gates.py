@@ -518,12 +518,12 @@ class TestGenerateStatusIssue1024(unittest.TestCase):
         by_name = {subsystem.short_name: subsystem for subsystem in subsystems}
         self.assertIn("42 exports (28 xgameruntime + 14 xmem.dll forwarded)", by_name["XMem"].notes)
         self.assertIn("32 exports (27 DStorage + 5 xcrdapi COM)", by_name["DStor"].notes)
-        self.assertIn("61 exports", by_name["Audio"].notes)
+        self.assertIn("62 exports", by_name["Audio"].notes)
         # Issue #1194 adds the resource-creation latch seam and its two count
         # getters (D3D12XboxNoteResourceCreateFailure,
         # D3D12XboxGetResourceCreateFailureCount,
         # D3D12XboxGetResourceCreateRemovalCount).
-        self.assertEqual(total_exports, 603)
+        self.assertEqual(total_exports, 604)
 
     def test_xaudio2_def_parity_passes_and_reports_mismatches(self):
         self.assertEqual(generate_status.check_def_parity(), [])
