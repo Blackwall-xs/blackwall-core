@@ -254,7 +254,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>`, `FormatWarmCacheCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `recorded_states`, `hit_count`, `miss_count`, `corrupt_count`, `blob_bytes`, `coverage_pct`, `missing_or_corrupt`, optional `hotset_coverage`. |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `drawn_states`, `covered_drawn_states`, `uncovered_drawn_states`, `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states`, `key_mismatch_drawn_states`, `coverage_pct`, `uncovered_hashes`. |
 | `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |
-| `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h) | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`. |
+| `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h), [`SCHEMAS.md`](SCHEMAS.md) section 12 | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`, optional `import_disagreements` (issue #1232: written only when a prediction disagreed with the bound route; its members are listed in section 12). |
 | `blackwall.title-profile/1` | user-supplied `profiles/<title_id>.json`, read by `LoadTitleProfile` (no emitter; valid example `tests/fixtures/title-profile/valid-v1.json`) | [`SCHEMAS.md`](SCHEMAS.md) section 10, [`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h) | `version` first, then `prefer_warp`, `gpu_backend`, `shader_override_dir`, `cache_dir`, `skip_bink`, `frame_rate`, `hdr10`, `present_vsync`, `in_process`, `import_routing`, `tls_slot0_redirect`, `headless`, `guest_cpu_topology`, `package_drive`, `require_drive`, `safe_mode`, `capture_frames`, `d3d12x_extended_slots`, `d3d12x_format_parity`, `d3d12x_translate`, `deferred_cmd_lists`, `deferred_release_queue`, `descriptor_mirror`, `frame_log_gpu_us`, `gpu_state_shadow`, `hud`, `input_device_slots`, `memory_wait_watcher`, `mip_residency_guard`, `net_host_sockets`, `pipeline_faulted_list`, `pso_evict`, `residency_priority_policy`, `shader_heap_ceiling`, `spill_arena`, `split_submissions`, `thread_placement`, `trim_spare_heap`, `vram_slabs`, `xmem_filebacked`, `xmem_open_heap`, `xmem_veh_watch`; every key is optional. |
 | `blackwall.conformance-findings/1` | `tests/test_rdna2_gpu_conformance.cpp`, `FindingsSummaryJson` | [`SCHEMAS.md`](SCHEMAS.md) section 11, [`include/blackwall/gpu/conformance_findings.h`](../include/blackwall/gpu/conformance_findings.h), `ParseFindingsSummary` | `schema` first, then `adapters`. |
 | `blackwall.ctest-skip-report/1` | `tools/check_ctest_skips.py --report <path>`, `check` | [`TESTING.md`](TESTING.md) section "The CTest skip budget and evidence (issue #858)" | `schema` first, then `logs`, `expected`, `blocks`, `skip_parts`, `skips`, `summaries`, `unexpected`, `missing`, `reason_mismatches`, `failures`, `verdict`. |
@@ -808,3 +808,41 @@ this same document: the same schema tag and the same members in the same
 order, one adapter per block and one case per line. The shape adds no member
 and changes no value, so `ParseFindingsSummary` reads a recorded baseline
 unchanged.
+
+
+---
+
+## 12. `blackwall.run-report.v1` `import_disagreements` member
+
+The import routing run report (`blackwall boot --run-report <path>` and
+`WriteRunReportJson`) carries an optional additive `import_disagreements`
+object. It is written only when at least one import's offline prediction
+differed from the route the loader actually bound, so a report with no
+disagreements keeps the older document shape and older reports without the
+member stay valid.
+
+The comparison uses the fixed class vocabulary `replacement`, `title_dll`,
+`windows_dll`, `stub`, `missing` and `unverified`. `missing` is an import the
+loader refused to bind and did not stub; `unverified` is an import where only
+one side or neither side spoke, so the report records no comparison for it.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `total` | integer | Number of disagreeing imports before the row cap. |
+| `cap` | integer | Maximum number of rows written (`32`). |
+| `truncated` | boolean | True when `total` exceeds the number of rows written. |
+| `pair_counts` | array | One object per distinct predicted and bound class pair, sorted by class order. |
+| `pair_counts[].predicted` | string | Offline class from one of the six vocabulary tokens. |
+| `pair_counts[].bound` | string | Bound class from one of the six vocabulary tokens. |
+| `pair_counts[].count` | integer | Number of imports with this pair. |
+| `rows` | array | First `cap` disagreeing imports sorted by module, symbol, predicted and bound. |
+| `rows[].module` | string | Normalized imported module name. |
+| `rows[].symbol` | string | Import symbol, or `#<ordinal>` for an ordinal import. |
+| `rows[].predicted` | string | Offline class from the six vocabulary tokens. |
+| `rows[].bound` | string | Bound class from the six vocabulary tokens. |
+
+The `import_routing` object also carries additive `missing` and `unverified`
+class counts, so every import is counted once across the six-class vocabulary.
+A prediction miss on a required static import emits one named loader diagnostic
+line: `[Blackwall][loader] import_routing_prediction_miss module=<name>
+symbol=<name> predicted=<class> bound=<class>`.

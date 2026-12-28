@@ -43,6 +43,28 @@ enum class ImportBucket : uint8_t {
 // Stable name used by report.json and the human-readable loader log.
 const char* ImportBucketName(ImportBucket bucket) noexcept;
 
+// Issue #1232: the fixed class vocabulary the run report uses to compare the
+// offline prediction with the route the loader actually bound. The four
+// buckets have a one-to-one class; `Missing` is an import the loader refused
+// to bind and did not stub, and `Unverified` is an import where only one side
+// (or neither) spoke, so no comparison is possible.
+enum class ImportRouteClass : uint8_t {
+    Replacement = 0,
+    TitleDll = 1,
+    WindowsDll = 2,
+    Stub = 3,
+    Missing = 4,
+    Unverified = 5,
+};
+
+constexpr size_t kImportRouteClassCount = 6;
+constexpr size_t kMaxImportDisagreementRows = 32;
+
+// Stable lower-case token used by report.json: replacement, title_dll,
+// windows_dll, stub, missing, unverified.
+const char* ImportRouteClassName(ImportRouteClass route_class) noexcept;
+ImportRouteClass ImportRouteClassFromBucket(ImportBucket bucket) noexcept;
+
 // Lower-case base name without directory components (and without a leading
 // "\\" from a rooted path). Used as the key of every module set.
 std::string NormalizeModuleName(const std::string& module_name);
@@ -52,18 +74,46 @@ struct ImportRoute {
     std::string module;  // normalized module name the decision was made for
 };
 
+// One import whose predicted offline class differs from the class the loader
+// bound. Kept in image order while loading and sorted before the report writer
+// caps the emitted list, so the same import table always writes the same rows.
+struct ImportDisagreementRow {
+    std::string module;
+    std::string symbol;
+    ImportRouteClass predicted = ImportRouteClass::Unverified;
+    ImportRouteClass bound = ImportRouteClass::Unverified;
+};
+
+// Number of disagreements for one (predicted, bound) class pair.
+struct ImportDisagreementPairCount {
+    ImportRouteClass predicted = ImportRouteClass::Unverified;
+    ImportRouteClass bound = ImportRouteClass::Unverified;
+    size_t count = 0;
+};
+
 // Counts of the routing table, the shape report.json records.
 struct ImportRoutingSummary {
     size_t replacement = 0;
     size_t title_dll = 0;
     size_t windows_dll = 0;
     size_t logged_stub = 0;
+    size_t missing = 0;
+    size_t unverified = 0;
+
+    size_t disagreement_total = 0;
+    std::vector<ImportDisagreementPairCount> disagreement_pairs;
+    std::vector<ImportDisagreementRow> disagreements;
 
     size_t total() const noexcept {
-        return replacement + title_dll + windows_dll + logged_stub;
+        return replacement + title_dll + windows_dll + logged_stub + missing + unverified;
     }
     void Count(ImportBucket bucket) noexcept;
+    void CountClass(ImportRouteClass route_class) noexcept;
+    void RecordDisagreement(const ImportDisagreementRow& row);
 };
+
+// One named diagnostic line for a prediction miss on a required import.
+std::string FormatImportPredictionMiss(const ImportDisagreementRow& row);
 
 class ImportRouter {
 public:
