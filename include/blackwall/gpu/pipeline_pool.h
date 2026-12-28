@@ -2371,21 +2371,27 @@ struct ComGraphicsCacheKeyInputs {
 uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs);
 
 // Issue #1235: the pre-translation key of one pipeline-cache description record
-// on the COM path. The caller digests the record's raw block bytes (code and
-// copied metadata) and hands over the root signature digest and the record's
-// shape, all before any block is translated or any host description is built,
-// so a repeated record finds the state its first request created and returns
-// the held proxy without translating or allocating. The key is device-free and
-// a test can drive it without a device.
+// on the COM path. Issue #1241: the reuse identity folds the root signature
+// digest, the raw stage-slot code digests and the fixed-function shape, the
+// same stable fields the #1221 pre-translation key names. The two leading
+// structure blocks, the copied metadata and the record size word at +0x118 are
+// not part of it: the console cache walker rewrites them between repeated
+// requests for one record, and folding them made every early admission miss in
+// round 55H and 55I. The caller hands over the digests before any block is
+// translated or any host description is built, so a repeated record finds the
+// state its first request created and returns the held proxy without
+// translating or allocating. The key is device-free and a test can drive it
+// without a device.
 inline constexpr uint32_t kComCacheDescMaxBlocks = 9;
 struct ComCacheDescKeyInputs {
     uint64_t root_signature_digest = 0;
-    uint32_t record_size = 0;
-    uint32_t block_count = 0;
+    uint32_t block_count = 0;  // stage-slot blocks only, the lead blocks excluded
     uint64_t code_digests[kComCacheDescMaxBlocks] = {};
     uint64_t code_sizes[kComCacheDescMaxBlocks] = {};
-    uint64_t metadata_digests[kComCacheDescMaxBlocks] = {};
-    uint64_t metadata_sizes[kComCacheDescMaxBlocks] = {};
+    uint32_t render_target_count = 0;
+    uint32_t rtv_formats[8] = {};
+    uint32_t dsv_format = 0;
+    uint32_t sample_count = 0;
 };
 uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs);
 

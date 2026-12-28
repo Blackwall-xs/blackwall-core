@@ -625,6 +625,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #1008: the software RayNodes fallback changes the lifted module
         // bytes and is folded into the lift key.
         {"BLACKWALL_BVH_SOFTWARE_RAYNODES", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #1237: the pre-first-frame window status is a title-bar display only
+        // and changes no cached bytes or cache identity.
+        {"BLACKWALL_BOOT_STATUS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #1077: the descriptor-write pre-copy queue moves run-time copy
         // work only; it changes no cached bytes or cache identity.

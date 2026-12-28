@@ -17,10 +17,12 @@
 //      sample field changes, so the early lookup before translation names the
 //      same record the creation admitted.
 //   5. Issue #1235: the pipeline-cache description record's pre-translation key
-//      is stable for one raw record and changes with any block, metadata,
-//      signature or shape word, and the record-answer classifier never counts
-//      a reuse hit as a created cache-desc state while a miss and a refusal
-//      keep their counts.
+//      is stable for one raw record and changes with any stage block, shape
+//      word or signature; issue #1241 removed the two leading structure
+//      blocks, the copied metadata and the record size word from the key, so a
+//      repeated identical record increments reuse and not created. The
+//      record-answer classifier never counts a reuse hit as a created cache-desc
+//      state while a miss and a refusal keep their counts.
 
 #include "sx_check.h"
 
@@ -210,54 +212,95 @@ void TestPreTranslationCacheRecordKey() {
 }
 
 void TestCacheDescRecordKey() {
+    // Issue #1241: the key carries only the stable identity fields: root
+    // signature, stage-slot block count and code digests/sizes, and the
+    // fixed-function shape. This is the input a record whose two leading
+    // structure blocks and copied metadata changed between requests produces.
     ComCacheDescKeyInputs base{};
     base.root_signature_digest = 0x5555u;
-    base.record_size = 0x120u;
-    base.block_count = 3u;
+    base.block_count = 2u;
     base.code_digests[0] = 0x1111u;
     base.code_sizes[0] = 64u;
-    base.metadata_digests[0] = 0x2222u;
-    base.metadata_sizes[0] = 32u;
     base.code_digests[1] = 0x3333u;
     base.code_sizes[1] = 128u;
-    base.code_digests[2] = 0x4444u;
-    base.code_sizes[2] = 96u;
-    base.metadata_digests[2] = 0x6666u;
-    base.metadata_sizes[2] = 16u;
+    base.render_target_count = 1u;
+    base.rtv_formats[0] = 28u;
+    base.dsv_format = 0u;
+    base.sample_count = 1u;
     const uint64_t key = ComCacheDescRecordKey(base);
     SX_REQUIRE(key != 0u);
     SX_REQUIRE(ComCacheDescRecordKey(base) == key);
 
     // A block past the block count is not part of the record.
     ComCacheDescKeyInputs extra_block = base;
-    extra_block.code_digests[3] = 0x7777u;
-    extra_block.code_sizes[3] = 4096u;
+    extra_block.code_digests[2] = 0x7777u;
+    extra_block.code_sizes[2] = 4096u;
     SX_REQUIRE(ComCacheDescRecordKey(extra_block) == key);
+
+    // A shape word past the render target count is ignored.
+    ComCacheDescKeyInputs extra_target = base;
+    extra_target.rtv_formats[1] = 99u;
+    SX_REQUIRE(ComCacheDescRecordKey(extra_target) == key);
 
     // Every folded input changes the key.
     ComCacheDescKeyInputs changed = base;
     changed.root_signature_digest = 0x5556u;
     SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
     changed = base;
-    changed.record_size = 0x121u;
+    changed.block_count = 1u;
     SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-    changed = base;
-    changed.block_count = 2u;
-    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-    for (int block = 0; block < 3; ++block) {
+    for (int block = 0; block < 2; ++block) {
         changed = base;
         changed.code_digests[block] ^= 0xFFu;
         SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
         changed = base;
         changed.code_sizes[block] += 1u;
         SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-        changed = base;
-        changed.metadata_digests[block] ^= 0xFFu;
-        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-        changed = base;
-        changed.metadata_sizes[block] += 1u;
-        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
     }
+    changed = base;
+    changed.render_target_count = 2u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.rtv_formats[0] = 29u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.dsv_format = 41u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.sample_count = 2u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+}
+
+void TestRepeatedCacheDescRecordReuses() {
+    // Issue #1241: repeated identical records increment reuse and never move
+    // the created count. The volatile structure blocks and metadata are not
+    // key inputs, so the same stage fields and shape admit one state.
+    ComCacheDescKeyInputs record{};
+    record.root_signature_digest = 0x7777u;
+    record.block_count = 2u;
+    record.code_digests[0] = 0xAAAAu;
+    record.code_sizes[0] = 256u;
+    record.code_digests[1] = 0xBBBBu;
+    record.code_sizes[1] = 200u;
+    record.render_target_count = 1u;
+    record.rtv_formats[0] = 28u;
+    record.sample_count = 1u;
+    const uint64_t key = ComCacheDescRecordKey(record);
+    ComPsoCacheRecord held(4u, 8u);
+    SX_REQUIRE(held.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    for (uint32_t repeat = 0; repeat < 4u; ++repeat) {
+        SX_REQUIRE(held.Admit(ComCacheDescRecordKey(record)) ==
+                   ComPsoCacheRecord::Decision::kReuse);
+    }
+    SX_REQUIRE(held.created() == 1u);
+    SX_REQUIRE(held.Stats().reused == 4u);
+
+    // A changed stage block is a new record and creates one more state.
+    ComCacheDescKeyInputs changed = record;
+    changed.code_digests[1] ^= 0x1u;
+    SX_REQUIRE(held.Admit(ComCacheDescRecordKey(changed)) ==
+               ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(held.created() == 2u);
 }
 
 void TestCacheDescRecordAnswerCounts() {
@@ -318,6 +361,7 @@ int main() {
     TestSweepReleasesColdAndKeepsDrawn();
     TestPreTranslationCacheRecordKey();
     TestCacheDescRecordKey();
+    TestRepeatedCacheDescRecordReuses();
     TestCacheDescRecordAnswerCounts();
     return 0;
 }
