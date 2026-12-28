@@ -4962,17 +4962,17 @@ uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs) {
 }
 
 // Issue #1235: the pre-translation key the pipeline-cache description record
-// path looks up before any block is translated. It folds the root signature
-// digest, the record size and block count, and each block's code digest and
-// size in block order, so a repeated record answers the held state and any
-// difference in a code block, a signature or the record's shape is a new
-// record. Issue #1238: the copied metadata bytes are left out of the key, as
-// the console cache walker moves them and their digests and sizes vary between
-// repeated requests, which made every early admission miss.
+// path looks up before any block is translated. Issue #1241: it folds the root
+// signature digest, the stage-slot block count and each stage-slot block's raw
+// code digest and size in slot order, then the fixed-function shape (render
+// target count and formats, depth-stencil format, sample count), matching the
+// stable fields the #1221 key uses. The two leading structure blocks and the
+// copied metadata are not folded: the console cache walker rewrites them
+// between repeated requests for the same record, so they made every early
+// admission miss.
 uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
     uint64_t digest = 1469598103934665603ull;
     digest = ComKeyFold(digest, inputs.root_signature_digest);
-    digest = ComKeyFold(digest, inputs.record_size);
     digest = ComKeyFold(digest, inputs.block_count);
     const uint32_t count = inputs.block_count < kComCacheDescMaxBlocks
                                ? inputs.block_count
@@ -4981,6 +4981,14 @@ uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
         digest = ComKeyFold(digest, inputs.code_digests[i]);
         digest = ComKeyFold(digest, inputs.code_sizes[i]);
     }
+    digest = ComKeyFold(digest, inputs.render_target_count);
+    const uint32_t targets =
+        inputs.render_target_count < 8u ? inputs.render_target_count : 8u;
+    for (uint32_t i = 0; i < targets; ++i) {
+        digest = ComKeyFold(digest, inputs.rtv_formats[i]);
+    }
+    digest = ComKeyFold(digest, inputs.dsv_format);
+    digest = ComKeyFold(digest, inputs.sample_count);
     return digest;
 }
 
