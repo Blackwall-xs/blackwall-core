@@ -24324,8 +24324,67 @@ bool RepairGraphicsStateLinkage(
     return true;
 }
 
+// Issue #1235: one COM cache-record admission shared by the description-level
+// path and the pipeline-cache description record path, so the ceiling log, the
+// refusal line, the reuse counter and the held-proxy lookup read the same
+// wherever a record is admitted. On kReuse the held proxy is handed back with
+// one added reference through `out_held` when the device still holds one.
+// kCreate is counted here and must be rolled back through Rollback when the
+// state is never built.
+blackwall::gpu::ComPsoCacheRecord::Decision AdmitComCacheRecord(
+    XboxD3D12DeviceProxy* obj, uint64_t key, blackwall::gpu::PsoChainRole role,
+    XboxD3D12SimpleObjectProxy** out_held) {
+    if (out_held != nullptr) *out_held = nullptr;
+    const uint64_t ceiling = ShimPsoCreatedCeiling();
+    obj->com_pso_record.SetCreatedCeiling(ceiling);
+    static std::atomic<bool> s_ceiling_armed_logged{false};
+    if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
+                     static_cast<unsigned long long>(ceiling));
+    }
+    const blackwall::gpu::ComPsoCacheRecord::Decision decision =
+        obj->com_pso_record.Admit(key, blackwall::gpu::PsoKind::kGraphics, role);
+    if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+        static std::atomic<uint32_t> s_ceiling_hits{0};
+        const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
+        if (hit <= 8) {
+            std::fprintf(stderr,
+                         "[Blackwall][pipeline] created_ceiling_exhausted ceiling=%llu "
+                         "created=%llu hit=%u\n",
+                         static_cast<unsigned long long>(ceiling),
+                         static_cast<unsigned long long>(obj->com_pso_record.created()), hit);
+        }
+        return decision;
+    }
+    if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
+        g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+        auto held = obj->com_pso_cache.find(key);
+        if (held != obj->com_pso_cache.end() && held->second != nullptr) {
+            SimpleObjAddRef(held->second, 0u, 0u, 0u);
+            if (out_held != nullptr) *out_held = held->second;
+        }
+        return decision;
+    }
+    g_com_record_created.fetch_add(1, std::memory_order_relaxed);
+    g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
+    return decision;
+}
+
+// Issue #1235: the COM cache-record admission the pipeline-cache description
+// path already made for its raw record key before it translated any block, so
+// the creation body does not admit the same request a second time. A default
+// value means no admission was made and the body admits under its own
+// description key.
+struct ComRecordPreAdmission {
+    uint64_t key = 0;
+    bool created = false;
+};
+
 intptr_t CreateGraphicsPipelineStateBody(
-    void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
+    void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso,
+    const ComRecordPreAdmission* pre_admission = nullptr) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppPso);
@@ -24354,6 +24413,11 @@ intptr_t CreateGraphicsPipelineStateBody(
     // #1221: the lookup runs before shader translation, kept-description and
     // proxy allocation, keyed by the raw description's pre-translation digest,
     // so a reused record returns the held proxy without doing any of that work.
+    // Issue #1235: the pipeline-cache description record path admits its record
+    // earlier, under the record's raw pre-translation key, and hands that
+    // admission in so the request is not admitted twice; the key stays the one
+    // the caller admitted, so the created proxy is stored under it and a bind
+    // marks the same record.
     const bool com_record_armed = ComPsoCacheRecordArmed();
     struct ComRecordAdmission {
         XboxD3D12DeviceProxy* device = nullptr;
@@ -24368,7 +24432,11 @@ intptr_t CreateGraphicsPipelineStateBody(
         }
     } com_record{obj, 0, false, false};
     uint64_t com_record_key = 0;
-    if (com_record_armed) {
+    if (pre_admission != nullptr && pre_admission->key != 0 && pre_admission->created) {
+        com_record_key = pre_admission->key;
+        com_record.key = com_record_key;
+        com_record.admitted = true;
+    } else if (com_record_armed) {
         blackwall::gpu::ComGraphicsCacheKeyInputs key_inputs{};
         key_inputs.stage_digests[0] = ComRawStageDigest(desc.VS);
         key_inputs.stage_digests[1] = ComRawStageDigest(desc.PS);
@@ -24384,42 +24452,19 @@ intptr_t CreateGraphicsPipelineStateBody(
         key_inputs.root_signature_digest = root_sig_contract;
         com_record_key = blackwall::gpu::ComGraphicsCacheRecordKey(key_inputs);
         com_record.key = com_record_key;
-        const uint64_t ceiling = ShimPsoCreatedCeiling();
-        obj->com_pso_record.SetCreatedCeiling(ceiling);
-        static std::atomic<bool> s_ceiling_armed_logged{false};
-        if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
-                         static_cast<unsigned long long>(ceiling));
-        }
-        const blackwall::gpu::ComPsoCacheRecord::Decision decision = obj->com_pso_record.Admit(
-            com_record_key, blackwall::gpu::PsoKind::kGraphics, GraphicsChainRoleOf(desc));
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, com_record_key, GraphicsChainRoleOf(desc), &held);
         if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
-            static std::atomic<uint32_t> s_ceiling_hits{0};
-            const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
-            g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
-            if (hit <= 8) {
-                std::fprintf(stderr,
-                             "[Blackwall][pipeline] created_ceiling_exhausted ceiling=%llu "
-                             "created=%llu hit=%u\n",
-                             static_cast<unsigned long long>(ceiling),
-                             static_cast<unsigned long long>(obj->com_pso_record.created()),
-                             hit);
-            }
             return static_cast<intptr_t>(E_OUTOFMEMORY);
         }
         if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
-            g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
-            auto held = obj->com_pso_cache.find(com_record_key);
-            if (held != obj->com_pso_cache.end() && held->second != nullptr) {
-                SimpleObjAddRef(held->second, 0u, 0u, 0u);
-                *out = held->second;
+            if (held != nullptr) {
+                *out = held;
                 return 0;
             }
         } else {
             com_record.admitted = true;
-            g_com_record_created.fetch_add(1, std::memory_order_relaxed);
-            g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
         }
     }
     // F8: the description as the title passed it, before the root signature is
@@ -24878,6 +24923,23 @@ intptr_t CreateGraphicsPipelineStateBody(
 // Issue #830: the guest-call callback body above runs inside the catch-all
 // host-exception boundary: a host exception is counted, logged as one named
 // line and answered with E_FAIL instead of unwinding across the guest call.
+// Issue #1235: the pipeline-cache description record path hands in the COM
+// cache-record admission it already made, so the same boundary and HUD note
+// run for the record's creation and the request is not admitted twice.
+intptr_t ProxyCreateGraphicsPipelineStateWithAdmission(
+    void* self, uintptr_t pDesc, uintptr_t ppPso,
+    const ComRecordPreAdmission* pre_admission) {
+    return RunShimGuestCallBoundary(
+        "CreateGraphicsPipelineState", D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE,
+        [&]() -> intptr_t {
+        const intptr_t result =
+            CreateGraphicsPipelineStateBody(self, pDesc, 0, ppPso, pre_admission);
+        // Issue #625: the HUD counts every creation and refusal at the boundary.
+        NoteHudPsoOutcome(result == 0);
+        return result;
+    });
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary(
@@ -28235,6 +28297,9 @@ constexpr size_t kCacheDescMinBytes = 0x120;
 // A code size above this is not a shader blob; the record is misread and the
 // block is skipped rather than copied.
 constexpr size_t kCacheDescMaxCodeBytes = 1u << 20;
+// Issue #1235: the device-free record key holds every block a record carries.
+static_assert(blackwall::gpu::kComCacheDescMaxBlocks >= 2 + kCacheDescSlotCount,
+              "the COM cache-desc record key must hold every block a record carries");
 
 // i316: the pipeline-cache record's identity and its refused blocks.
 //
@@ -29125,6 +29190,82 @@ intptr_t CreatePipelineStateCacheDescBody(
         meta_copy_bytes[i] = blocks[i].metadata_size;
         blocks[i].metadata = meta_copy[i].data();
     }
+    // Issue #1235: the record's pre-translation key. On the armed COM
+    // cache-record path a repeated record is admitted and answered here from
+    // the held proxy before any block is translated, any host description is
+    // built or any proxy or kept description is allocated: only the block scan,
+    // the metadata copy and the digests below run. A created record is
+    // admitted under this same raw record key and handed to the creation path
+    // as its pre-admission, so the reuse lookup and the store name one record.
+    // With both COM cache-record switches off nothing here runs.
+    ComRecordPreAdmission com_pre_admission;
+    struct CacheDescRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool live = false;
+        ~CacheDescRecordAdmission() {
+            if (!live) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } cache_desc_admission{obj, 0, false};
+    if (ComPsoCacheRecordArmed()) {
+        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
+        record_key_inputs.root_signature_digest = root_sig_contract;
+        record_key_inputs.record_size = static_cast<uint32_t>(record_size);
+        record_key_inputs.block_count = block_count;
+        for (uint32_t i = 0;
+             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
+            record_key_inputs.code_digests[i] = blackwall::HashShaderBytes(
+                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
+            record_key_inputs.code_sizes[i] = static_cast<uint64_t>(blocks[i].size);
+            if (meta_copy_bytes[i] != 0u && blocks[i].metadata != nullptr) {
+                record_key_inputs.metadata_digests[i] = blackwall::HashShaderBytes(
+                    blocks[i].metadata, meta_copy_bytes[i]);
+                record_key_inputs.metadata_sizes[i] =
+                    static_cast<uint64_t>(meta_copy_bytes[i]);
+            }
+        }
+        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        // The chain role is not known before the stages are translated; the
+        // early admission names the plain graphics role.
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held);
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
+            held != nullptr) {
+            *out = held;
+            const blackwall::gpu::CacheDescRecordCounts counts =
+                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
+            // A reuse hit created no state, so the created counter must not
+            // move; the rule lives in the device-free classifier.
+            if (counts.created) {
+                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (TraceEnabled() && counts.reused) {
+                char detail[56] = {};
+                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
+                              record_size);
+                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
+            }
+            return 0;
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                CacheRecordRefused(seen, pDesc, record_size, "created ceiling reached",
+                                   static_cast<uint32_t>(E_OUTOFMEMORY));
+            }
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
+            cache_desc_admission.key = record_key;
+            cache_desc_admission.live = true;
+            com_pre_admission.key = record_key;
+            com_pre_admission.created = true;
+        }
+    }
     // The record's second block is its input-signature blob: it names the
     // vertex attributes the vertex stage reads through the console's vertex
     // fetch, which the console hands the program outside the root signature
@@ -29680,11 +29821,17 @@ intptr_t CreatePipelineStateCacheDescBody(
         for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
     }
     CaptureLastCacheDescFixedFunction(desc, cache_fx);
-    const intptr_t hr =
-        ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
-    if (hr == 0) {
+    // Issue #1235: the admitted record's rollback now belongs to the creation
+    // body, which rolls it back itself when no state is built.
+    cache_desc_admission.live = false;
+    const intptr_t hr = ProxyCreateGraphicsPipelineStateWithAdmission(
+        self, reinterpret_cast<uintptr_t>(&desc), ppPso,
+        com_pre_admission.key != 0 ? &com_pre_admission : nullptr);
+    const blackwall::gpu::CacheDescRecordCounts counts =
+        blackwall::gpu::ClassifyCacheDescRecordAnswer(hr == 0, false, !has_pixel_stage);
+    if (counts.created) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
-        if (!has_pixel_stage) {
+        if (counts.depth_only) {
             g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
         }
         if (TraceEnabled()) {
@@ -29692,7 +29839,7 @@ intptr_t CreatePipelineStateCacheDescBody(
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
             blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
         }
-    } else {
+    } else if (counts.refused) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record goes to the dump dir beside the stage-less class,
         // so the shape whose modules all lifted and whose state the host still

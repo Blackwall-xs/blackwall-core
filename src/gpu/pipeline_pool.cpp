@@ -4961,6 +4961,49 @@ uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs) {
     return digest;
 }
 
+// Issue #1235: the pre-translation key the pipeline-cache description record
+// path looks up before any block is translated. It folds the root signature
+// digest, the record size and block count, and each block's code and metadata
+// digest and size in block order, so a repeated record answers the held state
+// and any difference in a block, a signature or the record's shape is a new
+// record.
+uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
+    uint64_t digest = 1469598103934665603ull;
+    digest = ComKeyFold(digest, inputs.root_signature_digest);
+    digest = ComKeyFold(digest, inputs.record_size);
+    digest = ComKeyFold(digest, inputs.block_count);
+    const uint32_t count = inputs.block_count < kComCacheDescMaxBlocks
+                               ? inputs.block_count
+                               : kComCacheDescMaxBlocks;
+    for (uint32_t i = 0; i < count; ++i) {
+        digest = ComKeyFold(digest, inputs.code_digests[i]);
+        digest = ComKeyFold(digest, inputs.code_sizes[i]);
+        digest = ComKeyFold(digest, inputs.metadata_digests[i]);
+        digest = ComKeyFold(digest, inputs.metadata_sizes[i]);
+    }
+    return digest;
+}
+
+// Issue #1235: a record answered from the held COM cache-record proxy created
+// no state, so it is a reuse and never a created cache-desc state; only a
+// record the creation path built counts as created, and only a refused or
+// failed record counts as refused.
+CacheDescRecordCounts ClassifyCacheDescRecordAnswer(bool succeeded, bool com_reuse_hit,
+                                                    bool depth_only_shape) {
+    CacheDescRecordCounts counts;
+    if (!succeeded) {
+        counts.refused = true;
+        return counts;
+    }
+    if (com_reuse_hit) {
+        counts.reused = true;
+        return counts;
+    }
+    counts.created = true;
+    counts.depth_only = depth_only_shape;
+    return counts;
+}
+
 ComPsoCacheRecord::ComPsoCacheRecord(uint64_t resident_ceiling, uint64_t created_ceiling,
                                      uint32_t cold_after_sweeps)
     : residency_(resident_ceiling, cold_after_sweeps), created_ceiling_(created_ceiling) {}
