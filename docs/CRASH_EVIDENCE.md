@@ -327,6 +327,40 @@ class=account-id rule=account-id-field count=1
 section equal to the checker constants, runs the fixture through the checker,
 and checks that the redacted output leaves no class behind.
 
+### The report content-safety checker (issue #1230)
+
+**Contract line.** A report carries names, counts and codes only and never
+program bytes: no eight-byte window of supplied section data may appear in a
+report, raw or as its hex spelling, except a window inside a declared
+legitimate name string or a low-entropy padding window (eight identical bytes,
+one of `0x00`, `0xCC`, `0xFF`, `0x90` or `0x20`).
+
+[`tools/redaction_check.py`](../tools/redaction_check.py) carries the checker
+beside the redaction rules, standard library only:
+
+```
+python tools/redaction_check.py --content-safety REPORT --section-data SECTION_PATH [--section-name NAME ...]
+```
+
+It parses the report text and flags every contiguous eight-byte window of the
+supplied section data it finds, spelled either as its raw ASCII/UTF-8 bytes or
+as hex. A hex spelling is matched regardless of letter case, optional `0x`
+byte prefixes and any run of whitespace, comma, semicolon, colon, underscore
+or dash between bytes, so a hex dump and a compact hex field both match.
+`--section-name NAME` declares a legitimate name string; a window that is a
+contiguous substring of a declared name is exempt. Low-entropy padding windows
+are exempt without a declaration. Exit status is `0` when no window is
+flagged, `1` when any window is flagged and `2` on a usage error or an
+unreadable input. The checker opens no network connection and reads no title or
+package.
+
+`tests/test_redaction_check.py` (`TestContentSafety`) holds the contract with a
+synthetic fixture module
+[`tests/fixtures/redaction/content_safety_fixture.py`](../tests/fixtures/redaction/content_safety_fixture.py).
+A seeded clean report passes; tampered copies of it carrying a copied section
+string, a hex dump and a JSON field each fail; and a legitimate name string and
+the low-entropy padding windows are not flagged.
+
 ### The support bundle assembler (issue #853)
 
 [`tools/support_bundle.py`](../tools/support_bundle.py) builds the bundle
