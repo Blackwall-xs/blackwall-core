@@ -1933,6 +1933,11 @@ endif()
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 blackwall_enable_warnings(test_d3d12_xs_abi)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
+# Issue #1198: the handle-path graphics state key over the complete
+# fixed-function state.
+blackwall_add_test(test_d3d12_pso_key tests/test_d3d12_pso_key.cpp)
+blackwall_enable_warnings(test_d3d12_pso_key)
+target_link_libraries(test_d3d12_pso_key PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12_console_descriptor tests/test_d3d12_console_descriptor.cpp)
 blackwall_enable_warnings(test_d3d12_console_descriptor)
 target_link_libraries(test_d3d12_console_descriptor PRIVATE d3d12_xs)

@@ -5445,6 +5445,46 @@ uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
     return digest;
 }
 
+// Issue #1198: the digest of a handle-path graphics state's complete
+// fixed-function shape. Every field that changes what the host PSO does is
+// folded in a fixed order, so two shapes name the same digest only when they
+// would build the same state. The target formats past `render_target_count`
+// are not folded, so an unused slot cannot split one state into two keys.
+uint64_t HandleGraphicsFixedFunctionDigest(const HandleGraphicsFixedFunctionKey& key) {
+    uint64_t digest = 1469598103934665603ull;
+    digest = ComKeyFold(digest, key.primitive_topology_type);
+    digest = ComKeyFold(digest, key.sample_mask);
+    digest = ComKeyFold(digest, key.render_target_count);
+    const uint32_t targets = key.render_target_count < 8u ? key.render_target_count : 8u;
+    for (uint32_t i = 0; i < targets; ++i) {
+        digest = ComKeyFold(digest, key.rtv_formats[i]);
+    }
+    digest = ComKeyFold(digest, key.dsv_format);
+    digest = ComKeyFold(digest, key.sample_count);
+    digest = ComKeyFold(digest, key.blend_state_hash);
+    digest = ComKeyFold(digest, key.rasterizer_state_hash);
+    digest = ComKeyFold(digest, key.depth_stencil_state_hash);
+    return digest;
+}
+
+// Issue #1198: the handle-path graphics state key. It mixes the two translated
+// shader hashes, the colour format, the sample count, the root signature digest
+// and the fixed-function digest. Both the handle path and the COM path fold the
+// same fields in the same order, so a state built from the same description
+// answers the same key on either surface.
+uint64_t HandleGraphicsPsoKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                              uint32_t rtv_format, uint32_t sample_count,
+                              uint64_t root_signature_digest,
+                              uint64_t fixed_function_digest) {
+    uint64_t key = ComKeyFold(1469598103934665603ull, vs_translated_hash);
+    key = ComKeyFold(key, ps_translated_hash);
+    key = ComKeyFold(key, rtv_format);
+    key = ComKeyFold(key, sample_count);
+    key = ComKeyFold(key, root_signature_digest);
+    key = ComKeyFold(key, fixed_function_digest);
+    return key;
+}
+
 // Issue #1235: a record answered from the held COM cache-record proxy created
 // no state, so it is a reuse and never a created cache-desc state; only a
 // record the creation path built counts as created, and only a refused or

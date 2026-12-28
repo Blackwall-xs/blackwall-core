@@ -1562,15 +1562,75 @@ typedef struct D3D12XBOX_DESCRIPTOR_HEAP_DESC {
     uint32_t ShaderVisible;   // 1 for shader-visible CBV_SRV_UAV / SAMPLER
 } D3D12XBOX_DESCRIPTOR_HEAP_DESC;
 
+// Issue #1198: the fixed-function state a handle-path graphics state is built
+// with and keyed by. A zero-initialised member keeps the safe defaults the
+// handle path used before this structure existed: solid fill, no culling,
+// depth clip on, depth test and stencil off, blending off, full write mask,
+// all-ones sample mask and no depth format. For a member that names a D3D12
+// enum or a mask, zero selects the documented default. Booleans use 1 for on.
+// The blend members name render target 0; independent blend is not keyed per
+// target because the handle path builds one target.
+typedef struct D3D12XBOX_GRAPHICS_FIXED_FUNCTION_DESC {
+    uint32_t SampleMask;              // 0 => 0xFFFFFFFF
+    uint32_t DsvFormat;               // DXGI_FORMAT (0 => DXGI_FORMAT_UNKNOWN)
+    uint32_t BlendEnable;             // 0 off, 1 on
+    uint32_t SrcBlend;                // D3D12_BLEND (0 => ONE)
+    uint32_t DestBlend;               // D3D12_BLEND (0 => ZERO)
+    uint32_t BlendOp;                 // D3D12_BLEND_OP (0 => ADD)
+    uint32_t SrcBlendAlpha;           // D3D12_BLEND (0 => ONE)
+    uint32_t DestBlendAlpha;          // D3D12_BLEND (0 => ZERO)
+    uint32_t BlendOpAlpha;            // D3D12_BLEND_OP (0 => ADD)
+    uint32_t RenderTargetWriteMask;   // 0 => 0xF (all channels)
+    uint32_t FillMode;                // D3D12_FILL_MODE (0 => SOLID)
+    uint32_t CullMode;                // D3D12_CULL_MODE (0 => NONE)
+    uint32_t FrontCounterClockwise;   // 0/1
+    uint32_t DepthClipDisable;        // 0 keeps depth clip on, 1 disables it
+    uint32_t MultisampleEnable;       // 0/1
+    uint32_t AntialiasedLineEnable;   // 0/1
+    uint32_t DepthEnable;             // 0 off, 1 on
+    uint32_t DepthWriteMask;          // D3D12_DEPTH_WRITE_MASK (0 => ALL)
+    uint32_t DepthFunc;               // D3D12_COMPARISON_FUNC (0 => LESS)
+    uint32_t StencilEnable;           // 0 off, 1 on
+    uint32_t StencilReadMask;         // 0 => 0xFF
+    uint32_t StencilWriteMask;        // 0 => 0xFF
+    uint32_t FrontFaceStencilFailOp;
+    uint32_t FrontFaceStencilDepthFailOp;
+    uint32_t FrontFaceStencilPassOp;
+    uint32_t FrontFaceStencilFunc;
+    uint32_t BackFaceStencilFailOp;
+    uint32_t BackFaceStencilDepthFailOp;
+    uint32_t BackFaceStencilPassOp;
+    uint32_t BackFaceStencilFunc;
+    uint32_t IndependentBlendEnable;
+} D3D12XBOX_GRAPHICS_FIXED_FUNCTION_DESC;
+
 typedef struct D3D12XBOX_GRAPHICS_PSO_DESC {
     uint64_t RootSignatureHandle;
     D3D12XBOX_SHADER_BYTECODE VS;
     D3D12XBOX_SHADER_BYTECODE PS;
     uint32_t RtvFormat;          // DXGI_FORMAT (0 => DXGI_FORMAT_R8G8B8A8_UNORM)
-    uint32_t PrimitiveTopology;  // 0/3 => Triangle
+    uint32_t PrimitiveTopology;  // 0/3 => Triangle, otherwise a D3D12_PRIMITIVE_TOPOLOGY_TYPE
     uint32_t SampleCount;        // 0/1 => 1
     uint32_t Flags;
+    // Issue #1198: the fixed-function state the state is built with and keyed
+    // by. A zero-initialised member keeps the defaults described above.
+    D3D12XBOX_GRAPHICS_FIXED_FUNCTION_DESC FixedFunction;
 } D3D12XBOX_GRAPHICS_PSO_DESC;
+
+// Issue #1198: the keys of one graphics state a handle-path creation built. A
+// diagnostic for the shim tests (NOT retail Xbox ABI). `StateKey` is the cache
+// and blob key over the complete fixed-function state; `FixedFunctionKey` is
+// the fixed-function digest alone; `LegacyKey` is the pre-#1198 key, kept so a
+// run can still name the states an older report named.
+typedef struct D3D12XBOX_PIPELINE_STATE_KEYS {
+    uint64_t StateKey;
+    uint64_t FixedFunctionKey;
+    uint64_t LegacyKey;
+} D3D12XBOX_PIPELINE_STATE_KEYS;
+BLACKWALL_D3D12_API int32_t BlackwallGetPipelineStateKeys(
+    uint64_t device_handle,
+    uint64_t pso_handle,
+    D3D12XBOX_PIPELINE_STATE_KEYS* out_keys);
 
 typedef struct D3D12XBOX_COMPUTE_PSO_DESC {
     uint64_t RootSignatureHandle;

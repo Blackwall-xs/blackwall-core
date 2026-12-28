@@ -703,3 +703,50 @@ fields. `tests/test_com_cache_record_residency.cpp` and
 `tests/test_d3d12_pipeline_worker_pool.cpp` drive the device-free record
 sequence past the ceiling and check that a reuse hit is still answered, and
 `tests/test_d3d12_xs_abi.cpp` checks the statistics fields reset to zero.
+
+## Handle-path graphics PSO key over the fixed-function state (issue #1198)
+
+The handle creation path (`D3D12XboxCreateGraphicsPipelineState`) named its
+in-memory cache entry and its disk blob by the two translated shader hashes,
+the root signature handle, the colour format and the sample count alone, so two
+states with the same shaders and target layout but a different blend,
+rasterizer or depth-stencil state collided and the second creation was handed
+the first state's host PSO.
+
+`D3D12XBOX_GRAPHICS_PSO_DESC` (`include/blackwall/gpu/d3d12_xs_abi.h`) gains an
+appended `D3D12XBOX_GRAPHICS_FIXED_FUNCTION_DESC FixedFunction` member holding
+the complete fixed-function state: sample mask, depth-stencil format, blend
+enable and factors, write mask, fill and cull mode, the rasterizer flags, depth
+enable, write mask and function, stencil enable and operations, and the
+independent-blend flag. A zero-initialised member keeps the safe defaults the
+handle path used before the structure existed (solid fill, no culling, depth
+clip on, depth test and stencil off, blending off, full write mask, all-ones
+sample mask, no depth format), so an existing zero-initialised description
+builds the same state it did before. `PrimitiveTopology` now selects the
+`D3D12_PRIMITIVE_TOPOLOGY_TYPE` the state is built with; zero and the triangle
+word keep the triangle default.
+
+`blackwall::gpu::HandleGraphicsFixedFunctionKey` and
+`HandleGraphicsFixedFunctionDigest` (`include/blackwall/gpu/pipeline_pool.h`,
+`src/gpu/pipeline_pool.cpp`) fold that shape in a fixed order, using the same
+blend, rasterizer and depth-stencil block digests the pipeline book records.
+`HandleGraphicsPsoKey` mixes the fixed-function digest with both translated
+shader hashes, the colour format, the sample count and the root signature blob
+digest. The handle path and the COM path call the same key function, so both
+surfaces name the same state by the same manifest key. Both `dev.pso_cache` and
+the per-state blob store in the handle path are keyed by that digest, and the
+pipeline book and library entry follow it.
+
+`BlackwallGetPipelineStateKeys` (`include/blackwall/gpu/d3d12_xs_abi.h`, a
+synthetic test probe, not retail Xbox ABI) returns a state's `StateKey`, the
+`FixedFunctionKey` alone and the pre-#1198 `LegacyKey`, which is kept as a
+diagnostic field on the state entry so a run can still name the state an older
+report named.
+
+`tests/test_d3d12_pso_key.cpp` checks the digest and the combined key device
+free (every fixed-function field changes the digest, an unused render-target
+slot does not, and every shader, root signature and fixed-function input changes
+the key) and live on WARP: two states with the same shaders and a different
+blend or cull answer distinct keys and distinct host states, a truly identical
+state still hits the cache once, the blob store leaves one file per new key and
+a second device answers the state from its blob.

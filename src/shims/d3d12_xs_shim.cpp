@@ -661,6 +661,11 @@ struct PipelineStateEntry {
     // for MSAA. One for a single-sample state, the shape every state had before.
     uint32_t sample_count = 1;
     uint64_t pso_key = 0;
+    // Issue #1198: the fixed-function digest the handle-path state was keyed by
+    // and the pre-#1198 key, kept as diagnostics so a run can still name the
+    // state an older report named.
+    uint64_t fixed_function_key = 0;
+    uint64_t legacy_pso_key = 0;
     // Issue #746: the digest the pipeline book names a compute state by, which
     // is the digest a dispatch bind records in the drawn hot set. Zero on a
     // state that never reached a book key space.
@@ -24612,21 +24617,43 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
 }
 #endif
 
+// Issue #1198: the fixed-function key a recorded graphics shape names. The
+// blend, rasterizer and depth-stencil hashes are the same digests the pipeline
+// book records, so the key and the book entry describe the same state.
+blackwall::gpu::HandleGraphicsFixedFunctionKey FixedFunctionKeyFromShape(
+    const RecordedGraphicsShape& shape, uint32_t render_target_count,
+    const uint32_t rtv_formats[8], uint32_t sample_count) {
+    blackwall::gpu::HandleGraphicsFixedFunctionKey key{};
+    key.primitive_topology_type = shape.topology;
+    key.sample_mask = shape.sample_mask;
+    key.render_target_count = render_target_count;
+    for (uint32_t i = 0; i < 8; ++i) {
+        key.rtv_formats[i] = rtv_formats[i];
+    }
+    key.dsv_format = shape.dsv_format;
+    key.sample_count = sample_count;
+    key.blend_state_hash = shape.blend_state_hash;
+    key.rasterizer_state_hash = shape.rasterizer_state_hash;
+    key.depth_stencil_state_hash = shape.depth_stencil_state_hash;
+    return key;
+}
+
 // Issue #852: the manifest pipeline key of a graphics state - the identity the
 // pipeline book records the state under and the warm manifest lists as its
 // pipeline key. The handle creation path and the COM device proxy fold the same
 // fields in the same order (both translated modules, the colour format, the
-// sample count and the root signature digest the book records), so a state
-// built from the same description answers the same key on either surface. This
-// is not the draw-time state digest, which names the state's caches.
+// sample count, the root signature digest the book records and, since issue
+// #1198, the complete fixed-function digest), so a state built from the same
+// description answers the same key on either surface. This is not the
+// draw-time state digest, which names the state's caches.
 uint64_t GraphicsManifestPipelineKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
                                      uint32_t rtv_format, uint32_t sample_count,
-                                     uint64_t root_signature_blob_digest) {
-    uint64_t key = CacheFold(vs_translated_hash, ps_translated_hash);
-    key = CacheFold(key, rtv_format);
-    key = CacheFold(key, sample_count);
-    key = CacheFold(key, root_signature_blob_digest);
-    return key;
+                                     uint64_t root_signature_blob_digest,
+                                     uint64_t fixed_function_digest) {
+    return blackwall::gpu::HandleGraphicsPsoKey(vs_translated_hash, ps_translated_hash,
+                                                rtv_format, sample_count,
+                                                root_signature_blob_digest,
+                                                fixed_function_digest);
 }
 
 // i314: the VS-PS linkage repair, run before the state is handed to the host.
@@ -25190,9 +25217,17 @@ intptr_t CreateGraphicsPipelineStateBody(
                                              : 28u;
     const uint32_t manifest_sample_count =
         desc.SampleDesc.Count != 0 ? static_cast<uint32_t>(desc.SampleDesc.Count) : 1u;
+    // Issue #1198: the fixed-function digest the manifest and cache key fold.
+    uint32_t com_rtv_formats[8] = {};
+    for (UINT i = 0; i < 8; ++i) {
+        com_rtv_formats[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+    }
+    const uint64_t com_fixed_function_digest = blackwall::gpu::HandleGraphicsFixedFunctionDigest(
+        FixedFunctionKeyFromShape(GraphicsShapeOf(desc), desc.NumRenderTargets,
+                                  com_rtv_formats, desc.SampleDesc.Count));
     const uint64_t manifest_key = GraphicsManifestPipelineKey(
         vs_tr.translated_hash, ps_tr.translated_hash, manifest_rtv_format,
-        manifest_sample_count, root_sig_manifest_digest);
+        manifest_sample_count, root_sig_manifest_digest, com_fixed_function_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     // Issue #1149: adopt a host graphics PSO the preload built at device
@@ -36959,6 +36994,95 @@ int32_t D3D12XboxWriteConsoleSampler(
 #endif
 }
 
+// Issue #1198: the D3D12 primitive topology type a handle description's
+// `PrimitiveTopology` word names. Zero and the triangle word keep the
+// triangle default the handle path used before; a value a topology type
+// defines is kept as it is.
+uint32_t HandleGraphicsTopologyType(uint32_t topology) {
+    return (topology >= 1u && topology <= 4u) ? topology : 3u;
+}
+
+#if defined(_WIN32)
+// Issue #1198: applies the handle description's fixed-function state over the
+// safe defaults the path used before the structure existed. A zero member
+// keeps its documented default, so a zero-initialised description builds the
+// exact description this path built before.
+void ApplyHandleFixedFunction(const D3D12XBOX_GRAPHICS_PSO_DESC& src, uint32_t topology_type,
+                              uint32_t rtv_fmt, uint32_t sample_count, bool has_pixel_stage,
+                              D3D12_GRAPHICS_PIPELINE_STATE_DESC* pso_desc) {
+    const D3D12XBOX_GRAPHICS_FIXED_FUNCTION_DESC& fx = src.FixedFunction;
+    pso_desc->BlendState.AlphaToCoverageEnable = FALSE;
+    pso_desc->BlendState.IndependentBlendEnable = fx.IndependentBlendEnable ? TRUE : FALSE;
+    D3D12_RENDER_TARGET_BLEND_DESC& rt = pso_desc->BlendState.RenderTarget[0];
+    if (fx.BlendEnable) {
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = static_cast<D3D12_BLEND>(fx.SrcBlend ? fx.SrcBlend : D3D12_BLEND_ONE);
+        rt.DestBlend = static_cast<D3D12_BLEND>(fx.DestBlend ? fx.DestBlend : D3D12_BLEND_ZERO);
+        rt.BlendOp = static_cast<D3D12_BLEND_OP>(fx.BlendOp ? fx.BlendOp : D3D12_BLEND_OP_ADD);
+        rt.SrcBlendAlpha =
+            static_cast<D3D12_BLEND>(fx.SrcBlendAlpha ? fx.SrcBlendAlpha : D3D12_BLEND_ONE);
+        rt.DestBlendAlpha =
+            static_cast<D3D12_BLEND>(fx.DestBlendAlpha ? fx.DestBlendAlpha : D3D12_BLEND_ZERO);
+        rt.BlendOpAlpha =
+            static_cast<D3D12_BLEND_OP>(fx.BlendOpAlpha ? fx.BlendOpAlpha : D3D12_BLEND_OP_ADD);
+    }
+    rt.RenderTargetWriteMask =
+        static_cast<UINT8>(fx.RenderTargetWriteMask ? fx.RenderTargetWriteMask
+                                                    : D3D12_COLOR_WRITE_ENABLE_ALL);
+    pso_desc->SampleMask = fx.SampleMask ? fx.SampleMask : 0xFFFFFFFFu;
+    pso_desc->RasterizerState.FillMode =
+        static_cast<D3D12_FILL_MODE>(fx.FillMode ? fx.FillMode : D3D12_FILL_MODE_SOLID);
+    pso_desc->RasterizerState.CullMode =
+        static_cast<D3D12_CULL_MODE>(fx.CullMode ? fx.CullMode : D3D12_CULL_MODE_NONE);
+    pso_desc->RasterizerState.FrontCounterClockwise = fx.FrontCounterClockwise ? TRUE : FALSE;
+    pso_desc->RasterizerState.DepthClipEnable = fx.DepthClipDisable ? FALSE : TRUE;
+    pso_desc->RasterizerState.MultisampleEnable = fx.MultisampleEnable ? TRUE : FALSE;
+    pso_desc->RasterizerState.AntialiasedLineEnable = fx.AntialiasedLineEnable ? TRUE : FALSE;
+    if (fx.DepthEnable) {
+        pso_desc->DepthStencilState.DepthEnable = TRUE;
+        pso_desc->DepthStencilState.DepthWriteMask =
+            static_cast<D3D12_DEPTH_WRITE_MASK>(fx.DepthWriteMask ? fx.DepthWriteMask
+                                                                   : D3D12_DEPTH_WRITE_MASK_ALL);
+        pso_desc->DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
+            fx.DepthFunc ? fx.DepthFunc : D3D12_COMPARISON_FUNC_LESS);
+    }
+    if (fx.StencilEnable) {
+        pso_desc->DepthStencilState.StencilEnable = TRUE;
+        pso_desc->DepthStencilState.StencilReadMask =
+            static_cast<UINT8>(fx.StencilReadMask ? fx.StencilReadMask : 0xFF);
+        pso_desc->DepthStencilState.StencilWriteMask =
+            static_cast<UINT8>(fx.StencilWriteMask ? fx.StencilWriteMask : 0xFF);
+        D3D12_DEPTH_STENCILOP_DESC& front = pso_desc->DepthStencilState.FrontFace;
+        front.StencilFailOp = static_cast<D3D12_STENCIL_OP>(
+            fx.FrontFaceStencilFailOp ? fx.FrontFaceStencilFailOp : D3D12_STENCIL_OP_KEEP);
+        front.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(
+            fx.FrontFaceStencilDepthFailOp ? fx.FrontFaceStencilDepthFailOp
+                                           : D3D12_STENCIL_OP_KEEP);
+        front.StencilPassOp = static_cast<D3D12_STENCIL_OP>(
+            fx.FrontFaceStencilPassOp ? fx.FrontFaceStencilPassOp : D3D12_STENCIL_OP_KEEP);
+        front.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(
+            fx.FrontFaceStencilFunc ? fx.FrontFaceStencilFunc : D3D12_COMPARISON_FUNC_ALWAYS);
+        D3D12_DEPTH_STENCILOP_DESC& back = pso_desc->DepthStencilState.BackFace;
+        back.StencilFailOp = static_cast<D3D12_STENCIL_OP>(
+            fx.BackFaceStencilFailOp ? fx.BackFaceStencilFailOp : D3D12_STENCIL_OP_KEEP);
+        back.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(
+            fx.BackFaceStencilDepthFailOp ? fx.BackFaceStencilDepthFailOp
+                                          : D3D12_STENCIL_OP_KEEP);
+        back.StencilPassOp = static_cast<D3D12_STENCIL_OP>(
+            fx.BackFaceStencilPassOp ? fx.BackFaceStencilPassOp : D3D12_STENCIL_OP_KEEP);
+        back.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(
+            fx.BackFaceStencilFunc ? fx.BackFaceStencilFunc : D3D12_COMPARISON_FUNC_ALWAYS);
+    }
+    pso_desc->PrimitiveTopologyType = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(topology_type);
+    if (has_pixel_stage) {
+        pso_desc->NumRenderTargets = 1;
+        pso_desc->RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+    }
+    pso_desc->DSVFormat = static_cast<DXGI_FORMAT>(fx.DsvFormat);
+    pso_desc->SampleDesc.Count = sample_count;
+}
+#endif
+
 static int32_t CreateGraphicsPipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
@@ -37057,9 +37181,45 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
 
     const uint32_t rtv_fmt = desc->RtvFormat ? desc->RtvFormat : 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM
     const uint32_t sample_count = desc->SampleCount ? desc->SampleCount : 1u;
-    const uint64_t pso_key = vs_tr.translated_hash ^ (ps_tr.translated_hash * 1315423911ull) ^
-                             (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt) ^
-                             (static_cast<uint64_t>(sample_count) << 33);
+    // Issue #1198: the cache key is folded over the complete fixed-function
+    // state, so two states with the same shaders but a different blend,
+    // rasterizer, depth-stencil or target shape no longer share one host PSO.
+    const uint32_t topology_type = HandleGraphicsTopologyType(desc->PrimitiveTopology);
+    blackwall::gpu::HandleGraphicsFixedFunctionKey fixed_key{};
+    fixed_key.primitive_topology_type = topology_type;
+    fixed_key.sample_mask = desc->FixedFunction.SampleMask ? desc->FixedFunction.SampleMask
+                                                           : 0xFFFFFFFFu;
+    fixed_key.render_target_count = has_pixel_stage ? 1u : 0u;
+    for (uint32_t i = 0; i < 8; ++i) {
+        fixed_key.rtv_formats[i] = 0u;
+    }
+    if (has_pixel_stage) {
+        fixed_key.rtv_formats[0] = rtv_fmt;
+    }
+    fixed_key.dsv_format = desc->FixedFunction.DsvFormat;
+    fixed_key.sample_count = sample_count;
+#if defined(_WIN32)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC fx_desc{};
+        ApplyHandleFixedFunction(*desc, topology_type, rtv_fmt, sample_count, has_pixel_stage,
+                                 &fx_desc);
+        const RecordedGraphicsShape fx_shape = GraphicsShapeOf(fx_desc);
+        fixed_key.blend_state_hash = fx_shape.blend_state_hash;
+        fixed_key.rasterizer_state_hash = fx_shape.rasterizer_state_hash;
+        fixed_key.depth_stencil_state_hash = fx_shape.depth_stencil_state_hash;
+    }
+#endif
+    const uint64_t fixed_function_digest =
+        blackwall::gpu::HandleGraphicsFixedFunctionDigest(fixed_key);
+    const uint64_t pso_key = GraphicsManifestPipelineKey(
+        vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, sample_count,
+        rs_it->second->blob_digest, fixed_function_digest);
+    // Issue #1198: the pre-existing key is kept as a diagnostic only; it no
+    // longer names a cache entry or a blob.
+    const uint64_t legacy_pso_key =
+        vs_tr.translated_hash ^ (ps_tr.translated_hash * 1315423911ull) ^
+        (desc->RootSignatureHandle << 1) ^ static_cast<uint64_t>(rtv_fmt) ^
+        (static_cast<uint64_t>(sample_count) << 33);
 
     auto entry = std::make_unique<PipelineStateEntry>();
     entry->is_compute = false;
@@ -37067,6 +37227,8 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
     entry->rtv_format = rtv_fmt;
     entry->sample_count = sample_count;
     entry->pso_key = pso_key;
+    entry->fixed_function_key = fixed_function_digest;
+    entry->legacy_pso_key = legacy_pso_key;
     entry->uses_spill_arena = vs_tr.uses_spill_arena || ps_tr.uses_spill_arena;
 
 #if defined(_WIN32)
@@ -37097,31 +37259,19 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
                           ? D3D12_SHADER_BYTECODE{ps_tr.pc_bytecode.data(),
                                                   ps_tr.pc_bytecode.size()}
                           : D3D12_SHADER_BYTECODE{};
-        pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
-        pso_desc.BlendState.IndependentBlendEnable = FALSE;
-        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        pso_desc.SampleMask = UINT_MAX;
-        pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        pso_desc.RasterizerState.DepthClipEnable = TRUE;
-        pso_desc.DepthStencilState.DepthEnable = FALSE;
-        pso_desc.DepthStencilState.StencilEnable = FALSE;
-        pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        if (has_pixel_stage) {
-            pso_desc.NumRenderTargets = 1;
-            pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
-        }
-        pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
+        // Issue #1198: the same fixed-function shape the cache key folds is the
+        // one the host state is built from.
+        ApplyHandleFixedFunction(*desc, topology_type, rtv_fmt, sample_count, has_pixel_stage,
+                                 &pso_desc);
 
         // C3: the attached library is asked before the driver is asked to compile,
         // and what it does not hold is compiled and stored. The name follows only
         // what the state is - both translated modules, the colour format, the
-        // sample count and the serialized root signature - so a state an earlier
-        // run stored is found again, while the handles this session happens to use
-        // play no part in it.
-        const uint64_t library_digest = GraphicsManifestPipelineKey(
-            vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
-            rs_it->second->blob_digest);
+        // sample count, the serialized root signature and, since issue #1198, the
+        // complete fixed-function state - so a state an earlier run stored is
+        // found again, while the handles this session happens to use play no part
+        // in it.
+        const uint64_t library_digest = pso_key;
         const std::wstring library_name = PipelineLibraryName(library_digest);
         const blackwall::gpu::PsoTranslationCertificate translation_certificate =
             GraphicsTranslationCertificate(vs_tr, ps_tr);
@@ -38595,6 +38745,24 @@ int32_t D3D12XboxGetPipelineCacheStats(
             out_stats->LiftCacheMisses = lift.misses;
         }
     }
+    return 0;
+}
+
+// Issue #1198: the cache key, fixed-function digest and pre-#1198 key of one
+// graphics state a handle-path creation built, so a test can assert distinct
+// states carry distinct keys without reaching into the shim's tables.
+int32_t BlackwallGetPipelineStateKeys(uint64_t device_handle, uint64_t pso_handle,
+                                      D3D12XBOX_PIPELINE_STATE_KEYS* out_keys) {
+    if (!out_keys) return -1;
+    std::memset(out_keys, 0, sizeof(*out_keys));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = DeviceTable().find(device_handle);
+    if (it == DeviceTable().end()) return -2;
+    auto pso_it = it->second->psos.find(pso_handle);
+    if (pso_it == it->second->psos.end()) return -2;
+    out_keys->StateKey = pso_it->second->pso_key;
+    out_keys->FixedFunctionKey = pso_it->second->fixed_function_key;
+    out_keys->LegacyKey = pso_it->second->legacy_pso_key;
     return 0;
 }
 
