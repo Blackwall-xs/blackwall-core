@@ -18,6 +18,10 @@ static_assert(blackwall::runtime::kShowHide == SW_HIDE);
 static_assert(blackwall::runtime::kShowMinimize == SW_MINIMIZE);
 static_assert(blackwall::runtime::kShowMinNoActive == SW_SHOWMINNOACTIVE);
 static_assert(blackwall::runtime::kShowForceMinimize == SW_FORCEMINIMIZE);
+static_assert((WS_POPUP & WS_CAPTION) == 0);
+static_assert(WS_POPUP == static_cast<DWORD>(0x80000000u));
+static_assert(WS_VISIBLE == static_cast<DWORD>(0x10000000u));
+static_assert(WS_CAPTION == static_cast<DWORD>(0x00C00000u));
 #endif
 
 namespace {
@@ -167,6 +171,147 @@ void TestEdgeCases() {
     SX_REQUIRE(wide.height >= 1 && wide.height <= 100);
 }
 
+void TestBorderlessFullscreenKeptOnMonitor() {
+    // WS_POPUP 1920x1080 at (0,0) covering a 1920x1080 screen (taskbar below)
+    // must not shrink: borderless requests inside the monitor stay untouched.
+    const WindowRect work{0, 0, 1920, 1040};
+    const WindowRect monitor{0, 0, 1920, 1080};
+    const WindowPlacement popup =
+        FitWindowToWorkArea(0, 0, 1920, 1080, work, 0, 0, monitor, /*borderless=*/true);
+    SX_REQUIRE(!popup.adjusted);
+    SX_REQUIRE(popup.x == 0);
+    SX_REQUIRE(popup.y == 0);
+    SX_REQUIRE(popup.width == 1920);
+    SX_REQUIRE(popup.height == 1080);
+
+    // The same request on the work area of a smaller monitor still stays.
+    const WindowPlacement fit_exact =
+        FitWindowToWorkArea(0, 0, 1920, 1040, work, 0, 0, monitor, true);
+    SX_REQUIRE(!fit_exact.adjusted);
+    SX_REQUIRE(fit_exact.width == 1920);
+    SX_REQUIRE(fit_exact.height == 1040);
+
+    // A captioned request of the same fullscreen size is not protected: it
+    // clamps to 85% of the work area and centers there.
+    const WindowPlacement captioned =
+        FitWindowToWorkArea(0, 0, 1920, 1080, work, 0, 0, monitor, false);
+    SX_REQUIRE(captioned.adjusted);
+    SX_REQUIRE(captioned.width == 1571);
+    SX_REQUIRE(captioned.height == 884);
+    SX_REQUIRE(captioned.x == (1920 - captioned.width) / 2);
+    SX_REQUIRE(captioned.y == (1040 - captioned.height) / 2);
+}
+
+void TestCaptionedFitKeepsRequestedSize() {
+    // Captioned windows that already fit inside the work area keep their
+    // requested size; only oversized requests are clamped to 85%.
+    const WindowRect work{0, 0, 1920, 1040};
+    const WindowRect monitor{0, 0, 1920, 1080};
+    const WindowPlacement fits = FitWindowToWorkArea(160, 70, 1600, 900, work, 0, 0,
+                                                     monitor, false);
+    SX_REQUIRE(!fits.adjusted);
+    SX_REQUIRE(fits.x == 160);
+    SX_REQUIRE(fits.y == 70);
+    SX_REQUIRE(fits.width == 1600);
+    SX_REQUIRE(fits.height == 900);
+
+    // Even the full work-area size itself is allowed when it fits.
+    const WindowPlacement full = FitWindowToWorkArea(0, 0, 1920, 1040, work, 0, 0,
+                                                     monitor, false);
+    SX_REQUIRE(!full.adjusted);
+
+    // The same client size framed with an OVERLAPPEDWINDOW border would not
+    // fit, so it clamps to the 85% budget.
+    const int frame_w = 16;
+    const int frame_h = 39;
+    const WindowPlacement framed = FitWindowToWorkArea(0, 0, 1920, 1040, work, frame_w,
+                                                       frame_h, monitor, false);
+    SX_REQUIRE(framed.adjusted);
+    SX_REQUIRE(framed.width + frame_w <= (1920 * 85) / 100);
+    SX_REQUIRE(framed.height + frame_h <= (1040 * 85) / 100);
+    SX_REQUIRE(framed.x == (1920 - (framed.width + frame_w)) / 2);
+    SX_REQUIRE(framed.y == (1040 - (framed.height + frame_h)) / 2);
+}
+
+void TestOversizedBorderlessStillClamps() {
+    // The borderless protection only covers requests that fit the monitor; a
+    // borderless window larger than its monitor still shrinks to 85%.
+    const WindowRect work{0, 0, 1920, 1040};
+    const WindowRect monitor{0, 0, 1920, 1080};
+    const WindowPlacement big = FitWindowToWorkArea(0, 0, 3840, 2160, work, 0, 0,
+                                                    monitor, true);
+    SX_REQUIRE(big.adjusted);
+    SX_REQUIRE(big.width <= (1920 * 85) / 100);
+    SX_REQUIRE(big.height == 884);
+
+    // A request that hangs partly off the monitor is not contained either.
+    const WindowPlacement off = FitWindowToWorkArea(100, 0, 1920, 1080, work, 0, 0,
+                                                    monitor, true);
+    SX_REQUIRE(off.adjusted);
+    SX_REQUIRE(off.width == 1571);
+    SX_REQUIRE(off.height == 884);
+    SX_REQUIRE(off.x == (1920 - off.width) / 2);
+}
+
+void TestBorderlessWithoutMonitorInfoFallsBackToWork() {
+    // No monitor bounds available (monitor query failed): the borderless
+    // protection is skipped and the request is judged against the work area.
+    const WindowRect work{0, 0, 1920, 1040};
+    const WindowRect no_monitor{};
+    const WindowPlacement p = FitWindowToWorkArea(0, 0, 1920, 1080, work, 0, 0,
+                                                  no_monitor, true);
+    SX_REQUIRE(p.adjusted);
+    SX_REQUIRE(p.width == 1571);
+    SX_REQUIRE(p.height == 884);
+    SX_REQUIRE(p.x == (1920 - p.width) / 2);
+    SX_REQUIRE(p.y == (1040 - p.height) / 2);
+}
+
+void TestBorderlessSecondMonitorPlacement() {
+    // Multi-monitor hosts: a borderless window placed on the secondary
+    // monitor stays untouched there instead of being pulled to the primary.
+    const WindowRect monitor{1920, 0, 3840, 1080};
+    const WindowRect work{1920, 0, 3840, 1040};
+    const WindowPlacement kept = FitWindowToWorkArea(1920, 0, 1920, 1040, work, 0, 0,
+                                                     monitor, true);
+    SX_REQUIRE(!kept.adjusted);
+    SX_REQUIRE(kept.x == 1920);
+    SX_REQUIRE(kept.y == 0);
+    SX_REQUIRE(kept.width == 1920);
+    SX_REQUIRE(kept.height == 1040);
+
+    // The same request judged against only the primary monitor is not
+    // contained there, so it is brought back onto the primary work area at
+    // its unshrunk size (1920x1040 still fits the primary).
+    const WindowRect prim_monitor{0, 0, 1920, 1080};
+    const WindowRect prim_work{0, 0, 1920, 1040};
+    const WindowPlacement moved = FitWindowToWorkArea(1920, 0, 1920, 1040, prim_work,
+                                                      0, 0, prim_monitor, true);
+    SX_REQUIRE(moved.adjusted);
+    SX_REQUIRE(moved.x == 0);
+    SX_REQUIRE(moved.y == 0);
+    SX_REQUIRE(moved.width == 1920);
+    SX_REQUIRE(moved.height == 1040);
+}
+
+void TestHeadlessOwnedPopupStyle() {
+    // Owned popups keep their WS_POPUP bits and lose only WS_VISIBLE when
+    // headless. The caller runs AdjustTopLevelWindowStyle before the
+    // owned/child early return, so owned top-level windows stay hidden too.
+    constexpr uint32_t kWaPopup = 0x80000000u;
+    constexpr uint32_t kWaCaption = 0x00C00000u;
+    constexpr uint32_t kWaVisible = 0x10000000u;
+    SX_REQUIRE(AdjustTopLevelWindowStyle(kWaPopup | kWaVisible, true, kWaVisible) ==
+               kWaPopup);
+    SX_REQUIRE(AdjustTopLevelWindowStyle(kWaPopup | kWaVisible, false, kWaVisible) ==
+               (kWaPopup | kWaVisible));
+    // Captioned owned windows behave the same: caption kept, visibility gone.
+    SX_REQUIRE(AdjustTopLevelWindowStyle(kWaPopup | kWaCaption | kWaVisible, true,
+                                         kWaVisible) == (kWaPopup | kWaCaption));
+    SX_REQUIRE(AdjustTopLevelWindowStyle(kWaCaption | kWaVisible, true, kWaVisible) ==
+               kWaCaption);
+}
+
 void TestHeadlessHelpers() {
     SX_REQUIRE(!IsHeadlessEnvValue(nullptr));
     SX_REQUIRE(!IsHeadlessEnvValue(""));
@@ -215,6 +360,12 @@ int main() {
     TestWithWindowFrame();
     TestNonZeroWorkAreaOriginAndOutOfBounds();
     TestEdgeCases();
+    TestBorderlessFullscreenKeptOnMonitor();
+    TestCaptionedFitKeepsRequestedSize();
+    TestOversizedBorderlessStillClamps();
+    TestBorderlessWithoutMonitorInfoFallsBackToWork();
+    TestBorderlessSecondMonitorPlacement();
+    TestHeadlessOwnedPopupStyle();
     TestHeadlessHelpers();
     return 0;
 }

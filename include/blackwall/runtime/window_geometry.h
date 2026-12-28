@@ -86,22 +86,61 @@ inline bool ShouldSuppressWindowShow(bool headless, bool has_window, int cmd_sho
            cmd_show != kShowForceMinimize && cmd_show != kShowMinNoActive;
 }
 
-// Clamps (width, height) to fit within kWindowWorkAreaPercent of `work`
-// (minus optional non-client frame dimensions `frame_w`/`frame_h`), preserving
-// aspect ratio, and centers the outer window inside `work` whenever it was
-// resized, uses kWindowDefaultCoord, or lies outside `work`.
+inline bool IsValidWindowRect(const WindowRect& rect) noexcept {
+    return rect.right > rect.left && rect.bottom > rect.top;
+}
+
+// True when the outer rect of a window request placed at (x, y) with the given
+// outer dimensions lies entirely inside `outer`. int64 math so extreme
+// positions cannot overflow.
+inline bool WindowRectInside(int x, int y, int64_t outer_w, int64_t outer_h,
+                             const WindowRect& outer) noexcept {
+    return x >= outer.left && y >= outer.top &&
+           static_cast<int64_t>(x) + outer_w <= static_cast<int64_t>(outer.right) &&
+           static_cast<int64_t>(y) + outer_h <= static_cast<int64_t>(outer.bottom);
+}
+
+// Fits a top-level window request to a monitor with these rules, pinned by
+// tests/test_window_geometry.cpp:
+//  1. A borderless (no caption) request whose outer rect already lies entirely
+//     inside `monitor` is returned untouched: fullscreen-style WS_POPUP windows
+//     keep covering their screen even when they exceed the 85% budget. Pass a
+//     default-constructed `monitor` (or borderless=false) when no monitor info
+//     is available and the protection is then skipped.
+//  2. A request whose outer rect fits inside `work` keeps its requested size;
+//     the 85% budget applies only to oversized requests.
+//  3. Everything else (oversized or outside `work`, or a kWindowDefaultCoord
+//     origin) shrinks to kWindowWorkAreaPercent of `work`, preserving aspect
+//     ratio, and centers the outer window inside `work`.
 //
+// The 85% budget is computed against `work`, minus optional non-client frame
+// dimensions `frame_w`/`frame_h`.
 // Pass frame_w=0, frame_h=0 when `width`/`height` are already outer window
 // dimensions; pass the border delta from AdjustWindowRect when `width`/`height`
 // are desired client dimensions.
 inline WindowPlacement FitWindowToWorkArea(int x, int y, int width, int height,
                                            const WindowRect& work, int frame_w = 0,
-                                           int frame_h = 0) noexcept {
+                                           int frame_h = 0,
+                                           const WindowRect& monitor = {},
+                                           bool borderless = false) noexcept {
     WindowPlacement out{x, y, width, height, false};
     if (width <= 0 || height <= 0 || width == kWindowDefaultCoord ||
         height == kWindowDefaultCoord) {
         return out;
     }
+    const int64_t safe_frame_w = frame_w > 0 ? static_cast<int64_t>(frame_w) : 0;
+    const int64_t safe_frame_h = frame_h > 0 ? static_cast<int64_t>(frame_h) : 0;
+    const int64_t req_outer_w = static_cast<int64_t>(width) + safe_frame_w;
+    const int64_t req_outer_h = static_cast<int64_t>(height) + safe_frame_h;
+
+    // Rule 1: fullscreen-style borderless requests already inside the target
+    // monitor stay untouched, even when they exceed the 85% budget.
+    if (borderless && x != kWindowDefaultCoord && y != kWindowDefaultCoord &&
+        IsValidWindowRect(monitor) &&
+        WindowRectInside(x, y, req_outer_w, req_outer_h, monitor)) {
+        return out;
+    }
+
     const int64_t work_w =
         static_cast<int64_t>(work.right) - static_cast<int64_t>(work.left);
     const int64_t work_h =
@@ -110,8 +149,6 @@ inline WindowPlacement FitWindowToWorkArea(int x, int y, int width, int height,
         return out;
     }
 
-    const int64_t safe_frame_w = frame_w > 0 ? static_cast<int64_t>(frame_w) : 0;
-    const int64_t safe_frame_h = frame_h > 0 ? static_cast<int64_t>(frame_h) : 0;
     const int64_t avail_w = std::max<int64_t>(1, work_w - safe_frame_w);
     const int64_t avail_h = std::max<int64_t>(1, work_h - safe_frame_h);
 
@@ -122,10 +159,13 @@ inline WindowPlacement FitWindowToWorkArea(int x, int y, int width, int height,
     const int64_t max_w = std::max<int64_t>(min_w, budget_w);
     const int64_t max_h = std::max<int64_t>(min_h, budget_h);
 
+    // Rule 2 and 3: only requests that do not fit inside `work` at all are
+    // clamped to the 85% budget; fitting in-bounds requests keep their size.
+    const bool oversized = req_outer_w > work_w || req_outer_h > work_h;
     int64_t fit_w = width;
     int64_t fit_h = height;
     bool adjusted = false;
-    if (fit_w > max_w || fit_h > max_h) {
+    if (oversized) {
         const double sx = static_cast<double>(max_w) / static_cast<double>(fit_w);
         const double sy = static_cast<double>(max_h) / static_cast<double>(fit_h);
         const double scale = sx < sy ? sx : sy;

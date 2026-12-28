@@ -1138,17 +1138,56 @@ bool GuestWindowHeadless() {
 
 void AdjustGuestTopLevelWindow(DWORD& style, int& x, int& y, int& width, int& height,
                                HWND parent) {
-    if (parent != nullptr || (style & WS_CHILD) != 0) return;
+    if ((style & WS_CHILD) != 0) return;
     const bool headless = GuestWindowHeadless();
+    // Owned popups have a non-null parent but are still top-level windows, so
+    // the headless WS_VISIBLE strip must run before the owned early return or
+    // a headless run would open visible owned windows.
     style = static_cast<DWORD>(
         runtime::AdjustTopLevelWindowStyle(static_cast<uint32_t>(style), headless,
                                            static_cast<uint32_t>(WS_VISIBLE)));
-    RECT work{};
-    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) return;
+    if (parent != nullptr) return;
+
+    runtime::WindowRect work{};
+    runtime::WindowRect monitor_rect{};
+    // Explicit placements pick the monitor nearest the requested rect so
+    // guests keep their intended screen on multi-monitor hosts. A
+    // CW_USEDEFAULT origin has no requested rect, so those (and any failed
+    // monitor query) fall back to the primary work area. monitor_rect stays
+    // invalid in the fallback and the borderless fullscreen protection is
+    // skipped instead of guessing monitor bounds there.
+    if (x != CW_USEDEFAULT && y != CW_USEDEFAULT && width > 0 && height > 0 &&
+        width != CW_USEDEFAULT && height != CW_USEDEFAULT) {
+        RECT req{};
+        req.left = static_cast<LONG>(x);
+        req.top = static_cast<LONG>(y);
+        const int64_t req_right = static_cast<int64_t>(x) + static_cast<int64_t>(width);
+        const int64_t req_bottom = static_cast<int64_t>(y) + static_cast<int64_t>(height);
+        if (req_right <= static_cast<int64_t>(INT32_MAX) &&
+            req_bottom <= static_cast<int64_t>(INT32_MAX)) {
+            req.right = static_cast<LONG>(req_right);
+            req.bottom = static_cast<LONG>(req_bottom);
+            const HMONITOR monitor = MonitorFromRect(&req, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (monitor != nullptr && GetMonitorInfoA(monitor, &info)) {
+                work = runtime::WindowRect{
+                    info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom};
+                monitor_rect = runtime::WindowRect{info.rcMonitor.left, info.rcMonitor.top,
+                                                   info.rcMonitor.right,
+                                                   info.rcMonitor.bottom};
+            }
+        }
+    }
+    if (work.right <= work.left || work.bottom <= work.top) {
+        RECT primary{};
+        if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &primary, 0)) return;
+        work = runtime::WindowRect{primary.left, primary.top, primary.right, primary.bottom};
+    }
     const int orig_w = width;
     const int orig_h = height;
     const runtime::WindowPlacement fit = runtime::FitWindowToWorkArea(
-        x, y, width, height, runtime::WindowRect{work.left, work.top, work.right, work.bottom});
+        x, y, width, height, work, 0, 0, monitor_rect, (style & WS_CAPTION) == 0);
     if (!fit.adjusted) return;
     x = fit.x;
     y = fit.y;
