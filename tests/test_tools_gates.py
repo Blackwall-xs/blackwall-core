@@ -612,7 +612,7 @@ class TestCtestTargetSelector(unittest.TestCase):
     def test_workflow_uses_the_shared_classifier_action(self):
         with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as handle:
             workflow = handle.read()
-        self.assertEqual(workflow.count("uses: ./.github/actions/classify-docs-only"), 6)
+        self.assertEqual(workflow.count("uses: ./.github/actions/classify-docs-only"), 7)
         self.assertNotIn("echo \"docs_only=$docs_only\" >> \"$GITHUB_OUTPUT\"", workflow)
         self.assertNotIn("tests/test_tools_gates\\.py|tests/test_doc_notes\\.py", workflow)
 
@@ -2483,6 +2483,95 @@ class TestSanitizerCiLane(unittest.TestCase):
         ):
             self.assertIn(needle, handoff)
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
+
+
+class TestWindowsSanitizerCiLane(unittest.TestCase):
+    """Issue #1231: the optional ASan lane for the device-free Windows targets."""
+
+    TARGETS = (
+        "test_boot_status",
+        "test_frame_log",
+        "test_pe_loader",
+        "test_import_router",
+        "test_pe_mapper_contracts",
+        "test_d3d12_xs_abi",
+        "test_xgameruntime_abi",
+    )
+    CONFIGURE_FLAGS = (
+        "-B build-sanitize-win",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+        "-DCMAKE_C_FLAGS=\"/fsanitize=address\"",
+        "-DCMAKE_CXX_FLAGS=\"/fsanitize=address\"",
+        "-DCMAKE_EXE_LINKER_FLAGS=\"/fsanitize=address\"",
+    )
+    ASAN_OPTIONS = "ASAN_OPTIONS: \"abort_on_error=1:detect_leaks=0:halt_on_error=1\""
+
+    @classmethod
+    def _workflow_block(cls, job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_job_configures_builds_and_runs_the_device_free_targets_under_asan(self):
+        block = self._workflow_block("sanitizers-windows")
+        self.assertIn("name: Windows ASan (device-free runtime, loader and shim targets)", block)
+        self.assertIn("runs-on: windows-latest", block)
+        self.assertIn("timeout-minutes: 30", block)
+        self.assertIn("continue-on-error: true", block)
+        self.assertIn("ilammy/msvc-dev-cmd@v1", block)
+        for needle in self.CONFIGURE_FLAGS:
+            self.assertIn(needle, block)
+        for target in self.TARGETS:
+            self.assertIn(target, block)
+        self.assertIn(self.ASAN_OPTIONS, block)
+        self.assertIn("MSYS_NO_PATHCONV: \"1\"", block)
+        self.assertIn("command -v cl.exe", block)
+        self.assertIn("set -o pipefail", block)
+        # Shell bash keeps the backslash line continuations valid on the
+        # Windows runner instead of PowerShell treating them as literal text.
+        self.assertEqual(block.count("shell: bash"), 3)
+        self.assertIn("ctest --test-dir build-sanitize-win", block)
+        self.assertIn("--output-on-failure --verbose", block)
+        self.assertIn("if: always()", block)
+        self.assertIn("name: windows-sanitizers-log", block)
+        self.assertIn("path: windows-sanitizers-ctest.log", block)
+        # The Windows sanitizer lane keeps its own build directory, so the
+        # non-sanitizer Windows jobs keep their configure flags and timing.
+        for unchanged in ("build-and-test", "stage4-bench"):
+            self.assertNotIn("build-sanitize-win", self._workflow_block(unchanged))
+            self.assertNotIn("/fsanitize=address", self._workflow_block(unchanged))
+
+    def test_docs_describe_the_lane_and_the_exact_options(self):
+        testing = self._doc("docs/TESTING.md")
+        for needle in (
+            "sanitizers-windows",
+            "Windows ASan (device-free runtime, loader and shim targets)",
+            "-B build-sanitize-win",
+            "/fsanitize=address",
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+            "ASAN_OPTIONS",
+            "abort_on_error=1:detect_leaks=0:halt_on_error=1",
+            "windows-sanitizers-log",
+            "windows-sanitizers-ctest.log",
+            "Issue #1231",
+        ):
+            self.assertIn(needle, testing)
+        for target in self.TARGETS:
+            self.assertIn(target, testing)
+        self.assertIn("| `sanitizers-windows` | `30` |", testing)
 
 
 class TestConformanceCiLane(unittest.TestCase):

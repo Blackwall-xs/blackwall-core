@@ -302,6 +302,7 @@ pull request:
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The eight portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 | `sanitizers-linux` (display name `Linux ASan and UBSan (portable host targets)`) | `ubuntu-latest` | Issue #775: the same portable Linux host targets in a separate `build-sanitize` tree configured with the address and undefined sanitizers, run with the documented sanitizer options and the log uploaded as `linux-sanitizers-log`. Not a required check. |
+| `sanitizers-windows` (display name `Windows ASan (device-free runtime, loader and shim targets)`) | `windows-latest` | Issue #1231: a bounded named list of device-free runtime, loader and shim targets in a separate `build-sanitize-win` tree configured with the MSVC address sanitizer (`/fsanitize=address`), run with the documented sanitizer options and the log uploaded as `windows-sanitizers-log`. Not a required check. |
 
 ### Per-job `timeout-minutes`
 
@@ -316,6 +317,7 @@ Every job in `.github/workflows/ci.yml` sets `timeout-minutes` sized from observ
 | `xmem-mapping-linux` | `15` | Single mapping-engine target build and run on `ubuntu-latest`. |
 | `vulkan-portable-linux` | `15` | Four portable Vulkan host targets with no device; quick Linux build. |
 | `sanitizers-linux` | `30` | ASan/UBSan build of fourteen host targets in a separate tree plus two runs under sanitizer instrumentation; keeps the existing `30`. |
+| `sanitizers-windows` | `30` | MSVC ASan build of seven device-free runtime, loader and shim targets in a separate tree plus one CTest run under sanitizer instrumentation; headroom for a cold Windows runner. |
 | `live-gpu-windows` | `30` | Manual hardware GPU lane; doctor, gpu CTest set, Stage 4 bench at 30 fps and frame-log probe on a self-hosted runner. |
 | `live-vulkan-linux` | `30` | Manual Vulkan lane; eight portable Vulkan host targets run against the host device on a self-hosted runner. |
 
@@ -423,6 +425,59 @@ ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:ha
   ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   ./build-sanitize/test_placed_shadow_slab_allocator_host
+```
+
+### Windows sanitizer lane (issue #1231)
+
+The `sanitizers-windows` job on `windows-latest` builds a bounded named list of
+device-free runtime, loader and shim targets in their own `build-sanitize-win`
+build tree with the MSVC address sanitizer and runs them with documented
+options. It is a separate job and a separate build directory, so
+`build-and-test` keeps its configure flags, behaviour and timing. The job is
+not a required check until one clean run is recorded.
+
+The configure step passes:
+
+```sh
+cmake -S . -B build-sanitize-win -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+  -DCMAKE_C_FLAGS="/fsanitize=address" \
+  -DCMAKE_CXX_FLAGS="/fsanitize=address" \
+  -DCMAKE_EXE_LINKER_FLAGS="/fsanitize=address"
+```
+
+`RelWithDebInfo` keeps a line table for sanitizer stack traces while still
+optimizing. The named target list is `test_boot_status`, `test_frame_log`,
+`test_pe_loader`, `test_import_router`, `test_pe_mapper_contracts`,
+`test_d3d12_xs_abi` and `test_xgameruntime_abi`.
+
+The run step prepends the MSVC ASan runtime DLL directory to `PATH`, then runs
+the named targets through
+`ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose`,
+with these exact sanitizer options:
+
+| Variable | Value |
+| :--- | :--- |
+| `ASAN_OPTIONS` | `abort_on_error=1:detect_leaks=0:halt_on_error=1` |
+
+The run writes to `windows-sanitizers-ctest.log`, uploaded with `if: always()`
+as the `windows-sanitizers-log` artifact. A sanitizer report fails the job. A
+pre-existing finding is filed as its own issue naming the target and is not
+silenced by dropping an option.
+
+To reproduce the lane locally on a Windows host:
+
+```sh
+MSYS_NO_PATHCONV=1 cmake -S . -B build-sanitize-win -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+  -DCMAKE_C_FLAGS="/fsanitize=address" \
+  -DCMAKE_CXX_FLAGS="/fsanitize=address" \
+  -DCMAKE_EXE_LINKER_FLAGS="/fsanitize=address"
+cmake --build build-sanitize-win --target test_boot_status test_frame_log test_pe_loader test_import_router test_pe_mapper_contracts test_d3d12_xs_abi test_xgameruntime_abi
+ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:halt_on_error=1 \
+  ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose
 ```
 
 ### Optional hardware GPU lanes
