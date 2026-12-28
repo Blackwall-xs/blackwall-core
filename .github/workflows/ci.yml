@@ -758,6 +758,7 @@ jobs:
 
       - name: Configure CMake with ASan
         if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
         run: |
           cmake -S . -B build-sanitize-win -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -768,6 +769,7 @@ jobs:
 
       - name: Build the device-free runtime, loader and shim targets with ASan
         if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
         run: |
           cmake --build build-sanitize-win --target \
             test_boot_status \

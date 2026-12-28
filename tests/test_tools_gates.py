@@ -2539,6 +2539,9 @@ class TestWindowsSanitizerCiLane(unittest.TestCase):
         self.assertIn(self.ASAN_OPTIONS, block)
         self.assertIn("command -v cl.exe", block)
         self.assertIn("set -o pipefail", block)
+        # Shell bash keeps the backslash line continuations valid on the
+        # Windows runner instead of PowerShell treating them as literal text.
+        self.assertEqual(block.count("shell: bash"), 3)
         self.assertIn("ctest --test-dir build-sanitize-win", block)
         self.assertIn("--output-on-failure --verbose", block)
         self.assertIn("if: always()", block)
