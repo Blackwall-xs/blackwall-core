@@ -744,6 +744,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_GUEST_REGPROBE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1204: the host memory class changes memory policy only and
+        // no cached shader bytes or cache identity.
+        {"BLACKWALL_HOST_MEMORY_CLASS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
         // Issue #625: the diagnostic HUD observes the present path only; it
         // changes no cached bytes and no cache identity.
@@ -801,6 +804,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #996: the constant-specialized PSO twins are built beside the
         // generic state at draw time and change no cached bytes or cache identity.
         {"BLACKWALL_PIPELINE_CONST_SPECIALIZATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1219: the COM cache-record created-state ceiling refuses new
+        // creations; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_CREATED_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #1147: the VS digest skip and dump switches are diagnostics;
         // they change no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_DUMP_VS_DIGEST", WarmEnvCacheClass::kRuntimeOnly},
@@ -900,6 +906,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SPLIT_SUBMISSIONS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STANDING_COPY_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1110: the device-removal stop ends the run at the first
+        // removal; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_STOP_ON_DEVICE_REMOVAL", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STRUCTURAL_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #772: the metadata buffer is written and bound at a table bind

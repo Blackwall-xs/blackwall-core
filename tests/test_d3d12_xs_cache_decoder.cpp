@@ -1429,6 +1429,56 @@ int TestRecordsLiveOnWarp() {
         CallComObject(deduped_pso, kGuestRelease);
     }
 
+    // Issue #1235: with the COM cache-record path armed, a repeated record is
+    // answered from the held proxy before any block is translated, so the
+    // second request does not move the created cache-desc counter. The first
+    // request admits and builds the state, the identical second request is a
+    // reuse counted on ComReused. Issue #1238: the repeated request carries
+    // different copied metadata bytes, which the console cache walker moves
+    // between requests, and must still reuse because metadata is not part of
+    // the early key.
+    {
+        _putenv_s("BLACKWALL_PSO_EVICT", "1");
+        BlackwallResetPipelineCacheDescStats();
+        void* first_pso = nullptr;
+        const intptr_t first_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&first_pso));
+        SX_CHECK_EQ(first_hr, 0);
+        SX_CHECK(first_pso != nullptr);
+        if (first_pso != nullptr) CallComObject(first_pso, kGuestRelease);
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS after_first{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&after_first), 0);
+        SX_CHECK_EQ(after_first.Seen, uint64_t{1});
+        SX_CHECK_EQ(after_first.Created, uint64_t{1});
+        SX_CHECK_EQ(after_first.ComCreated, uint64_t{1});
+        SX_CHECK_EQ(after_first.ComReused, uint64_t{0});
+
+        std::vector<uint8_t> ps_meta_moved = ps_meta;
+        if (!ps_meta_moved.empty()) ps_meta_moved[0] ^= 0xFFu;
+        const std::vector<uint8_t> moved_meta_record = BuildRecord(
+            root_signature, fixed_function, second_structure, vs_code, vs_meta, ps_code,
+            ps_meta_moved);
+        void* second_pso = nullptr;
+        const intptr_t second_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(moved_meta_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&second_pso));
+        SX_CHECK_EQ(second_hr, 0);
+        SX_CHECK(second_pso != nullptr);
+        if (second_pso != nullptr) CallComObject(second_pso, kGuestRelease);
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS after_second{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&after_second), 0);
+        SX_CHECK_EQ(after_second.Seen, uint64_t{2});
+        SX_CHECK_EQ(after_second.Created, uint64_t{1});
+        SX_CHECK_EQ(after_second.Refused, uint64_t{0});
+        SX_CHECK_EQ(after_second.ComCreated, uint64_t{1});
+        SX_CHECK_EQ(after_second.ComReused, uint64_t{1});
+        _putenv_s("BLACKWALL_PSO_EVICT", "");
+        BlackwallResetPipelineCacheDescStats();
+    }
+
     CallComObject(ia_root_signature, kGuestRelease);
     CallComObject(root_signature, kGuestRelease);
     CallComObject(guest_device, kGuestRelease);

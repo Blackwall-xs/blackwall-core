@@ -727,6 +727,16 @@ void RecordSlotImpact(const char* interface_name, uint32_t slot, uint32_t result
     RecordSlotImpactNamed(std::string(interface_name), slot, result, caller_address, a1, a2, a3);
 }
 
+// Issue #1109: every successful presented frame the shim counted, always on
+// so the memory and frame snapshot the first device removal publishes can name
+// the frame the run had reached.
+std::atomic<uint64_t> g_frames_presented_total{0};
+
+// Issue #1109: the memory and frame snapshot taken at the first removal. It is
+// defined below beside the compile gate and the guarded compile counter it
+// reads, and forward declared here for the removal latch.
+blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device* device);
+
 // One command the runner recorded, in the shape the ABI hands out. It is kept
 // beside the public struct so the ring can carry the counters a report needs
 // without them leaking into the ABI.
@@ -854,24 +864,41 @@ struct TdrTracker {
         return last_submit_sequence;
     }
 
-    void MarkRemoved(int32_t reason) {
+    void MarkRemoved(int32_t reason, ID3D12Device* device = nullptr) {
+        bool first = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (removed == 0) {
                 removed = 1;
                 removed_reason = reason;
+                first = true;
             }
         }
         // Issue #837: the first removal reason is published process-wide so the
         // runner reads it at boot end without the debug-print trap; a later
-        // reason never overwrites the first.
+        // reason never overwrites the first. Issue #1109: the first removal
+        // also captures the memory and frame snapshot taken at that moment.
         if (reason != 0) {
-            blackwall::gpu::PublishDeviceRemoval(reason);
+            if (first) {
+                blackwall::gpu::PublishDeviceRemovalWithSnapshot(
+                    reason, CaptureDeviceRemovalSnapshot(device));
+            }
             char fault_line[96];
             std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
                           static_cast<unsigned>(static_cast<uint32_t>(reason)));
             blackwall::NoteRunEvidenceDeviceLost(fault_line);
         }
+    }
+
+    // Issue #1122: the stored removal latch as a pipeline compile entry point
+    // reads it. True when the latch is set, with the stored reason in
+    // `out_reason`; the reason the first failing compile latched is what every
+    // later compile is answered with instead of a host call.
+    bool RemovalLatchReason(int32_t* out_reason) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (removed == 0) return false;
+        if (out_reason != nullptr) *out_reason = removed_reason;
+        return true;
     }
 
     // Issue #837: the once-flag that guards the DRED capture, under the tracker
@@ -1181,17 +1208,26 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
     LearnFromTdrRemoval(tdr);
 }
 
+// Issue #1110: raises the one device-removal stop request the class B switch
+// BLACKWALL_STOP_ON_DEVICE_REMOVAL arms. Defined beside the frame-cap stop
+// code below; this declaration lets the removal latch call it.
+void DeviceLostStopRequest(int32_t reason);
+
 // Issue #837: the removal latch. The first failure report records the reason,
 // publishes it process-wide and claims the one DRED capture; every later report
 // from any caller (another draw, a fence, a present or the diagnostics read)
 // counts a skipped capture and overwrites nothing.
 void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
     if (reason == 0) return;
+    // Issue #1110: the first removal report raises the one stop request when
+    // the class B switch is armed; with the switch off this is one cached check.
+    DeviceLostStopRequest(reason);
     if (tdr == nullptr) {
-        blackwall::gpu::PublishDeviceRemoval(reason);
+        blackwall::gpu::PublishDeviceRemovalWithSnapshot(reason,
+                                                         CaptureDeviceRemovalSnapshot(device));
         return;
     }
-    tdr->MarkRemoved(reason);
+    tdr->MarkRemoved(reason, device);
     if (device == nullptr) return;
     if (!tdr->ClaimDredCapture()) return;
     CaptureDredOutput(device, *tdr);
@@ -2333,6 +2369,9 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
     // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
     if (presented) blackwall::runtime::FrameStallNotePresented();
+    // Issue #1109: the same one relaxed increment counts the presented frame
+    // for the memory and frame snapshot the first device removal publishes.
+    if (presented) g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
     // Issue #747: a refused present is published to the child-process run-state
     // page. A presented frame is published by InputEvidenceNotePresentedFrame on
     // the present paths that call it, and by the queue present path directly.
@@ -2424,6 +2463,25 @@ FrameCapStop FrameCapNotePresented() {
     return event;
 }
 
+#if defined(_WIN32)
+// Issue #834 and issue #1110: the clean stop wind-down the frame cap and the
+// device-removal stop share. Every device the run's frames left open is torn
+// down before the clean stop unwinds the guest call, the way a synthetic
+// title's own wind-down calls D3D12XboxDestroyDevice before returning 0, so no
+// device outlives its process-wide pool in static teardown. The caller must
+// hold no shim lock: the SEH unwind runs no destructor.
+void CleanStopUnwindGuestCall() {
+    std::vector<uint64_t> handles;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        handles.reserve(DeviceTable().size());
+        for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
+    }
+    for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+    RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+}
+#endif
+
 void FrameCapApplyStop(const FrameCapStop& stop) {
     if (!stop.requested) return;
     blackwall::runtime::ChildRunStateNoteFrameCapStop();
@@ -2436,18 +2494,7 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
         const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
         const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
         if (guest_thread != 0 && guest_thread == self) {
-            // Tear down every device the run's frames left open before the clean
-            // stop unwinds the guest call, the way a synthetic title's own wind-down
-            // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
-            // its process-wide pool in static teardown.
-            std::vector<uint64_t> handles;
-            {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                handles.reserve(DeviceTable().size());
-                for (const auto& entry : DeviceTable()) handles.push_back(entry.first);
-            }
-            for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
-            RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+            CleanStopUnwindGuestCall();
             return;
         }
         // Issue #834 review: the present happened on a thread the guest entry's
@@ -2479,6 +2526,114 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
         return;
     }
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1110: the device-removal stop.
+//
+// The class B switch BLACKWALL_STOP_ON_DEVICE_REMOVAL is read once per shim
+// module and accepts only the exact spelling 1. With it armed the removal
+// latch raises one stop request at the first removal report; the request is
+// applied at the next present boundary, after the shim's locks are released,
+// through the same clean wind-down the frame cap uses. The guest entry thread
+// tears its devices down and raises kGuestCleanStopExceptionCode so the guest
+// call returns 0, a title-created presenting thread is held at the stop point
+// for the runner's monitor, and a child-process run notes the stop on the
+// run-state page and ends with the removal code. The runner then finishes with
+// the boot report device_lost flag set, the mapped reason, the device-lost run
+// evidence exit class and the frames presented so far. With the switch unset
+// every hook is one cached false check and the paths are unchanged.
+// ---------------------------------------------------------------------------
+std::atomic<int> g_device_lost_stop_armed{-1};  // -1 unread, 0 off, 1 armed
+std::atomic<bool> g_device_lost_stop_raised{false};
+std::atomic<bool> g_device_lost_stop_pending{false};
+std::atomic<int32_t> g_device_lost_stop_hresult{0};
+std::atomic<uint64_t> g_device_lost_stops{0};
+
+bool DeviceLostStopEnabled() {
+    const int cached = g_device_lost_stop_armed.load(std::memory_order_acquire);
+    if (cached >= 0) return cached == 1;
+    const char* value = std::getenv("BLACKWALL_STOP_ON_DEVICE_REMOVAL");
+    const bool armed = value != nullptr && std::strcmp(value, "1") == 0;
+    g_device_lost_stop_armed.store(armed ? 1 : 0, std::memory_order_release);
+    return armed;
+}
+
+// The latch calls this on every removal report; only the first raises the one
+// request and moves the counter.
+void DeviceLostStopRequest(int32_t reason) {
+    if (reason == 0) return;
+    if (!DeviceLostStopEnabled()) return;
+    bool expected = false;
+    if (!g_device_lost_stop_raised.compare_exchange_strong(expected, true,
+                                                          std::memory_order_acq_rel)) {
+        return;
+    }
+    g_device_lost_stop_hresult.store(reason, std::memory_order_relaxed);
+    g_device_lost_stops.fetch_add(1, std::memory_order_relaxed);
+    g_device_lost_stop_pending.store(true, std::memory_order_release);
+}
+
+// The presented frames so far, from the counters the runner reports as frames.
+uint64_t PresentedFramesForStop() {
+    D3D12XBOX_PRESENT_PACING_STATS stats{};
+    if (D3D12XboxGetPresentPacingStats(&stats) != 0) return 0;
+    return stats.FramesPresented;
+}
+
+void DeviceLostStopApply(int32_t reason) {
+    blackwall::runtime::ChildRunStateNoteDeviceLostStop(reason);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t frames = PresentedFramesForStop();
+    char hex_reason[16] = {};
+    std::snprintf(hex_reason, sizeof(hex_reason), "0x%08X",
+                  static_cast<unsigned>(static_cast<uint32_t>(reason)));
+    std::cerr << "[Blackwall][device-lost] stop_requested reason=" << hex_reason
+              << " frames_presented=" << frames << std::endl;
+#if defined(_WIN32)
+    const char* in_process = std::getenv("BLACKWALL_IN_PROCESS");
+    if (in_process != nullptr && std::strcmp(in_process, "1") == 0) {
+        const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
+        // No runner handshake leaves the request counted only, so a host that
+        // never stated its guest thread never holds or unwinds.
+        if (guest_thread == 0) return;
+        if (guest_thread == static_cast<uint32_t>(GetCurrentThreadId())) {
+            CleanStopUnwindGuestCall();
+            return;
+        }
+        // A present on a thread the guest entry's SEH frame does not cover: hold
+        // this thread at the stop point; the runner observes DeviceLostStops
+        // through D3D12XboxGetFrameCapStats and ends the boot with the
+        // device-lost exit class.
+        for (;;) ::Sleep(1000);
+    }
+    if (in_process != nullptr && std::strcmp(in_process, "0") == 0) {
+        // Child-process run: the stop is already on the run-state page. Flush
+        // the live evidence session with the device-lost class and end with the
+        // removal code so the parent's own exit mapping agrees.
+        blackwall::RunEvidenceExitFlush evidence;
+        evidence.exit_class = blackwall::kRunEvidenceExitDeviceLost;
+        evidence.observed_frames_presented = frames;
+        evidence.has_memory_sample = true;
+        evidence.memory_sample = blackwall::SampleMemoryTelemetry();
+        evidence.device_lost = true;
+        evidence.fault = std::string("device lost: ") + hex_reason;
+        (void)blackwall::FlushRunEvidenceOnExit(evidence);
+        std::fflush(nullptr);
+        const UINT code = static_cast<UINT>(static_cast<uint32_t>(reason));
+        ::TerminateProcess(::GetCurrentProcess(), code);
+        ::ExitProcess(code);
+        return;
+    }
+#endif
+}
+
+// Called at the present boundary, after the shim's locks are released.
+void DeviceLostStopApplyPending() {
+    if (!DeviceLostStopEnabled()) return;
+    if (!g_device_lost_stop_pending.load(std::memory_order_acquire)) return;
+    if (!g_device_lost_stop_pending.exchange(false, std::memory_order_acq_rel)) return;
+    DeviceLostStopApply(g_device_lost_stop_hresult.load(std::memory_order_relaxed));
 }
 
 // The console-to-PC translation layer is a class B change: off unless a run
@@ -5155,6 +5310,12 @@ struct XboxD3D12SimpleObjectProxy {
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #1221: the pre-translation COM cache-record key of the state, taken
+    // from the raw description before shader translation, so a bind marks the
+    // same key the record admitted and the early reuse lookup consults. Zero on
+    // an object that is not a pipeline state or a state built with both COM
+    // cache-record switches off.
+    uint64_t com_record_key = 0;
     // Issue #852: the manifest pipeline key of the state this proxy wraps, the
     // identity the pipeline book and the warm manifest name it by. Zero on a
     // state whose key is unknown and on every object that is not a pipeline
@@ -6293,6 +6454,11 @@ std::atomic<uint64_t> g_pso_compiler_faults{0};
 std::atomic<uint64_t> g_pso_compile_failures{0};
 std::atomic<uint64_t> g_pso_compile_removals{0};
 
+// Issue #1122: guarded graphics and compute compiles answered from the removal
+// latch without a host call, with the stored removal reason. Cumulative since
+// process start; zero while the device is healthy or before any removal.
+std::atomic<uint64_t> g_pso_compile_removal_skips{0};
+
 // Issue #1147: the process-lifetime state of the opt-in VS digest skip/dump
 // switches and the switch values read once per process. Both switches are class
 // B and unset leaves every compile unchanged.
@@ -6346,6 +6512,45 @@ void NotePipelineCompileFailure(ID3D12Device* device, TdrTracker* tdr,
                                 bool faulted) {
     const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
     NotePipelineCompileFailureWithReason(device, tdr, compile_name, call_hr, reason, faulted);
+}
+
+// Issue #1194: failed committed, placed, reserved and address-slot resource
+// creations and the subset where the device-removal reason was non-zero and
+// latched through the removal tracker. Cumulative since process start; zero
+// while every creation succeeds.
+std::atomic<uint64_t> g_resource_create_failures{0};
+std::atomic<uint64_t> g_resource_create_removals{0};
+
+// Issue #1194: called only after a resource creation the shim placed on the
+// host failed, with an already-queried removal reason so a caller that already
+// asked GetDeviceRemovedReason() never asks twice. One failure is counted for
+// the call; when the reason is non-zero the removal is latched through the
+// existing removal tracker (one-time DRED capture and process-wide removal
+// page), one log line names the call, its result code and the removal code,
+// and the removal counter rises by one. A successful creation never reaches
+// this helper and never queries GetDeviceRemovedReason.
+void NoteResourceCreateFailureWithReason(ID3D12Device* device, TdrTracker* tdr,
+                                         const char* call_name, HRESULT call_hr,
+                                         HRESULT reason) {
+    g_resource_create_failures.fetch_add(1, std::memory_order_relaxed);
+    if (reason == S_OK) return;
+    g_resource_create_removals.fetch_add(1, std::memory_order_relaxed);
+    MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
+    char line[192];
+    FormatResourceCreateRemovalLog(line, sizeof(line), call_name, static_cast<uint32_t>(call_hr),
+                                   static_cast<uint32_t>(reason));
+    std::fprintf(stderr, "%s", line);
+    std::fflush(stderr);
+}
+
+// Issue #1194: the resource-creation failure latch. Asks the device for its
+// removal reason once; when non-zero, latches it through the existing removal
+// tracker and logs one line naming the call, call result and removal code. A
+// clean creation never reaches this helper.
+void NoteResourceCreateFailure(ID3D12Device* device, TdrTracker* tdr,
+                               const char* call_name, HRESULT call_hr) {
+    const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+    NoteResourceCreateFailureWithReason(device, tdr, call_name, call_hr, reason);
 }
 
 // i378: every guarded graphics compile this process asked for, pool workers
@@ -6450,6 +6655,34 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
     }();
     (void)logged;
     return gate;
+}
+
+// Issue #1109: the memory and frame snapshot the first removal publishes. Every
+// figure is read without allocating; the removal record's own publish uses a
+// try-lock on its page. A figure the host does not answer stays zero.
+blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device* device) {
+    blackwall::gpu::DeviceRemovalSnapshot snapshot;
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    snapshot.rss_bytes = memory.rss_bytes;
+    snapshot.peak_commit_bytes = memory.peak_commit_bytes;
+    snapshot.tracked_gpu_bytes = memory.tracked_gpu_bytes;
+    snapshot.frames_presented = g_frames_presented_total.load(std::memory_order_relaxed);
+    snapshot.in_flight_compiles = DriverCompileGate().in_flight_fast();
+    snapshot.compiles_created = DriverCompileGate().acquisitions_fast();
+#if defined(_WIN32)
+    // Milliseconds since the host booted, the clock the memory telemetry and
+    // the log timestamps share.
+    snapshot.ms_since_boot = static_cast<uint64_t>(GetTickCount64());
+#endif
+    if (device != nullptr) {
+        uint64_t budget = 0;
+        uint64_t used = 0;
+        if (QueryResidencyPolicyBudget(device, &budget, &used)) {
+            snapshot.gpu_budget_bytes = budget;
+            snapshot.gpu_usage_bytes = used;
+        }
+    }
+    return snapshot;
 }
 
 // Issue #616: the driver call itself - under the exception guard when the
@@ -6876,74 +7109,91 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     if (count_compile) {
         g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
     }
-    // Issue #1147: class B diagnostic switches. A matched skip digest answers
-    // E_FAIL before the driver is called and logs one capped skip line; a
-    // matched dump digest writes the pre-call blobs and root signature once and
-    // then leaves control flow untouched. With both switches unset this block
-    // does nothing.
-    if (vs_digest != 0) {
-        const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
-            ShimPipelineVsDigestSwitches();
-        blackwall::gpu::PipelineVsDigestState& digest_state = ShimPipelineVsDigestState();
-        const blackwall::gpu::PipelineVsDigestState::SkipDecision skip =
-            digest_state.DecideSkip(digest_switches, vs_digest);
-        if (skip.skip) {
-            if (skip.emit_log) {
-                std::fprintf(
-                    stderr,
-                    "[Blackwall][pipeline] vs_digest_skip digest=%016llx count=%llu\n",
-                    static_cast<unsigned long long>(vs_digest),
-                    static_cast<unsigned long long>(skip.skip_count));
+    // Everything that can call the host driver sits inside the compile port, so
+    // the removal latch decides before any of it runs.
+    const auto host_compile = [&]() -> int32_t {
+        // Issue #1147: class B diagnostic switches. A matched skip digest answers
+        // E_FAIL before the driver is called and logs one capped skip line; a
+        // matched dump digest writes the pre-call blobs and root signature once and
+        // then leaves control flow untouched. With both switches unset this block
+        // does nothing.
+        if (vs_digest != 0) {
+            const blackwall::gpu::PipelineVsDigestSwitches& digest_switches =
+                ShimPipelineVsDigestSwitches();
+            blackwall::gpu::PipelineVsDigestState& digest_state = ShimPipelineVsDigestState();
+            const blackwall::gpu::PipelineVsDigestState::SkipDecision skip =
+                digest_state.DecideSkip(digest_switches, vs_digest);
+            if (skip.skip) {
+                if (skip.emit_log) {
+                    std::fprintf(
+                        stderr,
+                        "[Blackwall][pipeline] vs_digest_skip digest=%016llx count=%llu\n",
+                        static_cast<unsigned long long>(vs_digest),
+                        static_cast<unsigned long long>(skip.skip_count));
+                    std::fflush(stderr);
+                }
+                *out = nullptr;
+                return static_cast<int32_t>(E_FAIL);
+            }
+            const blackwall::gpu::PipelineVsDigestState::DumpDecision dump =
+                digest_state.ClaimDump(digest_switches, vs_digest);
+            if (dump.dump) {
+                const std::string dump_dir = ShimPipelineVsDigestDumpDirectory();
+                const bool dumped = blackwall::gpu::WritePipelineVsDigestDump(
+                    dump_dir, vs_digest, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
+                    desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
+                    root_sig_blob != nullptr ? root_sig_blob->data() : nullptr,
+                    root_sig_blob != nullptr ? root_sig_blob->size() : 0);
+                std::fprintf(stderr,
+                             "[Blackwall][pipeline] vs_digest_dump digest=%016llx status=%s dir=%s\n",
+                             static_cast<unsigned long long>(vs_digest),
+                             dumped ? "ok" : "failed", dump_dir.c_str());
                 std::fflush(stderr);
             }
+        }
+        // Issue #616: with the stall bound armed the guarded call is the bounded
+        // dispatcher's job; with the switch at its default zero this is the call it
+        // always was.
+        if (ShimPipelineStallMs() != 0) {
+            return static_cast<int32_t>(
+                BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash, tdr));
+        }
+        GraphicsCompileCall call;
+        call.device = device;
+        call.desc = &desc;
+        call.out = out;
+        BwPsoCompileFault fault{};
+        const long guarded = RunCompileUnderJobSlot(
+            &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
+            BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
+        if (fault.handled != 0) {
+            g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
             *out = nullptr;
-            return E_FAIL;
+            NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
+                                       /*faulted=*/true);
+            return static_cast<int32_t>(E_FAIL);
         }
-        const blackwall::gpu::PipelineVsDigestState::DumpDecision dump =
-            digest_state.ClaimDump(digest_switches, vs_digest);
-        if (dump.dump) {
-            const std::string dump_dir = ShimPipelineVsDigestDumpDirectory();
-            const bool dumped = blackwall::gpu::WritePipelineVsDigestDump(
-                dump_dir, vs_digest, desc.VS.pShaderBytecode, desc.VS.BytecodeLength,
-                desc.PS.pShaderBytecode, desc.PS.BytecodeLength,
-                root_sig_blob != nullptr ? root_sig_blob->data() : nullptr,
-                root_sig_blob != nullptr ? root_sig_blob->size() : 0);
-            std::fprintf(stderr,
-                         "[Blackwall][pipeline] vs_digest_dump digest=%016llx status=%s dir=%s\n",
-                         static_cast<unsigned long long>(vs_digest), dumped ? "ok" : "failed",
-                         dump_dir.c_str());
-            std::fflush(stderr);
+        const HRESULT hr = static_cast<HRESULT>(guarded);
+        if (FAILED(hr) || *out == nullptr) {
+            NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
+                                       /*faulted=*/false);
+            if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
+            RefusedPsoStateDump(desc, hr);
         }
-    }
-    // Issue #616: with the stall bound armed the guarded call is the bounded
-    // dispatcher's job; with the switch at its default zero this is the call it
-    // always was.
-    if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash, tdr);
-    }
-    GraphicsCompileCall call;
-    call.device = device;
-    call.desc = &desc;
-    call.out = out;
-    BwPsoCompileFault fault{};
-    const long guarded = RunCompileUnderJobSlot(
-        &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
-        BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
-    if (fault.handled != 0) {
-        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<int32_t>(hr);
+    };
+    // Issue #1122: once the removal latch is set the compile is answered from the
+    // stored reason and the host is never called. The first failing compile still
+    // ran the port above and latched the reason itself.
+    int32_t latch_reason = 0;
+    const bool latch_removed = tdr != nullptr && tdr->RemovalLatchReason(&latch_reason);
+    const blackwall::gpu::CompileLatchAnswer answer =
+        blackwall::gpu::CompileThroughRemovalLatch(latch_removed, latch_reason, host_compile);
+    if (answer.from_latch) {
         *out = nullptr;
-        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", E_FAIL,
-                                   /*faulted=*/true);
-        return E_FAIL;
+        g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
     }
-    const HRESULT hr = static_cast<HRESULT>(guarded);
-    if (FAILED(hr) || *out == nullptr) {
-        NotePipelineCompileFailure(device, tdr, "CreateGraphicsPipelineState", hr,
-                                   /*faulted=*/false);
-        if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
-        RefusedPsoStateDump(desc, hr);
-    }
-    return hr;
+    return static_cast<HRESULT>(answer.hr);
 }
 
 // One compute compile, under the same guard and the same compile-job slot, with
@@ -6959,43 +7209,57 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      TdrTracker* tdr = nullptr) {
     if (out == nullptr) return E_INVALIDARG;
     const bool contain = ComputeFaultContainmentEnabled();
-    if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
-        *out = nullptr;
-        return static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT);
-    }
-    // Issue #616: the same bound the graphics call takes, when the switch arms
-    // it; off by default.
-    if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash,
-                                            compute_shape, contain, refused, tdr);
-    }
-    ComputeCompileCall call;
-    call.device = device;
-    call.desc = &desc;
-    call.out = out;
-    BwPsoCompileFault fault{};
-    const long guarded = RunCompileUnderJobSlot(
-        &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
-        compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
-    if (fault.handled != 0) {
-        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
-        *out = nullptr;
-        if (contain && refused != nullptr) {
-            refused->Record(state_digest,
-                            blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+    const auto host_compile = [&]() -> int32_t {
+        if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
+            *out = nullptr;
+            return static_cast<int32_t>(BW_PSO_SEH_E_COMPILE_FAULT);
         }
-        const HRESULT fault_hr =
-            contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
-        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
-                                   /*faulted=*/true);
-        return fault_hr;
+        // Issue #616: the same bound the graphics call takes, when the switch arms
+        // it; off by default.
+        if (ShimPipelineStallMs() != 0) {
+            return static_cast<int32_t>(BoundedCreateComputePipeline(
+                device, desc, out, state_digest, shader_hash, compute_shape, contain, refused,
+                tdr));
+        }
+        ComputeCompileCall call;
+        call.device = device;
+        call.desc = &desc;
+        call.out = out;
+        BwPsoCompileFault fault{};
+        const long guarded = RunCompileUnderJobSlot(
+            &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
+            compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
+        if (fault.handled != 0) {
+            g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+            *out = nullptr;
+            if (contain && refused != nullptr) {
+                refused->Record(state_digest,
+                                blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+            }
+            const HRESULT fault_hr =
+                contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
+            NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", fault_hr,
+                                       /*faulted=*/true);
+            return static_cast<int32_t>(fault_hr);
+        }
+        const HRESULT hr = static_cast<HRESULT>(guarded);
+        if (FAILED(hr) || *out == nullptr) {
+            NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
+                                       /*faulted=*/false);
+        }
+        return static_cast<int32_t>(hr);
+    };
+    // Issue #1122: once the removal latch is set the compile is answered from the
+    // stored reason and the host is never called.
+    int32_t latch_reason = 0;
+    const bool latch_removed = tdr != nullptr && tdr->RemovalLatchReason(&latch_reason);
+    const blackwall::gpu::CompileLatchAnswer answer =
+        blackwall::gpu::CompileThroughRemovalLatch(latch_removed, latch_reason, host_compile);
+    if (answer.from_latch) {
+        *out = nullptr;
+        g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
     }
-    const HRESULT hr = static_cast<HRESULT>(guarded);
-    if (FAILED(hr) || *out == nullptr) {
-        NotePipelineCompileFailure(device, tdr, "CreateComputePipelineState", hr,
-                                   /*faulted=*/false);
-    }
-    return hr;
+    return static_cast<HRESULT>(answer.hr);
 }
 
 // N7: the one shader-heap ceiling decision, shared by the graphics and the
@@ -7331,6 +7595,16 @@ HRESULT CompileGraphicsPipelineWithPool(
     const std::vector<uint8_t>* root_sig_blob = nullptr) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
+    // Issue #1122: once the removal latch is set the compile is answered from
+    // the stored reason before the pool is asked, because the worker's own
+    // guarded compile carries no tracker to read.
+    if (tdr != nullptr) {
+        int32_t latch_reason = 0;
+        if (tdr->RemovalLatchReason(&latch_reason) && latch_reason != 0) {
+            g_pso_compile_removal_skips.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<HRESULT>(latch_reason);
+        }
+    }
     // Issue #997: tag a cull-chain state on the pool and consult the bounded
     // compile grace for a non-lasting draw that is still compiling.
     const blackwall::gpu::PsoChainRole chain_role = GraphicsChainRoleOf(desc);
@@ -7973,6 +8247,44 @@ uint32_t ShimPsoResidentCeiling() {
     // that names a ceiling before creating a device is obeyed.
     const std::string name(blackwall::gpu::kPsoResidentEnvVar);
     return blackwall::gpu::PsoResidentCeilingFromValue(std::getenv(name.c_str()));
+}
+
+// Issue #1219: the created-state ceiling on the COM cache-record path, read per
+// call the same way the eviction switch is read, so a run that turns it on or
+// off between creations is obeyed.
+uint64_t ShimPsoCreatedCeiling() {
+    const std::string name(blackwall::gpu::kPsoCreatedCeilingEnvVar);
+    return blackwall::gpu::PsoCreatedCeilingFromValue(std::getenv(name.c_str()));
+}
+
+bool PsoCreatedCeilingArmed() {
+    return ShimPsoCreatedCeiling() != 0;
+}
+
+// True when the COM cache-record path keeps its created states, answers a repeat
+// from them and sweeps them: the eviction switch or the created-state ceiling
+// arms it. With both off the COM path is the creation it was.
+bool ComPsoCacheRecordArmed() {
+    return PsoEvictionArmed() || PsoCreatedCeilingArmed();
+}
+
+// Issue #1219: process-wide counters for the COM cache-record residency record,
+// read by BlackwallGetPipelineCacheDescStats beside the record counters.
+std::atomic<uint64_t> g_com_record_created{0};
+std::atomic<uint64_t> g_com_record_reused{0};
+std::atomic<uint64_t> g_com_record_swept{0};
+std::atomic<uint64_t> g_com_record_ceiling_refused{0};
+std::atomic<uint64_t> g_com_record_resident{0};
+
+// A count that never wraps under a rollback or a teardown that follows another.
+uint64_t ComRecordCountSub(std::atomic<uint64_t>& counter, uint64_t amount) {
+    uint64_t current = counter.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t next = current > amount ? current - amount : 0;
+        if (counter.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+            return next;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8735,6 +9047,12 @@ void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     if (it == DeviceTable().end()) return;
     it->second->pso_residency.MarkDrawn(key);
 }
+
+// Issue #1219: the COM cache-record counterpart of MarkPsoDrawn, for a state a
+// COM device proxy built and holds itself. Defined beside the device proxy that
+// owns the record, declared here because the command list marks the bound state
+// before that definition is reached.
+void MarkComPsoDrawn(void* device_proxy, uint64_t record_key, uint64_t key, uint64_t manifest_key);
 #endif
 
 // The vtable slot type. Four payload words is what the widest method here takes
@@ -16224,11 +16542,19 @@ void MaybePrintStats(uint64_t frame) {
         // Issue #1104: the guarded pipeline-compile failures and latched
         // removals, always present so a stats run separates a clean compile run
         // from a compile-time device loss.
-        char compile_removal_fields[96] = {};
+        char compile_removal_fields[144] = {};
         FormatPipelineCompileRemovalStatsFields(
             compile_removal_fields, sizeof(compile_removal_fields),
             g_pso_compile_failures.load(std::memory_order_relaxed),
-            g_pso_compile_removals.load(std::memory_order_relaxed));
+            g_pso_compile_removals.load(std::memory_order_relaxed),
+            g_pso_compile_removal_skips.load(std::memory_order_relaxed));
+        // Issue #1194: the failed resource creations and the latched removals
+        // among them, always present so a stats run states both even at zero.
+        char resource_create_fields[96] = {};
+        FormatResourceCreateRemovalStatsFields(
+            resource_create_fields, sizeof(resource_create_fields),
+            g_resource_create_failures.load(std::memory_order_relaxed),
+            g_resource_create_removals.load(std::memory_order_relaxed));
         // Issue #1103: the descriptor handles the write path refused before the
         // host was asked, always present so a stats run states the count.
         char descriptor_handle_fields[48] = {};
@@ -16317,7 +16643,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -16336,7 +16662,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      frame_gpu_fields, command_allocator_fields, compile_removal_fields,
-                     descriptor_handle_fields, resolve_plan_fields, host_exception_fields,
+                     resource_create_fields, descriptor_handle_fields, resolve_plan_fields,
+                     host_exception_fields,
                      guest_call_site_fields, stall_fields, frame_gate_fields,
                      vs_digest_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
@@ -17142,9 +17469,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
             // it, and a state the frame draws with is never a cold one. The marks
             // are what a sweep consults, so a state that was built once and never
             // bound is the first to go.
-            if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
-                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
-                             pso->pso_manifest_key);
+            if (pso->pso_cache_digest != 0) {
+                if (pso->owner_device_handle != 0) {
+                    MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
+                                 pso->pso_manifest_key);
+                } else if (obj->owner_device_proxy != nullptr) {
+                    // Issue #1219: a state a COM device built and holds is marked
+                    // on that device's own cache-record residency. Issue #1221:
+                    // the record is keyed by the pre-translation key.
+                    MarkComPsoDrawn(obj->owner_device_proxy, pso->com_record_key,
+                                    pso->pso_cache_digest, pso->pso_manifest_key);
+                }
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -21026,6 +21361,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
         if (removed != S_OK) {
             MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
             PresentPacingEndFrame(false, true);
+            // Issue #1110: a removal stop the latch raised is applied here, with
+            // the frame slot closed and no shim lock held.
+            DeviceLostStopApplyPending();
             return static_cast<intptr_t>(removed);
         }
         // Issue #578: a frame boundary consults the card-memory residency
@@ -21378,6 +21716,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
     if (presented) FrameCapApplyStop(FrameCapNotePresented());
+    // Issue #1110: a removal stop the latch raised ends the run at this frame
+    // boundary, whether or not the frame was presented.
+    DeviceLostStopApplyPending();
     return 0;
 }
 
@@ -21858,6 +22199,16 @@ struct XboxD3D12DeviceProxy {
     std::unordered_map<uint64_t, ShimPreloadedGraphicsPso> preloaded_graphics_psos;
     std::mutex preloaded_graphics_mutex;
     std::shared_ptr<ShimPreloadHostCounts> preload_host_counts;
+    // Issue #1219: the COM cache-record residency record and the states it holds,
+    // keyed by state digest. Each held host state owns one reference taken at
+    // creation and released by a sweep or when the device goes. Both switches
+    // off leave the map empty and the record unused.
+    blackwall::gpu::ComPsoCacheRecord com_pso_record{ShimPsoResidentCeiling(), 0};
+    // Issue #1221: the held objects are the proxies themselves, keyed by the
+    // pre-translation cache-record key, so a reuse returns the held proxy before
+    // shader translation and proxy allocation.
+    std::unordered_map<uint64_t, XboxD3D12SimpleObjectProxy*> com_pso_cache;
+    std::mutex com_pso_mutex;
     // The GPU clamping pass of the indirect arguments (stage D3). Its root
     // signature and pipeline state belong to this device, so it lives and dies
     // with the device: a cache keyed by a bare device pointer would answer a new
@@ -22094,6 +22445,72 @@ static_assert(offsetof(XboxD3D12DeviceProxy, out_of_line) ==
               blackwall::gpu::d3d12x::kDeviceOutOfLineOffset);
 
 #if defined(_WIN32)
+// Issue #1219: marks a COM-created state as drawn or bound on the device that
+// holds it, so a sweep leaves the states the frame uses alone. The hot-set
+// record is the same one MarkPsoDrawn writes for a handle-built state. Issue
+// #1221: the record is keyed by the pre-translation cache-record key, while the
+// hot set keeps the state digest, so both are handed over.
+void MarkComPsoDrawn(void* device_proxy, uint64_t record_key, uint64_t key,
+                     uint64_t manifest_key) {
+    if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
+        ShimDrawnHotset().RecordDrawn(key, manifest_key);
+    }
+    if (device_proxy == nullptr || record_key == 0) return;
+    static_cast<XboxD3D12DeviceProxy*>(device_proxy)
+        ->com_pso_record.MarkDrawn(record_key);
+}
+
+// Issue #1219: one sweep of a COM device's held cache-record states. A device
+// that fronts a handle device persists each state's blob first through that
+// device's blob cache; a real-title COM device has no handle state and no blob
+// cache, so the release is safe on its own because the state can be created
+// again from the cache record. Called with no lock held.
+void SweepComPsoCacheRecord(XboxD3D12DeviceProxy* obj) {
+    if (obj == nullptr || !PsoEvictionArmed()) return;
+    const blackwall::gpu::PsoEvictionOutcome outcome = obj->com_pso_record.Sweep(
+        [obj](uint64_t digest) -> bool {
+            if (obj->owner_device_handle == 0) return true;
+            std::shared_ptr<D3D12XsDeviceState> device_state =
+                DeviceStateRef(obj->owner_device_handle);
+            if (!device_state) return true;
+            ID3D12PipelineState* held = nullptr;
+            uint64_t state_digest = 0;
+            {
+                std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+                auto it = obj->com_pso_cache.find(digest);
+                if (it == obj->com_pso_cache.end() || it->second == nullptr) return true;
+                state_digest = it->second->pso_cache_digest;
+                held = static_cast<ID3D12PipelineState*>(it->second->pc_obj);
+                if (held == nullptr) return true;
+                held->AddRef();
+            }
+            const blackwall::gpu::PsoTranslationCertificate certificate =
+                PsoCertificateOf(*device_state, state_digest);
+            const bool persisted = PersistPsoBlob(
+                *device_state, obj->pc_device, state_digest, held,
+                PsoPackfileArmed() ? &certificate : nullptr);
+            held->Release();
+            return persisted;
+        },
+        [obj](uint64_t digest) {
+            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+            auto it = obj->com_pso_cache.find(digest);
+            if (it != obj->com_pso_cache.end()) {
+                if (it->second != nullptr) SimpleObjRelease(it->second, 0u, 0u, 0u);
+                obj->com_pso_cache.erase(it);
+            }
+        });
+    g_com_record_swept.fetch_add(outcome.evicted, std::memory_order_relaxed);
+    ComRecordCountSub(g_com_record_resident, outcome.evicted);
+    if (TraceEnabled() && outcome.considered != 0) {
+        std::cerr << "[Blackwall][d3d12_xs] COM cache-record sweep: "
+                  << outcome.considered << " cold state(s), " << outcome.evicted
+                  << " released, " << outcome.persist_failed
+                  << " kept because their blob was not written; "
+                  << obj->com_pso_record.Stats().resident << " state(s) held\n";
+    }
+}
+
 namespace {
 
 // D3D12.X device-header watch: a zero write over a device proxy's vtable
@@ -22920,6 +23337,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             }
             obj->preloaded_graphics_psos.clear();
         }
+        {
+            // Issue #1219: the COM cache-record states the device still holds.
+            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+            const uint64_t held = static_cast<uint64_t>(obj->com_pso_cache.size());
+            for (auto& kv : obj->com_pso_cache) {
+                if (kv.second != nullptr) SimpleObjRelease(kv.second, 0u, 0u, 0u);
+            }
+            obj->com_pso_cache.clear();
+            if (held != 0) ComRecordCountSub(g_com_record_resident, held);
+        }
         if (obj->pc_device) {
             if (obj->owner_device_handle == 0) {
                 blackwall::XMemClearProcessDevice(obj->pc_device);
@@ -23509,7 +23936,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         }
         tracker->RecordAllocatorRefusal(static_cast<uint32_t>(type), static_cast<int32_t>(refusal));
         if (blackwall::runtime::BootCodeNamesDeviceLost(refusal_code)) {
-            tracker->MarkRemoved(static_cast<int32_t>(refusal));
+            tracker->MarkRemoved(static_cast<int32_t>(refusal), obj->pc_device);
             char fault_line[96];
             std::snprintf(fault_line, sizeof(fault_line),
                           "device lost: CreateCommandAllocator returned 0x%08X",
@@ -23619,6 +24046,16 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
 // a description against what it holds, so a name two states happen to share costs
 // a refused load and a compile, never a state that is not the one that was asked
 // for.
+// Issue #1221: the raw console-stage digest the pre-translation COM
+// cache-record key folds. The length is folded beside the bytes so two blobs of
+// different sizes cannot share a digest; a stage the description does not name
+// is zero.
+uint64_t ComRawStageDigest(const D3D12_SHADER_BYTECODE& stage) {
+    if (stage.pShaderBytecode == nullptr || stage.BytecodeLength == 0) return 0;
+    return CacheFold(CacheDigest(stage.pShaderBytecode, stage.BytecodeLength),
+                     stage.BytecodeLength);
+}
+
 uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                   const blackwall::ShaderTranslationResult& vs,
                                   const blackwall::ShaderTranslationResult& ps,
@@ -23887,24 +24324,73 @@ bool RepairGraphicsStateLinkage(
     return true;
 }
 
+// Issue #1235: one COM cache-record admission shared by the description-level
+// path and the pipeline-cache description record path, so the ceiling log, the
+// refusal line, the reuse counter and the held-proxy lookup read the same
+// wherever a record is admitted. On kReuse the held proxy is handed back with
+// one added reference through `out_held` when the device still holds one.
+// kCreate is counted here and must be rolled back through Rollback when the
+// state is never built.
+blackwall::gpu::ComPsoCacheRecord::Decision AdmitComCacheRecord(
+    XboxD3D12DeviceProxy* obj, uint64_t key, blackwall::gpu::PsoChainRole role,
+    XboxD3D12SimpleObjectProxy** out_held) {
+    if (out_held != nullptr) *out_held = nullptr;
+    const uint64_t ceiling = ShimPsoCreatedCeiling();
+    obj->com_pso_record.SetCreatedCeiling(ceiling);
+    static std::atomic<bool> s_ceiling_armed_logged{false};
+    if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
+                     static_cast<unsigned long long>(ceiling));
+    }
+    const blackwall::gpu::ComPsoCacheRecord::Decision decision =
+        obj->com_pso_record.Admit(key, blackwall::gpu::PsoKind::kGraphics, role);
+    if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+        static std::atomic<uint32_t> s_ceiling_hits{0};
+        const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
+        if (hit <= 8) {
+            std::fprintf(stderr,
+                         "[Blackwall][pipeline] created_ceiling_exhausted ceiling=%llu "
+                         "created=%llu hit=%u\n",
+                         static_cast<unsigned long long>(ceiling),
+                         static_cast<unsigned long long>(obj->com_pso_record.created()), hit);
+        }
+        return decision;
+    }
+    if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
+        g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+        auto held = obj->com_pso_cache.find(key);
+        if (held != obj->com_pso_cache.end() && held->second != nullptr) {
+            SimpleObjAddRef(held->second, 0u, 0u, 0u);
+            if (out_held != nullptr) *out_held = held->second;
+        }
+        return decision;
+    }
+    g_com_record_created.fetch_add(1, std::memory_order_relaxed);
+    g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
+    return decision;
+}
+
+// Issue #1235: the COM cache-record admission the pipeline-cache description
+// path already made for its raw record key before it translated any block, so
+// the creation body does not admit the same request a second time. A default
+// value means no admission was made and the body admits under its own
+// description key.
+struct ComRecordPreAdmission {
+    uint64_t key = 0;
+    bool created = false;
+};
+
 intptr_t CreateGraphicsPipelineStateBody(
-    void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
+    void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso,
+    const ComRecordPreAdmission* pre_admission = nullptr) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppPso);
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = *reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(pDesc);
-    // F8: the description as the title passed it, before the root signature is
-    // translated, because that is the description a derived state has to be
-    // rebuilt from. Kept only while the extended-slot switch is on, so a run
-    // with it off keeps the description of a pipeline state no longer than it
-    // did before.
-    std::shared_ptr<KeptGraphicsState> kept_state;
-    if (ExtendedSlotsEnabled()) {
-        kept_state = std::make_shared<KeptGraphicsState>();
-        kept_state->Keep(desc);
-    }
     // F46, issue #176: the digest of the blob the state's root signature was
     // created from, taken before the pointer is remapped to the host object,
     // is the contract the stages' lifts are keyed by.
@@ -23920,6 +24406,78 @@ intptr_t CreateGraphicsPipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_manifest_digest
             : 0;
+    // Issue #1219: the COM cache-record residency record. With either switch
+    // armed, a state the device still holds is handed back as it is, and a new
+    // state is admitted under the created-state ceiling before the library or
+    // the driver is asked. With both switches off nothing here runs. Issue
+    // #1221: the lookup runs before shader translation, kept-description and
+    // proxy allocation, keyed by the raw description's pre-translation digest,
+    // so a reused record returns the held proxy without doing any of that work.
+    // Issue #1235: the pipeline-cache description record path admits its record
+    // earlier, under the record's raw pre-translation key, and hands that
+    // admission in so the request is not admitted twice; the key stays the one
+    // the caller admitted, so the created proxy is stored under it and a bind
+    // marks the same record.
+    const bool com_record_armed = ComPsoCacheRecordArmed();
+    struct ComRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool admitted = false;
+        bool committed = false;
+        ~ComRecordAdmission() {
+            if (!admitted || committed) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } com_record{obj, 0, false, false};
+    uint64_t com_record_key = 0;
+    if (pre_admission != nullptr && pre_admission->key != 0 && pre_admission->created) {
+        com_record_key = pre_admission->key;
+        com_record.key = com_record_key;
+        com_record.admitted = true;
+    } else if (com_record_armed) {
+        blackwall::gpu::ComGraphicsCacheKeyInputs key_inputs{};
+        key_inputs.stage_digests[0] = ComRawStageDigest(desc.VS);
+        key_inputs.stage_digests[1] = ComRawStageDigest(desc.PS);
+        key_inputs.stage_digests[2] = ComRawStageDigest(desc.GS);
+        key_inputs.stage_digests[3] = ComRawStageDigest(desc.HS);
+        key_inputs.stage_digests[4] = ComRawStageDigest(desc.DS);
+        key_inputs.render_target_count = desc.NumRenderTargets;
+        for (UINT i = 0; i < 8; ++i) {
+            key_inputs.rtv_formats[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+        }
+        key_inputs.dsv_format = static_cast<uint32_t>(desc.DSVFormat);
+        key_inputs.sample_count = desc.SampleDesc.Count;
+        key_inputs.root_signature_digest = root_sig_contract;
+        com_record_key = blackwall::gpu::ComGraphicsCacheRecordKey(key_inputs);
+        com_record.key = com_record_key;
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, com_record_key, GraphicsChainRoleOf(desc), &held);
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
+            if (held != nullptr) {
+                *out = held;
+                return 0;
+            }
+        } else {
+            com_record.admitted = true;
+        }
+    }
+    // F8: the description as the title passed it, before the root signature is
+    // translated, because that is the description a derived state has to be
+    // rebuilt from. Kept only while the extended-slot switch is on, so a run
+    // with it off keeps the description of a pipeline state no longer than it
+    // did before. Issue #1221: allocated after the early reuse return, so a
+    // reused record pays for no kept description.
+    std::shared_ptr<KeptGraphicsState> kept_state;
+    if (ExtendedSlotsEnabled()) {
+        kept_state = std::make_shared<KeptGraphicsState>();
+        kept_state->Keep(desc);
+    }
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -24299,6 +24857,7 @@ intptr_t CreateGraphicsPipelineStateBody(
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->com_record_key = com_record_key;
     proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
@@ -24334,6 +24893,24 @@ intptr_t CreateGraphicsPipelineStateBody(
                               &proxy->retained_pso_id);
     }
     *out = proxy;
+    // Issue #1219: a state the COM cache-record path just built is held by the
+    // device so a later creation of the same state is a reuse and a later sweep
+    // can release it. A state the record reused is already held. Issue #1221:
+    // the map holds the proxy itself, keyed by the pre-translation record key,
+    // so the reuse path hands back the same held proxy with no new allocation.
+    if (com_record_armed && com_record.admitted && !com_record.committed) {
+        {
+            std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
+            if (obj->com_pso_cache.find(com_record_key) == obj->com_pso_cache.end()) {
+                SimpleObjAddRef(proxy, 0u, 0u, 0u);
+                obj->com_pso_cache.emplace(com_record_key, proxy);
+            }
+        }
+        com_record.committed = true;
+    }
+    if (com_record_armed && PsoEvictionArmed() && obj->com_pso_record.ShouldSweep()) {
+        SweepComPsoCacheRecord(obj);
+    }
     if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
         tracker->RecordPixelShader(reinterpret_cast<uint64_t>(proxy), pixel_shader_hash);
     }
@@ -24346,6 +24923,23 @@ intptr_t CreateGraphicsPipelineStateBody(
 // Issue #830: the guest-call callback body above runs inside the catch-all
 // host-exception boundary: a host exception is counted, logged as one named
 // line and answered with E_FAIL instead of unwinding across the guest call.
+// Issue #1235: the pipeline-cache description record path hands in the COM
+// cache-record admission it already made, so the same boundary and HUD note
+// run for the record's creation and the request is not admitted twice.
+intptr_t ProxyCreateGraphicsPipelineStateWithAdmission(
+    void* self, uintptr_t pDesc, uintptr_t ppPso,
+    const ComRecordPreAdmission* pre_admission) {
+    return RunShimGuestCallBoundary(
+        "CreateGraphicsPipelineState", D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE,
+        [&]() -> intptr_t {
+        const intptr_t result =
+            CreateGraphicsPipelineStateBody(self, pDesc, 0, ppPso, pre_admission);
+        // Issue #625: the HUD counts every creation and refusal at the boundary.
+        NoteHudPsoOutcome(result == 0);
+        return result;
+    });
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary(
@@ -26562,9 +27156,26 @@ void AttachXmemBacking(XboxD3D12DeviceProxy* obj, XboxD3D12ResourceProxy* proxy,
     }
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
+// Issue #1194: the tracker a failed resource creation latches into. A guest COM
+// device over a handle device reports into the owner's tracker, the one the
+// compile path and the TDR diagnostics read, so a removal latched here reaches
+// the boot report and the diagnostic export alike.
+TdrTracker* ResourceCreateTrackerOf(XboxD3D12DeviceProxy* obj) {
+    if (obj == nullptr) return nullptr;
+    if (obj->owner_device_handle != 0) {
+        if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) return owner;
+    }
+    return &obj->tdr;
+}
+
+// Issue #1194: the committed-resource creation body, shared by the committed
+// callback and the placed path's fallback. `call_name` is the console call a
+// host failure is latched and logged under, so the placed path reports its own
+// failure once and never double counts the committed creation it falls back to.
+intptr_t CreateCommittedResourceNamed(
     void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
-    uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes) {
+    uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes,
+    const char* call_name) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppvRes);
@@ -26706,7 +27317,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
                   << "->" << static_cast<uint32_t>(desc.Format)
                   << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: a host refusal is counted and, when the device was
+        // removed, latched and logged under the call that failed.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj), call_name, hr);
+        return static_cast<intptr_t>(hr);
+    }
     // Issue #310: this resource was served from PC memory, not through the
     // title's allocator window; report it to the zero-progress diagnostic.
     ReportDeviceResourceServed();
@@ -26721,8 +27337,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     *out = proxy;
     return 0;
 #else
+    (void)self; (void)pHeapProps; (void)heapFlags; (void)pDesc; (void)initialState;
+    (void)pClearVal; (void)ppvRes; (void)call_name;
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// ID3D12Device::CreateCommittedResource. The host failure is latched under this
+// call's own name (issue #1194).
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
+    void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
+    uintptr_t initialState, uintptr_t pClearVal, uintptr_t riid, uintptr_t ppvRes) {
+    return CreateCommittedResourceNamed(self, pHeapProps, heapFlags, pDesc, initialState,
+                                        pClearVal, riid, ppvRes, "CreateCommittedResource");
 }
 
 // ID3D12Device::CreatePlacedResource. `pHeap` is a heap proxy from CreateHeap,
@@ -26850,9 +27477,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     const uint32_t category_flags = D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
                                     D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
     const uintptr_t heap_flags = static_cast<uint32_t>(heap->desc.Flags) & ~category_flags;
-    const intptr_t hr = ProxyCreateCommittedResource(
+    // Issue #1194: the fallback creation reports a host failure under the placed
+    // call's own name, so the placed path shares the one latch helper and never
+    // counts the same failure twice.
+    const intptr_t hr = CreateCommittedResourceNamed(
         self, reinterpret_cast<uintptr_t>(&heap->desc.Properties), heap_flags, pDesc, initialState,
-        pClearVal, riid, ppvRes);
+        pClearVal, riid, ppvRes, "CreatePlacedResource");
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap
                   << ", offset=0x" << std::hex << heapOffset << std::dec
@@ -27359,7 +27989,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
                   << ", state=0x" << static_cast<uint32_t>(initialState) << ") -> 0x"
                   << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the reserved creation shares the one resource create latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateReservedResource", hr);
+        return static_cast<intptr_t>(hr);
+    }
     // A reserved resource is the title's own object, with a tile mapping that is
     // tracked, so the tiles it backs are known before the host is asked to map
     // one it does not have.
@@ -27662,6 +28297,9 @@ constexpr size_t kCacheDescMinBytes = 0x120;
 // A code size above this is not a shader blob; the record is misread and the
 // block is skipped rather than copied.
 constexpr size_t kCacheDescMaxCodeBytes = 1u << 20;
+// Issue #1235: the device-free record key holds every block a record carries.
+static_assert(blackwall::gpu::kComCacheDescMaxBlocks >= 2 + kCacheDescSlotCount,
+              "the COM cache-desc record key must hold every block a record carries");
 
 // i316: the pipeline-cache record's identity and its refused blocks.
 //
@@ -28541,7 +29179,6 @@ intptr_t CreatePipelineStateCacheDescBody(
     // The copy is taken behind the same bounds check that captured the
     // pointer, so nothing is read twice from memory that may change.
     std::vector<std::vector<uint8_t>> meta_copy(2 + kCacheDescSlotCount);
-    std::vector<size_t> meta_copy_bytes(2 + kCacheDescSlotCount, 0u);
     for (uint32_t i = 0; i < block_count && i < 2 + kCacheDescSlotCount; ++i) {
         if (blocks[i].metadata == nullptr || blocks[i].metadata_size == 0u ||
             blocks[i].metadata_size > 0x1000u) {
@@ -28549,8 +29186,82 @@ intptr_t CreatePipelineStateCacheDescBody(
         }
         meta_copy[i].resize(blocks[i].metadata_size);
         std::memcpy(meta_copy[i].data(), blocks[i].metadata, blocks[i].metadata_size);
-        meta_copy_bytes[i] = blocks[i].metadata_size;
         blocks[i].metadata = meta_copy[i].data();
+    }
+    // Issue #1235: the record's pre-translation key. On the armed COM
+    // cache-record path a repeated record is admitted and answered here from
+    // the held proxy before any block is translated, any host description is
+    // built or any proxy or kept description is allocated: only the block scan,
+    // the metadata copy and the digests below run. A created record is
+    // admitted under this same raw record key and handed to the creation path
+    // as its pre-admission, so the reuse lookup and the store name one record.
+    // With both COM cache-record switches off nothing here runs.
+    ComRecordPreAdmission com_pre_admission;
+    struct CacheDescRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool live = false;
+        ~CacheDescRecordAdmission() {
+            if (!live) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } cache_desc_admission{obj, 0, false};
+    if (ComPsoCacheRecordArmed()) {
+        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
+        record_key_inputs.root_signature_digest = root_sig_contract;
+        record_key_inputs.record_size = static_cast<uint32_t>(record_size);
+        record_key_inputs.block_count = block_count;
+        // Issue #1238: only the raw code blocks and the record shape key the
+        // early admission. The copied metadata is excluded: the console cache
+        // walker moves it, its bytes and sizes vary between repeated requests
+        // for the same record, and folding it made every early key miss
+        // (round 55H com_reused=0 against round 55G's 7914 reuses).
+        for (uint32_t i = 0;
+             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
+            record_key_inputs.code_digests[i] = blackwall::HashShaderBytes(
+                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
+            record_key_inputs.code_sizes[i] = static_cast<uint64_t>(blocks[i].size);
+        }
+        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        // The chain role is not known before the stages are translated; the
+        // early admission names the plain graphics role.
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held);
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
+            held != nullptr) {
+            *out = held;
+            const blackwall::gpu::CacheDescRecordCounts counts =
+                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
+            // A reuse hit created no state, so the created counter must not
+            // move; the rule lives in the device-free classifier.
+            if (counts.created) {
+                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (TraceEnabled() && counts.reused) {
+                char detail[56] = {};
+                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
+                              record_size);
+                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
+            }
+            return 0;
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                CacheRecordRefused(seen, pDesc, record_size, "created ceiling reached",
+                                   static_cast<uint32_t>(E_OUTOFMEMORY));
+            }
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
+            cache_desc_admission.key = record_key;
+            cache_desc_admission.live = true;
+            com_pre_admission.key = record_key;
+            com_pre_admission.created = true;
+        }
     }
     // The record's second block is its input-signature blob: it names the
     // vertex attributes the vertex stage reads through the console's vertex
@@ -29107,11 +29818,17 @@ intptr_t CreatePipelineStateCacheDescBody(
         for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
     }
     CaptureLastCacheDescFixedFunction(desc, cache_fx);
-    const intptr_t hr =
-        ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
-    if (hr == 0) {
+    // Issue #1235: the admitted record's rollback now belongs to the creation
+    // body, which rolls it back itself when no state is built.
+    cache_desc_admission.live = false;
+    const intptr_t hr = ProxyCreateGraphicsPipelineStateWithAdmission(
+        self, reinterpret_cast<uintptr_t>(&desc), ppPso,
+        com_pre_admission.key != 0 ? &com_pre_admission : nullptr);
+    const blackwall::gpu::CacheDescRecordCounts counts =
+        blackwall::gpu::ClassifyCacheDescRecordAnswer(hr == 0, false, !has_pixel_stage);
+    if (counts.created) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
-        if (!has_pixel_stage) {
+        if (counts.depth_only) {
             g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
         }
         if (TraceEnabled()) {
@@ -29119,7 +29836,7 @@ intptr_t CreatePipelineStateCacheDescBody(
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
             blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
         }
-    } else {
+    } else if (counts.refused) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record goes to the dump dir beside the stage-less class,
         // so the shape whose modules all lifted and whose state the host still
@@ -29361,7 +30078,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
         }
     }
     device4->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended committed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateCommittedResource1", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
@@ -29421,7 +30143,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource2(
         }
     }
     device8->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended committed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateCommittedResource2", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
@@ -29471,6 +30198,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
     if (FAILED(hr) || !pc_res) {
         std::cerr << "[Blackwall][d3d12_xs] Placed1 host hr=0x" << std::hex
                   << static_cast<uint32_t>(hr) << " res=" << pc_res << std::dec << "\n";
+        // Issue #1194: the extended placed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreatePlacedResource1", hr);
         return static_cast<intptr_t>(hr);
     }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
@@ -29515,7 +30245,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
         reinterpret_cast<const DXGI_FORMAT*>(pCastableFormats), iid,
         reinterpret_cast<void**>(&pc_res));
     device10->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the extended placed creation shares the one latch helper.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreatePlacedResource2", hr);
+        return static_cast<intptr_t>(hr);
+    }
     ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
                               static_cast<uint32_t>(desc.Flags));
@@ -29930,6 +30665,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
     const HRESULT hr = obj->pc_device->CreateCommittedResource(
         &create_hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
         nullptr, IID_PPV_ARGS(&pc_res));
+    if (FAILED(hr) || !pc_res) {
+        // Issue #1194: the address-slot creation shares the one resource create
+        // latch helper, so a removed device is recorded under this call's name.
+        NoteResourceCreateFailure(obj->pc_device, ResourceCreateTrackerOf(obj),
+                                  "CreateResourceAtAddressX", hr);
+    }
     if (TraceEnabled()) {
         AddressResourcePool pool;
         const bool known = FindAddressPool(address, &pool);
@@ -30894,6 +31635,13 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     out_stats->DxilUnvalidated = g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed);
     out_stats->SigUnderbound = g_pso_cache_sig_underbound.load(std::memory_order_relaxed);
     out_stats->SigCoverage = g_pso_cache_sig_coverage.load(std::memory_order_relaxed);
+    // Issue #1219: the COM cache-record residency record's counters.
+    out_stats->ComCreated = g_com_record_created.load(std::memory_order_relaxed);
+    out_stats->ComReused = g_com_record_reused.load(std::memory_order_relaxed);
+    out_stats->ComSwept = g_com_record_swept.load(std::memory_order_relaxed);
+    out_stats->ComCeilingRefused =
+        g_com_record_ceiling_refused.load(std::memory_order_relaxed);
+    out_stats->ComResident = g_com_record_resident.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -30909,6 +31657,11 @@ extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
     g_pso_cache_dxil_unvalidated.store(0, std::memory_order_relaxed);
     g_pso_cache_sig_underbound.store(0, std::memory_order_relaxed);
     g_pso_cache_sig_coverage.store(0, std::memory_order_relaxed);
+    g_com_record_created.store(0, std::memory_order_relaxed);
+    g_com_record_reused.store(0, std::memory_order_relaxed);
+    g_com_record_swept.store(0, std::memory_order_relaxed);
+    g_com_record_ceiling_refused.store(0, std::memory_order_relaxed);
+    g_com_record_resident.store(0, std::memory_order_relaxed);
 }
 
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
@@ -31540,6 +32293,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     blackwall::input::InputEvidenceNotePresentedFrame();
     // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
     blackwall::runtime::FrameStallNotePresented();
+    // Issue #1109: and the removal snapshot's presented frame count.
+    g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
@@ -31547,6 +32302,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     const FrameCapStop cap_stop = FrameCapNotePresented();
     lock.unlock();
     FrameCapApplyStop(cap_stop);
+    // Issue #1110: a removal stop the latch raised ends the run here.
+    DeviceLostStopApplyPending();
     return 0;
 #endif
 }
@@ -31712,6 +32469,11 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
             if (removed != S_OK) {
                 MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
                 PresentPacingEndFrame(false);
+                // Issue #1110: apply a removal stop the latch raised once the
+                // device table lock and the wait reference are released.
+                dev_ref.reset();
+                lock.unlock();
+                DeviceLostStopApplyPending();
                 return static_cast<int32_t>(removed);
             }
             // Issue #578: the handle-based present is a frame boundary too.
@@ -31802,6 +32564,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev_ref.reset();
     lock.unlock();
     FrameCapApplyStop(cap_stop);
+    // Issue #1110: a removal stop the latch raised ends the run here.
+    DeviceLostStopApplyPending();
     return 0;
 }
 
@@ -31846,6 +32610,9 @@ int32_t D3D12XboxGetFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
     out_stats->FramesPresented =
         g_frame_cap_presented.load(std::memory_order_relaxed);
     out_stats->MaxFramesStops = g_frame_cap_stops.load(std::memory_order_relaxed);
+    // Issue #1110: the device-removal stop counters, zero with the switch off.
+    out_stats->DeviceLostStops = g_device_lost_stops.load(std::memory_order_relaxed);
+    out_stats->DeviceLostHresult = g_device_lost_stop_hresult.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -31859,6 +32626,12 @@ void BlackwallResetFrameCapForTest(void) {
     g_frame_cap_stops.store(0, std::memory_order_relaxed);
     g_frame_cap_stop_requested.store(false, std::memory_order_release);
     g_frame_cap_guest_thread.store(0, std::memory_order_release);
+    // Issue #1110: the removal stop's cached switch answer and counters too.
+    g_device_lost_stop_armed.store(-1, std::memory_order_release);
+    g_device_lost_stop_raised.store(false, std::memory_order_release);
+    g_device_lost_stop_pending.store(false, std::memory_order_release);
+    g_device_lost_stop_hresult.store(0, std::memory_order_relaxed);
+    g_device_lost_stops.store(0, std::memory_order_relaxed);
 }
 
 // Issue #625: the in-process synchronisation point of the diagnostic HUD. A
@@ -34592,6 +35365,41 @@ uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void) {
     return g_descriptor_handle_refused.load(std::memory_order_relaxed);
 }
 
+// Issue #1194: the device-free seam the resource-creation removal latch test
+// drives. It runs the same latch helper the creation paths call with the call
+// name, failure code and removal reason a host device would have answered, so
+// the latch, the log line and the counters are exercised with no device.
+int32_t D3D12XboxNoteResourceCreateFailure(const char* call_name, int32_t call_hresult,
+                                           int32_t removal_reason) {
+#if defined(_WIN32)
+    NoteResourceCreateFailureWithReason(nullptr, nullptr, call_name,
+                                        static_cast<HRESULT>(call_hresult),
+                                        static_cast<HRESULT>(removal_reason));
+    return 0;
+#else
+    (void)call_name; (void)call_hresult; (void)removal_reason;
+    return -1;
+#endif
+}
+
+// Issue #1194: the failed resource-creation counters the [STATS] line carries as
+// res_create_failures= and res_create_removals=, cumulative since process start.
+uint64_t D3D12XboxGetResourceCreateFailureCount(void) {
+#if defined(_WIN32)
+    return g_resource_create_failures.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+uint64_t D3D12XboxGetResourceCreateRemovalCount(void) {
+#if defined(_WIN32)
+    return g_resource_create_removals.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
 int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
     const D3D12XBOX_DESCRIPTOR_HEAP_DESC* desc,
     uint64_t* out_heap_handle) {
@@ -36948,6 +37756,15 @@ int32_t D3D12XboxGetPipelineCacheStats(
     // Issue #1104: guarded pipeline-compile failures and latched removals.
     out_stats->PsoCompileFailures = g_pso_compile_failures.load(std::memory_order_relaxed);
     out_stats->PsoCompileRemovals = g_pso_compile_removals.load(std::memory_order_relaxed);
+    // Issue #1122: guarded compiles answered from the removal latch without a
+    // host call.
+    out_stats->PsoCompileRemovalSkips =
+        g_pso_compile_removal_skips.load(std::memory_order_relaxed);
+    // Issue #1194: failed resource creations and the latched removals among them.
+    out_stats->ResourceCreateFailures =
+        g_resource_create_failures.load(std::memory_order_relaxed);
+    out_stats->ResourceCreateRemovals =
+        g_resource_create_removals.load(std::memory_order_relaxed);
     // Issue #576: the in-run preload counters and the device lift cache's own
     // hit and miss counts, so a boot reports what was preloaded, deferred and
     // refused and whether a later state reused the preloaded module.

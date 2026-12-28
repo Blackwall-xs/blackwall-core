@@ -160,6 +160,19 @@ struct BootReportInfo {
     uint64_t frames_presented = 0;
     bool has_max_frames_stops = false;
     uint64_t max_frames_stops = 0;
+    // Issue #1109: the memory and frame snapshot the boot report carries in
+    // its additive `device_removal` object, set only when the document carried
+    // one so an older fixture keeps its shape.
+    bool has_device_removal = false;
+    uint64_t removal_tracked_gpu_bytes = 0;
+    uint64_t removal_gpu_budget_bytes = 0;
+    uint64_t removal_gpu_usage_bytes = 0;
+    uint64_t removal_peak_commit_bytes = 0;
+    uint64_t removal_rss_bytes = 0;
+    uint64_t removal_frames_presented = 0;
+    uint64_t removal_in_flight_compiles = 0;
+    uint64_t removal_ms_since_boot = 0;
+    uint64_t removal_compiles_created = 0;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.
@@ -307,6 +320,26 @@ void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
 // diagnose run, including the launch flags the options set. Issue #848: a
 // report path appends `--report <path>`; empty appends nothing.
 std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
+
+// Issue #1200: the result of classifying a saved run directory offline. The
+// boot report is required; the newest crash-evidence record, the unclean-end
+// marker and the run-evidence record are optional, and an unparsable one is
+// refused with its file name and the reason instead of being guessed.
+struct DiagnoseOfflineResult {
+    bool ok = false;
+    int exit_code = 1;  // 0 ok, 1 missing or unparsable artifact, 2 empty directory
+    std::string error;  // named reason, empty when ok
+    DiagnoseReport report;
+};
+
+// Reads one saved run directory and classifies its crash evidence through the
+// same rule table the live diagnose path calls. Device free: file reads only.
+DiagnoseOfflineResult DiagnoseFromRunDirectory(const std::string& run_dir);
+
+// The offline diagnose entry: `blackwall diagnose --from-run DIR [--out DIR]`.
+// Prints the same JSON document and Markdown report the live path formats and
+// optionally writes them into --out. Answers the process exit code.
+int RunDiagnoseFromRunCommand(int argc, char** argv);
 
 // The report as one JSON document (no trailing newline).
 std::string FormatDiagnoseJson(const DiagnoseReport& report);

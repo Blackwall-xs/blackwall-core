@@ -22,6 +22,9 @@ constexpr uint64_t kMiB = 1024 * 1024;
 size_t At(SpareHeapPool pool) { return static_cast<size_t>(pool); }
 
 void ResetSwitch() {
+    // Issue #1204: pin today's default so the low-RAM host class does not arm
+    // the trimmer on a small test host.
+    _putenv_s("BLACKWALL_HOST_MEMORY_CLASS", "off");
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
 }
 

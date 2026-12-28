@@ -28,6 +28,7 @@
 //
 // Nothing here reads a title, and no value in this header comes from one.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -286,6 +287,72 @@ struct PipelinePoolMachine {
 // reports and the physical RAM `GlobalMemoryStatusEx` answers.
 PipelinePoolMachine QueryPipelinePoolMachine();
 
+// ---------------------------------------------------------------------------
+// Issue #1204: the low-RAM host class
+// ---------------------------------------------------------------------------
+//
+// A host with little physical RAM needs a shorter idle release window, the
+// spare-heap trimmer armed without asking, and a ceiling on the pipeline state
+// bytes the book preload may hold. The class is keyed on the measured host
+// physical RAM and derives all three limits; the switch is class B and accepts
+// auto, on or off (default auto). With off, or on a host that is not low RAM,
+// every derived limit keeps today's constants.
+
+inline constexpr std::string_view kHostMemoryClassEnvVar = "BLACKWALL_HOST_MEMORY_CLASS";
+// A host whose measured physical RAM is below 24 GiB is the low-RAM class. A
+// 16 GiB host reports a little under 16 GiB, and 24 GiB is the next band the
+// pool's RAM sizing uses. Zero (unreadable) stays the standard class.
+inline constexpr uint64_t kHostMemoryLowRamThresholdBytes =
+    24ull * 1024ull * 1024ull * 1024ull;
+// Today's idle release window: the spare-heap trimmer's idle age, in seconds.
+inline constexpr uint32_t kDefaultHostIdleReleaseSeconds = 5;
+// The low-RAM class shortens the idle release window to two seconds.
+inline constexpr uint32_t kLowRamHostIdleReleaseSeconds = 2;
+// Today's held pipeline state byte ceiling is absent (zero, no class ceiling);
+// the low-RAM class holds at most 512 MiB of the pipeline book's shader-bytes
+// proxy.
+inline constexpr uint64_t kDefaultHeldPipelineStateCeilingBytes = 0;
+inline constexpr uint64_t kLowRamHeldPipelineStateCeilingBytes =
+    512ull * 1024ull * 1024ull;
+
+enum class HostMemoryClass : uint8_t { kStandard = 0, kLowRam = 1 };
+// "standard" or "low-ram".
+const char* HostMemoryClassName(HostMemoryClass host_class) noexcept;
+
+enum class HostMemoryClassMode : uint8_t { kAuto = 0, kOn = 1, kOff = 2 };
+// "auto", "on" or "off".
+const char* HostMemoryClassModeName(HostMemoryClassMode mode) noexcept;
+// auto, on or off, case-insensitive; unset, empty or any other value is auto.
+HostMemoryClassMode HostMemoryClassModeFromValue(const char* value);
+// The class the measured RAM describes: low RAM below the threshold.
+HostMemoryClass ClassifyHostMemoryClass(uint64_t physical_ram_bytes) noexcept;
+
+// The derived limits of one run.
+struct HostMemoryClassLimits {
+    HostMemoryClassMode mode = HostMemoryClassMode::kAuto;
+    HostMemoryClass host_class = HostMemoryClass::kStandard;
+    bool armed = false;  // the low-RAM class is applied
+    uint32_t idle_release_seconds = kDefaultHostIdleReleaseSeconds;
+    bool spare_heap_trim_arms = false;
+    uint64_t held_pipeline_state_ceiling_bytes = kDefaultHeldPipelineStateCeilingBytes;
+};
+
+// Pure: on and off ignore the host and derive the low-RAM or today's limits;
+// auto derives today's limits on a standard host and the tightened limits on a
+// low-RAM one. Off on any host is today's constants.
+HostMemoryClassLimits DeriveHostMemoryClassLimits(HostMemoryClassMode mode,
+                                                  uint64_t physical_ram_bytes) noexcept;
+// The same derivation from the switch text, read fresh.
+HostMemoryClassLimits ResolveHostMemoryClassLimits(const char* switch_value,
+                                                   uint64_t physical_ram_bytes);
+// The host's physical RAM from GlobalMemoryStatusEx on Windows, zero elsewhere.
+uint64_t QueryHostPhysicalRamBytes() noexcept;
+// Reads the switch and the host RAM for this process and logs one
+// `[Blackwall][host-memory]` line the first time it resolves.
+HostMemoryClassLimits ResolveHostMemoryClassForProcess();
+// One line naming the class and the derived limits.
+std::string FormatHostMemoryClassLine(const HostMemoryClassLimits& limits);
+
 // The worker count a run gets: an explicit, non-empty `override_value` (the
 // text of `kPipelineWorkersEnvVar`) wins over the machine, with the clamps
 // `PipelineWorkersFromValue` applies; an unreadable override falls to
@@ -365,6 +432,17 @@ public:
     uint64_t acquisitions();
     uint64_t contended();
 
+    // Issue #1109: lock-free mirrors of `in_flight_` and `acquisitions_` for a
+    // reader on a device-removal path, which must neither wait on this gate's
+    // mutex nor allocate. They are relaxed reads of an atomic written under
+    // the same lock that guards the counters.
+    uint32_t in_flight_fast() const noexcept {
+        return in_flight_fast_.load(std::memory_order_relaxed);
+    }
+    uint64_t acquisitions_fast() const noexcept {
+        return acquisitions_fast_.load(std::memory_order_relaxed);
+    }
+
 private:
     // Called with `mutex_` held. Takes the lowest free index, which always
     // exists while every holder owns one flag.
@@ -377,6 +455,8 @@ private:
     uint32_t peak_ = 0;
     uint64_t acquisitions_ = 0;
     uint64_t contended_ = 0;
+    std::atomic<uint32_t> in_flight_fast_{0};
+    std::atomic<uint64_t> acquisitions_fast_{0};
     // One flag per slot, grown on the first acquire. Every holder of a slot,
     // numbered or not, owns exactly one true flag.
     std::vector<bool> slot_used_;
@@ -857,6 +937,11 @@ struct PipelinePoolStats {
     uint64_t family_queued = 0;
     uint64_t family_queue_refused = 0;
     uint64_t family_cap_spilled = 0;
+    // Issue #1173: `pipeline_compile_throws` counts the pooled compiles that
+    // faulted (the access-violation class the guard contains) or threw a C++
+    // exception. Each one answers its parked waiters with the bad status and
+    // marks its key bad at once; a clean compile never moves the counter.
+    uint64_t pipeline_compile_throws = 0;
 };
 
 // Issue #642: one pipeline key and the shader identity whose family it belongs
@@ -1126,9 +1211,16 @@ public:
     PipelineWorkerPool& operator=(const PipelineWorkerPool&) = delete;
 
     // Starts a compile for `key`. False when the key is already queued or
-    // finished, is remembered as bad, or was excluded for this run by device
-    // loss (nothing is started for it). `device_lost` is asked only when the
-    // compile fails; empty means every failure is a pipeline fault.
+    // finished, is remembered as bad, was excluded for this run by device loss,
+    // or names no compile at all (nothing is started for it). `device_lost` is
+    // asked only when the compile fails; empty means every failure is a
+    // pipeline fault.
+    //
+    // Issue #1173: the queued compile runs under the structured-exception guard
+    // the driver call uses, and a throw from inside it is caught there. Either
+    // one is counted in `pipeline_compile_throws`, marks `key` bad at once and
+    // answers every parked waiter with the bad status, so a gate waiting on a
+    // state whose callback faulted is released instead of staying parked.
     bool Submit(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost = {});
 
     // Issue #642: the shader-family pre-request. RecordFamily files a pipeline
@@ -1243,6 +1335,15 @@ private:
     std::unique_ptr<Impl> impl_;
     uint32_t wait_ms_ = kDefaultPipelineWaitMs;
 };
+
+// Issue #1173: the test hooks for the pooled compile fault boundary. Arming the
+// throw hook makes the next pooled compile raise a C++ exception from inside
+// the guarded callback body instead of running the compile, and arming the
+// fault hook makes it raise the access-violation class the guard contains. Both
+// arms are one-shot, both are read by the workers of every pool, and a normal
+// run never arms either one.
+void ArmPooledCompileThrowForTest();
+void ArmPooledCompileFaultForTest();
 
 // Issue #1107: the lifting ABI version this build lifts under. It is the core
 // lowering version of the translator identity the lift cache keys entries by,
@@ -1467,6 +1568,9 @@ const char* PipelinePreloadIdentityName(PipelinePreloadIdentity identity) noexce
 struct PreloadCeilingLimits {
     uint32_t card_tenths = kDefaultPreloadCardTenths;
     uint64_t ram_floor_bytes = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
+    // Issue #1204: the low-RAM host class ceiling on the bytes the book holds.
+    // Zero keeps today's behaviour and applies no class ceiling.
+    uint64_t held_state_ceiling_bytes = kDefaultHeldPipelineStateCeilingBytes;
 };
 
 // The raw values of the two ceiling switches, parsed.
@@ -1502,6 +1606,12 @@ public:
     uint64_t admitted_count() const noexcept { return admitted_count_; }
     uint64_t deferred_bytes() const noexcept { return deferred_bytes_; }
     uint64_t deferred_count() const noexcept { return deferred_count_; }
+    // Issue #1204: states the class ceiling refused and the bytes they held.
+    uint64_t held_state_refused() const noexcept { return held_state_refused_; }
+    uint64_t held_state_refused_bytes() const noexcept { return held_state_refused_bytes_; }
+    uint64_t held_state_ceiling_bytes() const noexcept {
+        return limits_.held_state_ceiling_bytes;
+    }
 
     // One line naming the ceiling, what was kept and what was left to load on
     // demand.
@@ -1516,6 +1626,8 @@ private:
     uint64_t admitted_count_ = 0;
     uint64_t deferred_bytes_ = 0;
     uint64_t deferred_count_ = 0;
+    uint64_t held_state_refused_ = 0;
+    uint64_t held_state_refused_bytes_ = 0;
     PreloadStopReason stop_ = PreloadStopReason::kNone;
 };
 
@@ -1541,8 +1653,10 @@ struct WarmupReport {
 // skipped before the compile is called, a failure is recorded against its key,
 // and the report says what happened. `compile` is nil in a dry run, where the
 // report is the plan alone. With a non-null `ceiling`, each entry is admitted
-// against it first; the first refusal stops the preload and the remaining
-// entries count as deferred to on-demand loading. Issue #932: with a non-null
+// against it first; a latched stop (card budget, RAM or commit headroom)
+// refuses the remaining entries as deferred to on-demand loading, while a
+// refusal of the low-RAM host class held-state ceiling defers only that state
+// and the loop keeps scanning. Issue #932: with a non-null
 // `frame_gate` whose memory gate is armed, each entry is admitted through the
 // gate's free-memory admission (`AdmitCompile`) before the ceiling charges it;
 // a refused entry is counted in `refused_by_memory_gate` and left for on-demand
@@ -1633,8 +1747,9 @@ struct PipelinePreloadPlan {
 // remembers as bad is refused; an entry that names no recorded blob is
 // refused; `cancelled` is polled before every state and stops the plan when
 // it answers true, with each remaining state counted cancelled; and every
-// remaining state is admitted through `ceiling`, where the first refusal
-// defers that state and every later one to on-demand loading. No state is
+// remaining state is admitted through `ceiling`, where a latched stop defers
+// that state and every later one to on-demand loading, and a refusal of the
+// low-RAM host class held-state ceiling defers only that state. No state is
 // skipped because another pool or another device already built it: every
 // device lifts into its own cache. Issue #932: with a non-null `frame_gate`
 // whose memory gate is armed, each remaining state is first admitted through
@@ -2230,5 +2345,170 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
                                     const std::vector<uint64_t>& cold,
                                     const std::function<bool(uint64_t)>& persist,
                                     const std::function<void(uint64_t)>& evict);
+
+// Issue #1219: the created-state ceiling on the COM cache-record path. A plain
+// positive decimal is the most states the record admits in one run; unset,
+// empty, non-decimal or zero leaves the ceiling off. The class B control is
+// read per call, the same way BLACKWALL_PSO_EVICT is read.
+inline constexpr std::string_view kPsoCreatedCeilingEnvVar =
+    "BLACKWALL_PIPELINE_CREATED_CEILING";
+uint64_t PsoCreatedCeilingFromValue(const char* value);
+
+// Issue #1221: the pre-translation key of a graphics state on the COM
+// cache-record path. The caller supplies the raw console-stage digests and the
+// description's output fields, so the key is known before any shader stage is
+// translated or any proxy is allocated. The stage order is VS, PS, GS, HS, DS;
+// a stage the description does not name is zero. The key is device-free and a
+// test can drive it without a device.
+struct ComGraphicsCacheKeyInputs {
+    uint64_t stage_digests[5] = {};  // raw console-stage digests, VS PS GS HS DS
+    uint32_t render_target_count = 0;
+    uint32_t rtv_formats[8] = {};
+    uint32_t dsv_format = 0;
+    uint32_t sample_count = 0;
+    uint64_t root_signature_digest = 0;
+};
+uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs);
+
+// Issue #1235: the pre-translation key of one pipeline-cache description record
+// on the COM path. The caller digests the record's raw code blocks and hands
+// over the root signature digest and the record's shape, all before any block
+// is translated or any host description is built, so a repeated record finds
+// the state its first request created and returns the held proxy without
+// translating or allocating. Issue #1238: the copied metadata is not folded
+// into the reuse identity, because the console cache walker moves it and its
+// bytes and sizes vary between repeated requests for the same record, so a
+// key that included them never reused; the key now matches the #1221 reuse
+// semantics of the raw stage code and record shape. The key is device-free and
+// a test can drive it without a device.
+inline constexpr uint32_t kComCacheDescMaxBlocks = 9;
+struct ComCacheDescKeyInputs {
+    uint64_t root_signature_digest = 0;
+    uint32_t record_size = 0;
+    uint32_t block_count = 0;
+    uint64_t code_digests[kComCacheDescMaxBlocks] = {};
+    uint64_t code_sizes[kComCacheDescMaxBlocks] = {};
+};
+uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs);
+
+// Issue #1235: how one pipeline-cache description record's answer counts. A
+// record answered from the held COM cache-record proxy created no state and no
+// proxy, so it is counted as a reuse and never as a created cache-desc state;
+// a record the creation path built counts as created and, when the built state
+// is depth-only, as one created depth-only state; a refusal counts as refused
+// only. The shim applies this rule to every record answer and a device-free
+// test drives it.
+struct CacheDescRecordCounts {
+    bool created = false;     // counts as a created cache-desc state
+    bool depth_only = false;  // counts as a created depth-only state
+    bool reused = false;      // answered from the held COM cache-record proxy
+    bool refused = false;     // the record was refused or the state build failed
+};
+CacheDescRecordCounts ClassifyCacheDescRecordAnswer(bool succeeded, bool com_reuse_hit,
+                                                    bool depth_only_shape);
+
+// Issue #1219: the device-free residency and creation record for the COM
+// cache-record path. The handle path kept its states in the device `pso_cache`
+// and tracked them, while the COM cache-record path only handed each state to
+// the title and forgot it: no sweep, no residency mark and no created-state
+// ceiling. The record tracks every admitted key through the shared
+// PsoResidencyTracker, answers a repeated key from the held set without a new
+// creation, refuses a new key once the created-state ceiling is reached, and
+// sweeps the cold states through a caller-supplied persist and evict pair. The
+// caller keeps the host objects; this type only counts and decides, so a test
+// can drive it without a device.
+struct ComCacheRecordStats {
+    uint64_t created = 0;          // creations admitted since the record was made
+    uint64_t reused = 0;           // requests answered from the held set
+    uint64_t ceiling_refused = 0;  // new creations refused by the created ceiling
+    uint64_t swept = 0;            // held states a sweep released
+    uint64_t persist_failed = 0;   // states a sweep kept because persist answered false
+    uint64_t resident = 0;         // states the record holds now
+};
+
+class ComPsoCacheRecord {
+public:
+    enum class Decision { kCreate, kReuse, kRefused };
+
+    explicit ComPsoCacheRecord(uint64_t resident_ceiling = kDefaultPsoResidentGraphics,
+                               uint64_t created_ceiling = 0,
+                               uint32_t cold_after_sweeps = kDefaultPsoColdSweeps);
+
+    // Sets the created-state ceiling; zero turns it off.
+    void SetCreatedCeiling(uint64_t ceiling);
+    uint64_t created_ceiling() const;
+
+    // Decides one creation request for `key`. A key the record holds is a reuse
+    // and never counts against the ceiling. A new key is refused (and counted)
+    // when a non-zero ceiling is already reached; otherwise the key is tracked
+    // as resident and counted as one creation.
+    Decision Admit(uint64_t key, PsoKind kind = PsoKind::kGraphics,
+                   PsoChainRole role = PsoChainRole::kNone);
+    // Takes back an admitted creation whose host state could not be built, so a
+    // failed compile does not spend the ceiling or stay resident.
+    void Rollback(uint64_t key);
+    bool Holds(uint64_t key) const;
+    bool IsResident(uint64_t key) const;
+    void MarkDrawn(uint64_t key);
+
+    uint64_t created() const;
+    bool CeilingReached() const;
+    // True when the shim should sweep: the resident graphics count is over the
+    // residency ceiling, or the creation cadence (every 64 creations) is due.
+    bool ShouldSweep() const;
+
+    // Releases the cold graphics states: `persist` is asked first for each key
+    // and a false answer keeps the state held; `evict` releases the caller's
+    // host object and is only called after `persist` answered true. Both
+    // callbacks run without the record's lock and must not call back into the
+    // record.
+    PsoEvictionOutcome Sweep(const std::function<bool(uint64_t)>& persist,
+                             const std::function<void(uint64_t)>& evict);
+
+    ComCacheRecordStats Stats() const;
+    const PsoResidencyTracker& residency() const { return residency_; }
+
+private:
+    mutable std::mutex mutex_;
+    PsoResidencyTracker residency_;
+    uint64_t created_ = 0;
+    uint64_t created_ceiling_ = 0;
+    uint64_t reused_ = 0;
+    uint64_t ceiling_refused_ = 0;
+    uint64_t swept_ = 0;
+    uint64_t persist_failed_ = 0;
+    std::unordered_set<uint64_t> held_;
+};
+
+// ---------------------------------------------------------------------------
+// Issue #1122: answering a compile from the removal latch
+// ---------------------------------------------------------------------------
+//
+// Once a device's removal latch is set, every guarded graphics and compute
+// compile that follows is answered from the stored removal reason instead of
+// calling the host driver on a dead device. The first failing call still goes
+// through removal detection and latches the reason itself. `removed` and
+// `stored_reason` are the latch as the shim's compile entry points read it, and
+// `compile_port` is whatever would call the host: with the latch set it is
+// never called. The device-free test drives this helper with a stub port to
+// prove no host call happens after the latch.
+
+struct CompileLatchAnswer {
+    int32_t hr = 0;           // the compile result the caller hands back
+    bool from_latch = false;  // true when the latch answered and the port was not called
+};
+
+template <typename CompilePort>
+inline CompileLatchAnswer CompileThroughRemovalLatch(bool removed, int32_t stored_reason,
+                                                     CompilePort&& compile_port) {
+    CompileLatchAnswer answer;
+    if (removed && stored_reason != 0) {
+        answer.hr = stored_reason;
+        answer.from_latch = true;
+        return answer;
+    }
+    answer.hr = static_cast<int32_t>(compile_port());
+    return answer;
+}
 
 }  // namespace blackwall::gpu

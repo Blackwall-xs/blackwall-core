@@ -380,6 +380,17 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
     uint64_t DxilUnvalidated;
     uint64_t SigUnderbound;
     uint64_t SigCoverage;
+    // Issue #1219: the COM cache-record residency record. ComCreated counts
+    // states admitted under the ceiling, ComReused the requests answered from
+    // a held state without a new creation, ComSwept the held states a sweep
+    // released, ComCeilingRefused the new creations the created-state ceiling
+    // refused, and ComResident the states the record holds right now. All zero
+    // while BLACKWALL_PSO_EVICT and BLACKWALL_PIPELINE_CREATED_CEILING are off.
+    uint64_t ComCreated;
+    uint64_t ComReused;
+    uint64_t ComSwept;
+    uint64_t ComCeilingRefused;
+    uint64_t ComResident;
 } D3D12XBOX_PIPELINE_CACHE_DESC_STATS;
 BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);
@@ -583,22 +594,31 @@ BLACKWALL_D3D12_API int32_t D3D12XboxResetPresentPacingStats(void);
 // invalid), FramesPresented counts presented frames while the cap is set and
 // MaxFramesStops counts the stop requests the cap raised. A run with the
 // switch unset keeps every counter at zero.
+// Issue #1110: DeviceLostStops counts the stop requests the removal latch
+// raised behind BLACKWALL_STOP_ON_DEVICE_REMOVAL and DeviceLostHresult carries
+// the removal reason the first one named, so the runner's stop monitor can
+// tell a device-removal stop from a frame-cap stop. Both stay zero with the
+// switch unset.
 typedef struct D3D12XBOX_FRAME_CAP_STATS {
     uint32_t MaxFrames;
     uint32_t Reserved;
     uint64_t FramesPresented;
     uint64_t MaxFramesStops;
+    uint64_t DeviceLostStops;
+    int32_t DeviceLostHresult;
+    uint32_t DeviceLostReserved;
 } D3D12XBOX_FRAME_CAP_STATS;
 BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameCapStats(
     D3D12XBOX_FRAME_CAP_STATS* out_stats);
-// Test-only: clears the cached switch answer and the cap counters so a test
-// can exercise a second cap value in the same process.
+// Test-only: clears the cached switch answers and the stop counters so a test
+// can exercise a second cap value or arm the removal stop in the same process.
 BLACKWALL_D3D12_API void BlackwallResetFrameCapForTest(void);
 // Issue #834: the runner states which thread entered the guest so the present
 // path can tell a stop on the guest entry thread (unwound through the guest
 // call's SEH frame) from one on a title-created thread (held at the stop point
 // until the runner observes the stop and ends the boot cleanly). Called once
-// after the shim module loads; zero means the thread is unknown.
+// after the shim module loads; zero means the thread is unknown. Issue #1110:
+// the device-removal stop shares this handshake.
 BLACKWALL_D3D12_API void BlackwallSetFrameCapGuestThread(uint32_t thread_id);
 
 // Issue #625: the diagnostic HUD the present path feeds at frame end behind the
@@ -1204,6 +1224,20 @@ BLACKWALL_D3D12_API int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle);
 // the same count appears on the shim [STATS] line as deschandle_refused=.
 BLACKWALL_D3D12_API uint64_t D3D12XboxGetDescriptorHandleRefusalCount(void);
 
+// Issue #1194: the failed resource-creation counters the [STATS] line carries,
+// cumulative since process start, and the device-free entry point the latch test
+// drives. A failed committed, placed, reserved or address-slot creation counts
+// one failure; when the device-removal reason was non-zero the call latches it
+// through the removal tracker, logs one line naming the call and the codes and
+// counts one removal. The entry point injects the call name, the failure code
+// and the removal reason a host device would have answered, so the latch shape
+// is fixed without a device.
+BLACKWALL_D3D12_API int32_t D3D12XboxNoteResourceCreateFailure(const char* call_name,
+                                                              int32_t call_hresult,
+                                                              int32_t removal_reason);
+BLACKWALL_D3D12_API uint64_t D3D12XboxGetResourceCreateFailureCount(void);
+BLACKWALL_D3D12_API uint64_t D3D12XboxGetResourceCreateRemovalCount(void);
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
 // software command-breadcrumb ring
@@ -1648,6 +1682,17 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // with the switch off or on a book whose header matches no host PSO build.
     uint64_t PsoPreloadHostRefused;
     uint64_t PsoPreloadHostAdopted;
+    // Issue #1122: guarded graphics and compute compiles answered from the
+    // removal latch without a host call, with the stored removal reason.
+    // Cumulative since process start; zero while the device is healthy or
+    // before any removal.
+    uint64_t PsoCompileRemovalSkips;
+    // Issue #1194: failed committed, placed, reserved and address-slot resource
+    // creations and the subset where the device-removal reason was non-zero and
+    // latched through the removal tracker. Cumulative since process start; zero
+    // while every creation succeeds.
+    uint64_t ResourceCreateFailures;
+    uint64_t ResourceCreateRemovals;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -2304,17 +2349,23 @@ inline void FormatFrameGpuTickStatsFields(char* out, size_t capacity, uint64_t r
     if (written < 0) out[0] = 0;
 }
 
-// Issue #1104: formats the two guarded pipeline-compile outcome fields the shim
+// Issue #1104: formats the guarded pipeline-compile outcome fields the shim
 // [STATS] line carries ("pso_compile_failures=<n> pso_compile_removals=<n> "),
-// so the stats line and tests read the same text.
+// so the stats line and tests read the same text. Issue #1122 adds
+// "pso_compile_removal_skips=<n> ", the compiles answered from the removal
+// latch without a host call.
 inline void FormatPipelineCompileRemovalStatsFields(char* out, size_t capacity,
                                                     uint64_t failures,
-                                                    uint64_t removals) noexcept {
+                                                    uint64_t removals,
+                                                    uint64_t skips = 0) noexcept {
     if (out == nullptr || capacity == 0) return;
     const int written = std::snprintf(
-        out, capacity, "pso_compile_failures=%llu pso_compile_removals=%llu ",
+        out, capacity,
+        "pso_compile_failures=%llu pso_compile_removals=%llu "
+        "pso_compile_removal_skips=%llu ",
         static_cast<unsigned long long>(failures),
-        static_cast<unsigned long long>(removals));
+        static_cast<unsigned long long>(removals),
+        static_cast<unsigned long long>(skips));
     if (written < 0) out[0] = '\0';
 }
 
@@ -2328,5 +2379,40 @@ inline void FormatDescriptorHandleRefusedStatsField(char* out, size_t capacity,
     if (out == nullptr || capacity == 0) return;
     const int written = std::snprintf(out, capacity, "deschandle_refused=%llu ",
                                       static_cast<unsigned long long>(refused));
+    if (written < 0) out[0] = '\0';
+}
+
+// Issue #1194: formats the failed resource-creation fields the shim [STATS] line
+// carries ("res_create_failures=<n> res_create_removals=<n> "), so the stats
+// line and the device-free test read the same text. `failures` counts every
+// committed, placed, reserved and address-slot creation the host refused, and
+// `removals` the subset whose device-removal reason was non-zero and latched
+// through the removal tracker. Both stay zero while every creation succeeds.
+inline void FormatResourceCreateRemovalStatsFields(char* out, size_t capacity,
+                                                   uint64_t failures,
+                                                   uint64_t removals) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "res_create_failures=%llu res_create_removals=%llu ",
+        static_cast<unsigned long long>(failures),
+        static_cast<unsigned long long>(removals));
+    if (written < 0) out[0] = '\0';
+}
+
+// Issue #1194: the one line the shim logs when a failed resource creation
+// latched a device removal. It names the console call, the failure code the
+// call returned and the device-removal reason the latch stored, so a boot log
+// states which creation failed and why. The text is the same the shim prints
+// and the device-free test reads.
+inline void FormatResourceCreateRemovalLog(char* out, size_t capacity, const char* call_name,
+                                           uint32_t call_hresult,
+                                           uint32_t removal_reason) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity,
+        "[Blackwall][d3d12_xs] %s failed (hr=0x%08X) saw device removed "
+        "(reason=0x%08X)\n",
+        call_name != nullptr ? call_name : "resource-create",
+        static_cast<unsigned>(call_hresult), static_cast<unsigned>(removal_reason));
     if (written < 0) out[0] = '\0';
 }

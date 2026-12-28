@@ -17,13 +17,22 @@
 namespace blackwall::runtime {
 
 bool SpareHeapTrimEnabled() {
-    return gpu::SpareHeapTrimSwitchIsOn(std::getenv(gpu::kSpareHeapTrimEnvVar));
+    if (gpu::SpareHeapTrimSwitchIsOn(std::getenv(gpu::kSpareHeapTrimEnvVar))) return true;
+    // Issue #1204: the low-RAM host class arms the trimmer without the switch.
+    const std::string name(gpu::kHostMemoryClassEnvVar);
+    const gpu::HostMemoryClassLimits limits = gpu::ResolveHostMemoryClassLimits(
+        std::getenv(name.c_str()), gpu::QueryHostPhysicalRamBytes());
+    return limits.spare_heap_trim_arms;
 }
 
 SpareHeapTrimPump::SpareHeapTrimPump(uint64_t card_target_bytes,
                                      gpu::SpareHeapTrimConfig base)
     : card_target_bytes_(card_target_bytes), base_(base) {
+    // Issue #1204: the class decides the idle release window and whether the
+    // trimmer arms. With the class not armed the base config is today's.
+    host_memory_limits_ = gpu::ResolveHostMemoryClassForProcess();
     base_.card_target_bytes = card_target_bytes_;
+    base_.idle_age_ms = static_cast<uint64_t>(host_memory_limits_.idle_release_seconds) * 1000ull;
     base_.enabled = false;
     trimmer_.Configure(base_);
 }
@@ -32,7 +41,11 @@ gpu::SpareHeapTrimResult SpareHeapTrimPump::Tick(
     uint64_t now_ms, uint64_t usage_bytes,
     const std::vector<gpu::SpareHeapPoolProbe>& pools) {
     gpu::SpareHeapTrimConfig config = base_;
+    const std::string name(gpu::kHostMemoryClassEnvVar);
+    const gpu::HostMemoryClassLimits limits = gpu::ResolveHostMemoryClassLimits(
+        std::getenv(name.c_str()), gpu::QueryHostPhysicalRamBytes());
     config.card_target_bytes = card_target_bytes_;
+    config.idle_age_ms = static_cast<uint64_t>(limits.idle_release_seconds) * 1000ull;
     config.enabled = SpareHeapTrimEnabled();
     trimmer_.Configure(config);
     return trimmer_.Tick(now_ms, usage_bytes, pools);

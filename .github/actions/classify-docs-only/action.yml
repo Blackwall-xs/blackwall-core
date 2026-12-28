@@ -2,9 +2,11 @@ name: Classify docs-only changes
 description: >-
   Compute the docs_only output for the docs-only fast path from the allowlist
   in tools/classify_docs_only.py. A pull request or main push whose change set
-  is non-empty and entirely inside the docs and pure-Python gate-test allowlist
-  sets docs_only=true; workflow_dispatch, an empty diff, or any path outside the
-  allowlist sets docs_only=false.
+  is non-empty and entirely inside the docs, PR report and pure-Python
+  gate-test allowlist sets docs_only=true. Issue #1217: a synchronize head that
+  only adds allowlisted documentation over a previous head with a successful
+  ci.yml run also sets docs_only=true. workflow_dispatch, an empty diff, or any
+  path outside the allowlist sets docs_only=false.
 outputs:
   docs_only:
     description: "'true' when the change set may skip the C++ build work"
@@ -19,6 +21,11 @@ runs:
         EVENT_NAME: ${{ github.event_name }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE: ${{ github.event.before }}
+        PR_ACTION: ${{ github.event.action }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        REPOSITORY: ${{ github.repository }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         if [ "${{ runner.os }}" = "Windows" ]; then
           python "$GITHUB_WORKSPACE/tools/classify_docs_only.py"

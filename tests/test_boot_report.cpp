@@ -3141,6 +3141,8 @@ void TestDeviceRemovalProbeThroughRunner() {
     SX_REQUIRE(lost.exit_code == 1);
     SX_REQUIRE(Contains(lost.output, "Device lost during the guest run"));
     SX_REQUIRE(!Contains(lost.output, "[Blackwall][device-lost] trap installed"));
+    // Issue #1110: with the removal-stop switch unset the latch raises no stop.
+    SX_REQUIRE(!Contains(lost.output, "[Blackwall][device-lost] stop_requested"));
     const std::string text = ReadText(report_path);
     BootReport report;
     std::string error;
@@ -3162,6 +3164,110 @@ void TestDeviceRemovalProbeThroughRunner() {
     std::remove(report_path.c_str());
     std::remove(evidence_path.c_str());
     std::remove(log_path.c_str());
+}
+
+// Issue #1110: with BLACKWALL_STOP_ON_DEVICE_REMOVAL armed, the first removal
+// report in the synthetic device-removal guest raises one stop request that
+// takes the frame-cap clean wind-down: the run ends inside the bound with the
+// device-lost flag true, the mapped reason, a written boot report and the
+// device-lost evidence exit class. In child mode the parent observes the stop
+// on the run-state page and finishes with the same class; with the switch
+// unset the run and the exit class are the ones the earlier probe test pins.
+void TestDeviceRemovalStopThroughRunner() {
+#if defined(_WIN32)
+    const std::string report_path = TempPath("blackwall_boot_report_removal_stop.json");
+    const std::string evidence_path = TempPath("blackwall_boot_report_removal_stop_evidence.json");
+    const std::string log_path = TempPath("blackwall_boot_report_removal_stop.log");
+    ScopedEnvValue removal_stop("BLACKWALL_STOP_ON_DEVICE_REMOVAL");
+    ScopedEnvVar trap("BLACKWALL_D3D_LOST_TRAP");
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    SetEnvironmentVariableA("BLACKWALL_MAX_FRAMES", nullptr);
+
+    // In-process, switch armed: the removal stop unwinds the guest call and the
+    // runner classifies the run with the device-lost exit class.
+    removal_stop.Set("1");
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    const auto inproc_start = std::chrono::steady_clock::now();
+    const ProcessResult inproc = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("device_lost_probe"), "--headless", "--warp", "--report",
+         report_path, "--evidence-out", evidence_path, "--evidence-tier", "30fps"},
+        log_path);
+    const auto inproc_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - inproc_start)
+                                    .count();
+    SX_REQUIRE(inproc.started);
+    if (inproc.exit_code != 1) {
+        std::fprintf(stderr, "[test_boot_report] removal stop in-process output:\n%s\n",
+                     inproc.output.c_str());
+    }
+    SX_REQUIRE(inproc.exit_code == 1);
+    SX_REQUIRE(inproc_elapsed < 30000);
+    SX_REQUIRE(Contains(inproc.output, "[Blackwall][device-lost] stop_requested reason=0x887A0005"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.device_lost);
+        SX_REQUIRE(report.device_lost_reason == "removed");
+        SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+        SX_REQUIRE(Contains(text, "\"device_lost\": true"));
+        SX_REQUIRE(Contains(text, "\"device_lost_reason\": \"removed\""));
+    }
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"device_lost\""));
+        SX_REQUIRE(!Contains(record, "\"exit_class\":\"clean\""));
+    }
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+
+    // Child process, switch armed: the child notes the stop on the run-state
+    // page and the parent finishes with the same device-lost exit class.
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    const auto child_start = std::chrono::steady_clock::now();
+    const ProcessResult child = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("device_lost_probe"), "--mode", "child", "--headless",
+         "--warp", "--report", report_path, "--evidence-out", evidence_path,
+         "--evidence-tier", "30fps"},
+        log_path);
+    const auto child_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - child_start)
+                                   .count();
+    SX_REQUIRE(child.started);
+    if (child.exit_code != 1) {
+        std::fprintf(stderr, "[test_boot_report] removal stop child output:\n%s\n",
+                     child.output.c_str());
+    }
+    SX_REQUIRE(child.exit_code == 1);
+    SX_REQUIRE(child_elapsed < 30000);
+    SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(child.output, "device_lost_stops=1"));
+    SX_REQUIRE(Contains(child.output, "Device lost during the guest run"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.device_lost);
+        SX_REQUIRE(report.device_lost_reason == "removed");
+        SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+    }
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"device_lost\""));
+    }
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    std::remove(log_path.c_str());
+#endif
 }
 
 void TestVersionOutputThroughRunner() {
@@ -3199,6 +3305,7 @@ int main() {
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
     TestDeviceRemovalProbeThroughRunner();
+    TestDeviceRemovalStopThroughRunner();
     TestRunEvidenceDirectoryThroughRunner();
     TestRunEvidenceDirectoryMemoryGrowthThroughRunner();
     TestEvidenceOutFoldsSiblingDocumentsThroughRunner();

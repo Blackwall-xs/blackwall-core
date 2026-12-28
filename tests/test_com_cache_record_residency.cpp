@@ -1,0 +1,324 @@
+// Issue #1219 - COM cache-record residency record and created-state ceiling.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Device-free checks over the COM cache-record record the shim uses to track,
+// reuse and sweep the states its cache-record path created:
+//
+//   1. The created-state ceiling parser accepts a plain positive decimal only
+//      and keeps zero for anything that does not name a ceiling.
+//   2. Admit counts a new key as a creation, answers a held key as a reuse
+//      without counting, refuses a new key at the ceiling, and Rollback takes
+//      a failed creation back so it neither spends the ceiling nor stays held.
+//   3. A state a frame draws with survives a sweep while the undrawn cold ones
+//      are released in creation order, a persist refusal keeps its state, and
+//      a released key can be created again under the ceiling.
+//   4. Issue #1221: the pre-translation cache-record key is stable for one raw
+//      description and changes when any raw stage digest, target format or
+//      sample field changes, so the early lookup before translation names the
+//      same record the creation admitted.
+//   5. Issue #1235: the pipeline-cache description record's pre-translation key
+//      is stable for one raw record and changes with any block, metadata,
+//      signature or shape word, and the record-answer classifier never counts
+//      a reuse hit as a created cache-desc state while a miss and a refusal
+//      keep their counts.
+
+#include "sx_check.h"
+
+#include <cstdint>
+#include <vector>
+
+#include "blackwall/gpu/pipeline_pool.h"
+
+namespace {
+
+using blackwall::gpu::CacheDescRecordCounts;
+using blackwall::gpu::ClassifyCacheDescRecordAnswer;
+using blackwall::gpu::ComCacheDescKeyInputs;
+using blackwall::gpu::ComCacheDescRecordKey;
+using blackwall::gpu::ComCacheRecordStats;
+using blackwall::gpu::ComGraphicsCacheKeyInputs;
+using blackwall::gpu::ComGraphicsCacheRecordKey;
+using blackwall::gpu::ComPsoCacheRecord;
+
+void TestCeilingParser() {
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue(nullptr) == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("0") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("8192") == 8192u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue(" 8192") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("12x") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("-1") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue("99999999999") == 10000000u);
+}
+
+void TestAdmitReuseAndCeiling() {
+    ComPsoCacheRecord record(/*resident_ceiling=*/4096, /*created_ceiling=*/3);
+    SX_REQUIRE(record.created_ceiling() == 3u);
+    SX_REQUIRE(!record.CeilingReached());
+    SX_REQUIRE(!record.ShouldSweep());
+
+    SX_REQUIRE(record.Admit(0xA) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.Holds(0xA));
+    SX_REQUIRE(record.created() == 1u);
+    // A held key is answered from the record and never counts as a creation.
+    SX_REQUIRE(record.Admit(0xA) == ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(record.created() == 1u);
+
+    SX_REQUIRE(record.Admit(0xB) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.Admit(0xC) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 3u);
+    SX_REQUIRE(record.CeilingReached());
+    // At the ceiling a new key is refused, but a held one is still a reuse.
+    SX_REQUIRE(record.Admit(0xD) == ComPsoCacheRecord::Decision::kRefused);
+    SX_REQUIRE(!record.Holds(0xD));
+    SX_REQUIRE(record.Admit(0xA) == ComPsoCacheRecord::Decision::kReuse);
+
+    // A creation that failed rolls back: it frees the ceiling slot and the key.
+    record.Rollback(0xC);
+    SX_REQUIRE(!record.Holds(0xC));
+    SX_REQUIRE(record.created() == 2u);
+    SX_REQUIRE(!record.CeilingReached());
+    SX_REQUIRE(record.Admit(0xD) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 3u);
+    // A second rollback of the same key changes nothing.
+    record.Rollback(0xC);
+    SX_REQUIRE(record.created() == 3u);
+
+    // Zero turns the ceiling off: a new key is created again.
+    record.SetCreatedCeiling(0);
+    SX_REQUIRE(!record.CeilingReached());
+    SX_REQUIRE(record.Admit(0xE) == ComPsoCacheRecord::Decision::kCreate);
+
+    const ComCacheRecordStats stats = record.Stats();
+    SX_REQUIRE(stats.created == 4u);
+    SX_REQUIRE(stats.reused == 2u);
+    SX_REQUIRE(stats.ceiling_refused == 1u);
+    SX_REQUIRE(stats.resident == 4u);
+    SX_REQUIRE(stats.swept == 0u);
+}
+
+void TestSweepReleasesColdAndKeepsDrawn() {
+    // Resident ceiling 2, no created ceiling, one cold sweep of grace.
+    ComPsoCacheRecord record(/*resident_ceiling=*/2, /*created_ceiling=*/0,
+                             /*cold_after_sweeps=*/1);
+    for (uint64_t key = 1; key <= 4; ++key) {
+        SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    }
+    SX_REQUIRE(record.created() == 4u);
+    SX_REQUIRE(record.ShouldSweep());
+
+    std::vector<uint64_t> persisted;
+    std::vector<uint64_t> released;
+    auto persist_all = [&persisted](uint64_t key) {
+        persisted.push_back(key);
+        return true;
+    };
+    auto release = [&released](uint64_t key) { released.push_back(key); };
+
+    // First sweep opens the window: every state is still hot.
+    SX_REQUIRE(record.Sweep(persist_all, release).evicted == 0u);
+    SX_REQUIRE(released.empty());
+    SX_REQUIRE(record.Stats().resident == 4u);
+
+    // Key 4 is drawn with, so the next sweep may only name 1 and 2, the two
+    // oldest undrawn states over the ceiling.
+    record.MarkDrawn(4);
+    const blackwall::gpu::PsoEvictionOutcome outcome = record.Sweep(persist_all, release);
+    SX_REQUIRE(outcome.considered == 2u);
+    SX_REQUIRE(outcome.evicted == 2u);
+    SX_REQUIRE(outcome.persist_failed == 0u);
+    SX_REQUIRE(released.size() == 2u);
+    SX_REQUIRE(released[0] == 1u);
+    SX_REQUIRE(released[1] == 2u);
+    SX_REQUIRE(!record.Holds(1u));
+    SX_REQUIRE(!record.Holds(2u));
+    SX_REQUIRE(record.Holds(3u));
+    SX_REQUIRE(record.Holds(4u));
+    SX_REQUIRE(record.created() == 4u);
+
+    ComCacheRecordStats stats = record.Stats();
+    SX_REQUIRE(stats.swept == 2u);
+    SX_REQUIRE(stats.resident == 2u);
+
+    // A state a sweep persisted but could not write stays held and counted.
+    SX_REQUIRE(record.Admit(5u) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.Admit(6u) == ComPsoCacheRecord::Decision::kCreate);
+    std::vector<uint64_t> failed;
+    const blackwall::gpu::PsoEvictionOutcome kept = record.Sweep(
+        [&failed](uint64_t key) {
+            if (key == 3u) {
+                failed.push_back(key);
+                return false;
+            }
+            return true;
+        },
+        [](uint64_t) {});
+    SX_REQUIRE(kept.evicted >= 1u);
+    SX_REQUIRE(kept.persist_failed == 1u);
+    SX_REQUIRE(failed.size() == 1u && failed[0] == 3u);
+    SX_REQUIRE(record.Holds(3u));
+    SX_REQUIRE(record.Stats().persist_failed == 1u);
+
+    // A released key can be created again, and the created count still climbs.
+    const uint64_t before = record.created();
+    SX_REQUIRE(record.Admit(1u) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == before + 1u);
+    SX_REQUIRE(record.Holds(1u));
+}
+
+void TestPreTranslationCacheRecordKey() {
+    ComGraphicsCacheKeyInputs base{};
+    base.stage_digests[0] = 0x1111u;
+    base.stage_digests[1] = 0x2222u;
+    base.render_target_count = 2u;
+    base.rtv_formats[0] = 28u;
+    base.rtv_formats[1] = 10u;
+    base.rtv_formats[2] = 99u;  // past render_target_count, must not be folded
+    base.dsv_format = 40u;
+    base.sample_count = 1u;
+    base.root_signature_digest = 0x3333u;
+    const uint64_t key = ComGraphicsCacheRecordKey(base);
+    SX_REQUIRE(key != 0u);
+    SX_REQUIRE(ComGraphicsCacheRecordKey(base) == key);
+
+    // A target slot past the count is not part of the state.
+    ComGraphicsCacheKeyInputs extra_slot = base;
+    extra_slot.rtv_formats[2] = 123u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(extra_slot) == key);
+
+    // Every folded input changes the key.
+    for (int stage = 0; stage < 5; ++stage) {
+        ComGraphicsCacheKeyInputs changed = base;
+        changed.stage_digests[stage] ^= 0xFF00u;
+        SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    }
+    ComGraphicsCacheKeyInputs changed = base;
+    changed.render_target_count = 1u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.rtv_formats[1] = 11u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.dsv_format = 41u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.sample_count = 2u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+    changed = base;
+    changed.root_signature_digest = 0x4444u;
+    SX_REQUIRE(ComGraphicsCacheRecordKey(changed) != key);
+}
+
+void TestCacheDescRecordKey() {
+    ComCacheDescKeyInputs base{};
+    base.root_signature_digest = 0x5555u;
+    base.record_size = 0x120u;
+    base.block_count = 3u;
+    base.code_digests[0] = 0x1111u;
+    base.code_sizes[0] = 64u;
+    base.code_digests[1] = 0x3333u;
+    base.code_sizes[1] = 128u;
+    base.code_digests[2] = 0x4444u;
+    base.code_sizes[2] = 96u;
+    const uint64_t key = ComCacheDescRecordKey(base);
+    SX_REQUIRE(key != 0u);
+    SX_REQUIRE(ComCacheDescRecordKey(base) == key);
+
+    // A block past the block count is not part of the record.
+    ComCacheDescKeyInputs extra_block = base;
+    extra_block.code_digests[3] = 0x7777u;
+    extra_block.code_sizes[3] = 4096u;
+    SX_REQUIRE(ComCacheDescRecordKey(extra_block) == key);
+
+    // Every folded input changes the key.
+    ComCacheDescKeyInputs changed = base;
+    changed.root_signature_digest = 0x5556u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.record_size = 0x121u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.block_count = 2u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    for (int block = 0; block < 3; ++block) {
+        changed = base;
+        changed.code_digests[block] ^= 0xFFu;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+        changed = base;
+        changed.code_sizes[block] += 1u;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    }
+
+    // Issue #1238: the copied metadata is volatile and is not part of the
+    // reuse identity, so repeated records whose metadata differs still name
+    // one held state and reuse it without moving the created count.
+    ComPsoCacheRecord record(4u, 8u);
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Admit(ComCacheDescRecordKey(base)) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Stats().reused == 1u);
+}
+
+void TestCacheDescRecordAnswerCounts() {
+    // Issue #1235: a reuse hit returns the held proxy and created no state, so
+    // it never counts as a created cache-desc state, depth-only or not.
+    const CacheDescRecordCounts reuse = ClassifyCacheDescRecordAnswer(true, true, false);
+    SX_REQUIRE(!reuse.created);
+    SX_REQUIRE(!reuse.depth_only);
+    SX_REQUIRE(!reuse.refused);
+    SX_REQUIRE(reuse.reused);
+    const CacheDescRecordCounts depth_reuse = ClassifyCacheDescRecordAnswer(true, true, true);
+    SX_REQUIRE(!depth_reuse.created);
+    SX_REQUIRE(!depth_reuse.depth_only);
+    SX_REQUIRE(depth_reuse.reused);
+
+    // A miss that built a state keeps counting as one created record, and a
+    // depth-only state counts as one created depth-only record as well.
+    const CacheDescRecordCounts created = ClassifyCacheDescRecordAnswer(true, false, false);
+    SX_REQUIRE(created.created);
+    SX_REQUIRE(!created.depth_only);
+    SX_REQUIRE(!created.reused);
+    SX_REQUIRE(!created.refused);
+    const CacheDescRecordCounts depth_created =
+        ClassifyCacheDescRecordAnswer(true, false, true);
+    SX_REQUIRE(depth_created.created);
+    SX_REQUIRE(depth_created.depth_only);
+    SX_REQUIRE(!depth_created.reused);
+
+    // A refusal counts as refused only.
+    const CacheDescRecordCounts refused = ClassifyCacheDescRecordAnswer(false, false, false);
+    SX_REQUIRE(refused.refused);
+    SX_REQUIRE(!refused.created);
+    SX_REQUIRE(!refused.depth_only);
+    SX_REQUIRE(!refused.reused);
+    const CacheDescRecordCounts refused_reuse =
+        ClassifyCacheDescRecordAnswer(false, true, true);
+    SX_REQUIRE(refused_reuse.refused);
+    SX_REQUIRE(!refused_reuse.created);
+    SX_REQUIRE(!refused_reuse.depth_only);
+
+    // The record itself counts one creation for a repeated key: the repeat is
+    // a reuse and the created count stays put, which is the rule the shim's
+    // created counter follows.
+    ComPsoCacheRecord record(4u, 8u);
+    const uint64_t key = ComCacheDescRecordKey(ComCacheDescKeyInputs{});
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Stats().reused == 1u);
+}
+
+}  // namespace
+
+int main() {
+    TestCeilingParser();
+    TestAdmitReuseAndCeiling();
+    TestSweepReleasesColdAndKeepsDrawn();
+    TestPreTranslationCacheRecordKey();
+    TestCacheDescRecordKey();
+    TestCacheDescRecordAnswerCounts();
+    return 0;
+}

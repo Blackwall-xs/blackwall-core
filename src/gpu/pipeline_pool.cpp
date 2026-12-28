@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -29,6 +31,8 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
@@ -37,6 +41,65 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #endif
+
+// Issue #1173: the pooled compile fault boundary.
+//
+// A worker runs a caller-supplied compile callback, and the callback may
+// translate a state and call the driver: code that can fault with an access
+// violation, which no C++ handler on this toolchain catches, and code that can
+// throw. A fault or a throw that escaped the worker would leave every thread
+// parked on that key with nothing left to wake it. The body below is the
+// callback half of the guard the driver call already uses: plain C linkage,
+// one `void*` context, no C++ object in the guarded frame. The guard itself
+// contains the access-violation class; a throw is caught here and recorded in
+// the context, so no C++ unwinding crosses the guarded frame either way.
+namespace blackwall::gpu {
+
+// True once per arm and consumes it. Declared here so the C body below can ask
+// before the hook definitions further down in this file.
+bool PooledCompileThrowArmedForTest();
+bool PooledCompileFaultArmedForTest();
+
+// The context one guarded pooled compile runs with. Plain data: the guard frame
+// owns nothing that needs unwinding.
+struct PooledCompileCall {
+    const PipelineWorkerPool::Compile* compile = nullptr;
+    Status status;
+    int32_t threw = 0;
+};
+
+}  // namespace blackwall::gpu
+
+extern "C" long BW_PSO_SEH_CALL BwPooledCompileBody(void* context) {
+    auto* call = static_cast<blackwall::gpu::PooledCompileCall*>(context);
+    if (call == nullptr || call->compile == nullptr || !(*call->compile)) {
+        if (call != nullptr) {
+            call->status = blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                                    "no compile was supplied");
+        }
+        return 0;
+    }
+    try {
+#if defined(_WIN32)
+        if (blackwall::gpu::PooledCompileFaultArmedForTest()) {
+            // A write through a null pointer: the shape of the driver fault the
+            // guard contains, so the boundary is provable with no device.
+            *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 1;
+        }
+#endif
+        if (blackwall::gpu::PooledCompileThrowArmedForTest()) {
+            throw std::runtime_error("pooled pipeline compile test hook");
+        }
+        call->status = (*call->compile)();
+    } catch (...) {
+        // A callback that threw is counted and remembered bad by the caller, the
+        // same answer a contained fault gets.
+        call->threw = 1;
+        call->status = blackwall::Status::Error(blackwall::StatusCode::NotImplemented,
+                                                "pooled pipeline compile threw");
+    }
+    return 0;
+}
 
 namespace blackwall::gpu {
 namespace {
@@ -526,6 +589,126 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1204: the low-RAM host class
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string LowerAsciiText(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+}  // namespace
+
+const char* HostMemoryClassName(HostMemoryClass host_class) noexcept {
+    switch (host_class) {
+        case HostMemoryClass::kLowRam: return "low-ram";
+        case HostMemoryClass::kStandard: return "standard";
+    }
+    return "standard";
+}
+
+const char* HostMemoryClassModeName(HostMemoryClassMode mode) noexcept {
+    switch (mode) {
+        case HostMemoryClassMode::kOn: return "on";
+        case HostMemoryClassMode::kOff: return "off";
+        case HostMemoryClassMode::kAuto: return "auto";
+    }
+    return "auto";
+}
+
+HostMemoryClassMode HostMemoryClassModeFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return HostMemoryClassMode::kAuto;
+    const std::string text = LowerAsciiText(value);
+    if (text == "on" || text == "1" || text == "true" || text == "yes") {
+        return HostMemoryClassMode::kOn;
+    }
+    if (text == "off" || text == "0" || text == "false" || text == "no") {
+        return HostMemoryClassMode::kOff;
+    }
+    return HostMemoryClassMode::kAuto;
+}
+
+HostMemoryClass ClassifyHostMemoryClass(uint64_t physical_ram_bytes) noexcept {
+    if (physical_ram_bytes != 0 && physical_ram_bytes < kHostMemoryLowRamThresholdBytes) {
+        return HostMemoryClass::kLowRam;
+    }
+    return HostMemoryClass::kStandard;
+}
+
+HostMemoryClassLimits DeriveHostMemoryClassLimits(HostMemoryClassMode mode,
+                                                  uint64_t physical_ram_bytes) noexcept {
+    HostMemoryClassLimits limits;
+    limits.mode = mode;
+    if (mode == HostMemoryClassMode::kOff) {
+        // Today's constants on every host.
+        limits.host_class = HostMemoryClass::kStandard;
+        limits.armed = false;
+        return limits;
+    }
+    if (mode == HostMemoryClassMode::kOn) {
+        limits.host_class = HostMemoryClass::kLowRam;
+        limits.armed = true;
+    } else {
+        limits.host_class = ClassifyHostMemoryClass(physical_ram_bytes);
+        limits.armed = limits.host_class == HostMemoryClass::kLowRam;
+    }
+    if (limits.armed) {
+        limits.idle_release_seconds = kLowRamHostIdleReleaseSeconds;
+        limits.spare_heap_trim_arms = true;
+        limits.held_pipeline_state_ceiling_bytes = kLowRamHeldPipelineStateCeilingBytes;
+    }
+    return limits;
+}
+
+HostMemoryClassLimits ResolveHostMemoryClassLimits(const char* switch_value,
+                                                   uint64_t physical_ram_bytes) {
+    return DeriveHostMemoryClassLimits(HostMemoryClassModeFromValue(switch_value),
+                                       physical_ram_bytes);
+}
+
+uint64_t QueryHostPhysicalRamBytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) return status.ullTotalPhys;
+#endif
+    return 0;
+}
+
+HostMemoryClassLimits ResolveHostMemoryClassForProcess() {
+    const std::string name(kHostMemoryClassEnvVar);
+    const HostMemoryClassLimits limits =
+        ResolveHostMemoryClassLimits(std::getenv(name.c_str()), QueryHostPhysicalRamBytes());
+    static std::atomic<bool> logged{false};
+    bool expected = false;
+    if (logged.compare_exchange_strong(expected, true)) {
+        const std::string line = FormatHostMemoryClassLine(limits);
+        std::fprintf(stderr, "%s\n", line.c_str());
+        std::fflush(stderr);
+    }
+    return limits;
+}
+
+std::string FormatHostMemoryClassLine(const HostMemoryClassLimits& limits) {
+    char text[256] = {};
+    std::snprintf(text, sizeof(text),
+                  "[Blackwall][host-memory] class=%s switch=%s armed=%d "
+                  "idle_release_seconds=%u spare_heap_trim=%d "
+                  "held_pipeline_state_ceiling_bytes=%llu",
+                  HostMemoryClassName(limits.host_class),
+                  HostMemoryClassModeName(limits.mode), limits.armed ? 1 : 0,
+                  limits.idle_release_seconds, limits.spare_heap_trim_arms ? 1 : 0,
+                  static_cast<unsigned long long>(limits.held_pipeline_state_ceiling_bytes));
+    return std::string(text);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #525: the in-flight compile job cap and the warm-up worker plan
 // ---------------------------------------------------------------------------
 
@@ -599,10 +782,12 @@ void PipelineCompileJobGate::Acquire() {
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+    in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
     runtime::FrameStallNoteCompileInFlight(1);
 #endif
     ++acquisitions_;
+    acquisitions_fast_.store(acquisitions_, std::memory_order_relaxed);
     if (in_flight_ > peak_) peak_ = in_flight_;
     // An unnumbered holder owns an index too, kept here so Release hands back
     // the one its own Acquire took and the numbered flags never drift from
@@ -619,6 +804,7 @@ void PipelineCompileJobGate::Release() {
             slot_used_[slot] = false;
             if (in_flight_ != 0) {
                 --in_flight_;
+                in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
                 runtime::FrameStallNoteCompileInFlight(-1);
 #endif
@@ -641,10 +827,12 @@ uint32_t PipelineCompileJobGate::AcquireSlot() {
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+    in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
     runtime::FrameStallNoteCompileInFlight(1);
 #endif
     ++acquisitions_;
+    acquisitions_fast_.store(acquisitions_, std::memory_order_relaxed);
     if (in_flight_ > peak_) peak_ = in_flight_;
     return TakeFreeSlotLocked();
 }
@@ -655,6 +843,7 @@ void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
         slot_used_[slot] = false;
         if (in_flight_ != 0) {
             --in_flight_;
+            in_flight_fast_.store(in_flight_, std::memory_order_relaxed);
 #if defined(_WIN32)
             runtime::FrameStallNoteCompileInFlight(-1);
 #endif
@@ -834,6 +1023,19 @@ bool WarmStartPreloadCeiling::Admit(uint64_t bytes) {
         ++deferred_count_;
         deferred_bytes_ += bytes;
         return false;
+    }
+    // Issue #1204: the low-RAM host class caps the state the book holds. A
+    // state that would pass the ceiling is refused and counted here; the stop
+    // is not latched, so a later smaller state may still fit.
+    if (limits_.held_state_ceiling_bytes != 0) {
+        const uint64_t ceiling = limits_.held_state_ceiling_bytes;
+        if (admitted_bytes_ > ceiling || bytes > ceiling - admitted_bytes_) {
+            ++held_state_refused_;
+            held_state_refused_bytes_ += bytes;
+            ++deferred_count_;
+            deferred_bytes_ += bytes;
+            return false;
+        }
     }
     admitted_bytes_ += bytes;
     ++admitted_count_;
@@ -1312,6 +1514,50 @@ uint64_t PipelineDeferredBuilds::evicted() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1173: the pooled compile fault boundary hooks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::atomic<int32_t> g_pooled_compile_throw_arm{0};
+std::atomic<int32_t> g_pooled_compile_fault_arm{0};
+
+}  // namespace
+
+bool PooledCompileThrowArmedForTest() {
+    return g_pooled_compile_throw_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+bool PooledCompileFaultArmedForTest() {
+    return g_pooled_compile_fault_arm.exchange(0, std::memory_order_relaxed) != 0;
+}
+
+void ArmPooledCompileThrowForTest() {
+    g_pooled_compile_throw_arm.store(1, std::memory_order_relaxed);
+}
+
+void ArmPooledCompileFaultForTest() {
+    g_pooled_compile_fault_arm.store(1, std::memory_order_relaxed);
+}
+
+namespace {
+
+// Issue #1173: whether a pooled compile callback runs under the structured
+// exception guard. The switch is the one the driver call already reads, so
+// `off` leaves the boundary the bare call it was before this issue and the
+// guard on (the default) contains a fault in a translate or compile callback
+// the way it contains one inside the driver. A throw is caught either way.
+bool PoolCompileGuardEnabled() {
+    static const bool enabled = []() {
+        const std::string name(kPsoCompilerGuardEnvVar);
+        return BwPsoGuardPolicyFromValue(std::getenv(name.c_str())).enabled != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // PipelineWorkerPool
 // ---------------------------------------------------------------------------
 
@@ -1423,8 +1669,18 @@ struct PipelineWorkerPool::Impl {
         }
     }
 
+    // Issue #1173: a compile that faulted or threw is remembered bad on the
+    // first one, whatever the strike count, so a key whose callback cannot run
+    // is refused on the next submission instead of parking a gate again.
+    void ForceBadLocked(uint64_t key) {
+        if (bad.insert(key).second) {
+            bad_marks.fetch_add(1, std::memory_order_relaxed);
+            if (faulted.armed()) faulted.Add(key);
+        }
+    }
+
     void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us,
-                      PipelineCompileFailure failure) {
+                      PipelineCompileFailure failure, bool compile_faulted = false) {
         job.state = status.ok() ? State::kDone : State::kFailed;
         job.status = status;
         job.compile = nullptr;
@@ -1445,7 +1701,9 @@ struct PipelineWorkerPool::Impl {
                 }
             } else {
                 pipeline_faults.fetch_add(1, std::memory_order_relaxed);
-                NoteFailureLocked(key);
+                // Issue #1173: the faulting or throwing compile already forced
+                // the key bad; the plain failure path keeps its strike policy.
+                if (!compile_faulted) NoteFailureLocked(key);
             }
         }
         if (failure != PipelineCompileFailure::kDeviceLost && elapsed_us >= slow_micros) {
@@ -1457,20 +1715,47 @@ struct PipelineWorkerPool::Impl {
     void DoCompile(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost) {
         const Clock::time_point start = Clock::now();
         Status status;
-        try {
-            status = compile ? compile() : Status::Error(StatusCode::NotImplemented,
-                                                         "no compile was supplied");
-        } catch (...) {
-            status = Status::Error(StatusCode::NotImplemented, "pipeline compile threw");
+        bool compile_faulted = false;
+        if (!compile) {
+            status = Status::Error(StatusCode::NotImplemented, "no compile was supplied");
+        } else {
+            // Issue #1173: the callback runs with the guard's plain-C context
+            // shape, so a fault in the callback is contained and a throw from
+            // it is caught in the body instead of stranding the waiters.
+            PooledCompileCall call;
+            call.compile = &compile;
+            BwPsoCompileFault fault{};
+            if (PoolCompileGuardEnabled()) {
+                BwPsoGuardedCompile(&::BwPooledCompileBody, &call, "pooled pipeline compile", key,
+                                    0, &fault);
+            } else {
+                ::BwPooledCompileBody(&call);
+            }
+            status = call.status;
+            compile_faulted = fault.handled != 0 || call.threw != 0;
+            if (fault.handled != 0) {
+                status = Status::Error(StatusCode::DeviceError,
+                                       "pooled pipeline compile faulted");
+            }
         }
         const uint64_t elapsed = MicrosSince(start);
         // The query runs outside the lock: it asks the device object, not the
         // pool, and a device query that blocks must not hold the pool's mutex.
-        const PipelineCompileFailure failure = ClassifyPipelineCompileFailure(status, device_lost);
+        // A compile that faulted or threw is charged to the pipeline, never to
+        // a lost device, and the query is not asked for it.
+        const PipelineCompileFailure failure =
+            compile_faulted ? PipelineCompileFailure::kPipelineFault
+                            : ClassifyPipelineCompileFailure(status, device_lost);
         std::lock_guard<std::mutex> lock(mutex);
+        if (compile_faulted) {
+            // Issue #1173: count the throw or fault once and mark the key bad
+            // at once, whether or not the job record still exists.
+            compile_throws.fetch_add(1, std::memory_order_relaxed);
+            ForceBadLocked(key);
+        }
         auto it = jobs.find(key);
         if (it == jobs.end()) return;
-        FinishLocked(key, it->second, status, elapsed, failure);
+        FinishLocked(key, it->second, status, elapsed, failure, compile_faulted);
     }
 
     void WorkerLoop() {
@@ -1589,6 +1874,8 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> family_queued{0};
     std::atomic<uint64_t> family_queue_refused{0};
     std::atomic<uint64_t> family_cap_spilled{0};
+    // Issue #1173: the pooled compiles that faulted or threw.
+    std::atomic<uint64_t> compile_throws{0};
 };
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
@@ -1618,6 +1905,10 @@ PipelineWorkerPool::~PipelineWorkerPool() = default;
 
 bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
                                 PipelineDeviceLostQuery device_lost) {
+    // Issue #1173: a submission with no compile is refused here, not queued.
+    // A queued job with a null callback would be skipped as already claimed by
+    // a caller compile and would never finish, parking every waiter on the key.
+    if (!compile) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->bad.count(key) != 0 && !impl_->ProtectedLocked(key)) {
         impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
@@ -1720,7 +2011,14 @@ bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
     std::vector<std::pair<uint64_t, Compile>> ready;
     ready.reserve(siblings.size());
     for (uint64_t sibling : siblings) {
-        Compile built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        Compile built;
+        // Issue #1173: a factory that throws refuses that sibling and leaves
+        // every other one queued; the throwing key is never left half-built.
+        try {
+            built = sibling_compile ? sibling_compile(sibling) : Compile{};
+        } catch (...) {
+            built = Compile{};
+        }
         if (!built) {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
@@ -2073,6 +2371,7 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.family_queued = impl_->family_queued.load(std::memory_order_relaxed);
     stats.family_queue_refused = impl_->family_queue_refused.load(std::memory_order_relaxed);
     stats.family_cap_spilled = impl_->family_cap_spilled.load(std::memory_order_relaxed);
+    stats.pipeline_compile_throws = impl_->compile_throws.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
@@ -2969,7 +3268,13 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             continue;
         }
         if (!cull_chain_protected && ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
-            stopped_by_ceiling = true;
+            // A latched stop (card budget, RAM or commit headroom) refuses every
+            // later state, so the plan stops asking. A refusal of the low-RAM
+            // host class held-state ceiling does not latch, so only this state
+            // is deferred and a later smaller state may still be admitted.
+            if (ceiling->stop_reason() != PreloadStopReason::kNone) {
+                stopped_by_ceiling = true;
+            }
             ++plan.stats.deferred;
             continue;
         }
@@ -3319,6 +3624,17 @@ uint32_t PsoResidentCeilingFromValue(const char* value) {
     }
     if (parsed == 0) return 1u;
     return static_cast<uint32_t>(parsed);
+}
+
+uint64_t PsoCreatedCeilingFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return 0;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > 10000000ull) return 10000000ull;
+    }
+    return parsed;
 }
 
 PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
@@ -4611,6 +4927,177 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
         ++outcome.evicted;
     }
     return outcome;
+}
+
+namespace {
+
+uint64_t ComKeyFold(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= 1099511628211ull;
+    return h;
+}
+
+}  // namespace
+
+// Issue #1221: the pre-translation key the COM cache-record path looks up before
+// shader stage translation and proxy allocation. It folds the raw console-stage
+// digests and the description's output fields, the same shape the translated
+// state digest uses, so a repeated raw description answers the held state and a
+// state under another signature or another target layout is a new record.
+uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs) {
+    uint64_t digest = 1469598103934665603ull;
+    for (uint64_t stage : inputs.stage_digests) {
+        digest = ComKeyFold(digest, stage);
+    }
+    digest = ComKeyFold(digest, inputs.render_target_count);
+    const uint32_t count =
+        inputs.render_target_count < 8u ? inputs.render_target_count : 8u;
+    for (uint32_t i = 0; i < count; ++i) {
+        digest = ComKeyFold(digest, inputs.rtv_formats[i]);
+    }
+    digest = ComKeyFold(digest, inputs.dsv_format);
+    digest = ComKeyFold(digest, inputs.sample_count);
+    digest = ComKeyFold(digest, inputs.root_signature_digest);
+    return digest;
+}
+
+// Issue #1235: the pre-translation key the pipeline-cache description record
+// path looks up before any block is translated. It folds the root signature
+// digest, the record size and block count, and each block's code digest and
+// size in block order, so a repeated record answers the held state and any
+// difference in a code block, a signature or the record's shape is a new
+// record. Issue #1238: the copied metadata bytes are left out of the key, as
+// the console cache walker moves them and their digests and sizes vary between
+// repeated requests, which made every early admission miss.
+uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
+    uint64_t digest = 1469598103934665603ull;
+    digest = ComKeyFold(digest, inputs.root_signature_digest);
+    digest = ComKeyFold(digest, inputs.record_size);
+    digest = ComKeyFold(digest, inputs.block_count);
+    const uint32_t count = inputs.block_count < kComCacheDescMaxBlocks
+                               ? inputs.block_count
+                               : kComCacheDescMaxBlocks;
+    for (uint32_t i = 0; i < count; ++i) {
+        digest = ComKeyFold(digest, inputs.code_digests[i]);
+        digest = ComKeyFold(digest, inputs.code_sizes[i]);
+    }
+    return digest;
+}
+
+// Issue #1235: a record answered from the held COM cache-record proxy created
+// no state, so it is a reuse and never a created cache-desc state; only a
+// record the creation path built counts as created, and only a refused or
+// failed record counts as refused.
+CacheDescRecordCounts ClassifyCacheDescRecordAnswer(bool succeeded, bool com_reuse_hit,
+                                                    bool depth_only_shape) {
+    CacheDescRecordCounts counts;
+    if (!succeeded) {
+        counts.refused = true;
+        return counts;
+    }
+    if (com_reuse_hit) {
+        counts.reused = true;
+        return counts;
+    }
+    counts.created = true;
+    counts.depth_only = depth_only_shape;
+    return counts;
+}
+
+ComPsoCacheRecord::ComPsoCacheRecord(uint64_t resident_ceiling, uint64_t created_ceiling,
+                                     uint32_t cold_after_sweeps)
+    : residency_(resident_ceiling, cold_after_sweeps), created_ceiling_(created_ceiling) {}
+
+void ComPsoCacheRecord::SetCreatedCeiling(uint64_t ceiling) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    created_ceiling_ = ceiling;
+}
+
+uint64_t ComPsoCacheRecord::created_ceiling() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_ceiling_;
+}
+
+ComPsoCacheRecord::Decision ComPsoCacheRecord::Admit(uint64_t key, PsoKind kind,
+                                                     PsoChainRole role) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (held_.find(key) != held_.end() && residency_.IsResident(key)) {
+        ++reused_;
+        return Decision::kReuse;
+    }
+    // A held mark whose residency entry is gone is stale; drop it so the key
+    // is created again instead of being reported as held forever.
+    held_.erase(key);
+    if (created_ceiling_ != 0 && created_ >= created_ceiling_) {
+        ++ceiling_refused_;
+        return Decision::kRefused;
+    }
+    residency_.Track(key, kind, role);
+    held_.insert(key);
+    ++created_;
+    return Decision::kCreate;
+}
+
+void ComPsoCacheRecord::Rollback(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (held_.erase(key) == 0) return;
+    residency_.MarkEvicted(key);
+    if (created_ > 0) --created_;
+}
+
+bool ComPsoCacheRecord::Holds(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return held_.find(key) != held_.end() && residency_.IsResident(key);
+}
+
+bool ComPsoCacheRecord::IsResident(uint64_t key) const {
+    return residency_.IsResident(key);
+}
+
+void ComPsoCacheRecord::MarkDrawn(uint64_t key) {
+    residency_.MarkDrawn(key);
+}
+
+uint64_t ComPsoCacheRecord::created() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_;
+}
+
+bool ComPsoCacheRecord::CeilingReached() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return created_ceiling_ != 0 && created_ >= created_ceiling_;
+}
+
+bool ComPsoCacheRecord::ShouldSweep() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (created_ == 0) return false;
+    return (created_ % 64u == 0u) ||
+           residency_.resident_graphics() > residency_.ceiling_graphics();
+}
+
+PsoEvictionOutcome ComPsoCacheRecord::Sweep(const std::function<bool(uint64_t)>& persist,
+                                            const std::function<void(uint64_t)>& evict) {
+    const std::vector<uint64_t> cold = residency_.ColdGraphics();
+    const PsoEvictionOutcome outcome = PersistThenEvict(residency_, cold, persist, evict);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (uint64_t key : cold) {
+        if (!residency_.IsResident(key)) held_.erase(key);
+    }
+    swept_ += outcome.evicted;
+    persist_failed_ += outcome.persist_failed;
+    return outcome;
+}
+
+ComCacheRecordStats ComPsoCacheRecord::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ComCacheRecordStats stats;
+    stats.created = created_;
+    stats.reused = reused_;
+    stats.ceiling_refused = ceiling_refused_;
+    stats.swept = swept_;
+    stats.persist_failed = persist_failed_;
+    stats.resident = held_.size();
+    return stats;
 }
 
 }  // namespace blackwall::gpu

@@ -1598,6 +1598,11 @@ if(NOT WIN32)
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
         src/gpu/pipeline_pool.cpp
+        # Issue #1173: the pooled compile callback now runs under the same
+        # structured-exception guard the driver call uses, and the guard is
+        # portable (a plain call on a host with no SEH), so the host library
+        # links it beside the pool that calls it.
+        src/gpu/pso_seh_guard.cpp
         # Issue #753: the faulted-pipeline store beside the warm manifest uses
         # WarmCacheIdentity and WarmManifestDigest64 from warm_manifest.cpp.
         src/gpu/warm_manifest.cpp
@@ -2138,6 +2143,13 @@ set_tests_properties(test_memory_budget PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_i754_memory_shared_spill_guard tests/test_i754_memory_shared_spill_guard.cpp)
 blackwall_enable_warnings(test_i754_memory_shared_spill_guard)
 set_tests_properties(test_i754_memory_shared_spill_guard PROPERTIES LABELS "win32;cpu")
+# Issue #1204: the low-RAM host class keyed on measured host physical RAM, its
+# auto/on/off switch, the derived idle release window, trim arming and held
+# pipeline state byte ceiling, and the pipeline book's counted refusals above
+# the ceiling. Device-free, so it joins the cpu lane.
+blackwall_add_test(test_low_ram_class tests/test_low_ram_class.cpp)
+blackwall_enable_warnings(test_low_ram_class)
+set_tests_properties(test_low_ram_class PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 blackwall_enable_warnings(test_d3d12x_translate)
 # F71: the retained pipeline descriptor store and the derived-state plan,
@@ -2195,6 +2207,12 @@ blackwall_add_test(test_f57_drawn_pso_hotset tests/test_f57_drawn_pso_hotset.cpp
 blackwall_enable_warnings(test_f57_drawn_pso_hotset)
 blackwall_add_test(test_f57_commit_headroom tests/test_f57_commit_headroom.cpp)
 blackwall_enable_warnings(test_f57_commit_headroom)
+# Issue #1219: the COM cache-record residency record - the created-state
+# ceiling parser, creation and reuse counts, rollback and the cold-state sweep,
+# each proven without a device.
+blackwall_add_test(test_com_cache_record_residency tests/test_com_cache_record_residency.cpp)
+blackwall_enable_warnings(test_com_cache_record_residency)
+set_tests_properties(test_com_cache_record_residency PROPERTIES LABELS "win32;cpu")
 # Issue #526: the low-4 GiB virtual cushion reserved before host D3D12 device
 # creation. Device-free apart from the real host reservation check.
 blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
@@ -2248,6 +2266,13 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #1173: the pooled compile fault boundary - a throwing or faulting
+# compile callback answers its parked waiters with the bad status, is counted
+# in the throw counter, marks its key bad at once and leaves the pool building
+# the clean states. Device free, synthetic callbacks only.
+blackwall_add_test(test_pipeline_pool tests/test_pipeline_pool.cpp)
+blackwall_enable_warnings(test_pipeline_pool)
+set_tests_properties(test_pipeline_pool PROPERTIES LABELS "win32;cpu")
 # Issue #593: the per-frame compile wait budget and the free-memory gate for
 # large compiles - the switch parsers, the pure memory gate, a budget expiry
 # that defers a still-compiling state with the key's wait kept for the next
