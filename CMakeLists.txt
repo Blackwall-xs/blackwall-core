@@ -1175,6 +1175,10 @@ if(WIN32)
     blackwall_add_test(test_boot_status tests/test_boot_status.cpp)
     blackwall_enable_warnings(test_boot_status)
     set_tests_properties(test_boot_status PROPERTIES LABELS "win32;cpu")
+    # Pure work-area clamp/centering geometry and headless visibility decisions.
+    blackwall_add_test(test_window_geometry tests/test_window_geometry.cpp)
+    blackwall_enable_warnings(test_window_geometry)
+    set_tests_properties(test_window_geometry PROPERTIES LABELS "win32;cpu")
     # I277: the last-N shim result ring behind the first-chance fault tracer,
     # and the SEH wrapper that prints it on the second pass of a fault a guest
     # handler let through. The ring is held against the inert and the armed
