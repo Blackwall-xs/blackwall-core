@@ -725,6 +725,83 @@ jobs:
           path: linux-sanitizers-ctest.log
           if-no-files-found: warn
 
+  # Issue #1231: the device-free Windows runtime, loader and shim targets run
+  # with no sanitizer in build-and-test, where an out-of-bounds or
+  # use-after-free can only show up as a hard crash on a real title run. This
+  # job configures its own build tree with the MSVC address sanitizer
+  # (/fsanitize=address), builds a bounded named list of those targets and
+  # runs them under ASan, uploading the log as an artifact even on failure. It
+  # is a separate job and a separate build directory, so build-and-test keeps
+  # its configure flags, behaviour and timing, and it is a non-required check
+  # until one clean run is recorded.
+  sanitizers-windows:
+    name: Windows ASan (device-free runtime, loader and shim targets)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #1080: the docs-only fast path classifier lives in the shared
+      # composite action; the allowlist is in tools/classify_docs_only.py.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        uses: ./.github/actions/classify-docs-only
+
+      - name: Configure MSVC x64 environment
+        if: steps.changes.outputs.docs_only != 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake with ASan
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          cmake -S . -B build-sanitize-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_FLAGS="/fsanitize=address" \
+            -DCMAKE_CXX_FLAGS="/fsanitize=address" \
+            -DCMAKE_EXE_LINKER_FLAGS="/fsanitize=address"
+
+      - name: Build the device-free runtime, loader and shim targets with ASan
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          cmake --build build-sanitize-win --target \
+            test_boot_status \
+            test_frame_log \
+            test_pe_loader \
+            test_import_router \
+            test_pe_mapper_contracts \
+            test_d3d12_xs_abi \
+            test_xgameruntime_abi
+
+      - name: Run the device-free targets under ASan
+        if: steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        env:
+          ASAN_OPTIONS: "abort_on_error=1:detect_leaks=0:halt_on_error=1"
+        run: |
+          set -o pipefail
+          asan_runtime_dir="$(dirname "$(command -v cl.exe)")"
+          export PATH="${asan_runtime_dir}:${PATH}"
+          status=0
+          ctest --test-dir build-sanitize-win \
+            -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' \
+            --output-on-failure --verbose 2>&1 \
+            | tee windows-sanitizers-ctest.log || status=$?
+          exit "$status"
+
+      - name: Keep the Windows sanitizer log
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-sanitizers-log
+          path: windows-sanitizers-ctest.log
+          if-no-files-found: warn
+
   # Hardware GPU lane 1 of 2 (issue #570, extended by issue #743): manual
   # trigger only. Runner requirements: a self-hosted Windows x64 host with a
   # D3D12-capable hardware adapter, the D3D12 Agility SDK runtime where the
