@@ -26,6 +26,7 @@
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
+#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/runtime/av_trace.h"
@@ -2690,6 +2691,208 @@ int RunPipelineCacheDescStatsProbe() {
     return 0;
 }
 
+
+#if defined(_WIN32)
+// Issue #1226: the root-binding promotion wired into the bindless table path on
+// live WARP devices. A one-register table is promoted to a root descriptor and
+// a draw under that signature still renders; a multi-register table falls back
+// to the descriptor table; and with the switch off no plan is built and the
+// promotion counters stay zero.
+int RunRootBindingPromotionWarpProbe() {
+    std::string saved_switch;
+    const char* existing = std::getenv("BLACKWALL_ROOT_BINDING_PROMOTION");
+    const bool had_switch = existing != nullptr;
+    if (had_switch) saved_switch = existing;
+    _putenv_s("BLACKWALL_ROOT_BINDING_PROMOTION", "1");
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.PreferWarp = 1;
+    uint64_t dev = 0;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &dev), 0);
+    SX_CHECK(dev != 0);
+
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(dev, &native), 0);
+    SX_CHECK(native != nullptr);
+    auto* host_device = static_cast<ID3D12Device*>(native);
+
+    // A buffer the one-register table names. Its bytes are not read by the
+    // triangle shader; the draw only proves the promoted signature renders.
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = 256;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buffer = nullptr;
+    SX_CHECK(SUCCEEDED(host_device->CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(&buffer))));
+    SX_CHECK(buffer != nullptr);
+    const uint64_t buffer_va = buffer->GetGPUVirtualAddress();
+    SX_CHECK(buffer_va != 0);
+    SX_CHECK_EQ(D3D12XboxRegisterResourceRange(dev, buffer, buffer_va, 256), 0);
+
+    D3D12XBOX_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 4;
+    heap_desc.ShaderVisible = 1;
+    uint64_t view_heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(dev, &heap_desc, &view_heap), 0);
+
+    std::vector<uint8_t> window(64, 0);
+    {
+        const uint32_t kind = 3u;  // constant buffer
+        std::memcpy(window.data() + 0, &kind, 4);
+        std::memcpy(window.data() + 8, &buffer_va, 8);
+        const uint64_t size = 256ull;
+        std::memcpy(window.data() + 16, &size, 8);
+    }
+    uint32_t staged = 0;
+    SX_CHECK_EQ(D3D12XboxStageConsoleDescriptorTable(
+                    dev, view_heap, 0u, window.data(), 64u, 64u, 0u,
+                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 256u, &staged),
+                0);
+    SX_CHECK_EQ(staged, 1u);
+
+    // One-register constant-buffer table: promoted to a root descriptor at its
+    // own slot.
+    D3D12XBOX_ROOT_PARAMETER_DESC one_table{};
+    one_table.Kind = D3D12XBOX_ROOT_PARAMETER_KIND_TABLE;
+    one_table.RangeType = D3D12XBOX_DESCRIPTOR_RANGE_CBV;
+    one_table.HeapType = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    one_table.ShaderRegister = 0;
+    one_table.RegisterSpace = 0;
+    one_table.BaseDescriptor = 0;
+    one_table.NumDescriptors = 1;
+    D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC sig_desc{};
+    sig_desc.NumParameters = 1;
+    sig_desc.Parameters = &one_table;
+    uint64_t rs = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(dev, &sig_desc, &rs), 0);
+
+    const std::string vs_src = R"(
+        struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };
+        VSOut main(uint vid : SV_VertexID) {
+            float2 p[3] = { float2(0.0, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7) };
+            float4 c[3] = { float4(0.8, 0.4, 1.0, 1.0), float4(0.4, 0.2, 0.9, 1.0),
+                            float4(0.2, 0.8, 0.9, 1.0) };
+            VSOut o;
+            o.pos = float4(p[vid], 0.0, 1.0);
+            o.col = c[vid];
+            return o;
+        }
+    )";
+    const std::string ps_src = R"(
+        struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR0; };
+        float4 main(PSIn i) : SV_TARGET { return i.col; }
+    )";
+    std::vector<uint8_t> vs_dxbc, ps_dxbc;
+    SX_CHECK(blackwall::CompileHlslToDxbc(vs_src, "main", "vs_5_0", vs_dxbc).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(ps_src, "main", "ps_5_0", ps_dxbc).ok());
+    D3D12XBOX_GRAPHICS_PSO_DESC pso_desc{};
+    pso_desc.RootSignatureHandle = rs;
+    pso_desc.VS = {vs_dxbc.data(), vs_dxbc.size()};
+    pso_desc.PS = {ps_dxbc.data(), ps_dxbc.size()};
+    pso_desc.RtvFormat = 28u;
+    uint64_t pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &pso_desc, &pso), 0);
+
+    SX_CHECK_EQ(D3D12XboxSetRootTable(dev, rs, 0u, view_heap, 0u, 1u), 0);
+    D3D12XBOX_ROOT_BINDING_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(dev, &stats), 0);
+    SX_CHECK_EQ(stats.RootBindingsPromoted, uint64_t{1});
+    SX_CHECK_EQ(stats.RootBindingsFallback, uint64_t{0});
+
+    uint64_t first = 0, second = 0;
+    SX_CHECK_EQ(D3D12XboxRenderWithPipelineState(dev, pso, 64u, 64u, 3u, nullptr, &first), 0);
+    SX_CHECK_EQ(D3D12XboxRenderWithPipelineState(dev, pso, 64u, 64u, 3u, nullptr, &second), 0);
+    SX_CHECK(first != 0);
+    SX_CHECK_EQ(first, second);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(dev, &stats), 0);
+    SX_CHECK(stats.DrawsApplied >= uint64_t{2});
+
+    // A multi-register table is left unchanged on the descriptor-table path.
+    D3D12XBOX_ROOT_PARAMETER_DESC two_table = one_table;
+    two_table.NumDescriptors = 2;
+    D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC two_desc{};
+    two_desc.NumParameters = 1;
+    two_desc.Parameters = &two_table;
+    uint64_t rs_two = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(dev, &two_desc, &rs_two), 0);
+    std::vector<uint8_t> window_two(128, 0);
+    std::memcpy(window_two.data(), window.data(), window.size());
+    std::memcpy(window_two.data() + 64, window.data(), window.size());
+    SX_CHECK_EQ(D3D12XboxStageConsoleDescriptorTable(
+                    dev, view_heap, 0u, window_two.data(), 128u, 64u, 0u,
+                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 256u, &staged),
+                0);
+    SX_CHECK_EQ(D3D12XboxSetRootTable(dev, rs_two, 0u, view_heap, 0u, 2u), 0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(dev, &stats), 0);
+    SX_CHECK_EQ(stats.RootBindingsPromoted, uint64_t{1});
+    SX_CHECK_EQ(stats.RootBindingsFallback, uint64_t{1});
+
+    SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, pso), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(dev, rs), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(dev, rs_two), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(dev, view_heap), 0);
+    SX_CHECK_EQ(D3D12XboxUnregisterResourceRange(dev, buffer), 0);
+    buffer->Release();
+    host_device->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(dev), 0);
+
+    // Switch off: no plan is built and both counters stay zero.
+    _putenv_s("BLACKWALL_ROOT_BINDING_PROMOTION", "0");
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS off_params{};
+    off_params.PreferWarp = 1;
+    uint64_t off_dev = 0;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&off_params, &off_dev), 0);
+    void* off_native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(off_dev, &off_native), 0);
+    auto* off_host = static_cast<ID3D12Device*>(off_native);
+    ID3D12Resource* off_buffer = nullptr;
+    SX_CHECK(SUCCEEDED(off_host->CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(&off_buffer))));
+    const uint64_t off_va = off_buffer->GetGPUVirtualAddress();
+    SX_CHECK_EQ(D3D12XboxRegisterResourceRange(off_dev, off_buffer, off_va, 256), 0);
+    uint64_t off_heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(off_dev, &heap_desc, &off_heap), 0);
+    std::memcpy(window.data() + 8, &off_va, 8);
+    SX_CHECK_EQ(D3D12XboxStageConsoleDescriptorTable(
+                    off_dev, off_heap, 0u, window.data(), 64u, 64u, 0u,
+                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 256u, &staged),
+                0);
+    uint64_t off_rs = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(off_dev, &sig_desc, &off_rs), 0);
+    SX_CHECK_EQ(D3D12XboxSetRootTable(off_dev, off_rs, 0u, off_heap, 0u, 1u), 0);
+    D3D12XBOX_ROOT_BINDING_STATS off_stats{};
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(off_dev, &off_stats), 0);
+    SX_CHECK_EQ(off_stats.RootBindingsPromoted, uint64_t{0});
+    SX_CHECK_EQ(off_stats.RootBindingsFallback, uint64_t{0});
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(off_dev, off_rs), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(off_dev, off_heap), 0);
+    SX_CHECK_EQ(D3D12XboxUnregisterResourceRange(off_dev, off_buffer), 0);
+    off_buffer->Release();
+    off_host->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(off_dev), 0);
+
+    if (had_switch) {
+        _putenv_s("BLACKWALL_ROOT_BINDING_PROMOTION", saved_switch.c_str());
+    } else {
+        _putenv_s("BLACKWALL_ROOT_BINDING_PROMOTION", "");
+    }
+
+    std::cout << "[test_d3d12_xs_abi] #1226: one-register table promoted and drawn, "
+                 "multi-register table fell back, and switch off kept counters zero\n";
+    return 0;
+}
+#endif
+
 int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
@@ -3198,6 +3401,7 @@ int main() {
     if (RunResidencyPriorityWarpProbe() != 0) return 1;
     if (RunCopyShapeCompatibilityWarpProbe() != 0) return 1;
     if (RunResolveValidationWarpProbe() != 0) return 1;
+    if (RunRootBindingPromotionWarpProbe() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName

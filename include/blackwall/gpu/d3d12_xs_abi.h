@@ -2087,6 +2087,11 @@ typedef struct D3D12XBOX_ROOT_BINDING_STATS {
     // Both stay zero while BLACKWALL_TABLE_INDIRECTION_METADATA is off.
     uint64_t TableMetadataBound;
     uint64_t TableMetadataRefused;
+    // Issue #1226: one-register table binds promoted to a root descriptor and
+    // table binds left on the descriptor-table path. Both stay zero while
+    // BLACKWALL_ROOT_BINDING_PROMOTION is off.
+    uint64_t RootBindingsPromoted;
+    uint64_t RootBindingsFallback;
 } D3D12XBOX_ROOT_BINDING_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingStats(

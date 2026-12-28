@@ -56,6 +56,7 @@
 #include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/mip_residency_guard.h"
 #include "blackwall/gpu/residency_policy.h"
+#include "blackwall/gpu/root_binding.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_digest_diagnostics.h"
 #include "blackwall/gpu/pipeline_pool.h"
@@ -542,6 +543,10 @@ struct RootParameterBinding {
     // parameter is bound at. Zero while the switch is off or the plan refused
     // the table.
     uint64_t metadata_gpu_address = 0;
+    // Issue #1226: true when this table parameter was promoted to a root
+    // descriptor, with the GPU address the root descriptor binds.
+    bool promoted = false;
+    uint64_t promoted_gpu_address = 0;
 #if defined(_WIN32)
     ID3D12Resource* metadata_buffer = nullptr;
 #endif
@@ -581,6 +586,9 @@ struct RootSignatureEntry {
     // BLACKWALL_TABLE_INDIRECTION_METADATA is off, the signature names no
     // table, or the host's 64-DWORD budget had no room for the extra parameter.
     int32_t table_indirection_param_idx = -1;
+    // Issue #1226: per console parameter, true when its one-register table was
+    // promoted to a root descriptor in the host signature.
+    std::vector<uint8_t> promoted_params;
     std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remap;
     std::vector<RootParameterBinding> bindings;
 #if defined(_WIN32)
@@ -624,6 +632,10 @@ struct DescriptorHeapEntry {
     // of a run that did not arm the mirror, which is why every use below is
     // behind a check.
     std::unique_ptr<blackwall::gpu::DescriptorMirror> mirror;
+    // Issue #1226: the host GPU address each console descriptor slot names, so
+    // a one-register table binding can be promoted to a root descriptor. Zero
+    // for a slot no staged view has filled.
+    std::vector<uint64_t> slot_gpu_address;
 #if defined(_WIN32)
     ID3D12DescriptorHeap* native = nullptr;
     ~DescriptorHeapEntry() {
@@ -34332,6 +34344,46 @@ static uint32_t RootParameterCost(uint32_t kind, uint32_t num_32bit_values) {
     }
 }
 
+// Issue #1226: the descriptor class of a console descriptor-table parameter, so
+// the direct root-signature binding planner can decide whether its table is a
+// one-register promotion candidate. A sampler table has no root descriptor form.
+static bool TableRangeReflectedClass(uint32_t range_type,
+                                     blackwall::gpu::rootbinding::ReflectedClass& out) {
+    using blackwall::gpu::rootbinding::ReflectedClass;
+    switch (range_type) {
+        case D3D12XBOX_DESCRIPTOR_RANGE_CBV: out = ReflectedClass::kCbv; return true;
+        case D3D12XBOX_DESCRIPTOR_RANGE_SRV: out = ReflectedClass::kSrv; return true;
+        case D3D12XBOX_DESCRIPTOR_RANGE_UAV: out = ReflectedClass::kUav; return true;
+        case D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER: out = ReflectedClass::kSampler; return true;
+        default: return false;
+    }
+}
+
+// One table parameter as the planner's reflected binding: its register range
+// span is the descriptor count. A constant-buffer table is a root descriptor
+// candidate; an SRV or UAV table is left on the descriptor-table path because
+// its descriptor may be a typed buffer or a texture, neither of which has a
+// root descriptor form. A table whose range spans more than one descriptor, or
+// a sampler table, is refused by the planner and kept on the table path.
+static blackwall::gpu::rootbinding::ReflectedBinding ReflectedBindingForTable(
+    uint32_t range_type, uint32_t space, uint32_t base_register, uint32_t count,
+    uint32_t visibility) {
+    using blackwall::gpu::rootbinding::ReflectedBinding;
+    using blackwall::gpu::rootbinding::ReflectedClass;
+    using blackwall::gpu::rootbinding::ReflectedViewShape;
+    ReflectedBinding binding;
+    if (!TableRangeReflectedClass(range_type, binding.cls)) binding.cls = ReflectedClass::kCbv;
+    binding.space = space;
+    binding.base_register = base_register;
+    binding.count = count;
+    binding.visibility = visibility;
+    binding.byte_size = 1;
+    binding.view_shape = binding.cls == ReflectedClass::kCbv
+                             ? ReflectedViewShape::kConstantBuffer
+                             : ReflectedViewShape::kTypedBuffer;
+    return binding;
+}
+
 // The register class a parameter binds into, and the register window it covers,
 // so that two parameters of one signature cannot claim the same register. A
 // bindless table claims the registers its entry count spans, because that is
@@ -34623,6 +34675,39 @@ int32_t D3D12XboxCreateBindlessRootSignature(
         return -1;
     }
 
+    // Issue #1226: a one-register non-sampler table parameter is a promotion
+    // candidate for a root descriptor its own slot hosts. The plan is built
+    // only when the switch is armed; with it off every table keeps its
+    // descriptor-table parameter and no plan is asked for. Each promotion adds
+    // one DWORD to the signature budget because a root descriptor costs two
+    // where a table costs one.
+    std::vector<uint8_t> promoted_params(desc->NumParameters, 0u);
+    if (blackwall::gpu::rootbinding::RootBindingPromotionEnabled()) {
+        uint32_t current_cost = plan.Cost;
+        for (uint32_t i = 0; i < desc->NumParameters; ++i) {
+            const D3D12XBOX_ROOT_PARAMETER_DESC& p = desc->Parameters[i];
+            if (p.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_TABLE ||
+                p.RangeType != D3D12XBOX_DESCRIPTOR_RANGE_CBV) {
+                continue;
+            }
+            if (p.NumDescriptors != 1u || current_cost + 1u > D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+                continue;
+            }
+            blackwall::gpu::rootbinding::PromotionOptions options;
+            options.enabled = true;
+            options.reserved_cost_dwords = current_cost - 1u;
+            const blackwall::gpu::rootbinding::ReflectedBinding binding =
+                ReflectedBindingForTable(p.RangeType, p.RegisterSpace, p.ShaderRegister,
+                                         p.NumDescriptors, p.Visibility);
+            const blackwall::gpu::rootbinding::PromotionPlan promotion =
+                blackwall::gpu::rootbinding::PlanRootBindingPromotion(&binding, 1u, options);
+            if (promotion.promoted.size() == 1u) {
+                promoted_params[i] = 1u;
+                current_cost += 1u;
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = DeviceTable().find(device_handle);
     if (it == DeviceTable().end()) {
@@ -34671,6 +34756,19 @@ int32_t D3D12XboxCreateBindlessRootSignature(
                 cp.Descriptor.RegisterSpace = p.RegisterSpace;
                 break;
             case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE: {
+                // Issue #1226: a promoted one-register table is a root
+                // descriptor of the same class at the same host slot.
+                if (promoted_params[i] != 0u) {
+                    cp.ParameterType =
+                        p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_CBV
+                            ? D3D12_ROOT_PARAMETER_TYPE_CBV
+                            : (p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_SRV
+                                   ? D3D12_ROOT_PARAMETER_TYPE_SRV
+                                   : D3D12_ROOT_PARAMETER_TYPE_UAV);
+                    cp.Descriptor.ShaderRegister = p.ShaderRegister;
+                    cp.Descriptor.RegisterSpace = p.RegisterSpace;
+                    break;
+                }
                 D3D12_DESCRIPTOR_RANGE range{};
                 range.RangeType = p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER
                                       ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
@@ -34753,6 +34851,7 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     entry->bindless = true;
     entry->uses_descriptor_table = plan.NumTables > 0u;
     entry->table_indirection_param_idx = metadata_param_idx;
+    entry->promoted_params = promoted_params;
     entry->remap = remaps;
     entry->bindings.resize(remaps.size());
     entry->uav0_param_idx = plan.FirstUavRootDescriptor == 0xFFFFFFFFu
@@ -34903,6 +35002,45 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
     b.table_gpu_handle =
         gpu_start + static_cast<uint64_t>(host_base_descriptor) * heap.increment;
     dev.root_binding_stats.TablesBound += 1;
+
+    // Issue #1226: decide whether this table binding is promoted to a root
+    // descriptor. A one-register table with a host GPU address reaches the
+    // promoted root bind its signature parameter was built for; a
+    // multi-register table, a sampler or any refusal falls through unchanged to
+    // the descriptor-table bind. With the switch off no plan is built and the
+    // counters stay zero.
+    const bool signature_promoted =
+        root_param_index < rs.promoted_params.size() &&
+        rs.promoted_params[root_param_index] != 0u;
+    const uint64_t slot_address =
+        base_descriptor < heap.slot_gpu_address.size()
+            ? heap.slot_gpu_address[base_descriptor]
+            : 0u;
+    b.promoted = false;
+    b.promoted_gpu_address = 0;
+    if (blackwall::gpu::rootbinding::RootBindingPromotionEnabled()) {
+        blackwall::gpu::rootbinding::PromotionOptions options;
+        options.enabled = true;
+        const blackwall::gpu::rootbinding::ReflectedBinding binding =
+            ReflectedBindingForTable(r.RangeType, r.RegisterSpace, r.ShaderRegister,
+                                     num_descriptors, 0u);
+        const blackwall::gpu::rootbinding::PromotionPlan promotion =
+            blackwall::gpu::rootbinding::PlanRootBindingPromotion(&binding, 1u, options);
+        if (promotion.promoted.size() == 1u && signature_promoted && slot_address != 0u) {
+            b.promoted = true;
+            b.promoted_gpu_address = slot_address;
+            dev.root_binding_stats.RootBindingsPromoted += 1;
+        } else {
+            dev.root_binding_stats.RootBindingsFallback += 1;
+        }
+    } else if (signature_promoted && slot_address != 0u) {
+        // A signature built while the switch was on keeps its root-descriptor
+        // parameter, so it still binds the promoted address without building a
+        // plan or moving a counter.
+        b.promoted = true;
+        b.promoted_gpu_address = slot_address;
+    }
+
     // Issue #772: publish the table's indirection metadata. The plan names the
     // root parameter the metadata buffer binds at, and the host parameter the
     // signature reserved for it has to be that same slot. With the switch off
@@ -35106,6 +35244,43 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                 }
                 break;
             case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE: {
+                // Issue #1226: a promoted one-register table is published as a
+                // root descriptor at its own slot instead of a descriptor table.
+                if (b.promoted && b.promoted_gpu_address != 0u) {
+                    switch (r.RangeType) {
+                        case D3D12XBOX_DESCRIPTOR_RANGE_CBV:
+                            if (compute) {
+                                cmd->SetComputeRootConstantBufferView(slot,
+                                                                      b.promoted_gpu_address);
+                            } else {
+                                cmd->SetGraphicsRootConstantBufferView(slot,
+                                                                       b.promoted_gpu_address);
+                            }
+                            break;
+                        case D3D12XBOX_DESCRIPTOR_RANGE_SRV:
+                            if (compute) {
+                                cmd->SetComputeRootShaderResourceView(slot,
+                                                                      b.promoted_gpu_address);
+                            } else {
+                                cmd->SetGraphicsRootShaderResourceView(slot,
+                                                                       b.promoted_gpu_address);
+                            }
+                            break;
+                        case D3D12XBOX_DESCRIPTOR_RANGE_UAV:
+                            NoteUavBindingAddress(b.promoted_gpu_address);
+                            if (compute) {
+                                cmd->SetComputeRootUnorderedAccessView(slot,
+                                                                       b.promoted_gpu_address);
+                            } else {
+                                cmd->SetGraphicsRootUnorderedAccessView(slot,
+                                                                        b.promoted_gpu_address);
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                }
                 auto heap_it = dev.descriptor_heaps.find(b.heap_handle);
                 if (heap_it == dev.descriptor_heaps.end() || !heap_it->second->native) {
                     continue;  // the heap is gone; there is no window to name
@@ -35565,6 +35740,7 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
         entry->increment = 32;
     }
 
+    entry->slot_gpu_address.assign(desc->NumDescriptors, 0u);
     const uint64_t handle = dev.next_heap_handle++;
     dev.descriptor_heaps[handle] = std::move(entry);
     *out_heap_handle = handle;
@@ -35822,6 +35998,9 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(host_entry) * heap.increment;
     auto* const view_resource = static_cast<ID3D12Resource*>(resource);
+    // Issue #1226: the host GPU address this slot names, so a one-register
+    // table binding can promote it to a root descriptor.
+    uint64_t slot_address = 0;
 
     switch (decoded.kind) {
         case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
@@ -35851,6 +36030,7 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
                         location % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0u) {
                         d.BufferLocation = location;
                         d.SizeInBytes = static_cast<uint32_t>(size);
+                        slot_address = location;
                     }
                 }
             }
@@ -35898,6 +36078,9 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
             d.Buffer.NumElements = srv.num_elements;
             d.Buffer.StructureByteStride = srv.structure_stride;
             native_dev->CreateShaderResourceView(view_resource, &d, handle);
+            slot_address = view_resource != nullptr ? view_resource->GetGPUVirtualAddress() +
+                                                          resource_offset
+                                                    : 0u;
             break;
         }
         case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess: {
@@ -35919,10 +36102,16 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
                 d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             }
             native_dev->CreateUnorderedAccessView(view_resource, nullptr, &d, handle);
+            slot_address = view_resource != nullptr ? view_resource->GetGPUVirtualAddress() +
+                                                          resource_offset
+                                                    : 0u;
             break;
         }
         default:
             return -1;
+    }
+    if (entry < heap.slot_gpu_address.size()) {
+        heap.slot_gpu_address[entry] = slot_address;
     }
     if (heap.mirror) {
         heap.mirror->CommitWrite(entry);

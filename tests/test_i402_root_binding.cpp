@@ -1516,6 +1516,79 @@ void TestTheDefaultCapIsThirtyTwoMebibytes() {
     CHECK_EQ(pool.cached_bytes(), 0u);
 }
 
+// Issue #1226: the shim's one-register table path feeds the same planner a
+// table parameter as one reflected binding: a one-register table is a single
+// promotion, a multi-register table is left on the descriptor-table path, and
+// with the switch off no binding is promoted.
+ReflectedBinding TableReflectedBinding(ReflectedClass cls, uint32_t space,
+                                       uint32_t base_register, uint32_t count) {
+    ReflectedBinding binding;
+    binding.cls = cls;
+    binding.space = space;
+    binding.base_register = base_register;
+    binding.count = count;
+    binding.byte_size = 1;
+    binding.view_shape = cls == ReflectedClass::kCbv
+                             ? ReflectedViewShape::kConstantBuffer
+                             : ReflectedViewShape::kStructuredBuffer;
+    return binding;
+}
+
+void TestOneRegisterTableBindingProducesOnePromotion() {
+    PromotionOptions options;
+    options.enabled = true;
+    const ReflectedBinding table =
+        TableReflectedBinding(ReflectedClass::kSrv, 0, 4, 1);
+    const PromotionPlan plan = PlanRootBindingPromotion(&table, 1, options);
+    CHECK_EQ(plan.promoted.size(), 1u);
+    CHECK_EQ(plan.promoted[0].root_parameter, 0u);
+    CHECK_EQ(static_cast<uint32_t>(plan.promoted[0].cls),
+             static_cast<uint32_t>(ReflectedClass::kSrv));
+    CHECK_EQ(plan.promoted[0].space, 0u);
+    CHECK_EQ(plan.promoted[0].shader_register, 4u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions.size()), 1u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kPromoted));
+    CHECK_EQ(plan.cost_dwords, kRootDescriptorCostDwords);
+}
+
+void TestMultiRegisterTableBindingFallsBackToTheTable() {
+    PromotionOptions options;
+    options.enabled = true;
+    const ReflectedBinding table =
+        TableReflectedBinding(ReflectedClass::kCbv, 0, 0, 4);
+    const PromotionPlan plan = PlanRootBindingPromotion(&table, 1, options);
+    CHECK_EQ(plan.promoted.size(), 0u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions.size()), 1u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kRangeNotSingle));
+    CHECK_EQ(plan.cost_dwords, 0u);
+}
+
+void TestTableBindingWithSwitchOffStaysOnTheTable() {
+    PromotionOptions options;
+    options.enabled = false;
+    const ReflectedBinding table =
+        TableReflectedBinding(ReflectedClass::kCbv, 0, 2, 1);
+    const PromotionPlan plan = PlanRootBindingPromotion(&table, 1, options);
+    CHECK_EQ(plan.promoted.size(), 0u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions.size()), 1u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kDisabled));
+    CHECK_EQ(plan.cost_dwords, 0u);
+}
+
+void TestSamplerTableNeverPromotes() {
+    PromotionOptions options;
+    options.enabled = true;
+    const ReflectedBinding table =
+        TableReflectedBinding(ReflectedClass::kSampler, 0, 0, 1);
+    const PromotionPlan plan = PlanRootBindingPromotion(&table, 1, options);
+    CHECK_EQ(plan.promoted.size(), 0u);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kSampler));
+}
+
 }  // namespace
 
 int main() {
@@ -1532,6 +1605,10 @@ int main() {
     TestLiftReflectionBecomesPromotionInput();
     TestEmptyAndNullInputs();
     TestLiftReflectionDerivesAlreadyRootFromLayout();
+    TestOneRegisterTableBindingProducesOnePromotion();
+    TestMultiRegisterTableBindingFallsBackToTheTable();
+    TestTableBindingWithSwitchOffStaysOnTheTable();
+    TestSamplerTableNeverPromotes();
 
     // Same-list pending writes and the cached promoted bindings.
     TestPendingWriteOverlapAtEveryBoundary();
