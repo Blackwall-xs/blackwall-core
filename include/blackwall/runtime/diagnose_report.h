@@ -151,6 +151,9 @@ struct BootReportInfo {
     std::string fault_code;         // the report's own "0x%08X" text or empty
     uint32_t fault_code_value = 0;  // the same code as a number, 0 when none
     std::string fault;              // the first fault line, empty when none
+    // Issue #1208: the last boot stage mark the report carried, empty when the
+    // document was written before the member existed.
+    std::string last_stage;
     bool device_lost = false;
     std::string device_lost_reason;
     // Issue #834: the boot report's presented frame count and maximum-frames

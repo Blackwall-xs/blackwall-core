@@ -30,6 +30,7 @@
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
@@ -788,6 +789,9 @@ void TestCleanSyntheticBootThroughRunner() {
     }
     SX_REQUIRE(saw_inspect);
     SX_REQUIRE(saw_guest);
+    // Issue #1208: a clean run reports its final stage mark.
+    SX_REQUIRE(report.last_stage == "first present");
+    SX_REQUIRE(Contains(text, "\"last_stage\": \"first present\""));
     // No package name, package path, binary directory or guest address.
     SX_REQUIRE(!Contains(text, "default_boot_probe"));
     SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
@@ -1752,6 +1756,9 @@ void TestFaultedSyntheticGuestThroughRunner() {
         if (stage.stage == "map") saw_map = true;
     }
     SX_REQUIRE(saw_map);
+    // Issue #1208: the synthetic guest fault reports the stage reached.
+    SX_REQUIRE(!report.last_stage.empty());
+    SX_REQUIRE(Contains(text, "\"last_stage\":"));
     // Issue #925: the crash path flushes the live evidence session after the
     // crash evidence record is written, naming the crash class and the fault
     // line; the record fails no_fatal_fault naming the crash class.
@@ -1797,6 +1804,8 @@ void TestFaultedSyntheticGuestThroughRunner() {
     SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=no"));
     SX_REQUIRE(child_report.frames.presented == 0);
     SX_REQUIRE(child_report.frames.refused == 0);
+    // Issue #1208: the child path's final stage mark is the bounded wait.
+    SX_REQUIRE(child_report.last_stage == "wait");
     SX_REQUIRE(!Contains(child_text, "fault_probe"));
     SX_REQUIRE(!Contains(child_text, "140000000"));
     SX_REQUIRE(!Contains(child_text, "0x14"));
@@ -3286,8 +3295,49 @@ void TestVersionOutputThroughRunner() {
 
 }  // namespace
 
+// Issue #1208: the last completed boot stage is additive, tolerated absent by
+// the reader and filled from the live mark on the fault path.
+void TestLastStageInBootReport() {
+    BootReport report = CleanReportFixture();
+    report.last_stage = "first state";
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    SX_REQUIRE(Contains(json, "\"last_stage\": \"first state\""));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(parsed.last_stage == "first state");
+
+    // An older document without the member parses unchanged, with the stage
+    // empty, and a wrong type is refused.
+    const std::string older = ReplaceOnce(
+        json, "  \"last_stage\": \"first state\",\n", "");
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(older, &parsed, &error));
+    SX_REQUIRE(parsed.last_stage.empty());
+    const std::string wrong_type =
+        ReplaceOnce(json, "\"last_stage\": \"first state\"", "\"last_stage\": 7");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "last_stage"));
+
+    // The live mark reaches the report the crash observer writes.
+    const std::string path = TempPath("blackwall_boot_report_last_stage.json");
+    std::remove(path.c_str());
+    BootReport armed = CleanReportFixture();
+    blackwall::SetBootTraceStage("guest");
+    SX_REQUIRE(blackwall::CurrentBootTraceStage() == "guest");
+    blackwall::runtime::ArmBootReportForFault(path, armed);
+    blackwall::runtime::BootReportCrashObserver(CrashFaultInfo{0xC0000005u,
+                                                              blackwall::kGuestBase + 0x11u});
+    BootReport loaded;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(path), &loaded, &error));
+    SX_REQUIRE(loaded.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(loaded.last_stage == "guest");
+    blackwall::SetBootTraceStage("");
+    std::remove(path.c_str());
+}
+
 int main() {
     TestCleanReportRoundTrip();
+    TestLastStageInBootReport();
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();

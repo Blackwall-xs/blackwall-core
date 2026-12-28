@@ -161,4 +161,14 @@ void ReadBootTraceFixed(BootTraceFixedSnapshot* out);
 // returns. Empty when the trace is off or has recorded nothing.
 std::string FormatBootTrace();
 
+// Issue #1208: the last boot stage mark. The runner marks each boot stage
+// ("inspect", "prepare", "map", "guest", "spawn", "wait") as it starts and
+// the shim marks the first guest milestones ("first state", "first present"),
+// so a boot report written on any exit path can name the stage that was
+// reached. The mark lives in the same process-shared page the shim
+// observations use, so a shim DLL and the runner agree on one value even when
+// the trace itself is off. The text is bounded and never carries a path.
+void SetBootTraceStage(const char* stage);
+std::string CurrentBootTraceStage();
+
 }  // namespace blackwall

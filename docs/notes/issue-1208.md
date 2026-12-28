@@ -1,0 +1,28 @@
+# Doc notes for issue 1208
+
+[[entry]]
+title = diagnostics: record the last completed boot stage in the boot report on a fault
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-e
+order = 1208
+text <<BLACKWALL_TEXT
+- [x] **Diagnostics: record the last completed boot stage in the boot report on a fault ([Issue #1208](https://github.com/Blackwall-xs/blackwall-core/issues/1208), `n/boot-report-last-stage-on-fault`):** a faulted boot report named only its fault class and fault text, so a reader had to parse every logged stage to learn where the boot died. **The stage mark.** `SetBootTraceStage` and `CurrentBootTraceStage` (`include/blackwall/runtime/boot_trace.h`, `src/runtime/boot_trace.cpp`) keep one bounded stage string in the process-shared boot trace page, so the runner and the `d3d12_xs` shim read the same value even with the trace off; the runner resets it at the start of every boot, its stage timer marks `inspect`, `prepare`, `map`, `guest`, `spawn` and `wait`, and the shim marks `first state` on the first successful pipeline state creation and `first present` on the first presented frame. **The report member.** `BootReport::last_stage` (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`) is written as the additive `last_stage` member on every exit path, refreshed from the live mark by the boot report guard and by the armed crash observer before a fault is written; `ParseBootReportJson` reads it as an optional string so an older document without it parses unchanged and a wrong type is refused. **The diagnose reader.** `BootReportInfo::last_stage` (`include/blackwall/runtime/diagnose_report.h`, `src/runtime/diagnose_report.cpp`) carries the member from the parsed report into the diagnose JSON when present and prints it once in the readable Markdown `- Boot report:` line; an older fixture without the member keeps its earlier JSON and Markdown. **Tests and docs.** `tests/test_boot_report.cpp` covers the round trip, the absent member, the wrong type, the live mark on the crash-observer path, and the clean runner run reporting its final stage (`first present`) while the synthetic guest fault and the child path report the stage reached; `tests/test_diagnose_report.cpp` checks the member in JSON and its single Markdown print; `docs/SCHEMAS.md` and `tests/test_schema_docs.py` carry the additive member. Local Release MSVC x64 + Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON` built clean; `test_boot_report` and `test_diagnose_report` passed, the full `ctest --test-dir build --output-on-failure` with `BLACKWALL_PREFER_WARP=1` passed 100%, `python -m unittest discover -s tests -p "test_*.py"`, `python tools/check_gates.py G1 G2 G3 G4` and `python tools/generate_status.py --check` pass. Phase E stays 100% (10.0% weighted) and Total AAA Title Readiness stays 100.0% (35.0 + 25.0 + 15.0 + 15.0 + 10.0 = 100.0%). *(Phase E)*
+BLACKWALL_TEXT
+
+[[entry]]
+title = 2026-12-28 (Session, n/boot-report-last-stage-on-fault - last completed boot stage in the boot report, issue #1208)
+doc = docs/TIER3_PROGRESS.md
+section = tier3-progress/track-9
+order = 1208
+text <<BLACKWALL_TEXT
+- **2026-12-28 (Session, `n/boot-report-last-stage-on-fault` - last completed boot stage in the boot report, issue `#1208`):** a faulted boot report named only its fault class and fault text. `SetBootTraceStage`/`CurrentBootTraceStage` (`src/runtime/boot_trace.cpp`) keep one bounded stage mark in the process-shared trace page; the runner marks `inspect`, `prepare`, `map`, `guest`, `spawn` and `wait` and the shim marks `first state` and `first present`. `BootReport::last_stage` is written additively on every exit path and refreshed from the live mark by the boot report guard and the armed crash observer; the reader tolerates it absent. The diagnose reader carries it in JSON when present and prints it once in the Markdown `- Boot report:` line. Tests in `tests/test_boot_report.cpp` and `tests/test_diagnose_report.cpp` cover the round trip, the older document, the wrong type, the crash-observer path, the clean runner run's final stage and the synthetic guest fault stage; docs in `docs/SCHEMAS.md` and `tests/test_schema_docs.py`. No CTest target is added. *Honest gaps:* no retail title was run and `first state` marks the first created pipeline state rather than the first draw.
+BLACKWALL_TEXT
+
+[[entry]]
+title = Issue #1208: record the last completed boot stage in the boot report on a fault
+doc = docs/HANDOFF.md
+section = handoff/milestones
+order = 1208
+text <<BLACKWALL_TEXT
+* **Issue #1208 (`n/boot-report-last-stage-on-fault`):** `SetBootTraceStage`/`CurrentBootTraceStage` (`include/blackwall/runtime/boot_trace.h`, `src/runtime/boot_trace.cpp`) keep one bounded stage mark in the process-shared boot trace page, set by the runner's stage timer (`inspect`, `prepare`, `map`, `guest`, `spawn`, `wait`) and by the `d3d12_xs` shim (`first state`, `first present`). `BootReport::last_stage` is written additively as `last_stage` on every exit path and refreshed from the live mark by the boot report guard and the crash observer; `ParseBootReportJson` tolerates it absent. The diagnose reader carries it in JSON when present and prints it once in the Markdown `- Boot report:` line. Tests cover the round trip, older document, wrong type, crash-observer path, clean run final stage and synthetic guest fault; `docs/SCHEMAS.md` and `tests/test_schema_docs.py` carry the member. No CTest target is added. *Honest gaps:* no retail title was run and a clean run's final mark is the last milestone (`first present`) rather than a finished-stage name.
+BLACKWALL_TEXT

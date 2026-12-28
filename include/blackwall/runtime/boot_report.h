@@ -203,6 +203,11 @@ struct BootReport {
     std::string fault;
     // The exception code as 0x%08X, empty when no fault was recorded (null).
     std::string fault_code;
+    // Issue #1208: the last boot stage mark reached, written on every exit
+    // path ("inspect", "prepare", "map", "guest", "spawn", "wait", "first
+    // state", "first present"). Additive: an older document without the
+    // member parses with it empty.
+    std::string last_stage;
     bool device_lost = false;
     std::string device_lost_reason = "none";  // BootDeviceLostReasonName
     // Issue #768: emitted as `audio_silent_fallback` only when a fallback

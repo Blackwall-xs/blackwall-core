@@ -61,6 +61,9 @@ struct SharedTrace {
     char shim_file_status[72];
     char delay_load[260];
     char delay_load_status[16];
+    // Issue #1208: the last boot stage mark, shared so the shim and the runner
+    // read one value.
+    char boot_stage[48];
 };
 
 #if defined(_WIN32)
@@ -408,6 +411,21 @@ bool BootTraceEnabled() {
         g_enabled.store(state, std::memory_order_relaxed);
     }
     return state == 1;
+}
+
+void SetBootTraceStage(const char* stage) {
+    SharedTrace& shared = *SharedTracePage();
+    LockShared(shared);
+    CopyInto(shared.boot_stage, sizeof(shared.boot_stage), stage != nullptr ? stage : "");
+    UnlockShared(shared);
+}
+
+std::string CurrentBootTraceStage() {
+    SharedTrace& shared = *SharedTracePage();
+    LockShared(shared);
+    std::string stage = CopyOut(shared.boot_stage, sizeof(shared.boot_stage));
+    UnlockShared(shared);
+    return stage;
 }
 
 void SetBootTraceEnabled(bool enabled) {
