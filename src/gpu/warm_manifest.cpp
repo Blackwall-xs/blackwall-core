@@ -220,6 +220,20 @@ uint64_t PipelineDigest(const PipelineBookEntry& entry,
         hash = FoldU64(hash, entry.lift_options_digest);
         hash = FoldU64(hash, entry.shader_ir_digest);
     }
+    // Issue #1197: the recorded state-shape block words are folded only when
+    // the record carries any of them, so an older record keeps its digest.
+    const bool has_words = !entry.blend_words.empty() || !entry.rasterizer_words.empty() ||
+                           !entry.depth_stencil_words.empty() ||
+                           !entry.input_layout_words.empty();
+    if (has_words) {
+        const std::vector<uint32_t>* blocks[4] = {
+            &entry.blend_words, &entry.rasterizer_words, &entry.depth_stencil_words,
+            &entry.input_layout_words};
+        for (const std::vector<uint32_t>* words : blocks) {
+            const std::string text = PipelineBookEncodeStateWords(*words);
+            hash = FoldBytes(hash, text.data(), text.size());
+        }
+    }
     return hash;
 }
 
@@ -272,6 +286,21 @@ std::string PipelineLine(const PipelineRecord& record) {
                 " " + std::to_string(entry.sample_mask) + " " + std::to_string(entry.dsv_format) +
                 " " + Hex16(entry.lift_options_digest) + " " + Hex16(entry.shader_ir_digest);
     }
+    // Issue #1197: the recorded state-shape block words extend the record with
+    // four more fields when present, so a record without them keeps its line.
+    const bool has_words = !entry.blend_words.empty() || !entry.rasterizer_words.empty() ||
+                           !entry.depth_stencil_words.empty() ||
+                           !entry.input_layout_words.empty();
+    if (extended && has_words) {
+        const auto text_or_dash = [](const std::vector<uint32_t>& words) {
+            const std::string encoded = PipelineBookEncodeStateWords(words);
+            return encoded.empty() ? std::string("-") : encoded;
+        };
+        line += " " + text_or_dash(entry.blend_words) + " " +
+                text_or_dash(entry.rasterizer_words) + " " +
+                text_or_dash(entry.depth_stencil_words) + " " +
+                text_or_dash(entry.input_layout_words);
+    }
     return line;
 }
 
@@ -287,7 +316,9 @@ bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* o
 }
 
 bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
-    if ((fields.size() != 12 && fields.size() != 14 && fields.size() != 24) || fields[0] != "p") {
+    if ((fields.size() != 12 && fields.size() != 14 && fields.size() != 24 &&
+         fields.size() != 28) ||
+        fields[0] != "p") {
         return false;
     }
     if (!ParseHex16(fields[1], &out->key)) return false;
@@ -316,7 +347,7 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
     } else {
         entry.ps_blob = fields[11];
     }
-    if (fields.size() == 14 || fields.size() == 24) {
+    if (fields.size() == 14 || fields.size() == 24 || fields.size() == 28) {
         if (!ParseHex16(fields[12], &entry.cs_digest)) return false;
         if (fields[13] == "-") {
             entry.cs_blob.clear();
@@ -324,7 +355,7 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
             entry.cs_blob = fields[13];
         }
     }
-    if (fields.size() == 24) {
+    if (fields.size() == 24 || fields.size() == 28) {
         if (fields[14] == "-") {
             entry.rs_blob.clear();
         } else {
@@ -343,6 +374,19 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
         entry.dsv_format = static_cast<uint32_t>(value);
         if (!ParseHex16(fields[22], &entry.lift_options_digest)) return false;
         if (!ParseHex16(fields[23], &entry.shader_ir_digest)) return false;
+    }
+    if (fields.size() == 28) {
+        const auto read_words = [&fields](size_t index, std::vector<uint32_t>* words) {
+            if (fields[index] == "-") {
+                words->clear();
+                return true;
+            }
+            return PipelineBookDecodeStateWords(fields[index], words);
+        };
+        if (!read_words(24, &entry.blend_words)) return false;
+        if (!read_words(25, &entry.rasterizer_words)) return false;
+        if (!read_words(26, &entry.depth_stencil_words)) return false;
+        if (!read_words(27, &entry.input_layout_words)) return false;
     }
     return true;
 }

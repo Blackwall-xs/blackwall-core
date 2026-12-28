@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1833,7 +1834,7 @@ std::vector<uint8_t> MakeTestRootSignatureBytes() {
     desc.pParameters = nullptr;
     desc.NumStaticSamplers = 0;
     desc.pStaticSamplers = nullptr;
-    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ID3DBlob* blob = nullptr;
     ID3DBlob* errors = nullptr;
     const HRESULT hr =
@@ -2138,7 +2139,10 @@ void ThePreloadBuildsGraphicsHostPso() {
 
     auto write_graphics_book = [&root_sig, kGraphicsLift, kGraphicsIr](
                                    const std::string& dir, uint64_t key,
-                                   const PipelineBookHostIdentity* header, bool full_shape) {
+                                   const PipelineBookHostIdentity* header, bool full_shape,
+                                   const std::vector<uint32_t>* blend_words = nullptr,
+                                   const std::vector<uint32_t>* input_layout_words = nullptr,
+                                   bool tamper_blend_digest = false) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         const std::vector<uint8_t> vs = {'g', 'v', 's', '1'};
@@ -2171,11 +2175,32 @@ void ThePreloadBuildsGraphicsHostPso() {
         if (full_shape) {
             entry.topology = 3u;
             entry.sample_mask = 0xffffffffu;
-            entry.blend_state_hash = 0x1111ull;
-            entry.rasterizer_state_hash = 0x2222ull;
-            entry.depth_stencil_state_hash = 0x3333ull;
-            entry.input_layout_hash = 0x4444ull;
             entry.dsv_format = 45u;
+            if (blend_words != nullptr) {
+                // Issue #1197: a non-canonical blend and input layout recorded
+                // as flattened block words beside their digests.
+                entry.blend_words = *blend_words;
+                entry.blend_state_hash = PipelineBookStateShapeDigest(
+                    entry.blend_words.data(), entry.blend_words.size());
+                entry.rasterizer_words = std::vector<uint32_t>{0u, 1u, 0u, 0u, 0u, 0u, 1u,
+                                                               0u, 0u, 0u, 0u};
+                entry.rasterizer_state_hash = PipelineBookStateShapeDigest(
+                    entry.rasterizer_words.data(), entry.rasterizer_words.size());
+                entry.depth_stencil_words.assign(14u, 0u);
+                entry.depth_stencil_state_hash = PipelineBookStateShapeDigest(
+                    entry.depth_stencil_words.data(), entry.depth_stencil_words.size());
+                const std::vector<uint32_t> empty_layout{0u};
+                entry.input_layout_words =
+                    input_layout_words != nullptr ? *input_layout_words : empty_layout;
+                entry.input_layout_hash = PipelineBookStateShapeDigest(
+                    entry.input_layout_words.data(), entry.input_layout_words.size());
+                if (tamper_blend_digest) entry.blend_state_hash ^= 0x1ull;
+            } else {
+                entry.blend_state_hash = 0x1111ull;
+                entry.rasterizer_state_hash = 0x2222ull;
+                entry.depth_stencil_state_hash = 0x3333ull;
+                entry.input_layout_hash = 0x4444ull;
+            }
         }
         const std::string book_path =
             (std::filesystem::path(dir) / std::string(kPipelineBookFileName)).string();
@@ -2291,6 +2316,103 @@ void ThePreloadBuildsGraphicsHostPso() {
         SX_REQUIRE(stats.identity_refused == 0u);
         SX_REQUIRE(stats.host_pso_built == 0u);
         SX_REQUIRE(stats.host_pso_refused == 0u);
+        // Issue #1197: the partial description is counted, not silent.
+        SX_REQUIRE(stats.host_pso_partial_refused == 1u);
+        SX_REQUIRE(builds.load() == 0);
+    }
+
+    // Issue #1197: a non-canonical blend and input layout recorded as block
+    // words builds under the book key; the block digests verify against the
+    // rebuilt description and the canonical counters are unchanged.
+    {
+        TempDirectory temp("bw-preload-graphics-noncanonical");
+        const std::string dir = temp.path();
+        std::vector<uint32_t> blend_words(82u, 0u);
+        blend_words[2] = 1u;    // BlendEnable
+        blend_words[4] = 5u;    // SrcBlend = SRC_ALPHA
+        blend_words[5] = 6u;    // DestBlend = INV_SRC_ALPHA
+        blend_words[6] = 1u;    // BlendOp = ADD
+        blend_words[7] = 2u;    // SrcBlendAlpha = ONE
+        blend_words[8] = 1u;    // DestBlendAlpha = ZERO
+        blend_words[9] = 1u;    // BlendOpAlpha = ADD
+        blend_words[11] = 0xfu; // RenderTargetWriteMask
+        const std::vector<uint32_t> layout_words = {
+            1u, 'P', 'O', 'S', 'I', 'T', 'I', 'O', 'N', 0u, 0u, 6u, 0u, 0u, 0u, 0u};
+        SX_REQUIRE(write_graphics_book(dir, 0x114eull, &host, true, &blend_words,
+                                       &layout_words, false));
+        const std::vector<PipelineBookEntry> entries =
+            ReadPipelineBook((std::filesystem::path(dir) / std::string(kPipelineBookFileName))
+                                 .string());
+        SX_REQUIRE(entries.size() == 1u);
+        SX_REQUIRE(entries[0].HasGraphicsHostPsoDescription());
+        SX_REQUIRE(entries[0].blend_words == blend_words);
+        SX_REQUIRE(entries[0].input_layout_words == layout_words);
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        std::atomic<uint64_t> built_key{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds, &built_key](const PipelineBookEntry& entry) -> Status {
+            if (entry.blend_words.size() != 82u || entry.input_layout_words.size() != 16u ||
+                entry.rasterizer_words.size() != 11u || entry.depth_stencil_words.size() != 14u) {
+                return Status::Error(StatusCode::InvalidArgument, "block words missing");
+            }
+            const uint64_t blend = PipelineBookStateShapeDigest(entry.blend_words.data(),
+                                                                entry.blend_words.size());
+            const uint64_t raster = PipelineBookStateShapeDigest(entry.rasterizer_words.data(),
+                                                                 entry.rasterizer_words.size());
+            const uint64_t depth = PipelineBookStateShapeDigest(entry.depth_stencil_words.data(),
+                                                                entry.depth_stencil_words.size());
+            const uint64_t layout = PipelineBookStateShapeDigest(
+                entry.input_layout_words.data(), entry.input_layout_words.size());
+            if (blend != entry.blend_state_hash || raster != entry.rasterizer_state_hash ||
+                depth != entry.depth_stencil_state_hash || layout != entry.input_layout_hash) {
+                return Status::Error(StatusCode::ShaderError, "block digest mismatch");
+            }
+            built_key.store(entry.key);
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(stats.host_pso_refused == 0u);
+        SX_REQUIRE(stats.host_pso_partial_refused == 0u);
+        SX_REQUIRE(builds.load() == 1);
+        SX_REQUIRE(built_key.load() == 0x114eull);
+    }
+
+    // Issue #1197: a tampered block digest is refused before any host build
+    // and counted in host_pso_refused, leaving the state lifted only.
+    {
+        TempDirectory temp("bw-preload-graphics-tampered");
+        const std::string dir = temp.path();
+        std::vector<uint32_t> blend_words(82u, 0u);
+        blend_words[2] = 1u;
+        SX_REQUIRE(write_graphics_book(dir, 0x114full, &host, true, &blend_words, nullptr, true));
+        PipelineWorkerPool frame(2, 100);
+        std::atomic<int> builds{0};
+        PipelinePreloadSink sink;
+        sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
+        sink.build_host_pso = [&builds](const PipelineBookEntry& entry) -> Status {
+            if (PipelineBookStateShapeDigest(entry.blend_words.data(),
+                                             entry.blend_words.size()) !=
+                entry.blend_state_hash) {
+                return Status::Error(StatusCode::ShaderError, "tampered block digest");
+            }
+            builds.fetch_add(1);
+            return Status::Ok();
+        };
+        auto run = StartPipelineBookPreload(dir, frame, sink, PreloadMemoryFacts{}, host, 2);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 1u);
+        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.host_pso_built == 0u);
+        SX_REQUIRE(stats.host_pso_refused == 1u);
         SX_REQUIRE(builds.load() == 0);
     }
 
@@ -2329,12 +2451,16 @@ void ThePreloadBuildsGraphicsHostPso() {
     ID3D12RootSignature* native_rs = nullptr;
     ID3DBlob* vs_blob = nullptr;
     ID3DBlob* vs_errors = nullptr;
+    ID3DBlob* vs_pos_blob = nullptr;
+    ID3DBlob* vs_pos_errors = nullptr;
     ID3DBlob* ps_blob = nullptr;
     ID3DBlob* ps_errors = nullptr;
     const auto release_warp = [&]() {
         if (native_rs != nullptr) native_rs->Release();
         if (vs_blob != nullptr) vs_blob->Release();
         if (vs_errors != nullptr) vs_errors->Release();
+        if (vs_pos_blob != nullptr) vs_pos_blob->Release();
+        if (vs_pos_errors != nullptr) vs_pos_errors->Release();
         if (ps_blob != nullptr) ps_blob->Release();
         if (ps_errors != nullptr) ps_errors->Release();
         if (device != nullptr) device->Release();
@@ -2367,11 +2493,19 @@ void ThePreloadBuildsGraphicsHostPso() {
     }
     static const char kVsHlsl[] =
         "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0.0, 0.0, 0.0, 1.0); }";
+    static const char kVsPositionHlsl[] =
+        "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1.0); }";
     static const char kPsHlsl[] = "float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }";
     if (FAILED(D3DCompile(kVsHlsl, sizeof(kVsHlsl) - 1, nullptr, nullptr, nullptr, "main",
                           "vs_5_0", 0, 0, &vs_blob, &vs_errors)) ||
         vs_blob == nullptr) {
         skip_warp("vertex shader compile failed");
+        return;
+    }
+    if (FAILED(D3DCompile(kVsPositionHlsl, sizeof(kVsPositionHlsl) - 1, nullptr, nullptr,
+                          nullptr, "main", "vs_5_0", 0, 0, &vs_pos_blob, &vs_pos_errors)) ||
+        vs_pos_blob == nullptr) {
+        skip_warp("position vertex shader compile failed");
         return;
     }
     if (FAILED(D3DCompile(kPsHlsl, sizeof(kPsHlsl) - 1, nullptr, nullptr, nullptr, "main",
@@ -2390,9 +2524,27 @@ void ThePreloadBuildsGraphicsHostPso() {
     TempDirectory temp("bw-preload-graphics-warp");
     const std::string dir = temp.path();
     SX_REQUIRE(write_graphics_book(dir, 0x114dull, &host, true));
+    // Issue #1197: a second entry carries a non-canonical blend and input
+    // layout as recorded block words.
+    std::vector<uint32_t> noncanonical_blend(82u, 0u);
+    noncanonical_blend[2] = 1u;
+    noncanonical_blend[4] = 5u;
+    noncanonical_blend[5] = 6u;
+    noncanonical_blend[6] = 1u;
+    noncanonical_blend[7] = 2u;
+    noncanonical_blend[8] = 1u;
+    noncanonical_blend[9] = 1u;
+    noncanonical_blend[10] = 5u;  // D3D12_LOGIC_OP_NOOP
+    noncanonical_blend[11] = 0xfu;
+    const std::vector<uint32_t> noncanonical_layout = {
+        1u, 'P', 'O', 'S', 'I', 'T', 'I', 'O', 'N', 0u, 0u, 6u, 0u, 0u, 0u, 0u};
+    SX_REQUIRE(write_graphics_book(dir, 0x114eull, &host, true, &noncanonical_blend,
+                                   &noncanonical_layout, false));
     PipelineWorkerPool frame(2, 100);
     std::atomic<int> warp_builds{0};
     std::atomic<int> warp_failures{0};
+    std::vector<uint64_t> warp_built_keys;
+    std::mutex warp_built_mutex;
     PipelinePreloadSink warp_sink;
     warp_sink.compile = [](const PipelineBookEntry&) { return Status::Ok(); };
     warp_sink.build_host_pso = [&](const PipelineBookEntry& entry) -> Status {
@@ -2401,13 +2553,47 @@ void ThePreloadBuildsGraphicsHostPso() {
         }
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = native_rs;
-        desc.VS.pShaderBytecode = vs_blob->GetBufferPointer();
-        desc.VS.BytecodeLength = vs_blob->GetBufferSize();
+        const bool has_layout = !entry.input_layout_words.empty() &&
+                                entry.input_layout_words.size() == 16u;
+        if (has_layout) {
+            desc.VS.pShaderBytecode = vs_pos_blob->GetBufferPointer();
+            desc.VS.BytecodeLength = vs_pos_blob->GetBufferSize();
+        } else {
+            desc.VS.pShaderBytecode = vs_blob->GetBufferPointer();
+            desc.VS.BytecodeLength = vs_blob->GetBufferSize();
+        }
         desc.PS.pShaderBytecode = ps_blob->GetBufferPointer();
         desc.PS.BytecodeLength = ps_blob->GetBufferSize();
-        desc.BlendState.AlphaToCoverageEnable = FALSE;
-        desc.BlendState.IndependentBlendEnable = FALSE;
-        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        if (!entry.blend_words.empty()) {
+            if (entry.blend_words.size() != 82u ||
+                PipelineBookStateShapeDigest(entry.blend_words.data(),
+                                             entry.blend_words.size()) !=
+                    entry.blend_state_hash) {
+                return Status::Error(StatusCode::ShaderError, "blend digest mismatch");
+            }
+            D3D12_BLEND_DESC& blend = desc.BlendState;
+            blend.AlphaToCoverageEnable = entry.blend_words[0] != 0 ? TRUE : FALSE;
+            blend.IndependentBlendEnable = entry.blend_words[1] != 0 ? TRUE : FALSE;
+            for (UINT rt = 0; rt < 8u; ++rt) {
+                const size_t base = 2u + static_cast<size_t>(rt) * 10u;
+                D3D12_RENDER_TARGET_BLEND_DESC& target = blend.RenderTarget[rt];
+                target.BlendEnable = entry.blend_words[base] != 0 ? TRUE : FALSE;
+                target.LogicOpEnable = entry.blend_words[base + 1u] != 0 ? TRUE : FALSE;
+                target.SrcBlend = static_cast<D3D12_BLEND>(entry.blend_words[base + 2u]);
+                target.DestBlend = static_cast<D3D12_BLEND>(entry.blend_words[base + 3u]);
+                target.BlendOp = static_cast<D3D12_BLEND_OP>(entry.blend_words[base + 4u]);
+                target.SrcBlendAlpha = static_cast<D3D12_BLEND>(entry.blend_words[base + 5u]);
+                target.DestBlendAlpha = static_cast<D3D12_BLEND>(entry.blend_words[base + 6u]);
+                target.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(entry.blend_words[base + 7u]);
+                target.LogicOp = static_cast<D3D12_LOGIC_OP>(entry.blend_words[base + 8u]);
+                target.RenderTargetWriteMask =
+                    static_cast<UINT8>(entry.blend_words[base + 9u] & 0xffu);
+            }
+        } else {
+            desc.BlendState.AlphaToCoverageEnable = FALSE;
+            desc.BlendState.IndependentBlendEnable = FALSE;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
         desc.SampleMask = entry.sample_mask;
         desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -2420,6 +2606,28 @@ void ThePreloadBuildsGraphicsHostPso() {
         desc.NumRenderTargets = 1;
         desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(entry.rtv_format);
         desc.SampleDesc.Count = entry.sample_count;
+        std::string semantic_name;
+        D3D12_INPUT_ELEMENT_DESC element{};
+        if (has_layout) {
+            const std::vector<uint32_t>& words = entry.input_layout_words;
+            if (words[0] != 1u ||
+                PipelineBookStateShapeDigest(words.data(), words.size()) !=
+                    entry.input_layout_hash) {
+                return Status::Error(StatusCode::ShaderError, "input layout digest mismatch");
+            }
+            for (size_t at = 1u; at < 9u; ++at) {
+                semantic_name.push_back(static_cast<char>(words[at]));
+            }
+            element.SemanticName = semantic_name.c_str();
+            element.SemanticIndex = words[10];
+            element.Format = static_cast<DXGI_FORMAT>(words[11]);
+            element.InputSlot = words[12];
+            element.AlignedByteOffset = words[13];
+            element.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(words[14]);
+            element.InstanceDataStepRate = words[15];
+            desc.InputLayout.pInputElementDescs = &element;
+            desc.InputLayout.NumElements = 1u;
+        }
         ID3D12PipelineState* pso = nullptr;
         const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
         if (FAILED(hr) || pso == nullptr) {
@@ -2428,6 +2636,10 @@ void ThePreloadBuildsGraphicsHostPso() {
                                  "WARP graphics host PSO creation refused");
         }
         pso->Release();
+        {
+            std::lock_guard<std::mutex> lock(warp_built_mutex);
+            warp_built_keys.push_back(entry.key);
+        }
         warp_builds.fetch_add(1);
         return Status::Ok();
     };
@@ -2435,13 +2647,19 @@ void ThePreloadBuildsGraphicsHostPso() {
         auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, host, 2);
         run->Wait();
         const PipelinePreloadStats stats = run->Stats();
-        SX_REQUIRE(stats.admitted == 1u);
-        SX_REQUIRE(stats.preloaded == 1u);
+        SX_REQUIRE(stats.admitted == 2u);
+        SX_REQUIRE(stats.preloaded == 2u);
         SX_REQUIRE(stats.identity_refused == 0u);
-        SX_REQUIRE(stats.host_pso_built == 1u);
+        SX_REQUIRE(stats.host_pso_built == 2u);
         SX_REQUIRE(stats.host_pso_refused == 0u);
-        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(stats.host_pso_partial_refused == 0u);
+        SX_REQUIRE(warp_builds.load() == 2);
         SX_REQUIRE(warp_failures.load() == 0);
+        SX_REQUIRE(warp_built_keys.size() == 2u);
+        SX_REQUIRE(std::find(warp_built_keys.begin(), warp_built_keys.end(), 0x114dull) !=
+                   warp_built_keys.end());
+        SX_REQUIRE(std::find(warp_built_keys.begin(), warp_built_keys.end(), 0x114eull) !=
+                   warp_built_keys.end());
     }
     {
         PipelineBookHostIdentity other = host;
@@ -2449,9 +2667,9 @@ void ThePreloadBuildsGraphicsHostPso() {
         auto run = StartPipelineBookPreload(dir, frame, warp_sink, PreloadMemoryFacts{}, other, 2);
         run->Wait();
         const PipelinePreloadStats stats = run->Stats();
-        SX_REQUIRE(stats.identity_refused == 1u);
+        SX_REQUIRE(stats.identity_refused == 2u);
         SX_REQUIRE(stats.host_pso_built == 0u);
-        SX_REQUIRE(warp_builds.load() == 1);
+        SX_REQUIRE(warp_builds.load() == 2);
         SX_REQUIRE(warp_failures.load() == 0);
     }
     release_warp();

@@ -1197,6 +1197,11 @@ void TheBookHeaderAndStateShapeRoundTrip() {
     extended.lift_options_digest = 0x777788889999aaaaull;
     extended.shader_ir_digest = 0xbbbbccccddddeeeeull;
     extended.rs_blob = PipelineBookRootSignatureBlobName(extended.root_signature_digest);
+    // Issue #1197: the recorded state-shape block words round-trip too.
+    extended.blend_words = {0u, 1u, 0xfeedfaceu};
+    extended.rasterizer_words = {2u, 3u, 4u};
+    extended.depth_stencil_words = {5u, 6u};
+    extended.input_layout_words = {1u, 'P', 'O', 'S', 0u};
     SX_REQUIRE(extended.HasStateShape());
     SX_REQUIRE(extended.HasLiftCertificate());
     SX_REQUIRE(AppendPipelineBook(book_path, extended));
@@ -1234,6 +1239,10 @@ void TheBookHeaderAndStateShapeRoundTrip() {
     SX_REQUIRE(back.lift_options_digest == extended.lift_options_digest);
     SX_REQUIRE(back.shader_ir_digest == extended.shader_ir_digest);
     SX_REQUIRE(back.rs_blob == extended.rs_blob);
+    SX_REQUIRE(back.blend_words == extended.blend_words);
+    SX_REQUIRE(back.rasterizer_words == extended.rasterizer_words);
+    SX_REQUIRE(back.depth_stencil_words == extended.depth_stencil_words);
+    SX_REQUIRE(back.input_layout_words == extended.input_layout_words);
     SX_REQUIRE(back.HasStateShape());
     SX_REQUIRE(back.HasLiftCertificate());
     SX_REQUIRE(!back.HasComputeHostPsoDescription());
@@ -1331,6 +1340,20 @@ void TheGraphicsHostPsoDescriptionNeedsEveryField() {
     SX_REQUIRE(digest == PipelineBookStateShapeDigest(words, 3u));
     const uint32_t other_words[] = {1u, 2u, 4u};
     SX_REQUIRE(PipelineBookStateShapeDigest(other_words, 3u) != digest);
+    // Issue #1197: the block words encode to eight hex digits each and decode
+    // back in order; a malformed text is refused.
+    {
+        const std::vector<uint32_t> block = {0u, 1u, 0xfeedfaceu};
+        const std::string encoded = PipelineBookEncodeStateWords(block);
+        SX_REQUIRE(encoded == "0000000000000001feedface");
+        std::vector<uint32_t> decoded;
+        SX_REQUIRE(PipelineBookDecodeStateWords(encoded, &decoded));
+        SX_REQUIRE(decoded == block);
+        SX_REQUIRE(PipelineBookEncodeStateWords({}).empty());
+        std::vector<uint32_t> ignored;
+        SX_REQUIRE(!PipelineBookDecodeStateWords("0000000", &ignored));
+        SX_REQUIRE(!PipelineBookDecodeStateWords("0000000z", &ignored));
+    }
 
     {
         PipelineBookEntry depth_only = entry;
@@ -1580,6 +1603,63 @@ void TheWarmupRecordsAndSkipsRefusedStates() {
     SX_REQUIRE(clean_verify.mismatched == 0u);
 }
 
+// Issue #1197: the warm manifest carries the recorded state-shape block words
+// in its extended pipeline record and verifies the record unchanged.
+void TheManifestCarriesTheStateShapeBlockWords() {
+    TempDirectory temp("bw-manifest-shape-words");
+    const std::string root = temp.path();
+    const std::string book_path =
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string();
+    const std::vector<uint8_t> vs_bytes = {'g', 'v', 's', '1'};
+    const uint64_t vs_digest = blackwall::HashShaderBytes(vs_bytes.data(), vs_bytes.size());
+    const std::vector<uint8_t> rs_bytes = {0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4};
+    const uint64_t rs_digest = blackwall::HashShaderBytes(rs_bytes.data(), rs_bytes.size());
+    PipelineBookEntry entry;
+    entry.key = 0x1197ull;
+    entry.kind = "graphics";
+    entry.vs_digest = vs_digest;
+    entry.vs_blob = PipelineBookShaderBlobName(vs_digest);
+    entry.root_signature_digest = rs_digest;
+    entry.rs_blob = PipelineBookRootSignatureBlobName(rs_digest);
+    entry.shader_bytes = 64u;
+    entry.rtv_format = 28u;
+    entry.sample_count = 1u;
+    entry.topology = 3u;
+    entry.sample_mask = 0xffffffffu;
+    entry.dsv_format = 45u;
+    entry.blend_words = {0u, 1u, 0xfeedfaceu};
+    entry.blend_state_hash = PipelineBookStateShapeDigest(
+        entry.blend_words.data(), entry.blend_words.size());
+    entry.rasterizer_words = {2u, 3u};
+    entry.rasterizer_state_hash = PipelineBookStateShapeDigest(
+        entry.rasterizer_words.data(), entry.rasterizer_words.size());
+    entry.depth_stencil_words = {4u};
+    entry.depth_stencil_state_hash = PipelineBookStateShapeDigest(
+        entry.depth_stencil_words.data(), entry.depth_stencil_words.size());
+    entry.input_layout_words = {0u};
+    entry.input_layout_hash = PipelineBookStateShapeDigest(
+        entry.input_layout_words.data(), entry.input_layout_words.size());
+    entry.lift_options_digest = 0x55ull;
+    entry.shader_ir_digest = 0x66ull;
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / entry.vs_blob).string(),
+                          std::string(vs_bytes.begin(), vs_bytes.end())));
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / entry.rs_blob).string(),
+                          std::string(rs_bytes.begin(), rs_bytes.end())));
+    SX_REQUIRE(AppendPipelineBook(book_path, entry));
+    const WarmManifestBuildResult built = BuildWarmManifest(root);
+    SX_REQUIRE(built.ok);
+    const std::string manifest = ReadText(built.path);
+    SX_REQUIRE(manifest.find(PipelineBookEncodeStateWords(entry.blend_words)) !=
+               std::string::npos);
+    SX_REQUIRE(manifest.find(PipelineBookEncodeStateWords(entry.input_layout_words)) !=
+               std::string::npos);
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.mismatched == 0u);
+    SX_REQUIRE(verify.skipped == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -1588,6 +1668,7 @@ int main() {
     TheBookHeaderAndStateShapeRoundTrip();
     TheManifestCoversTheRootSignatureBlobAndHeader();
     TheGraphicsHostPsoDescriptionNeedsEveryField();
+    TheManifestCarriesTheStateShapeBlockWords();
     TheRefusalJournalRoundTripsAndBoundsItsReason();
     TheWarmupRecordsAndSkipsRefusedStates();
     VerifyReportsMismatchAndMissingWithoutDeleting();
