@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "blackwall/gpu/device_class.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 
@@ -90,8 +91,17 @@ std::shared_ptr<PipelinePreloadRun> StartPreloadRunWithIdentity(
     const std::filesystem::path directory(book_directory);
     const std::vector<PipelineBookEntry> book =
         ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
+    // Issue #1229: the refusal journal beside the book is read under this
+    // build's translator identity. A record of another identity is stale and
+    // ignored, so the state is retried; a matching state is skipped by the
+    // plan and counted as refused-previously. The run keeps the journal alive
+    // while its workers record any new refusal.
+    auto refusals = std::make_shared<PipelineRefusalJournal>(
+        WarmCacheRefusalJournalPath(book_directory),
+        blackwall::rdna2::CurrentTranslatorIdentity().digest);
+    refusals->Load();
     return PipelinePreloadRun::Start(book, known_bad, compile, &ceiling, {}, workers,
-                                     &frame_gate, identity, build_host_pso);
+                                     &frame_gate, identity, build_host_pso, refusals);
 }
 
 }  // namespace
@@ -206,6 +216,18 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
         (directory / std::string(kPipelineJournalFileName)).string());
     const std::vector<PipelineBookEntry> book =
         ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
+    // Issue #1229: the refusal journal beside the book remembers states this
+    // translator identity failed to lift or translate. The explicit reset
+    // option clears the records so every state is retried; otherwise the
+    // matching records skip those states before the compile is called.
+    auto refusals = std::make_shared<PipelineRefusalJournal>(
+        WarmCacheRefusalJournalPath(options.book_directory),
+        blackwall::rdna2::CurrentTranslatorIdentity().digest);
+    if (options.reset_refusal_journal) {
+        refusals->Reset();
+    } else {
+        refusals->Load();
+    }
     const uint32_t shard_count = options.shard_count == 0 ? 1u : options.shard_count;
     const std::vector<PipelineBookEntry> shard =
         WarmupShard(book, options.shard_index, shard_count);
@@ -247,8 +269,10 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
         return Status::Ok();
     };
 
-    summary.report =
-        WarmPipelineShard(shard, pool, options.dry_run ? nullptr : compile, &ceiling, &frame_gate);
+    summary.report = WarmPipelineShard(shard, pool, options.dry_run ? nullptr : compile, &ceiling,
+                                       &frame_gate, refusals.get());
+    summary.refused_previously = summary.report.refused_previously;
+    summary.refusal_records = static_cast<uint64_t>(refusals->Records().size());
     // The final ceiling line: what the ceiling actually admitted, deferred and
     // stopped on, so a caller that embeds the warm-up sees the outcome and not
     // only the plan printed before any admission.

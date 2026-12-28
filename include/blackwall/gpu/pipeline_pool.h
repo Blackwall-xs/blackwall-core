@@ -248,6 +248,107 @@ private:
     PipelineFaultedListStats stats_;
 };
 
+// Issue #1229: the refusal journal. A state whose preload lift or translation
+// fails is not remembered today, so every warm preload retries it and spends
+// first-frame budget on a cost that cannot succeed until the translator
+// changes. The journal is an additive record beside the warm book and the
+// manifest, keyed on the translator identity digest and the state digest, and
+// carrying the failure class, a bounded reason string that holds only names,
+// counts and codes, and the number of times that state was refused. A preload
+// entry that matches a record for the same translator identity is skipped and
+// counted in `refused_previously` instead of retried; a changed translator
+// identity makes the old records stale and the state is retried. The journal
+// is a versioned text document with a header, a count and byte length, the
+// base-16 record lines and an FNV-1a checksum, the same shape as the faulted
+// list, so a torn, truncated or over-cap file is refused and counted.
+inline constexpr std::string_view kPipelineRefusalJournalFileName = "pipeline-refusals.txt";
+inline constexpr uint32_t kMaxPipelineRefusalRecords = 256;
+inline constexpr uint32_t kMaxPipelineRefusalReasonChars = 96;
+
+enum class PipelineRefusalClass : uint8_t {
+    kNone = 0,
+    kLiftFailed = 1,   // the translator refused the shader
+    kMissingBlob = 2,  // the recorded shader blob is absent or unreadable
+    kOther = 3,
+};
+
+// "none", "lift_failed", "missing_blob" or "other".
+const char* PipelineRefusalClassName(PipelineRefusalClass refusal_class) noexcept;
+// The failure class a failed status names: IoError is a missing blob, every
+// other failure is a lift failure of the translator.
+PipelineRefusalClass PipelineRefusalClassFromCode(StatusCode code) noexcept;
+// True when `reason` holds at most kMaxPipelineRefusalReasonChars characters
+// and every character is one of the bounded reason set (letters, digits and
+// the separators '_', '-', '.', ':' and '='), so a reason can carry names,
+// counts and codes but no path, message text or title string.
+bool IsSafePipelineRefusalReason(std::string_view reason) noexcept;
+// Replaces every character outside the bounded reason set and truncates to the
+// maximum length; an empty reason becomes "unspecified".
+std::string SanitizePipelineRefusalReason(std::string_view reason);
+// The bounded reason for a failed status: the failure class name and the
+// status code name, never the status message text.
+std::string PipelineRefusalReasonFromStatus(const Status& status);
+
+struct PipelineRefusalRecord {
+    uint64_t translator_identity = 0;
+    uint64_t state_digest = 0;
+    PipelineRefusalClass failure_class = PipelineRefusalClass::kNone;
+    std::string reason;
+    uint32_t count = 0;
+};
+
+struct PipelineRefusalJournalStats {
+    uint64_t loaded = 0;          // records read from a valid journal under this identity
+    uint64_t stale = 0;           // records of another translator identity ignored on load
+    uint64_t skipped = 0;         // journal files refused (torn, truncated, bad checksum, over-cap)
+    uint64_t written = 0;         // atomic replaces that succeeded
+    uint64_t evicted = 0;         // oldest records dropped to make room at the cap
+    uint64_t write_failures = 0;  // atomic replaces that failed
+};
+
+// One refusal journal on disk: at most `cap` records in insertion order,
+// oldest first, each keyed on translator identity and state digest. Load reads
+// the file and keeps only the records whose translator identity equals this
+// journal's; a record of another identity is stale and counted, and a file
+// whose header, count, record lines or checksum do not hold is refused and
+// counted. Record increments the count of an existing matching record or
+// appends a new one (evicting the oldest at the cap) and writes the file
+// atomically. Reset clears the records and removes the file. The journal is
+// safe to share between threads.
+class PipelineRefusalJournal {
+public:
+    PipelineRefusalJournal() = default;
+    PipelineRefusalJournal(std::string path, uint64_t translator_identity,
+                           uint32_t cap = kMaxPipelineRefusalRecords);
+
+    bool Load();
+    bool Save();
+    bool Record(uint64_t state_digest, PipelineRefusalClass failure_class,
+                std::string_view reason);
+    bool Reset();
+
+    bool Find(uint64_t state_digest, PipelineRefusalRecord* out = nullptr) const;
+    std::vector<PipelineRefusalRecord> Records() const;
+    PipelineRefusalJournalStats Stats() const;
+    const std::string& path() const noexcept { return path_; }
+    uint64_t translator_identity() const noexcept { return translator_identity_; }
+    uint32_t cap() const noexcept { return cap_; }
+    bool armed() const noexcept { return !path_.empty(); }
+
+private:
+    mutable std::mutex mutex_;
+    std::string path_;
+    uint64_t translator_identity_ = 0;
+    uint32_t cap_ = kMaxPipelineRefusalRecords;
+    std::vector<PipelineRefusalRecord> records_;
+    PipelineRefusalJournalStats stats_;
+};
+
+// Issue #1229: clears the refusal journal beside the book in `directory`.
+// True when the file was removed or was not present; false when no directory
+// was named or the removal failed.
+bool ResetPipelineRefusalJournal(const std::string& directory);
+
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
 // ---------------------------------------------------------------------------
@@ -1646,6 +1747,10 @@ struct WarmupReport {
     // before the ceiling charged them or anything was submitted. They load on
     // demand and are not failures; the named stop is `memory-reserve`.
     uint64_t refused_by_memory_gate = 0;
+    // Issue #1229: entries the refusal journal already names for this
+    // translator identity, skipped before the compile is called. They are
+    // counted as not warmed, never as failures.
+    uint64_t refused_previously = 0;
     PreloadStopReason preload_stop = PreloadStopReason::kNone;
 };
 
@@ -1666,7 +1771,8 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
                                WarmStartPreloadCeiling* ceiling = nullptr,
-                               PipelineFrameGate* frame_gate = nullptr);
+                               PipelineFrameGate* frame_gate = nullptr,
+                               PipelineRefusalJournal* refusals = nullptr);
 
 // ---------------------------------------------------------------------------
 // Issue #576: the in-run preload of recorded pipeline states at device creation
@@ -1719,6 +1825,9 @@ struct PipelinePreloadStats {
     // Issue #932: states the plan refused because the compile gate's
     // free-memory admission refused their compile size; included in `refused`.
     uint64_t refused_by_memory_gate = 0;
+    // Issue #1229: states the refusal journal already names for this
+    // translator identity; included in `refused`.
+    uint64_t refused_previously = 0;
     // Issue #1107: states the plan refused because the book header names
     // another host; included in `refused`. Zero when the book has no header.
     uint64_t identity_refused = 0;
@@ -1769,7 +1878,8 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
                                         const std::function<bool()>& cancelled = {},
                                         PipelineFrameGate* frame_gate = nullptr,
                                         PipelinePreloadIdentity identity =
-                                            PipelinePreloadIdentity::kUnchecked);
+                                            PipelinePreloadIdentity::kUnchecked,
+                                        const PipelineRefusalJournal* refusals = nullptr);
 
 // One in-run preload: the plan, the submission of its admitted states to the
 // pool's workers, and the live counters. `Start` never waits for a worker, so
@@ -1805,7 +1915,8 @@ public:
         uint32_t workers = kDefaultPipelineWorkers,
         PipelineFrameGate* frame_gate = nullptr,
         PipelinePreloadIdentity identity = PipelinePreloadIdentity::kUnchecked,
-        const std::function<Status(const PipelineBookEntry&)>& build_host_pso = {});
+        const std::function<Status(const PipelineBookEntry&)>& build_host_pso = {},
+        std::shared_ptr<PipelineRefusalJournal> refusals = {});
 
     // Stops the plan at the next state it has not admitted yet; the plan is
     // built synchronously inside Start, so after Start returns this latches the

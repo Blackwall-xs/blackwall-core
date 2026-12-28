@@ -794,6 +794,73 @@ a faulted key bad at `Await` with zero compile calls on the next run instance,
 a clean pipeline never added, and the loaded, skipped and written counters
 across the scripted sequence.
 
+## Refusal journal for states that failed to lift or translate
+
+Issue #1229. A state whose warm preload lift or translation fails is remembered
+beside the pipeline book and the manifest in `pipeline-refusals.txt`, so the
+next warm preload skips it instead of spending first-frame budget on a cost
+that cannot succeed until the translator changes. The file is additive and
+bookkeeping: a build with no refusal records, and a book with no refusal
+journal beside it, read exactly as they did before, and the manifest builder
+treats the journal as one of Blackwall's own bookkeeping files rather than a
+foreign file. `WarmCacheRefusalJournalPath` names it inside the book
+directory.
+
+Each record is keyed on the translator identity digest and the state digest,
+and carries the failure class (`lift_failed`, `missing_blob`, `other`), a
+bounded reason string of at most 96 characters, and the number of times the
+state was refused. The reason carries only names, counts and codes: the
+sanitizer keeps letters, digits and the separators `_`, `-`, `.`, `:` and `=`
+and replaces anything else, and a reason built from a failing status is only
+the failure class name and the status code name (`lift_failed:ShaderError`),
+never the status message text. The journal is a versioned text document with
+the same shape as the faulted list:
+
+```
+# Blackwall pipeline refusal journal v1
+entries 1 59
+0000000000001229 1229aaaa00000001 1 2 23 lift_failed:ShaderError
+checksum 0000000000000000
+```
+
+The header names the format, `entries` states the record count and the total
+record-line bytes, each record line is six space-separated fields (state
+digest in sixteen lower-case hex digits, translator identity digest in sixteen
+lower-case hex digits, failure class, refusal count, reason length and the
+reason), and `checksum` is the FNV-1a digest over the lines between the header
+and the checksum line. A load validates the header, the checksum, the count,
+the record bytes and the cap; a torn, truncated, checksum-failed or over-cap
+file is refused, counted as `skipped`, and nothing in it is loaded. At most
+`kMaxPipelineRefusalRecords` (256) records are held, in insertion order, with
+the oldest evicted at the cap, and every write replaces the file atomically
+through the shared retry policy.
+
+The warm preload loop (`PlanPipelinePreload`, `PipelinePreloadRun::Start` in
+`include/blackwall/gpu/pipeline_pool.h`, `src/gpu/pipeline_pool.cpp`) is handed
+the journal loaded under the current translator identity
+(`CurrentTranslatorIdentity().digest`). An entry matching a record for the same
+translator identity and state digest is skipped before the ceiling, memory gate
+or compile sink is asked, counted in `refused_previously` and included in
+`refused`, so the preload entry counts still add up to `unique`. A preload
+whose lift fails writes one record with the failure class and bounded reason;
+recording the same state again increments its count. A changed translator
+identity makes the old records stale: load ignores them and counts them in
+`stale`, so the state is retried. A record for another state digest never
+matches this state. The offline warm-up (`WarmPipelineBook`,
+`src/gpu/pipeline_warmup.cpp`) reads the same journal and reports
+`refused_previously` and `refusal_records` on its summary.
+
+The explicit reset is `WarmupOptions::reset_refusal_journal`, which clears the
+journal beside the book before the warm-up reads it, and
+`ResetPipelineRefusalJournal(directory)` / `PipelineRefusalJournal::Reset()`,
+which remove the file so every state is retried. The journal is checked in
+`tests/test_i532_warm_manifest.cpp` (round trip, reason bounds, stale identity,
+mismatched digest, reset, and the manifest accepting a book with and without
+refusal records) and `tests/test_d3d12_pipeline_worker_pool.cpp` (a synthetic
+book entry that fails to lift writes one record, a second preload with the
+same identity skips it and increments `refused_previously`, a changed identity
+retries, and the reset clears the records).
+
 ### Device-lost compile failure attribution
 
 Issue #838 makes the failure accounting device-lost aware. A pooled compile
