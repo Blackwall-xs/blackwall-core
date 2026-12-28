@@ -17,6 +17,7 @@
 #include "blackwall/loader/title_thread_attach.h"
 #include "blackwall/runtime/hle_api.h"
 #include "blackwall/runtime/boot_status.h"
+#include "blackwall/runtime/window_geometry.h"
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -1123,11 +1124,65 @@ bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
 
 }  // namespace
 
+namespace {
+
+static_assert(runtime::kWindowDefaultCoord == CW_USEDEFAULT);
+static_assert(runtime::kShowHide == SW_HIDE);
+static_assert(runtime::kShowMinimize == SW_MINIMIZE);
+static_assert(runtime::kShowMinNoActive == SW_SHOWMINNOACTIVE);
+static_assert(runtime::kShowForceMinimize == SW_FORCEMINIMIZE);
+
+bool GuestWindowHeadless() {
+    return runtime::IsHeadlessEnvValue(std::getenv("BLACKWALL_HEADLESS"));
+}
+
+void AdjustGuestTopLevelWindow(DWORD& style, int& x, int& y, int& width, int& height,
+                               HWND parent) {
+    if (parent != nullptr || (style & WS_CHILD) != 0) return;
+    const bool headless = GuestWindowHeadless();
+    style = static_cast<DWORD>(
+        runtime::AdjustTopLevelWindowStyle(static_cast<uint32_t>(style), headless,
+                                           static_cast<uint32_t>(WS_VISIBLE)));
+    RECT work{};
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) return;
+    const int orig_w = width;
+    const int orig_h = height;
+    const runtime::WindowPlacement fit = runtime::FitWindowToWorkArea(
+        x, y, width, height, runtime::WindowRect{work.left, work.top, work.right, work.bottom});
+    if (!fit.adjusted) return;
+    x = fit.x;
+    y = fit.y;
+    width = fit.width;
+    height = fit.height;
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] clamped guest window %dx%d -> %dx%d at (%d,%d) "
+                      "(work=%ldx%ld headless=%d)\n",
+                      orig_w, orig_h, width, height, x, y,
+                      static_cast<long>(work.right - work.left),
+                      static_cast<long>(work.bottom - work.top), headless ? 1 : 0);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+}
+
+BOOL WINAPI GuestShowWindow(HWND window, int cmd_show) {
+    if (runtime::ShouldSuppressWindowShow(GuestWindowHeadless(), window != nullptr, cmd_show)) {
+        return IsWindowVisible(window);
+    }
+    return ShowWindow(window, cmd_show);
+}
+
+}  // namespace
+
 // Guest window-title overrides so guest-created or guest-updated host windows
 // display Blackwall's own title instead of the guest's internal window name.
 HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name,
                                  DWORD style, int x, int y, int width, int height,
                                  HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    AdjustGuestTopLevelWindow(style, x, y, width, height, parent);
     const HWND window = CreateWindowExA(ex_style, class_name, kBlackwallTitle, style, x, y, width,
                                         height, parent, menu, instance, param);
     if (window == nullptr) {
@@ -1147,6 +1202,7 @@ HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR windo
 HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name,
                                  DWORD style, int x, int y, int width, int height,
                                  HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    AdjustGuestTopLevelWindow(style, x, y, width, height, parent);
     const HWND window = CreateWindowExW(ex_style, class_name, kBlackwallTitleWide, style, x, y,
                                         width, height, parent, menu, instance, param);
     if (window == nullptr) {
@@ -1550,6 +1606,7 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"RegisterClassExA", reinterpret_cast<void*>(&GuestRegisterClassExA)},
         {"CreateWindowExA", reinterpret_cast<void*>(&GuestCreateWindowExA)},
         {"CreateWindowExW", reinterpret_cast<void*>(&kCreateWindowExW)},
+        {"ShowWindow", reinterpret_cast<void*>(&GuestShowWindow)},
         {"SetWindowTextA", reinterpret_cast<void*>(&kSetWindowTextA)},
         {"SetWindowTextW", reinterpret_cast<void*>(&kSetWindowTextW)},
         // A module the runner mapped itself is not in the host loader's module

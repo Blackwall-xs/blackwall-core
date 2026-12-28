@@ -71,6 +71,7 @@
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/boot_status.h"
+#include "blackwall/runtime/window_geometry.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -20811,13 +20812,7 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 // interactive mode and 1 for a headless run. A headless run still needs the
 // window for its swap chain, so the window is created hidden instead of shown.
 bool PresentWindowHiddenByEnvironment() {
-    const char* value = std::getenv("BLACKWALL_HEADLESS");
-    if (value == nullptr || *value == '\0') return false;
-    std::string lower(value);
-    for (char& c : lower) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return lower == "1" || lower == "true" || lower == "on" || lower == "yes";
+    return blackwall::runtime::IsHeadlessEnvValue(std::getenv("BLACKWALL_HEADLESS"));
 }
 
 DWORD WINAPI PresentWindowThread(void* param) {
@@ -20838,12 +20833,34 @@ DWORD WINAPI PresentWindowThread(void* param) {
     RegisterClassExA(&wc);
 
     const bool hidden = PresentWindowHiddenByEnvironment();
-    RECT rc{0, 0, 1280, 720};
+    int client_w = 1280;
+    int client_h = 720;
+    int win_x = CW_USEDEFAULT;
+    int win_y = CW_USEDEFAULT;
+    RECT work = {};
+    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
+        RECT border{0, 0, 0, 0};
+        AdjustWindowRect(&border, WS_OVERLAPPEDWINDOW, FALSE);
+        const int frame_w = border.right - border.left;
+        const int frame_h = border.bottom - border.top;
+        const blackwall::runtime::WindowPlacement fit = blackwall::runtime::FitWindowToWorkArea(
+            CW_USEDEFAULT, CW_USEDEFAULT, client_w, client_h,
+            blackwall::runtime::WindowRect{work.left, work.top, work.right, work.bottom},
+            frame_w, frame_h);
+        if (fit.adjusted) {
+            client_w = fit.width;
+            client_h = fit.height;
+            win_x = fit.x;
+            win_y = fit.y;
+        }
+    }
+    RECT rc{0, 0, client_w, client_h};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     const HWND hwnd = CreateWindowExA(
         0, cls_name, "Blackwall - Xbox Series X|S",
-        WS_OVERLAPPEDWINDOW | (hidden ? 0u : WS_VISIBLE),
-        CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+        static_cast<DWORD>(blackwall::runtime::AdjustTopLevelWindowStyle(
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, hidden, WS_VISIBLE)),
+        win_x, win_y, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (hwnd) {
         FullscreenRestore* restore = new FullscreenRestore{};
