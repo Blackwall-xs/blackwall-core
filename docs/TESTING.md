@@ -469,7 +469,7 @@ silenced by dropping an option.
 To reproduce the lane locally on a Windows host:
 
 ```sh
-cmake -S . -B build-sanitize-win -G Ninja \
+MSYS_NO_PATHCONV=1 cmake -S . -B build-sanitize-win -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
   -DCMAKE_C_FLAGS="/fsanitize=address" \

@@ -2537,6 +2537,7 @@ class TestWindowsSanitizerCiLane(unittest.TestCase):
         for target in self.TARGETS:
             self.assertIn(target, block)
         self.assertIn(self.ASAN_OPTIONS, block)
+        self.assertIn("MSYS_NO_PATHCONV: \"1\"", block)
         self.assertIn("command -v cl.exe", block)
         self.assertIn("set -o pipefail", block)
         # Shell bash keeps the backslash line continuations valid on the

@@ -759,6 +759,10 @@ jobs:
       - name: Configure CMake with ASan
         if: steps.changes.outputs.docs_only != 'true'
         shell: bash
+        env:
+          # Git Bash on Windows otherwise rewrites /fsanitize=address into an
+          # msys path before CMake records it in the compiler flags.
+          MSYS_NO_PATHCONV: "1"
         run: |
           cmake -S . -B build-sanitize-win -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
