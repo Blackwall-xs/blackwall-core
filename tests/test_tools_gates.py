@@ -2492,7 +2492,7 @@ class TestWindowsSanitizerCiLane(unittest.TestCase):
         "test_boot_status",
         "test_frame_log",
         "test_pe_loader",
-        "test_import_router",
+        "test_loader_import_router",
         "test_pe_mapper_contracts",
         "test_d3d12_xs_abi",
         "test_xgameruntime_abi",

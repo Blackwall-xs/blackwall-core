@@ -449,12 +449,12 @@ cmake -S . -B build-sanitize-win -G Ninja \
 
 `RelWithDebInfo` keeps a line table for sanitizer stack traces while still
 optimizing. The named target list is `test_boot_status`, `test_frame_log`,
-`test_pe_loader`, `test_import_router`, `test_pe_mapper_contracts`,
+`test_pe_loader`, `test_loader_import_router`, `test_pe_mapper_contracts`,
 `test_d3d12_xs_abi` and `test_xgameruntime_abi`.
 
 The run step prepends the MSVC ASan runtime DLL directory to `PATH`, then runs
 the named targets through
-`ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose`,
+`ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_loader_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose`,
 with these exact sanitizer options:
 
 | Variable | Value |
@@ -475,9 +475,9 @@ MSYS_NO_PATHCONV=1 cmake -S . -B build-sanitize-win -G Ninja \
   -DCMAKE_C_FLAGS="/fsanitize=address" \
   -DCMAKE_CXX_FLAGS="/fsanitize=address" \
   -DCMAKE_EXE_LINKER_FLAGS="/fsanitize=address"
-cmake --build build-sanitize-win --target test_boot_status test_frame_log test_pe_loader test_import_router test_pe_mapper_contracts test_d3d12_xs_abi test_xgameruntime_abi
+cmake --build build-sanitize-win --target test_boot_status test_frame_log test_pe_loader test_loader_import_router test_pe_mapper_contracts test_d3d12_xs_abi test_xgameruntime_abi
 ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:halt_on_error=1 \
-  ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose
+  ctest --test-dir build-sanitize-win -R '^(test_boot_status|test_frame_log|test_pe_loader|test_loader_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' --output-on-failure --verbose
 ```
 
 ### Optional hardware GPU lanes
