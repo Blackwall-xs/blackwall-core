@@ -1461,8 +1461,13 @@ int TestRecordsLiveOnWarp() {
         fixed_function2[3] = 0xABu;
         std::vector<uint8_t> second_structure2 = second_structure;
         second_structure2[5] = 0x54u;
+        // Issue #1261: the copied metadata bytes move in the console cache
+        // walker while the decoded shape stays the same, so a word the decode
+        // ignores (the digest row's payload) changes and the record still
+        // reuses. The metadata is decoded before the early key now, so the
+        // moved bytes must not alter the decoded shape.
         std::vector<uint8_t> ps_meta_moved = ps_meta;
-        if (!ps_meta_moved.empty()) ps_meta_moved[0] ^= 0xFFu;
+        if (ps_meta_moved.size() > 0x34u) ps_meta_moved[0x34] ^= 0xFFu;
         const std::vector<uint8_t> record2 =
             BuildRecord(root_signature, fixed_function2, second_structure2, vs_code, vs_meta,
                         ps_code, ps_meta_moved);

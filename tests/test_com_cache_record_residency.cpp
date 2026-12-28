@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/shader_ir.h"
 
 namespace {
 
@@ -49,6 +50,11 @@ using blackwall::gpu::ComPsoCacheRecord;
 using blackwall::gpu::ComSweepTargetFromValue;
 using blackwall::gpu::ComSweepTargetResident;
 using blackwall::gpu::ComSweepTargetSpec;
+using blackwall::CacheFixedFunctionState;
+using blackwall::HashCacheFixedFunctionShape;
+using blackwall::HashCacheInputSignatureShape;
+using blackwall::HashCacheStageMetadataShape;
+using blackwall::ShaderStageMetadata;
 
 void TestCeilingParser() {
     SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue(nullptr) == 0u);
@@ -383,6 +389,160 @@ void TestCacheDescRecordKey() {
     changed = base;
     changed.sample_count = 2u;
     SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+
+    // Issue #1261: the decoded state inputs are folded too, so distinct
+    // fixed-function, input-signature or stage-metadata shapes never collide.
+    changed = base;
+    changed.fixed_function_digest = 0x9999u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    changed = base;
+    changed.input_signature_digest = 0x9999u;
+    SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    for (int block = 0; block < 2; ++block) {
+        changed = base;
+        changed.stage_metadata_digests[block] = 0x9999u;
+        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
+    }
+    // A metadata digest past the stage block count is ignored.
+    ComCacheDescKeyInputs extra_meta = base;
+    extra_meta.stage_metadata_digests[2] = 0x9999u;
+    SX_REQUIRE(ComCacheDescRecordKey(extra_meta) == key);
+}
+
+void TestDecodedStateInputDigests() {
+    // Issue #1261: distinct decoded fixed-function states never share a shape
+    // digest, while the decode accounting fields the key does not depend on
+    // change nothing.
+    CacheFixedFunctionState fx{};
+    fx.fill_mode = 1u;
+    fx.cull_mode = 2u;
+    fx.depth_enable = 1u;
+    fx.depth_func = 7u;
+    fx.num_render_targets = 2u;
+    fx.rtv_formats[0] = 28u;
+    fx.rtv_formats[1] = 10u;
+    fx.dsv_format = 40u;
+    fx.sample_count = 1u;
+    fx.primitive_topology_type = 3u;
+    fx.blend_targets[0].blend_enable = 1u;
+    fx.blend_targets[0].src_blend = 1u;
+    fx.blend_targets[7].write_mask = 0x0Fu;
+    const uint64_t fx_digest = HashCacheFixedFunctionShape(fx);
+    SX_REQUIRE(fx_digest != 0u);
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx) == fx_digest);
+    CacheFixedFunctionState fx_counters = fx;
+    fx_counters.decoded_fields = 9u;
+    fx_counters.defaulted_fields = 3u;
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx_counters) == fx_digest);
+
+    CacheFixedFunctionState fx_other = fx;
+    fx_other.blend_targets[0].blend_enable = 2u;
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx_other) != fx_digest);
+    fx_other = fx;
+    fx_other.depth_func = 8u;
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx_other) != fx_digest);
+    fx_other = fx;
+    fx_other.cull_mode = 3u;
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx_other) != fx_digest);
+    fx_other = fx;
+    fx_other.sample_quality = 1u;
+    SX_REQUIRE(HashCacheFixedFunctionShape(fx_other) != fx_digest);
+
+    // Input-signature shape: every element field and the order are part of
+    // the key, and a repeated list hashes the same.
+    std::vector<blackwall::rdna2::CacheInputElement> sig;
+    blackwall::rdna2::CacheInputElement position;
+    position.name = "POSITION";
+    position.index = 0u;
+    position.format = 6u;
+    position.offset = 0u;
+    blackwall::rdna2::CacheInputElement texcoord;
+    texcoord.name = "TEXCOORD";
+    texcoord.index = 0u;
+    texcoord.format = 34u;
+    texcoord.offset = 12u;
+    sig.push_back(position);
+    sig.push_back(texcoord);
+    const uint64_t sig_digest = HashCacheInputSignatureShape(sig);
+    SX_REQUIRE(sig_digest != 0u);
+    SX_REQUIRE(HashCacheInputSignatureShape(sig) == sig_digest);
+    std::vector<blackwall::rdna2::CacheInputElement> sig_changed = sig;
+    sig_changed[1].offset = 16u;
+    SX_REQUIRE(HashCacheInputSignatureShape(sig_changed) != sig_digest);
+    sig_changed = sig;
+    sig_changed[0].format = 7u;
+    SX_REQUIRE(HashCacheInputSignatureShape(sig_changed) != sig_digest);
+    sig_changed = sig;
+    sig_changed[1].name = "COLOR";
+    SX_REQUIRE(HashCacheInputSignatureShape(sig_changed) != sig_digest);
+    sig_changed = sig;
+    std::swap(sig_changed[0], sig_changed[1]);
+    SX_REQUIRE(HashCacheInputSignatureShape(sig_changed) != sig_digest);
+
+    // Stage-metadata shape: the root layout rows, used rows and stage
+    // signature are all part of the key.
+    ShaderStageMetadata meta{};
+    blackwall::rdna2::RootLayoutEntry root{};
+    root.root_type = 1u;
+    root.table_offset = 2u;
+    root.register_space = 3u;
+    meta.layout.push_back(root);
+    blackwall::rdna2::UsedResourceEntry used{};
+    used.resource_type = 1u;
+    used.root_type = 2u;
+    used.table_offset = 4u;
+    used.lower_bound = 5u;
+    meta.used.push_back(used);
+    meta.signature = {0x44u, 0x58u, 0x42u, 0x43u, 1u, 2u, 3u, 4u};
+    const uint64_t meta_digest = HashCacheStageMetadataShape(meta);
+    SX_REQUIRE(meta_digest != 0u);
+    SX_REQUIRE(HashCacheStageMetadataShape(meta) == meta_digest);
+    ShaderStageMetadata meta_changed = meta;
+    meta_changed.layout[0].register_space = 4u;
+    SX_REQUIRE(HashCacheStageMetadataShape(meta_changed) != meta_digest);
+    meta_changed = meta;
+    meta_changed.used[0].lower_bound = 9u;
+    SX_REQUIRE(HashCacheStageMetadataShape(meta_changed) != meta_digest);
+    meta_changed = meta;
+    meta_changed.signature[4] = 0x99u;
+    SX_REQUIRE(HashCacheStageMetadataShape(meta_changed) != meta_digest);
+
+    // Distinct state inputs never collide on one record key, while repeating
+    // the same inputs always produces the same key and admits once.
+    ComCacheDescKeyInputs base{};
+    base.block_count = 1u;
+    base.code_digests[0] = 0x1234u;
+    base.code_sizes[0] = 64u;
+    base.fixed_function_digest = fx_digest;
+    base.input_signature_digest = sig_digest;
+    base.stage_metadata_digests[0] = meta_digest;
+    base.render_target_count = 1u;
+    base.rtv_formats[0] = 28u;
+    base.sample_count = 1u;
+    const uint64_t base_key = ComCacheDescRecordKey(base);
+    std::vector<uint64_t> keys;
+    keys.push_back(base_key);
+    ComCacheDescKeyInputs variants[6] = {};
+    for (int i = 0; i < 6; ++i) variants[i] = base;
+    variants[0].fixed_function_digest = fx_digest ^ 1u;
+    variants[1].input_signature_digest = sig_digest ^ 1u;
+    variants[2].stage_metadata_digests[0] = meta_digest ^ 1u;
+    variants[3].code_digests[0] = 0x1235u;
+    variants[4].code_sizes[0] = 65u;
+    variants[5].root_signature_digest = 0x7777u;
+    for (int i = 0; i < 6; ++i) {
+        const uint64_t key = ComCacheDescRecordKey(variants[i]);
+        for (uint64_t previous : keys) SX_REQUIRE(key != previous);
+        keys.push_back(key);
+    }
+    ComPsoCacheRecord held(4u, 8u);
+    SX_REQUIRE(held.Admit(base_key) == ComPsoCacheRecord::Decision::kCreate);
+    for (uint32_t repeat = 0; repeat < 3u; ++repeat) {
+        SX_REQUIRE(held.Admit(ComCacheDescRecordKey(base)) ==
+                   ComPsoCacheRecord::Decision::kReuse);
+    }
+    SX_REQUIRE(held.created() == 1u);
+    SX_REQUIRE(held.Stats().reused == 3u);
 }
 
 void TestRepeatedCacheDescRecordReuses() {
@@ -571,6 +731,7 @@ int main() {
     TestSweepToNamedTarget();
     TestPreTranslationCacheRecordKey();
     TestCacheDescRecordKey();
+    TestDecodedStateInputDigests();
     TestRepeatedCacheDescRecordReuses();
     TestCacheDescRecordAnswerCounts();
     TestRecordCallCeiling();

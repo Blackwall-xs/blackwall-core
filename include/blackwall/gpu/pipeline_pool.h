@@ -2549,6 +2549,17 @@ struct ComCacheDescKeyInputs {
     uint32_t block_count = 0;  // stage-slot blocks only, the lead blocks excluded
     uint64_t code_digests[kComCacheDescMaxBlocks] = {};
     uint64_t code_sizes[kComCacheDescMaxBlocks] = {};
+    // Issue #1261: the decoded state inputs the host state is actually built
+    // from. The raw leading structure blocks and copied metadata vary between
+    // repeated requests for one record, so the key folds their decoded shapes
+    // instead: the full fixed-function state (blend, rasterizer, depth-stencil,
+    // topology, sample and render-target shape), the vertex input signature
+    // (input layout and lift contract) and each stage block's decoded metadata
+    // (root layout, used tables and stage signature). Two records whose decoded
+    // states differ never share a key.
+    uint64_t fixed_function_digest = 0;
+    uint64_t input_signature_digest = 0;
+    uint64_t stage_metadata_digests[kComCacheDescMaxBlocks] = {};
     uint32_t render_target_count = 0;
     uint32_t rtv_formats[8] = {};
     uint32_t dsv_format = 0;

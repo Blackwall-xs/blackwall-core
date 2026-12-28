@@ -367,6 +367,123 @@ uint64_t HashShaderBytes(const uint8_t* data, size_t size) {
     return h;
 }
 
+namespace {
+
+uint64_t ShapeFoldWord(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= kFnvPrime;
+    return h;
+}
+
+uint64_t ShapeFoldBytes(uint64_t h, const void* data, size_t size) {
+    if (data == nullptr) return h;
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= kFnvPrime;
+    }
+    return h;
+}
+
+uint64_t ShapeFoldString(uint64_t h, const std::string& text) {
+    h = ShapeFoldWord(h, text.size());
+    return ShapeFoldBytes(h, text.data(), text.size());
+}
+
+}  // namespace
+
+// Issue #1261: stable digests of the decoded pipeline-cache state inputs, so
+// the early COM cache-desc reuse key distinguishes every state-visible field
+// while ignoring the volatile raw record bytes.
+uint64_t HashCacheFixedFunctionShape(const CacheFixedFunctionState& state) {
+    uint64_t h = kFnvOffset;
+    h = ShapeFoldWord(h, state.fill_mode);
+    h = ShapeFoldWord(h, state.cull_mode);
+    h = ShapeFoldWord(h, state.front_counter_clockwise);
+    h = ShapeFoldWord(h, state.depth_clip_enable);
+    h = ShapeFoldWord(h, state.multisample_enable);
+    h = ShapeFoldWord(h, state.antialiased_line_enable);
+    h = ShapeFoldWord(h, state.forced_sample_count);
+    h = ShapeFoldWord(h, state.conservative_raster);
+    h = ShapeFoldWord(h, state.depth_enable);
+    h = ShapeFoldWord(h, state.depth_write_mask);
+    h = ShapeFoldWord(h, state.depth_func);
+    h = ShapeFoldWord(h, state.stencil_enable);
+    h = ShapeFoldWord(h, state.stencil_read_mask);
+    h = ShapeFoldWord(h, state.stencil_write_mask);
+    h = ShapeFoldWord(h, state.front_stencil_fail_op);
+    h = ShapeFoldWord(h, state.front_stencil_depth_fail_op);
+    h = ShapeFoldWord(h, state.front_stencil_pass_op);
+    h = ShapeFoldWord(h, state.front_stencil_func);
+    h = ShapeFoldWord(h, state.back_stencil_fail_op);
+    h = ShapeFoldWord(h, state.back_stencil_depth_fail_op);
+    h = ShapeFoldWord(h, state.back_stencil_pass_op);
+    h = ShapeFoldWord(h, state.back_stencil_func);
+    h = ShapeFoldWord(h, state.independent_blend_enable);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const CacheFixedFunctionBlendTarget& target = state.blend_targets[i];
+        h = ShapeFoldWord(h, target.blend_enable);
+        h = ShapeFoldWord(h, target.src_blend);
+        h = ShapeFoldWord(h, target.dest_blend);
+        h = ShapeFoldWord(h, target.blend_op);
+        h = ShapeFoldWord(h, target.src_blend_alpha);
+        h = ShapeFoldWord(h, target.dest_blend_alpha);
+        h = ShapeFoldWord(h, target.blend_op_alpha);
+        h = ShapeFoldWord(h, target.write_mask);
+    }
+    h = ShapeFoldWord(h, state.num_render_targets);
+    for (uint32_t i = 0; i < 8u; ++i) h = ShapeFoldWord(h, state.rtv_formats[i]);
+    h = ShapeFoldWord(h, state.dsv_format);
+    h = ShapeFoldWord(h, state.sample_count);
+    h = ShapeFoldWord(h, state.sample_quality);
+    h = ShapeFoldWord(h, state.primitive_topology_type);
+    return h;
+}
+
+uint64_t HashCacheInputSignatureShape(
+    const std::vector<rdna2::CacheInputElement>& elements) {
+    uint64_t h = kFnvOffset;
+    h = ShapeFoldWord(h, elements.size());
+    for (const rdna2::CacheInputElement& element : elements) {
+        h = ShapeFoldString(h, element.name);
+        h = ShapeFoldWord(h, element.index);
+        h = ShapeFoldWord(h, element.format);
+        h = ShapeFoldWord(h, element.offset);
+    }
+    return h;
+}
+
+uint64_t HashCacheStageMetadataShape(const ShaderStageMetadata& metadata) {
+    uint64_t h = kFnvOffset;
+    h = ShapeFoldWord(h, metadata.layout.size());
+    for (const rdna2::RootLayoutEntry& entry : metadata.layout) {
+        h = ShapeFoldWord(h, entry.root_type);
+        h = ShapeFoldWord(h, entry.table_offset);
+        h = ShapeFoldWord(h, entry.user_sgprs);
+        h = ShapeFoldWord(h, entry.base_register);
+        h = ShapeFoldWord(h, entry.first_user_data_dword);
+        h = ShapeFoldWord(h, entry.root_slot);
+        h = ShapeFoldWord(h, entry.register_space);
+    }
+    h = ShapeFoldWord(h, metadata.used.size());
+    for (const rdna2::UsedResourceEntry& entry : metadata.used) {
+        h = ShapeFoldWord(h, entry.resource_type);
+        h = ShapeFoldWord(h, entry.root_type);
+        h = ShapeFoldWord(h, entry.table_offset);
+        h = ShapeFoldWord(h, entry.lower_bound);
+        h = ShapeFoldWord(h, entry.stride);
+        h = ShapeFoldWord(h, entry.descriptor_dwords);
+        h = ShapeFoldWord(h, entry.first_user_data_dword);
+        h = ShapeFoldWord(h, entry.root_slot);
+        h = ShapeFoldWord(h, entry.value_type);
+        h = ShapeFoldWord(h, entry.components);
+        h = ShapeFoldWord(h, entry.register_space);
+    }
+    h = ShapeFoldWord(h, metadata.signature.size());
+    h = ShapeFoldBytes(h, metadata.signature.data(), metadata.signature.size());
+    return h;
+}
+
 const char* UnsupportedOpcodePolicyName(UnsupportedOpcodePolicy policy) noexcept {
     return policy == UnsupportedOpcodePolicy::kReject ? "reject" : "diagnose";
 }

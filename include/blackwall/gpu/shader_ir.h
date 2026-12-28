@@ -427,6 +427,20 @@ struct CacheFixedFunctionState {
 Status DecodePipelineCacheFixedFunction(const uint8_t* data, size_t bytes,
                                         CacheFixedFunctionState& out);
 
+// Issue #1261: stable digests of the decoded pipeline-cache state inputs. The
+// early COM cache-desc reuse key folds these instead of the raw record bytes:
+// the raw leading structure blocks and copied metadata vary between repeated
+// requests for one record, while the decoded fixed-function state, vertex
+// input signature and stage metadata are what the host state is actually built
+// from. Two records that decode to different states therefore never share a
+// key, and a repeated record with the same decoded state always does.
+// HashCacheFixedFunctionShape excludes the decode accounting fields
+// (decoded_fields, defaulted_fields); the effective state values carry the
+// host-valid defaults the decoder filled.
+uint64_t HashCacheFixedFunctionShape(const CacheFixedFunctionState& state);
+uint64_t HashCacheInputSignatureShape(const std::vector<rdna2::CacheInputElement>& elements);
+uint64_t HashCacheStageMetadataShape(const ShaderStageMetadata& metadata);
+
 // F46, issue #176: the opt-in per-hash shader override loader.
 //
 // `BLACKWALL_SHADER_OVERRIDE_DIR` names a directory of replacement modules, one
