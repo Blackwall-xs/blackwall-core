@@ -780,7 +780,7 @@ jobs:
             test_boot_status \
             test_frame_log \
             test_pe_loader \
-            test_import_router \
+            test_loader_import_router \
             test_pe_mapper_contracts \
             test_d3d12_xs_abi \
             test_xgameruntime_abi
@@ -796,7 +796,7 @@ jobs:
           export PATH="${asan_runtime_dir}:${PATH}"
           status=0
           ctest --test-dir build-sanitize-win \
-            -R '^(test_boot_status|test_frame_log|test_pe_loader|test_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' \
+            -R '^(test_boot_status|test_frame_log|test_pe_loader|test_loader_import_router|test_pe_mapper_contracts|test_d3d12_xs_abi|test_xgameruntime_abi)$' \
             --output-on-failure --verbose 2>&1 \
             | tee windows-sanitizers-ctest.log || status=$?
           exit "$status"
