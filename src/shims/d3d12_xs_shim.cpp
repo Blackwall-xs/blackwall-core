@@ -31648,6 +31648,12 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     return 0;
 }
 
+// Issue #1237: frames the shim has presented, so the pre-first-frame window
+// status can restore the base title once a real frame has landed.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallPresentedFrameCount() {
+    return g_frames_presented_total.load(std::memory_order_relaxed);
+}
+
 extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
     g_pso_cache_seen.store(0, std::memory_order_relaxed);
     g_pso_cache_created.store(0, std::memory_order_relaxed);

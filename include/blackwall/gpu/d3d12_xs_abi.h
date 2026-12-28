@@ -395,6 +395,10 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
 BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);
 BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats();
+// Issue #1237: frames the shim has presented, so the pre-first-frame window
+// status can restore the base title once a real frame has landed. A
+// diagnostic probe (NOT retail Xbox ABI).
+BLACKWALL_D3D12_API uint64_t BlackwallPresentedFrameCount();
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
 // real-title device or a guest device). Returns 0 and writes the counts, or -1
 // for a pointer that is not a device proxy this shim made.

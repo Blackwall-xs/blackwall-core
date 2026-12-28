@@ -11,13 +11,13 @@
 - `src/runtime/settings_catalog.cpp`, `docs/ENV_SWITCHES.md`, `tests/test_settings_catalog.cpp`, `src/gpu/warm_manifest.cpp`: the switch row, catalog row, expected type row and runtime-only warm classification.
 - `tests/test_low_ram_class.cpp`, `CMakeLists.txt`: new device-free CTest target `test_low_ram_class` (`win32;cpu`).
 - `tests/test_i752_spare_heap_trim.cpp`, `tests/test_spare_heap_trim.cpp`: pin `BLACKWALL_HOST_MEMORY_CLASS=off` in the existing trimmer tests so a low-RAM CI runner keeps the old off default there.
-- Docs: `docs/notes/issue-1204.md` rendered into `docs/AAA_READINESS.md`, `docs/TIER3_PROGRESS.md`, `docs/HANDOFF.md`; `python tools/generate_status.py` rerun. Three stale figure lines in past reports refreshed for the new profile (262 Windows targets, 277 managed targets).
+- Docs: `docs/notes/issue-1204.md` rendered into `docs/AAA_READINESS.md`, `docs/TIER3_PROGRESS.md`, `docs/HANDOFF.md`; `python tools/generate_status.py` rerun. Three stale figure lines in past reports refreshed for the new profile (262 Windows targets, 278 managed targets).
 
 ## Verification
 
 - `git diff --check`: clean; U+2014 in added lines: 0.
-- `python tools/check_test_labels.py`: PASS (277 managed targets: 262 win32, 15 linux-safe, 97 cpu, 180 gpu, 18 vulkan).
-- `python tools/generate_status.py --check`: up to date (262/262 targets).
+- `python tools/check_test_labels.py`: PASS (278 managed targets: 262 win32, 15 linux-safe, 97 cpu, 180 gpu, 18 vulkan).
+- `python tools/generate_status.py --check`: up to date (263/263 targets).
 - `python tools/check_gates.py G1 G2 G3 G4 G5 G6 G7`: all PASS.
 - `PYTHONDONTWRITEBYTECODE=1 python -m pytest tests/test_tools_gates.py -q -p no:cacheprovider`: 148 passed, 23 subtests passed.
 - Local Release MSVC 19.44.35207 x64 Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`: `test_low_ram_class`, `test_settings_catalog`, `test_i752_spare_heap_trim`, `test_spare_heap_trim`, `test_d3d12_pipeline_worker_pool`, `test_i532_warm_manifest`, `test_pipeline_pool` built and passed. Full CTest not run locally.
