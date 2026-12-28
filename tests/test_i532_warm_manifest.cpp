@@ -25,7 +25,16 @@
 //  * issue #577: the asynchronous blob writer (queue order, pending-bytes cap,
 //    bounded flush and its counters), the bounded read-ahead prefetch (byte
 //    budget, hits, misses, prefetched bytes and refusal of a corrupt entry)
-//    and the warm manifest read-ahead plan.
+//    and the warm manifest read-ahead plan;
+//  * issue #1234: every runtime-only switch in the classification list is
+//    pinned to the unset warm cache identity digest, a cache-affecting
+//    look-alike key moves it, and a switch name missing from the settings
+//    catalogue fails naming the offending key.
+
+// std::getenv reads the switch values this test restores; MSVC marks it
+// deprecated without this, and the warnings-as-errors policy turns that into
+// an error.
+#define _CRT_SECURE_NO_WARNINGS
 
 #include "sx_check.h"
 
@@ -53,6 +62,7 @@
 #include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
+#include "blackwall/runtime/settings_catalog.h"
 
 using namespace blackwall::gpu;
 
@@ -1002,6 +1012,133 @@ void TheEnvClassificationStaysInSyncWithTheSwitchList() {
     SX_REQUIRE(!IsCacheAffectingEnvSwitch(""));
 }
 
+void SetEnvSwitch(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// Saves one switch's value and restores it when the scope ends, so a test that
+// sets a switch leaves the process environment as it found it.
+struct SavedEnvSwitch {
+    std::string name;
+    bool had = false;
+    std::string value;
+
+    explicit SavedEnvSwitch(const char* env_name) : name(env_name) {
+        const char* current = std::getenv(env_name);
+        if (current != nullptr) {
+            had = true;
+            value = current;
+        }
+    }
+    ~SavedEnvSwitch() { Restore(); }
+    SavedEnvSwitch(const SavedEnvSwitch&) = delete;
+    SavedEnvSwitch& operator=(const SavedEnvSwitch&) = delete;
+
+    void Restore() {
+        if (had) {
+            SetEnvSwitch(name.c_str(), value.c_str());
+        } else {
+            SetEnvSwitch(name.c_str(), nullptr);
+        }
+    }
+};
+
+// Returns the first classification name that no settings catalogue row carries,
+// or an empty string when every entry is catalogued. An entry whose name is
+// misspelled or missing fails the warm manifest pin naming that key.
+std::string FindUncataloguedSwitch(const std::vector<WarmEnvSwitchClass>& classes,
+                                   const std::vector<blackwall::SettingsCatalogRow>& catalog) {
+    std::set<std::string> catalogued;
+    for (const blackwall::SettingsCatalogRow& row : catalog) {
+        catalogued.insert(row.name);
+    }
+    for (const WarmEnvSwitchClass& entry : classes) {
+        if (entry.name == nullptr) return "<null>";
+        if (catalogued.count(entry.name) == 0u) return entry.name;
+    }
+    return {};
+}
+
+// Issue #1234: pin every runtime-only switch in the classification list to the
+// unchanged warm cache identity digest. Set to a representative value it must
+// read the same identity as unset; a look-alike cache-affecting key must move
+// it; and a switch name the settings catalogue does not carry fails naming the
+// offending key.
+void EveryRuntimeOnlySwitchHoldsTheIdentityDigest() {
+    const std::vector<WarmEnvSwitchClass>& classes = WarmEnvSwitchClassifications();
+    const std::vector<blackwall::SettingsCatalogRow>& catalog =
+        blackwall::SettingsCatalog::Rows();
+
+    // A switch name misspelled or missing from the settings catalogue fails
+    // naming the offending key.
+    const std::string uncatalogued = FindUncataloguedSwitch(classes, catalog);
+    if (!uncatalogued.empty()) {
+        std::fprintf(stderr,
+                     "warm manifest: switch missing from the settings catalogue: %s\n",
+                     uncatalogued.c_str());
+        std::fflush(stderr);
+    }
+    SX_REQUIRE(uncatalogued.empty());
+    {
+        std::vector<WarmEnvSwitchClass> misspelled = classes;
+        misspelled.push_back(
+            {"BLACKWALL_WARM_MANIFEST_MISSPELLED_SWITCH", WarmEnvCacheClass::kRuntimeOnly});
+        SX_REQUIRE(FindUncataloguedSwitch(misspelled, catalog) ==
+                   "BLACKWALL_WARM_MANIFEST_MISSPELLED_SWITCH");
+    }
+
+    const uint64_t base = WarmCacheIdentity();
+    size_t runtime_only = 0;
+    for (const WarmEnvSwitchClass& entry : classes) {
+        if (entry.cache_class != WarmEnvCacheClass::kRuntimeOnly) continue;
+        ++runtime_only;
+        SavedEnvSwitch saved(entry.name);
+        SetEnvSwitch(entry.name, "1");
+        SX_REQUIRE(WarmCacheIdentity() == base);
+        SetEnvSwitch(entry.name, "representative-value");
+        SX_REQUIRE(WarmCacheIdentity() == base);
+        saved.Restore();
+        SX_REQUIRE(WarmCacheIdentity() == base);
+    }
+    SX_REQUIRE(runtime_only > 0u);
+    SX_REQUIRE(runtime_only < classes.size());
+
+    // A look-alike cache-affecting key set to a representative value moves the
+    // identity away from its unset digest, while a near-miss spelling that is
+    // no catalogued classification leaves it unchanged.
+    const WarmEnvSwitchClass* cache_affecting = nullptr;
+    for (const WarmEnvSwitchClass& entry : classes) {
+        if (entry.cache_class == WarmEnvCacheClass::kCacheAffecting) {
+            cache_affecting = &entry;
+            break;
+        }
+    }
+    SX_REQUIRE(cache_affecting != nullptr);
+    {
+        SavedEnvSwitch saved(cache_affecting->name);
+        SetEnvSwitch(cache_affecting->name, nullptr);
+        const uint64_t unset = WarmCacheIdentity();
+        SetEnvSwitch(cache_affecting->name, "1");
+        SX_REQUIRE(WarmCacheIdentity() != unset);
+    }
+    {
+        const std::string near_miss = std::string(cache_affecting->name) + "_X";
+        SavedEnvSwitch saved(near_miss.c_str());
+        SetEnvSwitch(near_miss.c_str(), "1");
+        SX_REQUIRE(!IsCacheAffectingEnvSwitch(near_miss));
+        SX_REQUIRE(WarmCacheIdentity() == base);
+    }
+    SX_REQUIRE(WarmCacheIdentity() == base);
+}
+
 // Issue #1107: the pipeline book header line and the additive state-shape,
 // root-signature and translation-certificate entry members round-trip, and an
 // older book line without them still parses with the fields at their defaults.
@@ -1268,6 +1405,7 @@ int main() {
     TheWarmStartSummaryLineCarriesTheFourCounters();
     TheManifestKeyInTheHotSetResolvesTheRecordedPipeline();
     TheEnvClassificationStaysInSyncWithTheSwitchList();
+    EveryRuntimeOnlySwitchHoldsTheIdentityDigest();
     TheShardedPackfileAppendsLooksUpAndCompacts();
     TheBlobSwitchesRequireTheExactOneSpelling();
     TheBlobWriterQueuesOrdersAndFlushes();

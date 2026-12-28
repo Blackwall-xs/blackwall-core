@@ -474,6 +474,15 @@ leaves the cache identity unchanged. The table in `docs/ENV_SWITCHES.md`
 lists the cache-affecting names, and `tests/test_i532_warm_manifest` fails
 when the classification and the switch table drift apart.
 
+Issue #1234 pins the runtime-only classification to the identity digest.
+`tests/test_i532_warm_manifest` walks every runtime-only entry in
+`WarmEnvSwitchClassifications`, sets it to a representative value and asserts
+`WarmCacheIdentity()` still equals the unset digest, so a switch that starts
+leaking into the identity fails the test. The same test asserts that a
+cache-affecting look-alike key moves the digest, that a near-miss spelling
+leaves it unchanged, and that a classification name misspelled or missing
+from the settings catalogue fails naming the offending key.
+
 ## Limits
 
 - The content digest is integrity evidence against truncation, edits and
