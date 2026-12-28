@@ -53,6 +53,7 @@ jobs:
           python3 -m unittest tests/test_schema_docs.py
           python3 -m unittest tests/test_redaction_check.py
           python3 -m unittest tests/test_frame_diff.py
+          python3 -m unittest tests/test_package_release.py
 
   build-and-test:
     runs-on: windows-latest
