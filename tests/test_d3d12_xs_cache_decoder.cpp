@@ -1431,12 +1431,11 @@ int TestRecordsLiveOnWarp() {
 
     // Issue #1235: with the COM cache-record path armed, a repeated record is
     // answered from the held proxy before any block is translated, so the
-    // second request does not move the created cache-desc counter. The first
-    // request admits and builds the state, the identical second request is a
-    // reuse counted on ComReused. Issue #1238: the repeated request carries
-    // different copied metadata bytes, which the console cache walker moves
-    // between requests, and must still reuse because metadata is not part of
-    // the early key.
+    // second request does not move the created cache-desc counter. Issue
+    // #1238 / #1241: the second request repeats the same stages with different
+    // leading structure block bytes and moved copied metadata, which the
+    // console cache walker rewrites between requests for one record, and must
+    // still be a reuse counted on ComReused.
     {
         _putenv_s("BLACKWALL_PSO_EVICT", "1");
         BlackwallResetPipelineCacheDescStats();
@@ -1455,15 +1454,22 @@ int TestRecordsLiveOnWarp() {
         SX_CHECK_EQ(after_first.ComCreated, uint64_t{1});
         SX_CHECK_EQ(after_first.ComReused, uint64_t{0});
 
+        // Issue #1238 / #1241: the leading structure blocks and copied metadata
+        // differ from the first request, the stage blocks and shape do not, so
+        // the record is the same identity and the held proxy answers.
+        std::vector<uint8_t> fixed_function2 = fixed_function;
+        fixed_function2[3] = 0xABu;
+        std::vector<uint8_t> second_structure2 = second_structure;
+        second_structure2[5] = 0x54u;
         std::vector<uint8_t> ps_meta_moved = ps_meta;
         if (!ps_meta_moved.empty()) ps_meta_moved[0] ^= 0xFFu;
-        const std::vector<uint8_t> moved_meta_record = BuildRecord(
-            root_signature, fixed_function, second_structure, vs_code, vs_meta, ps_code,
-            ps_meta_moved);
+        const std::vector<uint8_t> record2 =
+            BuildRecord(root_signature, fixed_function2, second_structure2, vs_code, vs_meta,
+                        ps_code, ps_meta_moved);
         void* second_pso = nullptr;
         const intptr_t second_hr = CallComObject(
             guest_device, kGuestDevCreatePipelineStateCacheDesc,
-            reinterpret_cast<uintptr_t>(moved_meta_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(record2.data()), uintptr_t{0},
             reinterpret_cast<uintptr_t>(&second_pso));
         SX_CHECK_EQ(second_hr, 0);
         SX_CHECK(second_pso != nullptr);
