@@ -348,7 +348,13 @@ std::string FormatBootReportJson(const BootReport& report) {
         out += "    \"frames_presented\": " + JsonCount(removal.frames_presented) + ",\n";
         out += "    \"in_flight_compiles\": " + JsonCount(removal.in_flight_compiles) + ",\n";
         out += "    \"ms_since_boot\": " + JsonCount(removal.ms_since_boot) + ",\n";
-        out += "    \"compiles_created\": " + JsonCount(removal.compiles_created) + "\n";
+        out += "    \"compiles_created\": " + JsonCount(removal.compiles_created) + ",\n";
+        // Issue #1223: the COM cache-record counters at that same removal.
+        out += "    \"com_created\": " + JsonCount(removal.com_created) + ",\n";
+        out += "    \"com_reused\": " + JsonCount(removal.com_reused) + ",\n";
+        out += "    \"com_resident\": " + JsonCount(removal.com_resident) + ",\n";
+        out += "    \"com_swept\": " + JsonCount(removal.com_swept) + ",\n";
+        out += "    \"com_ceiling_refused\": " + JsonCount(removal.com_ceiling_refused) + "\n";
         out += "  },\n";
     }
 
@@ -593,6 +599,18 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
                         &report.device_removal.ms_since_boot)) return false;
         if (!read_count(device_removal, "compiles_created",
                         &report.device_removal.compiles_created)) return false;
+        // Issue #1223: the COM cache-record counters are additive; an older
+        // document without them reads every one of them as zero.
+        if (!read_count(device_removal, "com_created",
+                        &report.device_removal.com_created)) return false;
+        if (!read_count(device_removal, "com_reused",
+                        &report.device_removal.com_reused)) return false;
+        if (!read_count(device_removal, "com_resident",
+                        &report.device_removal.com_resident)) return false;
+        if (!read_count(device_removal, "com_swept",
+                        &report.device_removal.com_swept)) return false;
+        if (!read_count(device_removal, "com_ceiling_refused",
+                        &report.device_removal.com_ceiling_refused)) return false;
     }
 
     // Issue #768: the silent fallback member is optional; an older document

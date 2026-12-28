@@ -570,7 +570,12 @@ std::string RemovalSnapshotText(const BootReportInfo& boot) {
         << " frames_presented=" << boot.removal_frames_presented
         << " in_flight_compiles=" << boot.removal_in_flight_compiles
         << " ms_since_boot=" << boot.removal_ms_since_boot
-        << " compiles_created=" << boot.removal_compiles_created;
+        << " compiles_created=" << boot.removal_compiles_created
+        << " com_created=" << boot.removal_com_created
+        << " com_reused=" << boot.removal_com_reused
+        << " com_resident=" << boot.removal_com_resident
+        << " com_swept=" << boot.removal_com_swept
+        << " com_ceiling_refused=" << boot.removal_com_ceiling_refused;
     return out.str();
 }
 
@@ -1082,6 +1087,14 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                 report.boot_report.removal_ms_since_boot = parsed.device_removal.ms_since_boot;
                 report.boot_report.removal_compiles_created =
                     parsed.device_removal.compiles_created;
+                // Issue #1223: the COM cache-record counters at that removal,
+                // zero when an older report carried none of these keys.
+                report.boot_report.removal_com_created = parsed.device_removal.com_created;
+                report.boot_report.removal_com_reused = parsed.device_removal.com_reused;
+                report.boot_report.removal_com_resident = parsed.device_removal.com_resident;
+                report.boot_report.removal_com_swept = parsed.device_removal.com_swept;
+                report.boot_report.removal_com_ceiling_refused =
+                    parsed.device_removal.com_ceiling_refused;
             }
         } else {
             report.boot_report.state = "malformed";
@@ -1453,6 +1466,22 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
                 removal.Set("compiles_created",
                             Json::MakeNumber(
                                 static_cast<double>(boot_report.removal_compiles_created)));
+                // Issue #1223: the COM cache-record counters at that removal.
+                removal.Set("com_created",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_com_created)));
+                removal.Set("com_reused",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_com_reused)));
+                removal.Set("com_resident",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_com_resident)));
+                removal.Set("com_swept",
+                            Json::MakeNumber(
+                                static_cast<double>(boot_report.removal_com_swept)));
+                removal.Set("com_ceiling_refused",
+                            Json::MakeNumber(static_cast<double>(
+                                boot_report.removal_com_ceiling_refused)));
                 object.Set("device_removal", std::move(removal));
             }
         }

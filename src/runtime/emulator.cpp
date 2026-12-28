@@ -1848,6 +1848,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             removal_snapshot.in_flight_compiles = removal.snapshot.in_flight_compiles;
             removal_snapshot.ms_since_boot = removal.snapshot.ms_since_boot;
             removal_snapshot.compiles_created = removal.snapshot.compiles_created;
+            removal_snapshot.com_created = removal.snapshot.com_created;
+            removal_snapshot.com_reused = removal.snapshot.com_reused;
+            removal_snapshot.com_resident = removal.snapshot.com_resident;
+            removal_snapshot.com_swept = removal.snapshot.com_swept;
+            removal_snapshot.com_ceiling_refused = removal.snapshot.com_ceiling_refused;
             runtime::ApplyBootDeviceRemovalSnapshot(&last_boot_report_, removal_snapshot);
         }
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
@@ -1911,7 +1916,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                 " ms_since_boot=" +
                                 std::to_string(snapshot.ms_since_boot) +
                                 " compiles_created=" +
-                                std::to_string(snapshot.compiles_created) + ")";
+                                std::to_string(snapshot.compiles_created) +
+                                " com_created=" +
+                                std::to_string(snapshot.com_created) +
+                                " com_reused=" +
+                                std::to_string(snapshot.com_reused) +
+                                " com_resident=" +
+                                std::to_string(snapshot.com_resident) +
+                                " com_swept=" +
+                                std::to_string(snapshot.com_swept) +
+                                " com_ceiling_refused=" +
+                                std::to_string(snapshot.com_ceiling_refused) + ")";
             }
             return Status::Error(StatusCode::DeviceError, removal_line);
         }

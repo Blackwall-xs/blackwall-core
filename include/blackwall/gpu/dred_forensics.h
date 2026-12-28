@@ -161,6 +161,15 @@ struct DeviceRemovalSnapshot {
     uint64_t in_flight_compiles = 0;
     uint64_t ms_since_boot = 0;
     uint64_t compiles_created = 0;
+    // Issue #1223: the COM cache-record counters the shim held at that same
+    // first removal. They are the process-wide values the cache-description
+    // stats export also answers, and every one of them is zero when the COM
+    // cache-record path never ran.
+    uint64_t com_created = 0;
+    uint64_t com_reused = 0;
+    uint64_t com_resident = 0;
+    uint64_t com_swept = 0;
+    uint64_t com_ceiling_refused = 0;
 };
 
 void PublishDeviceRemoval(int32_t hresult);

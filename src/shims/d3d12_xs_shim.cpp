@@ -6672,6 +6672,14 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
     return gate;
 }
 
+// Issue #1223: the process-wide COM cache-record counters, defined beside the
+// cache-description stats export below and read here into the removal snapshot.
+extern std::atomic<uint64_t> g_com_record_created;
+extern std::atomic<uint64_t> g_com_record_reused;
+extern std::atomic<uint64_t> g_com_record_resident;
+extern std::atomic<uint64_t> g_com_record_swept;
+extern std::atomic<uint64_t> g_com_record_ceiling_refused;
+
 // Issue #1109: the memory and frame snapshot the first removal publishes. Every
 // figure is read without allocating; the removal record's own publish uses a
 // try-lock on its page. A figure the host does not answer stays zero.
@@ -6684,6 +6692,15 @@ blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device*
     snapshot.frames_presented = g_frames_presented_total.load(std::memory_order_relaxed);
     snapshot.in_flight_compiles = DriverCompileGate().in_flight_fast();
     snapshot.compiles_created = DriverCompileGate().acquisitions_fast();
+    // Issue #1223: the COM cache-record counters at the same moment. With the
+    // path unarmed they are all zero, which is the same zero-default the
+    // snapshot reports when the page was never written.
+    snapshot.com_created = g_com_record_created.load(std::memory_order_relaxed);
+    snapshot.com_reused = g_com_record_reused.load(std::memory_order_relaxed);
+    snapshot.com_resident = g_com_record_resident.load(std::memory_order_relaxed);
+    snapshot.com_swept = g_com_record_swept.load(std::memory_order_relaxed);
+    snapshot.com_ceiling_refused =
+        g_com_record_ceiling_refused.load(std::memory_order_relaxed);
 #if defined(_WIN32)
     // Milliseconds since the host booted, the clock the memory telemetry and
     // the log timestamps share.

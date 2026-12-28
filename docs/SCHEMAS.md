@@ -615,7 +615,7 @@ Markdown unchanged.
 | `device_lost_reason` | string | The report's device-lost reason (`none`, `removed`, `hung`, `reset`, `driver-internal-error` or `unknown`), parsed state only. |
 | `frames_presented` | number | The report's presented frame count, present only when the report carried a non-zero value. |
 | `max_frames_stops` | number | The report's maximum-frames cap stop count, present only when the report carried a non-zero value. |
-| `device_removal` | object | The memory and frame snapshot the first device removal captured (`tracked_gpu_bytes`, `gpu_budget_bytes`, `gpu_usage_bytes`, `peak_commit_bytes`, `rss_bytes`, `frames_presented`, `in_flight_compiles`, `ms_since_boot`, `compiles_created`), emitted only when the boot report carried one. |
+| `device_removal` | object | The memory and frame snapshot the first device removal captured (`tracked_gpu_bytes`, `gpu_budget_bytes`, `gpu_usage_bytes`, `peak_commit_bytes`, `rss_bytes`, `frames_presented`, `in_flight_compiles`, `ms_since_boot`, `compiles_created`, and the issue #1223 COM cache-record counters `com_created`, `com_reused`, `com_resident`, `com_swept`, `com_ceiling_refused`), emitted only when the boot report carried one. A report without the five issue #1223 keys parses unchanged and reads each of them as zero. |
 | `unclean_end` | object | The unclean-end marker the previous boot left in `BLACKWALL_UNCLEAN_END_DIR`: `present`, `boot_id`, `started_unix_ms` and `safe_mode`, emitted only when the marker parsed as `blackwall.unclean-end/1`. |
 
 When `state` is `"parsed"` the crash classifier reads its `boot_exit_class`,
