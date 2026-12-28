@@ -459,6 +459,86 @@ void TestDeviceRemovalBootReportFields() {
     blackwall::gpu::ResetDeviceRemovalState();
 }
 
+// Issue #1223: the COM cache-record counters a first removal carried ride into
+// the boot report and the diagnose report, while an older report without the
+// five keys parses unchanged and leaves every counter at zero.
+void TestDeviceRemovalComCacheCounters() {
+    BootReport report;
+    report.exit_class = BootExitClass::HostFault;
+    report.device_lost = true;
+    report.device_lost_reason = "removed";
+    report.device_removal.present = true;
+    report.device_removal.tracked_gpu_bytes = 0x1000u;
+    report.device_removal.com_created = 11u;
+    report.device_removal.com_reused = 7u;
+    report.device_removal.com_resident = 4u;
+    report.device_removal.com_swept = 2u;
+    report.device_removal.com_ceiling_refused = 1u;
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    SX_REQUIRE(Contains(json, "\"com_created\": 11"));
+    SX_REQUIRE(Contains(json, "\"com_reused\": 7"));
+    SX_REQUIRE(Contains(json, "\"com_resident\": 4"));
+    SX_REQUIRE(Contains(json, "\"com_swept\": 2"));
+    SX_REQUIRE(Contains(json, "\"com_ceiling_refused\": 1"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(parsed.device_removal.present);
+    SX_REQUIRE(parsed.device_removal.com_created == 11u);
+    SX_REQUIRE(parsed.device_removal.com_reused == 7u);
+    SX_REQUIRE(parsed.device_removal.com_resident == 4u);
+    SX_REQUIRE(parsed.device_removal.com_swept == 2u);
+    SX_REQUIRE(parsed.device_removal.com_ceiling_refused == 1u);
+
+    // An older report whose removal object carries none of the new keys parses
+    // unchanged and reads every counter as zero.
+    const char* const kOldReport =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"host-fault\","
+        "\"device_lost\":true,\"device_lost_reason\":\"removed\","
+        "\"device_removal\":{\"tracked_gpu_bytes\":4096,\"gpu_budget_bytes\":0,"
+        "\"gpu_usage_bytes\":0,\"peak_commit_bytes\":0,\"rss_bytes\":0,"
+        "\"frames_presented\":0,\"in_flight_compiles\":0,\"ms_since_boot\":0,"
+        "\"compiles_created\":0}}";
+    BootReport old_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(kOldReport, &old_parsed, &error));
+    SX_REQUIRE(old_parsed.device_removal.present);
+    SX_REQUIRE(old_parsed.device_removal.tracked_gpu_bytes == 4096u);
+    SX_REQUIRE(old_parsed.device_removal.com_created == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_reused == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_resident == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_swept == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_ceiling_refused == 0u);
+
+    // The diagnose finding and JSON name the same five counters.
+    blackwall::diagnose::DiagnoseOptions options;
+    options.package = "synthetic";
+    blackwall::diagnose::BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 900;
+    blackwall::diagnose::ArtifactSummary artifacts;
+    artifacts.boot_report = json;
+    const blackwall::diagnose::DiagnoseReport diagnosed =
+        blackwall::diagnose::BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(diagnosed.boot_report.present);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_created == 11u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_reused == 7u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_resident == 4u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_swept == 2u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_ceiling_refused == 1u);
+    const std::string diagnose_json = blackwall::diagnose::FormatDiagnoseJson(diagnosed);
+    SX_REQUIRE(Contains(diagnose_json, "\"com_created\":11"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_reused\":7"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_resident\":4"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_swept\":2"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_ceiling_refused\":1"));
+    const std::string diagnose_markdown =
+        blackwall::diagnose::FormatDiagnoseMarkdown(diagnosed);
+    SX_REQUIRE(Contains(diagnose_markdown,
+                        "com_created=11 com_reused=7 com_resident=4 com_swept=2 "
+                        "com_ceiling_refused=1"));
+}
+
 #if defined(_WIN32)
 struct ProcessResult {
     bool started = false;
@@ -3291,6 +3371,7 @@ int main() {
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();
+    TestDeviceRemovalComCacheCounters();
     TestBuildIdentityInBootReport();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();

@@ -114,6 +114,12 @@ struct SharedDeviceRemovalState {
     volatile long long in_flight_compiles;
     volatile long long ms_since_boot;
     volatile long long compiles_created;
+    // Issue #1223: the COM cache-record counters at the first removal.
+    volatile long long com_created;
+    volatile long long com_reused;
+    volatile long long com_resident;
+    volatile long long com_swept;
+    volatile long long com_ceiling_refused;
 };
 
 #if defined(_WIN32)
@@ -360,6 +366,11 @@ void PublishDeviceRemovalWithSnapshot(int32_t hresult, const DeviceRemovalSnapsh
         page.in_flight_compiles = static_cast<long long>(snapshot.in_flight_compiles);
         page.ms_since_boot = static_cast<long long>(snapshot.ms_since_boot);
         page.compiles_created = static_cast<long long>(snapshot.compiles_created);
+        page.com_created = static_cast<long long>(snapshot.com_created);
+        page.com_reused = static_cast<long long>(snapshot.com_reused);
+        page.com_resident = static_cast<long long>(snapshot.com_resident);
+        page.com_swept = static_cast<long long>(snapshot.com_swept);
+        page.com_ceiling_refused = static_cast<long long>(snapshot.com_ceiling_refused);
         page.removed = 1;
     }
     UnlockDeviceRemoval(page);
@@ -384,6 +395,11 @@ void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out) {
     out->snapshot.in_flight_compiles = static_cast<uint64_t>(page.in_flight_compiles);
     out->snapshot.ms_since_boot = static_cast<uint64_t>(page.ms_since_boot);
     out->snapshot.compiles_created = static_cast<uint64_t>(page.compiles_created);
+    out->snapshot.com_created = static_cast<uint64_t>(page.com_created);
+    out->snapshot.com_reused = static_cast<uint64_t>(page.com_reused);
+    out->snapshot.com_resident = static_cast<uint64_t>(page.com_resident);
+    out->snapshot.com_swept = static_cast<uint64_t>(page.com_swept);
+    out->snapshot.com_ceiling_refused = static_cast<uint64_t>(page.com_ceiling_refused);
     UnlockDeviceRemoval(page);
 }
 
@@ -401,6 +417,11 @@ void ResetDeviceRemovalState() {
     page.in_flight_compiles = 0;
     page.ms_since_boot = 0;
     page.compiles_created = 0;
+    page.com_created = 0;
+    page.com_reused = 0;
+    page.com_resident = 0;
+    page.com_swept = 0;
+    page.com_ceiling_refused = 0;
     UnlockDeviceRemoval(page);
 }
 
@@ -414,7 +435,12 @@ std::string FormatDeviceRemovalSnapshot(const DeviceRemovalSnapshot& snapshot) {
         << " frames_presented=" << snapshot.frames_presented
         << " in_flight_compiles=" << snapshot.in_flight_compiles
         << " ms_since_boot=" << snapshot.ms_since_boot
-        << " compiles_created=" << snapshot.compiles_created;
+        << " compiles_created=" << snapshot.compiles_created
+        << " com_created=" << snapshot.com_created
+        << " com_reused=" << snapshot.com_reused
+        << " com_resident=" << snapshot.com_resident
+        << " com_swept=" << snapshot.com_swept
+        << " com_ceiling_refused=" << snapshot.com_ceiling_refused;
     return out.str();
 }
 

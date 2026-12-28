@@ -132,6 +132,13 @@ struct BootDeviceRemovalSnapshot {
     uint64_t in_flight_compiles = 0;
     uint64_t ms_since_boot = 0;
     uint64_t compiles_created = 0;
+    // Issue #1223: the COM cache-record counters at the first removal. An
+    // earlier report without these keys reads every one of them as zero.
+    uint64_t com_created = 0;
+    uint64_t com_reused = 0;
+    uint64_t com_resident = 0;
+    uint64_t com_swept = 0;
+    uint64_t com_ceiling_refused = 0;
 };
 
 // One timed stage of the boot, in whole milliseconds.

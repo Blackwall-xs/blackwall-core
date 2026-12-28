@@ -173,6 +173,13 @@ struct BootReportInfo {
     uint64_t removal_in_flight_compiles = 0;
     uint64_t removal_ms_since_boot = 0;
     uint64_t removal_compiles_created = 0;
+    // Issue #1223: the COM cache-record counters the boot report's removal
+    // snapshot carried; all zero when the report stated none of them.
+    uint64_t removal_com_created = 0;
+    uint64_t removal_com_reused = 0;
+    uint64_t removal_com_resident = 0;
+    uint64_t removal_com_swept = 0;
+    uint64_t removal_com_ceiling_refused = 0;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.
