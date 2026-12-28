@@ -29179,7 +29179,6 @@ intptr_t CreatePipelineStateCacheDescBody(
     // The copy is taken behind the same bounds check that captured the
     // pointer, so nothing is read twice from memory that may change.
     std::vector<std::vector<uint8_t>> meta_copy(2 + kCacheDescSlotCount);
-    std::vector<size_t> meta_copy_bytes(2 + kCacheDescSlotCount, 0u);
     for (uint32_t i = 0; i < block_count && i < 2 + kCacheDescSlotCount; ++i) {
         if (blocks[i].metadata == nullptr || blocks[i].metadata_size == 0u ||
             blocks[i].metadata_size > 0x1000u) {
@@ -29187,7 +29186,6 @@ intptr_t CreatePipelineStateCacheDescBody(
         }
         meta_copy[i].resize(blocks[i].metadata_size);
         std::memcpy(meta_copy[i].data(), blocks[i].metadata, blocks[i].metadata_size);
-        meta_copy_bytes[i] = blocks[i].metadata_size;
         blocks[i].metadata = meta_copy[i].data();
     }
     // Issue #1235: the record's pre-translation key. On the armed COM
@@ -29215,17 +29213,16 @@ intptr_t CreatePipelineStateCacheDescBody(
         record_key_inputs.root_signature_digest = root_sig_contract;
         record_key_inputs.record_size = static_cast<uint32_t>(record_size);
         record_key_inputs.block_count = block_count;
+        // Issue #1238: only the raw code blocks and the record shape key the
+        // early admission. The copied metadata is excluded: the console cache
+        // walker moves it, its bytes and sizes vary between repeated requests
+        // for the same record, and folding it made every early key miss
+        // (round 55H com_reused=0 against round 55G's 7914 reuses).
         for (uint32_t i = 0;
              i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
             record_key_inputs.code_digests[i] = blackwall::HashShaderBytes(
                 reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
             record_key_inputs.code_sizes[i] = static_cast<uint64_t>(blocks[i].size);
-            if (meta_copy_bytes[i] != 0u && blocks[i].metadata != nullptr) {
-                record_key_inputs.metadata_digests[i] = blackwall::HashShaderBytes(
-                    blocks[i].metadata, meta_copy_bytes[i]);
-                record_key_inputs.metadata_sizes[i] =
-                    static_cast<uint64_t>(meta_copy_bytes[i]);
-            }
         }
         const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
         XboxD3D12SimpleObjectProxy* held = nullptr;

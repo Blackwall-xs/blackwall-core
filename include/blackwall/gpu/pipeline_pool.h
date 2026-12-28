@@ -2371,11 +2371,15 @@ struct ComGraphicsCacheKeyInputs {
 uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs);
 
 // Issue #1235: the pre-translation key of one pipeline-cache description record
-// on the COM path. The caller digests the record's raw block bytes (code and
-// copied metadata) and hands over the root signature digest and the record's
-// shape, all before any block is translated or any host description is built,
-// so a repeated record finds the state its first request created and returns
-// the held proxy without translating or allocating. The key is device-free and
+// on the COM path. The caller digests the record's raw code blocks and hands
+// over the root signature digest and the record's shape, all before any block
+// is translated or any host description is built, so a repeated record finds
+// the state its first request created and returns the held proxy without
+// translating or allocating. Issue #1238: the copied metadata is not folded
+// into the reuse identity, because the console cache walker moves it and its
+// bytes and sizes vary between repeated requests for the same record, so a
+// key that included them never reused; the key now matches the #1221 reuse
+// semantics of the raw stage code and record shape. The key is device-free and
 // a test can drive it without a device.
 inline constexpr uint32_t kComCacheDescMaxBlocks = 9;
 struct ComCacheDescKeyInputs {
@@ -2384,8 +2388,6 @@ struct ComCacheDescKeyInputs {
     uint32_t block_count = 0;
     uint64_t code_digests[kComCacheDescMaxBlocks] = {};
     uint64_t code_sizes[kComCacheDescMaxBlocks] = {};
-    uint64_t metadata_digests[kComCacheDescMaxBlocks] = {};
-    uint64_t metadata_sizes[kComCacheDescMaxBlocks] = {};
 };
 uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs);
 

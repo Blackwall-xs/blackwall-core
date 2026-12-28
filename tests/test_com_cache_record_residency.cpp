@@ -216,14 +216,10 @@ void TestCacheDescRecordKey() {
     base.block_count = 3u;
     base.code_digests[0] = 0x1111u;
     base.code_sizes[0] = 64u;
-    base.metadata_digests[0] = 0x2222u;
-    base.metadata_sizes[0] = 32u;
     base.code_digests[1] = 0x3333u;
     base.code_sizes[1] = 128u;
     base.code_digests[2] = 0x4444u;
     base.code_sizes[2] = 96u;
-    base.metadata_digests[2] = 0x6666u;
-    base.metadata_sizes[2] = 16u;
     const uint64_t key = ComCacheDescRecordKey(base);
     SX_REQUIRE(key != 0u);
     SX_REQUIRE(ComCacheDescRecordKey(base) == key);
@@ -251,13 +247,18 @@ void TestCacheDescRecordKey() {
         changed = base;
         changed.code_sizes[block] += 1u;
         SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-        changed = base;
-        changed.metadata_digests[block] ^= 0xFFu;
-        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
-        changed = base;
-        changed.metadata_sizes[block] += 1u;
-        SX_REQUIRE(ComCacheDescRecordKey(changed) != key);
     }
+
+    // Issue #1238: the copied metadata is volatile and is not part of the
+    // reuse identity, so repeated records whose metadata differs still name
+    // one held state and reuse it without moving the created count.
+    ComPsoCacheRecord record(4u, 8u);
+    SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Admit(ComCacheDescRecordKey(base)) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(record.created() == 1u);
+    SX_REQUIRE(record.Stats().reused == 1u);
 }
 
 void TestCacheDescRecordAnswerCounts() {

@@ -1433,7 +1433,10 @@ int TestRecordsLiveOnWarp() {
     // answered from the held proxy before any block is translated, so the
     // second request does not move the created cache-desc counter. The first
     // request admits and builds the state, the identical second request is a
-    // reuse counted on ComReused.
+    // reuse counted on ComReused. Issue #1238: the repeated request carries
+    // different copied metadata bytes, which the console cache walker moves
+    // between requests, and must still reuse because metadata is not part of
+    // the early key.
     {
         _putenv_s("BLACKWALL_PSO_EVICT", "1");
         BlackwallResetPipelineCacheDescStats();
@@ -1452,10 +1455,15 @@ int TestRecordsLiveOnWarp() {
         SX_CHECK_EQ(after_first.ComCreated, uint64_t{1});
         SX_CHECK_EQ(after_first.ComReused, uint64_t{0});
 
+        std::vector<uint8_t> ps_meta_moved = ps_meta;
+        if (!ps_meta_moved.empty()) ps_meta_moved[0] ^= 0xFFu;
+        const std::vector<uint8_t> moved_meta_record = BuildRecord(
+            root_signature, fixed_function, second_structure, vs_code, vs_meta, ps_code,
+            ps_meta_moved);
         void* second_pso = nullptr;
         const intptr_t second_hr = CallComObject(
             guest_device, kGuestDevCreatePipelineStateCacheDesc,
-            reinterpret_cast<uintptr_t>(record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(moved_meta_record.data()), uintptr_t{0},
             reinterpret_cast<uintptr_t>(&second_pso));
         SX_CHECK_EQ(second_hr, 0);
         SX_CHECK(second_pso != nullptr);
