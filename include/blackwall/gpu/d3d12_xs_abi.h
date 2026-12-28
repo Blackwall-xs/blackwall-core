@@ -477,6 +477,19 @@ BLACKWALL_D3D12_API void D3D12XboxResetRtUnbuiltPolicyState();
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);
+// Issue #1227: the XDisplay Capture bridge. Copies the last presented back
+// buffer into one size-capped image and one small capture record beside the
+// frame log, and answers the written image path. Returns 0 on success or the
+// named `ScreenshotStatus` value of frame_capture.h on a fail-closed refusal
+// (`no-swapchain-yet`, `oversize`, `unsupported-format`, `no-run-directory`,
+// `readback-failed` or `write-failed`); a refusal writes nothing.
+BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayCapture(
+    const char* requested_name,
+    char* out_path,
+    size_t out_path_capacity,
+    size_t* out_path_used,
+    char* out_reason,
+    size_t out_reason_capacity);
 BLACKWALL_D3D12_API int32_t D3D12XboxDestroyDevice(uint64_t device_handle);
 BLACKWALL_D3D12_API int32_t D3D12XboxGetNativeDevice(
     uint64_t device_handle,

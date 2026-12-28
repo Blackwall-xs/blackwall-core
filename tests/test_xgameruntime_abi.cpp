@@ -525,6 +525,54 @@ int main() {
           hdr_mode == 1u);
     set_env("BLACKWALL_HDR10", nullptr);
     CHECK(TableSlot<FnRelease>(hdr, 2)(hdr) == 0u);
+
+    // Issue #1227: the XDisplay Capture table. With no capture bridge loaded
+    // (this device-free test loads no d3d12_xs shim) the slot fails closed with
+    // the named refusal and writes nothing into the run directory beside the
+    // frame log; the written-path getter stays not-found.
+    {
+      constexpr Guid16 kApiCapture = {
+          0xA4F1AEE2u, 0x4BF1u, 0x4485u,
+          {0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27}};
+      void *cap = nullptr;
+      CHECK(QueryApiImpl(&kApiCapture, &kApiCapture, &cap) == XGR_S_OK &&
+            cap != nullptr);
+      const fs::path cap_dir =
+          fs::temp_directory_path() /
+          ("blackwall_test_xdisplay_capture_" + std::to_string(CurrentProcessId()));
+      std::error_code cap_ec;
+      fs::remove_all(cap_dir, cap_ec);
+      fs::create_directories(cap_dir, cap_ec);
+      const std::string frame_log = (cap_dir / "frame-log.txt").string();
+      set_env("BLACKWALL_FRAME_LOG_PATH", frame_log.c_str());
+      const std::string capture_stderr =
+          (fs::temp_directory_path() /
+           ("blackwall_test_xdisplay_capture_stderr_" +
+            std::to_string(CurrentProcessId()) + ".txt"))
+              .string();
+      std::string capture_log;
+      {
+        StderrCapture capture(capture_stderr.c_str());
+        using FnCapture = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *);
+        CHECK(TableSlot<FnCapture>(cap, 3)(cap, "shot") == XGR_E_FAIL);
+        capture_log = capture.Text();
+      }
+      CHECK(capture_log.find("reason=capture-bridge-unavailable") !=
+            std::string::npos);
+      size_t cap_files = 0;
+      for (const auto &entry : fs::directory_iterator(cap_dir)) {
+        (void)entry;
+        ++cap_files;
+      }
+      CHECK(cap_files == 0u);
+      using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, size_t *);
+      size_t cap_path_size = 0;
+      CHECK(TableSlot<FnPathSize>(cap, 4)(cap, &cap_path_size) == XGR_E_NOTFOUND);
+      set_env("BLACKWALL_FRAME_LOG_PATH", nullptr);
+      CHECK(TableSlot<FnRelease>(cap, 2)(cap) == 0u);
+      fs::remove_all(cap_dir, cap_ec);
+      fs::remove(capture_stderr, cap_ec);
+    }
   }
 
   // 5. XUser
