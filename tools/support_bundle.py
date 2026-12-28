@@ -20,7 +20,8 @@ manifest):
   diagnose.txt        diagnose.txt, diagnose.md, diagnose.json
   crash-evidence.json crash-evidence.json or newest blackwall-crash-evidence-*.json
   crash-report.log    crash-report.log or blackwall-crash-report.log
-  minidump.dmp        minidump.dmp or newest blackwall-minidump-*.dmp, opt-in
+  minidump.dmp        minidump.dmp or newest blackwall-minidump-*.dmp or
+                      blackwall.exe.*.dmp (WER LocalDumps name), opt-in
 
 Text files are redacted, capped at the per-file cap (head kept, marked
 truncated) and residual-scanned; any residual match refuses the whole bundle
@@ -63,7 +64,7 @@ LAYOUT = (
     ("crash-report.log", ("crash-report.log", "blackwall-crash-report.log"), ()),
 )
 DUMP_SOURCES = ("minidump.dmp",)
-DUMP_GLOBS = ("blackwall-minidump-*.dmp",)
+DUMP_GLOBS = ("blackwall-minidump-*.dmp", "blackwall.exe.*.dmp")
 
 # Module-level seams so a test can inject a leaky redaction without touching
 # the checker module itself.

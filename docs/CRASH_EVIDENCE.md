@@ -345,9 +345,9 @@ run. Each run folder (and its `dumps` subfolder) is searched for its artifacts:
 `diagnose.md` or `diagnose.json`), the crash evidence record
 (`crash-evidence.json` or the newest `blackwall-crash-evidence-*.json`), the
 crash report log (`crash-report.log` or `blackwall-crash-report.log`) and, only
-with the opt-in flag, the newest minidump (`minidump.dmp` or
-`blackwall-minidump-*.dmp`). A missing source file is left out of the bundle and
-the manifest.
+with the opt-in flag, the newest minidump (`minidump.dmp`,
+`blackwall-minidump-*.dmp` or the WER LocalDumps name `blackwall.exe.*.dmp`). A
+missing source file is left out of the bundle and the manifest.
 
 Every text member is redacted with the rules of `tools/redaction_check.py` and
 scanned for residuals before anything is written. A residual match refuses the
@@ -430,11 +430,10 @@ searches each run folder and its `dumps` subfolder for its sources.
    or `diagnose.json` as the run's diagnose report and stores it as the
    `diagnose.txt` bundle member.
 2. Copy the WER dump `blackwall.exe.<pid>.dmp` into the run folder or its
-   `dumps` subfolder under a name the assembler looks for: `minidump.dmp`, or
-   a `blackwall-minidump-*.dmp` name (the newest match is taken). The
-   assembler looks only for those two patterns, not for
-   `blackwall.exe.<pid>.dmp`, so the copy is what puts the WER dump in the
-   bundle.
+   `dumps` subfolder. The assembler accepts the WER name directly
+   (`blackwall.exe.*.dmp`), so a manual rename is no longer required; when
+   several dump names are present the newest match by modification time is
+   taken.
 3. Run `python tools/support_bundle.py RUNS_DIR --out BUNDLE_DIR --include-dump`.
    Without `--include-dump` the dump is excluded by default and the bundle names
    no `.dmp` file. The diagnose report is redacted and residual-scanned like

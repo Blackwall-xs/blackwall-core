@@ -852,6 +852,52 @@ class TestSupportBundleAssembler(unittest.TestCase):
             with open(os.path.join(opted, "run-1", "minidump.dmp"), "rb") as handle:
                 self.assertEqual(handle.read(), dump)
 
+    def test_wer_dump_pattern_included_only_with_opt_in(self):
+        dump = b"WER-SYNTHETIC-DUMP-DATA-0123456789"
+        with tempfile.TemporaryDirectory() as directory:
+            files = synthetic_run("wer")
+            files["dumps/blackwall.exe.4242.dmp"] = dump
+            write_tree(os.path.join(directory, "runs", "r"), files)
+            runs = os.path.join(directory, "runs")
+            default = os.path.join(directory, "bundle-default")
+            result = run_bundle(runs, "--out", default)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dump=excluded", result.stdout)
+            manifest = json.loads(read_text(os.path.join(default, "manifest.json")))
+            self.assertFalse(manifest["dump_included"])
+            names = [entry["name"] for entry in manifest["files"]]
+            self.assertEqual([name for name in names if name.endswith(".dmp")], [])
+            self.assertFalse(os.path.exists(os.path.join(default, "run-1", "minidump.dmp")))
+            opted = os.path.join(directory, "bundle-opted")
+            result = run_bundle(runs, "--out", opted, "--include-dump")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dump=included", result.stdout)
+            manifest = json.loads(read_text(os.path.join(opted, "manifest.json")))
+            self.assertTrue(manifest["dump_included"])
+            entries = {entry["name"]: entry for entry in manifest["files"]}
+            self.assertIn("run-1/minidump.dmp", entries)
+            self.assertEqual(entries["run-1/minidump.dmp"]["bytes"], len(dump))
+            with open(os.path.join(opted, "run-1", "minidump.dmp"), "rb") as handle:
+                self.assertEqual(handle.read(), dump)
+
+    def test_newest_dump_pattern_wins(self):
+        older = b"OLD-MINIDUMP-DATA"
+        newer = b"NEW-WER-DUMP-DATA"
+        with tempfile.TemporaryDirectory() as directory:
+            files = synthetic_run("both-dumps")
+            files["dumps/blackwall-minidump-1-2-guest.dmp"] = older
+            files["blackwall.exe.4242.dmp"] = newer
+            run_dir = write_tree(os.path.join(directory, "runs", "r"), files)
+            os.utime(os.path.join(run_dir, "dumps", "blackwall-minidump-1-2-guest.dmp"), (100, 100))
+            os.utime(os.path.join(run_dir, "blackwall.exe.4242.dmp"), (200, 200))
+            runs = os.path.join(directory, "runs")
+            opted = os.path.join(directory, "bundle-opted")
+            result = run_bundle(runs, "--out", opted, "--include-dump")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dump=included", result.stdout)
+            with open(os.path.join(opted, "run-1", "minidump.dmp"), "rb") as handle:
+                self.assertEqual(handle.read(), newer)
+
     def test_usage_errors_exit_2(self):
         with tempfile.TemporaryDirectory() as directory:
             runs = os.path.join(directory, "runs")
