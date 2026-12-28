@@ -6130,11 +6130,12 @@ void ResolveShimPipelineWarmup() {
 }
 
 std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& stats) {
-    char text[256] = {};
+    char text[384] = {};
     std::snprintf(text, sizeof(text),
                   "entries=%llu unique=%llu admitted=%llu submitted=%llu preloaded=%llu "
                   "deferred=%llu refused=%llu cancelled=%llu admitted_mb=%llu stop=%s "
-                  "host_built=%llu host_refused=%llu identity_refused=%llu",
+                  "host_built=%llu host_refused=%llu identity_refused=%llu "
+                  "host_partial_refused=%llu",
                   static_cast<unsigned long long>(stats.entries),
                   static_cast<unsigned long long>(stats.unique),
                   static_cast<unsigned long long>(stats.admitted),
@@ -6148,7 +6149,8 @@ std::string ShimPipelinePreloadLine(const blackwall::gpu::PipelinePreloadStats& 
                   blackwall::gpu::PreloadStopReasonName(stats.stop),
                   static_cast<unsigned long long>(stats.host_pso_built),
                   static_cast<unsigned long long>(stats.host_pso_refused),
-                  static_cast<unsigned long long>(stats.identity_refused));
+                  static_cast<unsigned long long>(stats.identity_refused),
+                  static_cast<unsigned long long>(stats.host_pso_partial_refused));
     return std::string(text);
 }
 
@@ -7932,6 +7934,13 @@ struct RecordedGraphicsShape {
     uint64_t input_layout_hash = 0;
     uint32_t sample_mask = 0;
     uint32_t dsv_format = 0;
+    // Issue #1197: the flattened block words themselves, so a later preload
+    // rebuilds a non-canonical blend, rasterizer, depth-stencil or input layout
+    // instead of refusing it.
+    std::vector<uint32_t> blend_words;
+    std::vector<uint32_t> rasterizer_words;
+    std::vector<uint32_t> depth_stencil_words;
+    std::vector<uint32_t> input_layout_words;
 };
 
 #if defined(_WIN32)
@@ -7939,7 +7948,7 @@ uint64_t GraphicsShapeDigestOf(const std::vector<uint32_t>& words) {
     return blackwall::gpu::PipelineBookStateShapeDigest(words.data(), words.size());
 }
 
-uint64_t GraphicsBlendStateDigest(const D3D12_BLEND_DESC& blend) {
+std::vector<uint32_t> GraphicsBlendStateWords(const D3D12_BLEND_DESC& blend) {
     std::vector<uint32_t> words;
     words.reserve(2u + 8u * 10u);
     words.push_back(blend.AlphaToCoverageEnable ? 1u : 0u);
@@ -7956,15 +7965,20 @@ uint64_t GraphicsBlendStateDigest(const D3D12_BLEND_DESC& blend) {
         words.push_back(static_cast<uint32_t>(rt.LogicOp));
         words.push_back(static_cast<uint32_t>(rt.RenderTargetWriteMask));
     }
+    return words;
+}
+
+uint64_t GraphicsBlendStateDigest(const D3D12_BLEND_DESC& blend) {
+    const std::vector<uint32_t> words = GraphicsBlendStateWords(blend);
     return GraphicsShapeDigestOf(words);
 }
 
-uint64_t GraphicsRasterizerStateDigest(const D3D12_RASTERIZER_DESC& raster) {
+std::vector<uint32_t> GraphicsRasterizerStateWords(const D3D12_RASTERIZER_DESC& raster) {
     uint32_t depth_bias_clamp = 0;
     uint32_t slope_scaled_bias = 0;
     std::memcpy(&depth_bias_clamp, &raster.DepthBiasClamp, sizeof(depth_bias_clamp));
     std::memcpy(&slope_scaled_bias, &raster.SlopeScaledDepthBias, sizeof(slope_scaled_bias));
-    const std::vector<uint32_t> words = {
+    return {
         static_cast<uint32_t>(raster.FillMode),
         static_cast<uint32_t>(raster.CullMode),
         raster.FrontCounterClockwise ? 1u : 0u,
@@ -7977,11 +7991,15 @@ uint64_t GraphicsRasterizerStateDigest(const D3D12_RASTERIZER_DESC& raster) {
         raster.ForcedSampleCount,
         static_cast<uint32_t>(raster.ConservativeRaster),
     };
+}
+
+uint64_t GraphicsRasterizerStateDigest(const D3D12_RASTERIZER_DESC& raster) {
+    const std::vector<uint32_t> words = GraphicsRasterizerStateWords(raster);
     return GraphicsShapeDigestOf(words);
 }
 
-uint64_t GraphicsDepthStencilStateDigest(const D3D12_DEPTH_STENCIL_DESC& ds) {
-    const std::vector<uint32_t> words = {
+std::vector<uint32_t> GraphicsDepthStencilStateWords(const D3D12_DEPTH_STENCIL_DESC& ds) {
+    return {
         ds.DepthEnable ? 1u : 0u,
         static_cast<uint32_t>(ds.DepthWriteMask),
         static_cast<uint32_t>(ds.DepthFunc),
@@ -7997,10 +8015,14 @@ uint64_t GraphicsDepthStencilStateDigest(const D3D12_DEPTH_STENCIL_DESC& ds) {
         static_cast<uint32_t>(ds.BackFace.StencilPassOp),
         static_cast<uint32_t>(ds.BackFace.StencilFunc),
     };
+}
+
+uint64_t GraphicsDepthStencilStateDigest(const D3D12_DEPTH_STENCIL_DESC& ds) {
+    const std::vector<uint32_t> words = GraphicsDepthStencilStateWords(ds);
     return GraphicsShapeDigestOf(words);
 }
 
-uint64_t GraphicsInputLayoutDigest(const D3D12_INPUT_LAYOUT_DESC& layout) {
+std::vector<uint32_t> GraphicsInputLayoutWords(const D3D12_INPUT_LAYOUT_DESC& layout) {
     std::vector<uint32_t> words;
     const uint32_t count =
         layout.pInputElementDescs != nullptr ? layout.NumElements : 0u;
@@ -8020,6 +8042,11 @@ uint64_t GraphicsInputLayoutDigest(const D3D12_INPUT_LAYOUT_DESC& layout) {
         words.push_back(static_cast<uint32_t>(element.InputSlotClass));
         words.push_back(element.InstanceDataStepRate);
     }
+    return words;
+}
+
+uint64_t GraphicsInputLayoutDigest(const D3D12_INPUT_LAYOUT_DESC& layout) {
+    const std::vector<uint32_t> words = GraphicsInputLayoutWords(layout);
     return GraphicsShapeDigestOf(words);
 }
 
@@ -8028,10 +8055,14 @@ RecordedGraphicsShape GraphicsShapeOf(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& 
     shape.topology = static_cast<uint32_t>(desc.PrimitiveTopologyType);
     shape.sample_mask = static_cast<uint32_t>(desc.SampleMask);
     shape.dsv_format = static_cast<uint32_t>(desc.DSVFormat);
-    shape.blend_state_hash = GraphicsBlendStateDigest(desc.BlendState);
-    shape.rasterizer_state_hash = GraphicsRasterizerStateDigest(desc.RasterizerState);
-    shape.depth_stencil_state_hash = GraphicsDepthStencilStateDigest(desc.DepthStencilState);
-    shape.input_layout_hash = GraphicsInputLayoutDigest(desc.InputLayout);
+    shape.blend_words = GraphicsBlendStateWords(desc.BlendState);
+    shape.rasterizer_words = GraphicsRasterizerStateWords(desc.RasterizerState);
+    shape.depth_stencil_words = GraphicsDepthStencilStateWords(desc.DepthStencilState);
+    shape.input_layout_words = GraphicsInputLayoutWords(desc.InputLayout);
+    shape.blend_state_hash = GraphicsShapeDigestOf(shape.blend_words);
+    shape.rasterizer_state_hash = GraphicsShapeDigestOf(shape.rasterizer_words);
+    shape.depth_stencil_state_hash = GraphicsShapeDigestOf(shape.depth_stencil_words);
+    shape.input_layout_hash = GraphicsShapeDigestOf(shape.input_layout_words);
     return shape;
 }
 #endif
@@ -8117,6 +8148,10 @@ void RecordGraphicsPipelineInBook(
         entry.input_layout_hash = shape->input_layout_hash;
         entry.sample_mask = shape->sample_mask;
         entry.dsv_format = shape->dsv_format;
+        entry.blend_words = shape->blend_words;
+        entry.rasterizer_words = shape->rasterizer_words;
+        entry.depth_stencil_words = shape->depth_stencil_words;
+        entry.input_layout_words = shape->input_layout_words;
     }
     if (root_signature != nullptr && !root_signature->empty() && root_signature_digest != 0) {
         entry.rs_blob = blackwall::gpu::PipelineBookRootSignatureBlobName(root_signature_digest);
@@ -8564,14 +8599,125 @@ blackwall::Status ShimBuildPreloadedComputePso(
     return blackwall::Status::Ok();
 }
 
-// Issue #1149: rebuilds the canonical graphics description a handle-path
-// entry recorded. The blend, rasterizer, depth-stencil and input-layout blocks
-// are the fixed ones the frame's handle creation path builds; the recorded
-// shape digests must match them, or the entry names a shape this build cannot
-// reproduce and stays lift-only.
+// Issue #1197: the rebuilt description and the storage its input-layout
+// semantic names and element descriptors point at, kept alive by the caller
+// until the driver compile returns.
+struct RebuiltGraphicsShape {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    std::vector<std::string> input_semantics;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
+};
+
+bool BlendDescFromWords(const std::vector<uint32_t>& words, D3D12_BLEND_DESC* out) {
+    if (words.size() != 2u + 8u * 10u) return false;
+    D3D12_BLEND_DESC blend{};
+    size_t at = 0;
+    blend.AlphaToCoverageEnable = words[at++] != 0 ? TRUE : FALSE;
+    blend.IndependentBlendEnable = words[at++] != 0 ? TRUE : FALSE;
+    for (D3D12_RENDER_TARGET_BLEND_DESC& rt : blend.RenderTarget) {
+        rt.BlendEnable = words[at++] != 0 ? TRUE : FALSE;
+        rt.LogicOpEnable = words[at++] != 0 ? TRUE : FALSE;
+        rt.SrcBlend = static_cast<D3D12_BLEND>(words[at++]);
+        rt.DestBlend = static_cast<D3D12_BLEND>(words[at++]);
+        rt.BlendOp = static_cast<D3D12_BLEND_OP>(words[at++]);
+        rt.SrcBlendAlpha = static_cast<D3D12_BLEND>(words[at++]);
+        rt.DestBlendAlpha = static_cast<D3D12_BLEND>(words[at++]);
+        rt.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(words[at++]);
+        rt.LogicOp = static_cast<D3D12_LOGIC_OP>(words[at++]);
+        rt.RenderTargetWriteMask = static_cast<UINT8>(words[at++] & 0xffu);
+    }
+    *out = blend;
+    return true;
+}
+
+bool RasterizerDescFromWords(const std::vector<uint32_t>& words, D3D12_RASTERIZER_DESC* out) {
+    if (words.size() != 11u) return false;
+    D3D12_RASTERIZER_DESC raster{};
+    raster.FillMode = static_cast<D3D12_FILL_MODE>(words[0]);
+    raster.CullMode = static_cast<D3D12_CULL_MODE>(words[1]);
+    raster.FrontCounterClockwise = words[2] != 0 ? TRUE : FALSE;
+    raster.DepthBias = static_cast<INT>(words[3]);
+    std::memcpy(&raster.DepthBiasClamp, &words[4], sizeof(raster.DepthBiasClamp));
+    std::memcpy(&raster.SlopeScaledDepthBias, &words[5], sizeof(raster.SlopeScaledDepthBias));
+    raster.DepthClipEnable = words[6] != 0 ? TRUE : FALSE;
+    raster.MultisampleEnable = words[7] != 0 ? TRUE : FALSE;
+    raster.AntialiasedLineEnable = words[8] != 0 ? TRUE : FALSE;
+    raster.ForcedSampleCount = words[9];
+    raster.ConservativeRaster =
+        static_cast<D3D12_CONSERVATIVE_RASTERIZATION_MODE>(words[10]);
+    *out = raster;
+    return true;
+}
+
+bool DepthStencilDescFromWords(const std::vector<uint32_t>& words,
+                               D3D12_DEPTH_STENCIL_DESC* out) {
+    if (words.size() != 14u) return false;
+    D3D12_DEPTH_STENCIL_DESC ds{};
+    ds.DepthEnable = words[0] != 0 ? TRUE : FALSE;
+    ds.DepthWriteMask = static_cast<D3D12_DEPTH_WRITE_MASK>(words[1]);
+    ds.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(words[2]);
+    ds.StencilEnable = words[3] != 0 ? TRUE : FALSE;
+    ds.StencilReadMask = static_cast<UINT8>(words[4] & 0xffu);
+    ds.StencilWriteMask = static_cast<UINT8>(words[5] & 0xffu);
+    ds.FrontFace.StencilFailOp = static_cast<D3D12_STENCIL_OP>(words[6]);
+    ds.FrontFace.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(words[7]);
+    ds.FrontFace.StencilPassOp = static_cast<D3D12_STENCIL_OP>(words[8]);
+    ds.FrontFace.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(words[9]);
+    ds.BackFace.StencilFailOp = static_cast<D3D12_STENCIL_OP>(words[10]);
+    ds.BackFace.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(words[11]);
+    ds.BackFace.StencilPassOp = static_cast<D3D12_STENCIL_OP>(words[12]);
+    ds.BackFace.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(words[13]);
+    *out = ds;
+    return true;
+}
+
+bool InputLayoutFromWords(const std::vector<uint32_t>& words,
+                          std::vector<std::string>* semantics,
+                          std::vector<D3D12_INPUT_ELEMENT_DESC>* elements) {
+    if (words.empty()) return false;
+    const uint32_t count = words[0];
+    if (count > 64u) return false;
+    semantics->clear();
+    elements->clear();
+    semantics->reserve(count);
+    elements->reserve(count);
+    size_t at = 1;
+    for (uint32_t index = 0; index < count; ++index) {
+        std::string name;
+        while (at < words.size() && words[at] != 0) {
+            if (words[at] > 0x7fu) return false;
+            name.push_back(static_cast<char>(words[at]));
+            ++at;
+        }
+        if (at + 6u > words.size()) return false;
+        ++at;  // the zero terminator of the semantic name
+        D3D12_INPUT_ELEMENT_DESC element{};
+        element.SemanticIndex = words[at++];
+        element.Format = static_cast<DXGI_FORMAT>(words[at++]);
+        element.InputSlot = words[at++];
+        element.AlignedByteOffset = words[at++];
+        element.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(words[at++]);
+        element.InstanceDataStepRate = words[at++];
+        semantics->push_back(std::move(name));
+        elements->push_back(element);
+    }
+    if (at != words.size()) return false;
+    for (uint32_t index = 0; index < count; ++index) {
+        (*elements)[index].SemanticName = (*semantics)[index].c_str();
+    }
+    return true;
+}
+
+// Issue #1197: rebuilds the graphics description a book entry recorded. A
+// block whose recorded words are present is rebuilt from them; an older entry
+// without words falls back to the canonical handle-path block. Every rebuilt
+// block digest is checked against the recorded hash, so a tampered record is
+// refused before the driver is asked.
 bool ApplyRecordedGraphicsShape(const blackwall::gpu::PipelineBookEntry& entry,
-                                D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc) {
-    if (desc == nullptr) return false;
+                                RebuiltGraphicsShape* out) {
+    if (out == nullptr) return false;
+    out->input_semantics.clear();
+    out->input_elements.clear();
     D3D12_GRAPHICS_PIPELINE_STATE_DESC shape{};
     shape.BlendState.AlphaToCoverageEnable = FALSE;
     shape.BlendState.IndependentBlendEnable = FALSE;
@@ -8587,6 +8733,26 @@ bool ApplyRecordedGraphicsShape(const blackwall::gpu::PipelineBookEntry& entry,
     shape.RTVFormats[0] = static_cast<DXGI_FORMAT>(entry.rtv_format);
     shape.NumRenderTargets = entry.ps_digest != 0 ? 1u : 0u;
     shape.SampleDesc.Count = entry.sample_count != 0 ? entry.sample_count : 1u;
+    if (!entry.blend_words.empty() &&
+        !BlendDescFromWords(entry.blend_words, &shape.BlendState)) {
+        return false;
+    }
+    if (!entry.rasterizer_words.empty() &&
+        !RasterizerDescFromWords(entry.rasterizer_words, &shape.RasterizerState)) {
+        return false;
+    }
+    if (!entry.depth_stencil_words.empty() &&
+        !DepthStencilDescFromWords(entry.depth_stencil_words, &shape.DepthStencilState)) {
+        return false;
+    }
+    if (!entry.input_layout_words.empty() &&
+        !InputLayoutFromWords(entry.input_layout_words, &out->input_semantics,
+                              &out->input_elements)) {
+        return false;
+    }
+    shape.InputLayout.pInputElementDescs =
+        out->input_elements.empty() ? nullptr : out->input_elements.data();
+    shape.InputLayout.NumElements = static_cast<UINT>(out->input_elements.size());
     if (GraphicsBlendStateDigest(shape.BlendState) != entry.blend_state_hash ||
         GraphicsRasterizerStateDigest(shape.RasterizerState) != entry.rasterizer_state_hash ||
         GraphicsDepthStencilStateDigest(shape.DepthStencilState) !=
@@ -8594,7 +8760,7 @@ bool ApplyRecordedGraphicsShape(const blackwall::gpu::PipelineBookEntry& entry,
         GraphicsInputLayoutDigest(shape.InputLayout) != entry.input_layout_hash) {
         return false;
     }
-    *desc = shape;
+    out->desc = shape;
     return true;
 }
 
@@ -8665,11 +8831,12 @@ blackwall::Status ShimBuildPreloadedGraphicsPso(
         return blackwall::Status::Error(blackwall::StatusCode::ShaderError,
                                         "recorded translation certificate does not match");
     }
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-    if (!ApplyRecordedGraphicsShape(entry, &desc)) {
+    RebuiltGraphicsShape rebuilt;
+    if (!ApplyRecordedGraphicsShape(entry, &rebuilt)) {
         return blackwall::Status::Error(blackwall::StatusCode::ShaderError,
                                         "recorded graphics state shape does not match");
     }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc = rebuilt.desc;
     PreloadCompileGateSlot slot(DriverCompileGate());
     ID3D12RootSignature* root_signature = nullptr;
     HRESULT hr = device->CreateRootSignature(0, rs_bytes.data(), rs_bytes.size(),

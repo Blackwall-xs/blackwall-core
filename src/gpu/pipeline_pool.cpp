@@ -2815,6 +2815,43 @@ uint64_t PipelineBookStateShapeDigest(const uint32_t* words, size_t count) noexc
     return hash;
 }
 
+std::string PipelineBookEncodeStateWords(const std::vector<uint32_t>& words) {
+    std::string text;
+    text.reserve(words.size() * 8u);
+    char digits[16] = {};
+    for (const uint32_t word : words) {
+        std::snprintf(digits, sizeof(digits), "%08x", static_cast<unsigned int>(word));
+        text += digits;
+    }
+    return text;
+}
+
+bool PipelineBookDecodeStateWords(std::string_view text, std::vector<uint32_t>* out) {
+    if (out == nullptr || text.size() % 8u != 0u) return false;
+    std::vector<uint32_t> words;
+    words.reserve(text.size() / 8u);
+    for (size_t at = 0; at < text.size(); at += 8u) {
+        uint32_t word = 0;
+        for (size_t index = 0; index < 8u; ++index) {
+            const char c = text[at + index];
+            uint32_t digit = 0;
+            if (c >= '0' && c <= '9') {
+                digit = static_cast<uint32_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                digit = static_cast<uint32_t>(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                digit = static_cast<uint32_t>(c - 'A' + 10);
+            } else {
+                return false;
+            }
+            word = (word << 4) | digit;
+        }
+        words.push_back(word);
+    }
+    *out = std::move(words);
+    return true;
+}
+
 std::string PipelineBookHeaderLine(const PipelineBookHeader& header) {
     return "{\"v\":1,\"kind\":\"header\""
            ",\"adapter_desc\":\"" + HexKey(header.identity.adapter_description_hash) + "\""
@@ -2913,6 +2950,24 @@ bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry)
     }
     if (entry.sample_mask != 0) out << ",\"sample_mask\":" << entry.sample_mask;
     if (entry.dsv_format != 0) out << ",\"dsv\":" << entry.dsv_format;
+    // Issue #1197: the flattened state-shape blocks are additive and written
+    // only when the record carries them, so an older line stays byte for byte
+    // the line earlier readers already read.
+    if (!entry.blend_words.empty()) {
+        out << ",\"blend_words\":\"" << PipelineBookEncodeStateWords(entry.blend_words) << "\"";
+    }
+    if (!entry.rasterizer_words.empty()) {
+        out << ",\"rasterizer_words\":\""
+            << PipelineBookEncodeStateWords(entry.rasterizer_words) << "\"";
+    }
+    if (!entry.depth_stencil_words.empty()) {
+        out << ",\"depth_stencil_words\":\""
+            << PipelineBookEncodeStateWords(entry.depth_stencil_words) << "\"";
+    }
+    if (!entry.input_layout_words.empty()) {
+        out << ",\"input_layout_words\":\""
+            << PipelineBookEncodeStateWords(entry.input_layout_words) << "\"";
+    }
     if (entry.lift_options_digest != 0) {
         out << ",\"cert_lift\":\"" << HexKey(entry.lift_options_digest) << "\"";
     }
@@ -2958,6 +3013,15 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
         }
         uint64_t dsv = 0;
         if (JsonUint(line, "dsv", dsv)) entry.dsv_format = static_cast<uint32_t>(dsv);
+        const auto read_words = [&line](const char* name, std::vector<uint32_t>* words) {
+            std::string text;
+            if (!JsonField(line, name, text)) return;
+            PipelineBookDecodeStateWords(text, words);
+        };
+        read_words("blend_words", &entry.blend_words);
+        read_words("rasterizer_words", &entry.rasterizer_words);
+        read_words("depth_stencil_words", &entry.depth_stencil_words);
+        read_words("input_layout_words", &entry.input_layout_words);
         JsonHex(line, "cert_lift", entry.lift_options_digest);
         JsonHex(line, "cert_ir", entry.shader_ir_digest);
         if (entry.kind.empty()) entry.kind = "graphics";
@@ -3656,6 +3720,7 @@ struct PreloadCounters {
     std::atomic<uint64_t> failed{0};
     std::atomic<uint64_t> host_pso_built{0};
     std::atomic<uint64_t> host_pso_refused{0};
+    std::atomic<uint64_t> host_pso_partial_refused{0};
     std::atomic<bool> cancel_requested{false};
 };
 
@@ -3701,10 +3766,17 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
         // supplied a build sink. Issue #1149: the same path covers a graphics
         // entry whose state shape, shader blobs and certificate are recorded.
         // The sink's Ok is what says the recorded certificate matched too.
-        const bool build_host = identity == PipelinePreloadIdentity::kMatched &&
-                                static_cast<bool>(build_host_pso) &&
-                                (entry.HasComputeHostPsoDescription() ||
-                                 entry.HasGraphicsHostPsoDescription());
+        const bool host_build_armed = identity == PipelinePreloadIdentity::kMatched &&
+                                      static_cast<bool>(build_host_pso);
+        const bool host_description_full = entry.HasComputeHostPsoDescription() ||
+                                           entry.HasGraphicsHostPsoDescription();
+        // Issue #1197: an armed host build whose entry carries only a partial
+        // description stays lift-only but is counted, instead of passing
+        // without a trace.
+        if (host_build_armed && !host_description_full) {
+            counters->host_pso_partial_refused.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool build_host = host_build_armed && host_description_full;
         const bool submitted = impl->pool->Submit(
             key, [counters, compile, build_host_pso, build_host, entry, refusals]() -> Status {
                 const Status status =
@@ -3764,6 +3836,8 @@ PipelinePreloadStats PipelinePreloadRun::Stats() const {
     stats.refused += impl_->counters->failed.load(std::memory_order_relaxed);
     stats.host_pso_built += impl_->counters->host_pso_built.load(std::memory_order_relaxed);
     stats.host_pso_refused += impl_->counters->host_pso_refused.load(std::memory_order_relaxed);
+    stats.host_pso_partial_refused +=
+        impl_->counters->host_pso_partial_refused.load(std::memory_order_relaxed);
     return stats;
 }
 

@@ -1504,10 +1504,17 @@ std::string PipelineBookRootSignatureBlobName(uint64_t digest);
 // Issue #1149: the 64-bit FNV-1a digest of a graphics state description block,
 // given as the sequence of 32-bit words the description flattens to. The book
 // writer hashes each block (blend, rasterizer, depth-stencil, input layout)
-// with this and the host build rebuilds the canonical block and checks its
-// digest against the record, so a state whose description the builder cannot
+// with this and the host build rebuilds the block and checks its digest
+// against the record, so a state whose description the builder cannot
 // reproduce stays lift-only.
 uint64_t PipelineBookStateShapeDigest(const uint32_t* words, size_t count) noexcept;
+
+// Issue #1197: the additive text form of one recorded state-shape block, eight
+// lower-case hex digits per 32-bit word in order, and its parser. The book and
+// the warm manifest both use it so the recorded blend, rasterizer,
+// depth-stencil and input-layout blocks round-trip to the host build.
+std::string PipelineBookEncodeStateWords(const std::vector<uint32_t>& words);
+bool PipelineBookDecodeStateWords(std::string_view text, std::vector<uint32_t>* out);
 
 // One line of a pipeline book: the state a run built, named by what decides it
 // and not by the handles the session happened to use, so a later run recognises
@@ -1546,6 +1553,15 @@ struct PipelineBookEntry {
     uint64_t input_layout_hash = 0;
     uint32_t sample_mask = 0;
     uint32_t dsv_format = 0;
+    // Issue #1197: the recorded description blocks themselves, flattened to
+    // 32-bit words in the order PipelineBookStateShapeDigest hashes them, so
+    // the preload host build reconstructs a non-canonical blend, rasterizer,
+    // depth-stencil or input layout instead of refusing it. Empty on an older
+    // entry, which the builder reads as the canonical handle-path block.
+    std::vector<uint32_t> blend_words;
+    std::vector<uint32_t> rasterizer_words;
+    std::vector<uint32_t> depth_stencil_words;
+    std::vector<uint32_t> input_layout_words;
     // Issue #1107: the translation certificate the state's shader lift was
     // produced under, additive and written only when present. A host compute
     // PSO is built at device creation only for a compute entry whose recorded
@@ -1562,7 +1578,8 @@ struct PipelineBookEntry {
     bool HasStateShape() const noexcept {
         return topology != 0 || blend_state_hash != 0 || rasterizer_state_hash != 0 ||
                depth_stencil_state_hash != 0 || input_layout_hash != 0 || sample_mask != 0 ||
-               dsv_format != 0;
+               dsv_format != 0 || !blend_words.empty() || !rasterizer_words.empty() ||
+               !depth_stencil_words.empty() || !input_layout_words.empty();
     }
     // True when the entry carries the translation certificate of its lift.
     bool HasLiftCertificate() const noexcept {
@@ -1842,6 +1859,13 @@ struct PipelinePreloadStats {
     // counts states the plan did not admit: a state whose host build was
     // refused was still lifted.
     uint64_t host_pso_refused = 0;
+    // Issue #1197: admitted entries under a matching header whose recorded
+    // host description was partial (a graphics or compute entry missing a
+    // required description member), so no host build was attempted and the
+    // state stayed lift-only. Kept apart from `host_pso_refused`, which counts
+    // build attempts the sink refused, and from `refused`, which counts states
+    // the plan did not admit.
+    uint64_t host_pso_partial_refused = 0;
     PreloadStopReason stop = PreloadStopReason::kNone;
 };
 

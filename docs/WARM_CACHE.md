@@ -238,7 +238,7 @@ Issue #1149 extends the same host build to graphics entries as described below.
 One line is logged at device creation:
 
 ```
-[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve> host_built=N host_refused=N identity_refused=N
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve> host_built=N host_refused=N identity_refused=N host_partial_refused=N
 ```
 
 `D3D12XboxGetPipelineCacheStats` reports this device's own run in the
@@ -282,21 +282,29 @@ pixel stages, and `rs_blob` naming the serialized root signature written beside
 the book as `rs-<16 hex>.bin`. The blend, rasterizer, depth-stencil and
 input-layout digests are the 64-bit FNV-1a digest
 (`PipelineBookStateShapeDigest`) of the block fields flattened to 32-bit words.
+Since issue #1197 the entry also carries the flattened block words themselves
+as additive `blend_words`, `rasterizer_words`, `depth_stencil_words` and
+`input_layout_words` strings (eight lower-case hex digits per 32-bit word), and
+the warm manifest folds them into the extended `p` record only when present.
 
 **What the preload does.** With a matching book header and a graphics entry
 whose `HasGraphicsHostPsoDescription()` holds (vertex shader blob, pixel shader
 blob when the entry names one, root signature blob, state shape, render-target
 format, shader bytes and both certificate members), the sink reads and
-verifies the recorded blobs, rebuilds the canonical description the frame's
-handle graphics creation path uses (blend, rasterizer and depth-stencil state,
+verifies the recorded blobs, rebuilds every state-shape block (blend,
+rasterizer, depth-stencil and input layout from the recorded block words, or
+the canonical handle-path block for an older entry without them, beside
 topology, sample mask, depth-stencil format, render-target format and sample
-count), checks its block digests against the recorded shape, checks the
+count), checks each block digest against the recorded shape, checks the
 translation certificate against the translation this build produced, and calls
 the same guarded graphics compile the live frame path uses
 (`GuardedCreateGraphicsPipeline`) under one compile-job gate slot. The built
-PSO is kept under the book key. An entry missing any of those fields, a header
-naming another host, or a shape or certificate this build cannot reproduce
-leaves the state lift-only.
+PSO is kept under the book key. A tampered block digest is refused before the
+driver call and counted in `host_pso_refused`; an entry under a matching header
+whose recorded host description is partial is counted in the new
+`host_pso_partial_refused` (`host_partial_refused=` on the preload line) while
+it stays lift-only; a header naming another host or a certificate this build
+cannot reproduce leaves the state lift-only.
 
 **How the frame adopts it.** The handle graphics creation path computes the
 same book key (`GraphicsManifestPipelineKey`) and adopts the preloaded PSO
@@ -316,15 +324,16 @@ proxy is released, one line names all three host-PSO counts:
 [Blackwall][d3d12_xs] pipeline preload host PSOs: built=N adopted=N refused=N identity_refused=N
 ```
 
-Limits: the graphics host build covers the canonical description the handle
-creation path builds; a graphics state whose blend, rasterizer, depth-stencil
-or input layout differs from that canonical description is refused by the shape
-check and stays lift-only. The graphics host build does not run the VS-PS
-linkage repair or the runtime-coverage twin retry of the live path, so a state
-that needs either is refused by the build and compiled by the frame path as
-before. The host build and its adoption were proved on the WARP software
-adapter with a synthetic book and a trivial host shader pair; no hardware
-adapter or retail title was run.
+Limits: an older entry whose book line carries only the block digests and no
+block words falls back to the canonical handle-path description, so a state
+with another blend, rasterizer, depth-stencil or input layout is still refused
+by the shape check until it is recorded by a build that writes the block words
+(issue #1197). The graphics host build does not run the VS-PS linkage repair or
+the runtime-coverage twin retry of the live path, so a state that needs either
+is refused by the build and compiled by the frame path as before. The host
+build and its adoption were proved on the WARP software adapter with a
+synthetic book and a trivial host shader pair; no hardware adapter or retail
+title was run.
 
 ## Compile gate on the warm-up and the preload
 
