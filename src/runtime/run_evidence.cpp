@@ -1246,6 +1246,20 @@ void LogChildRecordNotFinalized(const char* reason) {
 
 }  // namespace
 
+// Issue #1228: the named refusal line the bounded boot writes into the run's
+// boot log when its child job object could not be created, configured or
+// assigned. The line names the stage and the Win32 error; the run evidence
+// record layout stays the one it was before.
+std::string FormatRunEvidenceChildJobRefusal(const char* stage, unsigned long error) {
+    std::string line = "[Blackwall][child-job] skipped reason=";
+    line += kRunEvidenceChildJobRefusalReason;
+    line += " stage=";
+    line += (stage != nullptr && stage[0] != '\0') ? stage : "unknown";
+    line += " error=";
+    line += std::to_string(error);
+    return line;
+}
+
 bool FinalizeChildRunEvidenceRecord(const std::string& record_path,
                                     const std::string& exit_class,
                                     const runtime::ChildRunStateSnapshot& child_run_state) {

@@ -109,6 +109,17 @@ inline constexpr char kRunEvidenceSaveFile[] = "save.json";
 // directory with audio evidence absent and the verifier names audio_present.
 inline constexpr char kRunEvidenceAudioAbsentReason[] = "no-audio-evidence-document";
 
+// Issue #1228: the named refusal a bounded boot records in its boot log when
+// the child guest could not be contained in a kill-on-close job object. The
+// reason line is `[Blackwall][child-job] skipped
+// reason=child-job-containment-refused stage=<stage> error=<code>`; the run
+// evidence record layout is unchanged and the child still runs on the bounded
+// fallback path with its own exit code.
+inline constexpr char kRunEvidenceChildJobRefusalReason[] = "child-job-containment-refused";
+// Formats the named refusal line for a failed job setup stage (`stage` is one
+// of the kChildJobRefusal* names, `error` the Win32 error code).
+std::string FormatRunEvidenceChildJobRefusal(const char* stage, unsigned long error);
+
 // Creates the run evidence directory (and parents) when a boot asked for one.
 // Answers false with an error naming the failure when it cannot be created.
 bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* error);
