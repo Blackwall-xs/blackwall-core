@@ -69,6 +69,7 @@
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/boot_status.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -20547,6 +20548,11 @@ DWORD WINAPI PresentWindowThread(void* param) {
     if (hwnd) {
         FullscreenRestore* restore = new FullscreenRestore{};
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(restore));
+        // Issue #1243: this is the window the owner actually sees before the
+        // first presented frame. Attach the boot status subclass before the
+        // window is first shown, so the first paint is black with the logo and
+        // the status line; it removes itself once a frame has been presented.
+        blackwall::runtime::AttachBootStatusToWindow(hwnd);
         if (!hidden) {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);

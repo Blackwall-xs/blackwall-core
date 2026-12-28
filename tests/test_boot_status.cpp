@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <string>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace {
 
 void TestTitleAfterFirstFrame() {
@@ -105,6 +109,39 @@ void TestSwitch() {
 #endif
 }
 
+void TestAttachSetsStatusTitle() {
+#if defined(_WIN32)
+    // Issue #1243: the host-owned present window goes through the same attach
+    // as a guest window, so a host window subclassed this way gets the status
+    // title on the next tick instead of the bare base title.
+    _putenv_s("BLACKWALL_BOOT_STATUS", "");
+    blackwall::runtime::SetBootStatusPhase(blackwall::runtime::BootStatusPhase::Boot);
+    const char* class_name = "BlackwallBootStatusTestWindow";
+    WNDCLASSEXA wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = class_name;
+    const ATOM atom = RegisterClassExA(&wc);
+    SX_REQUIRE(atom != 0);
+    const HWND hwnd = CreateWindowExA(0, class_name, blackwall::runtime::kBootStatusBaseTitle,
+                                      WS_POPUP, 0, 0, 320, 200, nullptr, nullptr,
+                                      wc.hInstance, nullptr);
+    SX_REQUIRE(hwnd != nullptr);
+    blackwall::runtime::AttachBootStatusToWindow(hwnd);
+    // The status timer id is private to the runtime; post the one-second tick
+    // through the public timer message the subclass handles.
+    SendMessageA(hwnd, WM_TIMER, 0xB007, 0);
+    char title[256] = {};
+    const int length = GetWindowTextA(hwnd, title, static_cast<int>(sizeof(title)));
+    SX_REQUIRE(length > 0);
+    const std::string text(title);
+    SX_REQUIRE(text.rfind("Blackwall - Xbox Series X|S - boot | pipeline created/refused ", 0) == 0);
+    SX_REQUIRE(DestroyWindow(hwnd) != 0);
+    UnregisterClassA(class_name, wc.hInstance);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -114,5 +151,6 @@ int main() {
     TestPhaseNames();
     TestProcessPhase();
     TestSwitch();
+    TestAttachSetsStatusTitle();
     return 0;
 }
