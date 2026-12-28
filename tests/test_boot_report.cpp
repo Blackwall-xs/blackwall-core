@@ -12,6 +12,7 @@
 
 #include "sx_check.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -40,6 +42,7 @@
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/safe_mode.h"
+#include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/version.hpp"
@@ -2751,7 +2754,18 @@ void TestRunEvidenceDirectoryThroughRunner() {
         // directory when the profile carries no cache_dir.
         if (std::string(file) == blackwall::kRunEvidenceBootReportFile) {
             SX_REQUIRE(Contains(text, "\"warm_cache_dir\": "));
-            SX_REQUIRE(!Contains(text, "Users"));
+            // The resolved run directory is the one documented path member
+            // (issue #1155); strip that one line before checking the rest of
+            // the report for a user home path.
+            std::string report_without_cache_dir = text;
+            const size_t cache_at = report_without_cache_dir.find("\"warm_cache_dir\": ");
+            if (cache_at != std::string::npos) {
+                const size_t line_end = report_without_cache_dir.find('\n', cache_at);
+                report_without_cache_dir.erase(
+                    cache_at, line_end == std::string::npos ? std::string::npos
+                                                            : line_end - cache_at);
+            }
+            SX_REQUIRE(!Contains(report_without_cache_dir, "Users"));
         } else {
             SX_REQUIRE(!Contains(text, run_dir));
             SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
@@ -3557,9 +3571,125 @@ void TestLastStageInBootReport() {
     std::remove(path.c_str());
 }
 
+// Issue #1201: the armed runner environment switches are collected from the
+// settings catalog, sorted, bounded, and written as the additive
+// `armed_env_switches` object. A path-valued switch is a set flag only.
+void TestArmedEnvSwitchesInBootReport() {
+    std::vector<std::unique_ptr<ScopedEnvValue>> clean;
+    clean.reserve(blackwall::SettingsCatalog::Rows().size());
+    for (const blackwall::SettingsCatalogRow& row : blackwall::SettingsCatalog::Rows()) {
+        clean.push_back(std::make_unique<ScopedEnvValue>(row.name.c_str()));
+        clean.back()->Clear();
+    }
+
+    // A path-valued switch is reported as a set flag without the path.
+    {
+        ScopedEnvValue path_switch("BLACKWALL_AUDIO_EVIDENCE");
+        path_switch.Set("C:/synthetic/private/evidence.json");
+        BootReport report = CleanReportFixture();
+        const std::string json = blackwall::runtime::FormatBootReportJson(report);
+        SX_REQUIRE(Contains(json, "\"armed_env_switches\": {"));
+        SX_REQUIRE(!Contains(json, "synthetic"));
+        BootReport parsed;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+        SX_REQUIRE(parsed.armed_env_switches.present);
+        SX_REQUIRE(parsed.armed_env_switches.count == 1);
+        SX_REQUIRE(parsed.armed_env_switches.switches.size() == 1);
+        SX_REQUIRE(parsed.armed_env_switches.switches[0].name == "BLACKWALL_AUDIO_EVIDENCE");
+        SX_REQUIRE(parsed.armed_env_switches.switches[0].value == "set");
+    }
+
+    // Two synthetic switches: written, read back and matched in sorted order;
+    // an unset catalog switch is absent.
+    const std::string path = TempPath("blackwall_boot_report_armed_env_switches.json");
+    std::remove(path.c_str());
+    std::string json;
+    {
+        ScopedEnvValue translate("BLACKWALL_D3D12X_TRANSLATE");
+        ScopedEnvValue async_submit("BLACKWALL_ASYNC_SUBMIT");
+        translate.Set("1");
+        async_submit.Set("1");
+        BootReport report = CleanReportFixture();
+        SX_REQUIRE(blackwall::runtime::WriteBootReportJson(path, report).ok());
+        json = ReadText(path);
+        BootReport parsed;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+        SX_REQUIRE(parsed.armed_env_switches.present);
+        SX_REQUIRE(parsed.armed_env_switches.count == 2);
+        SX_REQUIRE(parsed.armed_env_switches.switches.size() == 2);
+        SX_REQUIRE(parsed.armed_env_switches.switches[0].name == "BLACKWALL_ASYNC_SUBMIT");
+        SX_REQUIRE(parsed.armed_env_switches.switches[0].value == "1");
+        SX_REQUIRE(parsed.armed_env_switches.switches[1].name == "BLACKWALL_D3D12X_TRANSLATE");
+        SX_REQUIRE(parsed.armed_env_switches.switches[1].value == "1");
+        SX_REQUIRE(!Contains(json, "BLACKWALL_BOOT_TRACE"));
+    }
+    std::remove(path.c_str());
+
+    // An older document without the object parses with the member absent, and
+    // a wrong-typed object is refused.
+    const std::string marker = "  \"armed_env_switches\": {";
+    const size_t at = json.find(marker);
+    SX_REQUIRE(at != std::string::npos);
+    const size_t end = json.find("\n  },\n", at);
+    SX_REQUIRE(end != std::string::npos);
+    const std::string older = json.substr(0, at) + json.substr(end + 6);
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(older, &parsed, &error));
+    SX_REQUIRE(!parsed.armed_env_switches.present);
+    SX_REQUIRE(parsed.armed_env_switches.switches.empty());
+    const std::string wrong_type = ReplaceOnce(
+        older, "\"device_lost\": false,",
+        "\"device_lost\": false,\n  \"armed_env_switches\": true,");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "armed_env_switches"));
+
+    // The count bound holds when more switches are set than the stated limit.
+    std::vector<std::string> catalog_names;
+    std::vector<std::string> catalog_types;
+    for (const blackwall::SettingsCatalogRow& row : blackwall::SettingsCatalog::Rows()) {
+        catalog_names.push_back(row.name);
+        catalog_types.push_back(row.type);
+    }
+    std::vector<size_t> catalog_order(catalog_names.size());
+    for (size_t i = 0; i < catalog_order.size(); ++i) catalog_order[i] = i;
+    std::sort(catalog_order.begin(), catalog_order.end(), [&](size_t left, size_t right) {
+        return catalog_names[left] < catalog_names[right];
+    });
+    std::vector<std::string> sorted_names;
+    std::vector<std::string> sorted_types;
+    for (size_t index : catalog_order) {
+        sorted_names.push_back(catalog_names[index]);
+        sorted_types.push_back(catalog_types[index]);
+    }
+    catalog_names = sorted_names;
+    const size_t set_count = blackwall::kArmedSettingsSwitchLimit + 8;
+    SX_REQUIRE(catalog_names.size() >= set_count);
+    std::vector<std::unique_ptr<ScopedEnvValue>> bounded;
+    bounded.reserve(set_count);
+    for (size_t i = 0; i < set_count; ++i) {
+        bounded.push_back(std::make_unique<ScopedEnvValue>(catalog_names[i].c_str()));
+        bounded.back()->Set("1");
+    }
+    BootReport bounded_report = CleanReportFixture();
+    const std::string bounded_json = blackwall::runtime::FormatBootReportJson(bounded_report);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(bounded_json, &parsed, &error));
+    SX_REQUIRE(parsed.armed_env_switches.count == set_count);
+    SX_REQUIRE(parsed.armed_env_switches.switches.size() ==
+               blackwall::kArmedSettingsSwitchLimit);
+    for (size_t i = 0; i < parsed.armed_env_switches.switches.size(); ++i) {
+        SX_REQUIRE(parsed.armed_env_switches.switches[i].name == catalog_names[i]);
+        SX_REQUIRE(parsed.armed_env_switches.switches[i].value ==
+                   (sorted_types[i] == "path" ? "set" : "1"));
+    }
+}
+
 int main() {
     TestCleanReportRoundTrip();
     TestLastStageInBootReport();
+    TestArmedEnvSwitchesInBootReport();
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();

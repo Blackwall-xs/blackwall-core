@@ -1097,6 +1097,17 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                 report.boot_report.removal_com_ceiling_refused =
                     parsed.device_removal.com_ceiling_refused;
             }
+            // Issue #1201: the armed environment switches, carried only when
+            // the report states them so an older report keeps its shape.
+            if (parsed.armed_env_switches.present) {
+                report.boot_report.has_armed_env_switches = true;
+                report.boot_report.armed_env_switches_count = parsed.armed_env_switches.count;
+                for (const runtime::BootArmedEnvSwitch& armed :
+                     parsed.armed_env_switches.switches) {
+                    report.boot_report.armed_env_switches.push_back(
+                        DiagnoseArmedEnvSwitch{armed.name, armed.value});
+                }
+            }
         } else {
             report.boot_report.state = "malformed";
             report.boot_report.error = parse_error.empty()
@@ -1489,6 +1500,23 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
                                 boot_report.removal_com_ceiling_refused)));
                 object.Set("device_removal", std::move(removal));
             }
+            // Issue #1201: the armed environment switches, emitted only when
+            // the boot report carried them so an older fixture keeps its shape.
+            if (boot_report.has_armed_env_switches) {
+                Json armed_json = Json::MakeObject();
+                armed_json.Set(
+                    "count",
+                    Json::MakeNumber(static_cast<double>(boot_report.armed_env_switches_count)));
+                Json armed_list = Json::MakeArray();
+                for (const DiagnoseArmedEnvSwitch& armed : boot_report.armed_env_switches) {
+                    Json entry = Json::MakeObject();
+                    entry.Set("name", Json::MakeString(armed.name));
+                    entry.Set("value", Json::MakeString(armed.value));
+                    armed_list.Push(std::move(entry));
+                }
+                armed_json.Set("switches", std::move(armed_list));
+                object.Set("armed_env_switches", std::move(armed_json));
+            }
         }
         root.Set("boot_report", std::move(object));
     }
@@ -1653,6 +1681,22 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
             // report carried them.
             if (report.boot_report.has_device_removal) {
                 out << ", removal snapshot " << RemovalSnapshotText(report.boot_report);
+            }
+            // Issue #1201: the armed environment switches, printed once when
+            // the report carried them, so an older fixture keeps its Markdown.
+            if (report.boot_report.has_armed_env_switches) {
+                out << ", armed env switches " << report.boot_report.armed_env_switches_count;
+                if (!report.boot_report.armed_env_switches.empty()) {
+                    out << " (";
+                    for (size_t i = 0; i < report.boot_report.armed_env_switches.size(); ++i) {
+                        const DiagnoseArmedEnvSwitch& armed =
+                            report.boot_report.armed_env_switches[i];
+                        if (i != 0) out << ", ";
+                        out << "`" << CodeText(armed.name) << "=" << CodeText(armed.value)
+                            << "`";
+                    }
+                    out << ")";
+                }
             }
         } else if (report.boot_report.state == "missing") {
             out << "missing (the bounded boot wrote no report)";

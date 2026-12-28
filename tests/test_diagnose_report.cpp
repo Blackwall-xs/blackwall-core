@@ -1996,6 +1996,39 @@ void TestBootReportLastStagePrintedOnce() {
     SX_REQUIRE(markdown.find("last stage") == markdown.rfind("last stage"));
 }
 
+// Issue #1201: a report carrying the armed environment switches prints the
+// member once in the readable diagnose form and carries it in the JSON.
+void TestBootReportArmedEnvSwitchesPrinted() {
+    const char* const kBootReportArmedEnv =
+        "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+        "\"exit_class\":\"clean\",\"fault_class\":\"none\",\"fault_code\":null,"
+        "\"device_lost\":false,\"device_lost_reason\":\"none\","
+        "\"armed_env_switches\":{\"count\":2,\"switches\":["
+        "{\"name\":\"BLACKWALL_ASYNC_SUBMIT\",\"value\":\"1\"},"
+        "{\"name\":\"BLACKWALL_AUDIO_EVIDENCE\",\"value\":\"set\"}]}}";
+    DiagnoseOptions options;
+    options.package = "bundle";
+    options.report_path = "artifacts/boot-report.json";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 700;
+    ArtifactSummary artifacts;
+    artifacts.boot_report = kBootReportArmedEnv;
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.boot_report.present);
+    SX_REQUIRE(report.boot_report.has_armed_env_switches);
+    SX_REQUIRE(report.boot_report.armed_env_switches_count == 2);
+    SX_REQUIRE(report.boot_report.armed_env_switches.size() == 2);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"armed_env_switches\":{\"count\":2,\"switches\":[") !=
+               std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find(", armed env switches 2 (`BLACKWALL_ASYNC_SUBMIT=1`, "
+                             "`BLACKWALL_AUDIO_EVIDENCE=set`)") != std::string::npos);
+    SX_REQUIRE(markdown.find("armed env switches") == markdown.rfind("armed env switches"));
+}
+
 }  // namespace
 
 int main() {
@@ -2016,6 +2049,7 @@ int main() {
     TestBootLaunchFlags();
     TestBootReportInput();
     TestBootReportLastStagePrintedOnce();
+    TestBootReportArmedEnvSwitchesPrinted();
     TestUncleanEndMarkerSwitchUnset();
     TestUncleanEndMarkerMissing();
     TestUncleanEndMarkerValid();

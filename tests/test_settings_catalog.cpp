@@ -1,19 +1,28 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/settings_catalog.h"
 #include "sx_check.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -1229,6 +1238,106 @@ std::vector<SchemaMemberRow> ParseDoctorSchemaTable(
 // a member the doctor emitter actually writes, in the emitted order. The
 // emitter output is produced in process from FormatPreflightDoctorReportJson,
 // so no D3D12 device and no host hardware are touched.
+// Issue #1201: sets one environment switch for the test and restores the test
+// process as it found it when the scope ends.
+class ScopedSwitchEnv {
+public:
+    explicit ScopedSwitchEnv(std::string name) : name_(std::move(name)) {
+        const char* value = std::getenv(name_.c_str());
+        if (value != nullptr) {
+            present_ = true;
+            value_ = value;
+        }
+    }
+    ~ScopedSwitchEnv() {
+        if (present_) {
+            Set(value_);
+        } else {
+            Clear();
+        }
+    }
+    void Set(const std::string& value) {
+#if defined(_WIN32)
+        SetEnvironmentVariableA(name_.c_str(), value.c_str());
+        _putenv_s(name_.c_str(), value.c_str());
+#else
+        setenv(name_.c_str(), value.c_str(), 1);
+#endif
+    }
+    void Clear() {
+#if defined(_WIN32)
+        SetEnvironmentVariableA(name_.c_str(), nullptr);
+        _putenv_s(name_.c_str(), "");
+#else
+        unsetenv(name_.c_str());
+#endif
+    }
+
+private:
+    std::string name_;
+    bool present_ = false;
+    std::string value_;
+};
+
+// Issue #1201: the armed switches collector reads only the settings catalog
+// names, sorts them and turns a path-valued switch into the token "set".
+void TestArmedSettingsSwitchesCollector() {
+    std::vector<std::unique_ptr<ScopedSwitchEnv>> clean;
+    clean.reserve(blackwall::SettingsCatalog::Rows().size());
+    for (const blackwall::SettingsCatalogRow& row : blackwall::SettingsCatalog::Rows()) {
+        clean.push_back(std::make_unique<ScopedSwitchEnv>(row.name));
+        clean.back()->Clear();
+    }
+
+    ScopedSwitchEnv translate("BLACKWALL_D3D12X_TRANSLATE");
+    ScopedSwitchEnv async_submit("BLACKWALL_ASYNC_SUBMIT");
+    ScopedSwitchEnv audio_path("BLACKWALL_AUDIO_EVIDENCE");
+    translate.Set("1");
+    async_submit.Set("1");
+    audio_path.Set("C:/synthetic/private/evidence.json");
+
+    const blackwall::ArmedSettingsSwitches collected =
+        blackwall::CollectArmedSettingsSwitches();
+    SX_REQUIRE(collected.total == 3);
+    SX_REQUIRE(collected.switches.size() == 3);
+    SX_REQUIRE(collected.switches[0].name == "BLACKWALL_ASYNC_SUBMIT");
+    SX_REQUIRE(collected.switches[0].value == "1");
+    SX_REQUIRE(collected.switches[1].name == "BLACKWALL_AUDIO_EVIDENCE");
+    SX_REQUIRE(collected.switches[1].value == "set");
+    SX_REQUIRE(collected.switches[2].name == "BLACKWALL_D3D12X_TRANSLATE");
+    SX_REQUIRE(collected.switches[2].value == "1");
+    for (const blackwall::ArmedSettingsSwitch& armed : collected.switches) {
+        SX_REQUIRE(armed.name != "BLACKWALL_BOOT_TRACE");
+        SX_REQUIRE(armed.value != "C:/synthetic/private/evidence.json");
+    }
+}
+
+// Issue #1201: the collected list is bounded to the stated count while the
+// total keeps how many catalog switches were armed.
+void TestArmedSettingsSwitchesBound() {
+    std::vector<std::string> names;
+    for (const blackwall::SettingsCatalogRow& row : blackwall::SettingsCatalog::Rows()) {
+        names.push_back(row.name);
+    }
+    std::sort(names.begin(), names.end());
+    const size_t set_count = blackwall::kArmedSettingsSwitchLimit + 5;
+    SX_REQUIRE(names.size() >= set_count);
+
+    std::vector<std::unique_ptr<ScopedSwitchEnv>> armed;
+    armed.reserve(set_count);
+    for (size_t i = 0; i < set_count; ++i) {
+        armed.push_back(std::make_unique<ScopedSwitchEnv>(names[i]));
+        armed.back()->Set("1");
+    }
+    const blackwall::ArmedSettingsSwitches collected =
+        blackwall::CollectArmedSettingsSwitches();
+    SX_REQUIRE(collected.total == set_count);
+    SX_REQUIRE(collected.switches.size() == blackwall::kArmedSettingsSwitchLimit);
+    for (size_t i = 0; i < collected.switches.size(); ++i) {
+        SX_REQUIRE(collected.switches[i].name == names[i]);
+    }
+}
+
 void TestDoctorSchemaDocMatchesEmitter() {
     const std::filesystem::path doc_path =
         std::filesystem::path(BLACKWALL_SOURCE_DIR) / "docs" / "SCHEMAS.md";
@@ -1291,6 +1400,8 @@ int main() {
     TestCatalogDriftFailsWhenMismatched();
     TestSettingsCatalogJsonFormat();
     TestDoctorSchemaAndTagValidation();
+    TestArmedSettingsSwitchesCollector();
+    TestArmedSettingsSwitchesBound();
     TestDoctorSchemaDocMatchesEmitter();
     TestCliDispatchOutputs();
     return 0;
