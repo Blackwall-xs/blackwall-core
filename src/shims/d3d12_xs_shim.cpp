@@ -20599,7 +20599,9 @@ DWORD WINAPI PresentWindowThread(void* param) {
         // current until a frame presents; then the timers stop and the base
         // title returns.
         if (blackwall::runtime::BootStatusSurfaceActive()) {
-            SetWindowTextA(hwnd, blackwall::runtime::CurrentBootStatusTitle().c_str());
+            // Leave the base title at creation: the one-second status timer owns
+            // the title update, so a frame presented before the first tick never
+            // leaves a stale status line behind.
             SetTimer(hwnd, kPresentStatusTimerId, kPresentStatusTimerMs, nullptr);
             SetTimer(hwnd, kPresentAnimationTimerId, kPresentAnimationMs, nullptr);
         }
