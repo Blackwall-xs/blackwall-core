@@ -38,6 +38,19 @@ HWND FindPresentWindow() {
     return nullptr;
 }
 
+// Issue #1243: the host present window carries the boot status until a frame is
+// presented; once PresentX has presented, the status tick must leave the base
+// title alone instead of attaching a status line that never clears.
+bool TitleStaysBaseFor(HWND hwnd, DWORD duration_ms) {
+    char title[256] = {};
+    for (DWORD waited = 0; waited <= duration_ms; waited += 50) {
+        if (GetWindowTextA(hwnd, title, static_cast<int>(sizeof(title))) <= 0) return false;
+        if (std::strcmp(title, "Blackwall - Xbox Series X|S") != 0) return false;
+        Sleep(50);
+    }
+    return true;
+}
+
 bool InMenuMode(DWORD thread_id) {
     GUITHREADINFO info = {};
     info.cbSize = sizeof(info);
@@ -148,6 +161,7 @@ int main() {
     // Closing the window is not a way to take the output away from the title.
     SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 10000, &result) != 0);
     SX_REQUIRE(IsWindow(hwnd));
+    SX_REQUIRE(TitleStaysBaseFor(hwnd, 1200));
 
     // Open the system menu: a modal loop inside DefWindowProc.
     PostMessageA(hwnd, WM_SYSCOMMAND, SC_KEYMENU, ' ');  // Alt+Space
