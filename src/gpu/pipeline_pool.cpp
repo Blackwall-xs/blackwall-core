@@ -4963,10 +4963,12 @@ uint64_t ComGraphicsCacheRecordKey(const ComGraphicsCacheKeyInputs& inputs) {
 
 // Issue #1235: the pre-translation key the pipeline-cache description record
 // path looks up before any block is translated. It folds the root signature
-// digest, the record size and block count, and each block's code and metadata
-// digest and size in block order, so a repeated record answers the held state
-// and any difference in a block, a signature or the record's shape is a new
-// record.
+// digest, the record size and block count, and each block's code digest and
+// size in block order, so a repeated record answers the held state and any
+// difference in a code block, a signature or the record's shape is a new
+// record. Issue #1238: the copied metadata bytes are left out of the key, as
+// the console cache walker moves them and their digests and sizes vary between
+// repeated requests, which made every early admission miss.
 uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
     uint64_t digest = 1469598103934665603ull;
     digest = ComKeyFold(digest, inputs.root_signature_digest);
@@ -4978,8 +4980,6 @@ uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
     for (uint32_t i = 0; i < count; ++i) {
         digest = ComKeyFold(digest, inputs.code_digests[i]);
         digest = ComKeyFold(digest, inputs.code_sizes[i]);
-        digest = ComKeyFold(digest, inputs.metadata_digests[i]);
-        digest = ComKeyFold(digest, inputs.metadata_sizes[i]);
     }
     return digest;
 }
