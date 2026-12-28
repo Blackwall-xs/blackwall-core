@@ -2371,6 +2371,12 @@ public:
     // `resident_graphics - ceiling` of them, oldest first, and none that was drawn
     // with in the last `cold_after_sweeps` sweeps. Compute states are never named.
     std::vector<uint64_t> ColdGraphics();
+    // Issue #1224: the same cold selection against a caller-supplied resident
+    // graphics target, capped at `max_evictions` states. Used by the COM
+    // cache-record sweep, whose target is its own named value rather than the
+    // handle-path tracker ceiling. The tracker ceiling stays unchanged.
+    std::vector<uint64_t> ColdGraphicsToward(uint64_t target_resident,
+                                             uint64_t max_evictions);
     // Drops a state the caller has already persisted and released.
     void MarkEvicted(uint64_t key);
 
@@ -2423,6 +2429,11 @@ private:
     // Called with `mutex_` held: whether `key` is a cull-chain state under armed
     // protection.
     bool ProtectedLocked(uint64_t key) const;
+    // Called with `mutex_` held: opens a sweep window and names at most
+    // `target_resident` above `resident_graphics` cold graphics states, capped
+    // at `max_evictions`.
+    std::vector<uint64_t> ColdGraphicsLocked(uint64_t target_resident,
+                                             uint64_t max_evictions);
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, Entry> entries_;
@@ -2464,6 +2475,37 @@ PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
 inline constexpr std::string_view kPsoCreatedCeilingEnvVar =
     "BLACKWALL_PIPELINE_CREATED_CEILING";
 uint64_t PsoCreatedCeilingFromValue(const char* value);
+
+// Issue #1224: the named per-sweep resident target of the COM cache-record
+// sweep. A plain positive decimal is an explicit positive number of resident
+// graphics states to keep; "A/B" is a fraction of the current resident graphics
+// count (the target is the ceiling of resident * A / B). Unset, empty, zero or
+// any invalid spelling leaves the target unarmed and the sweep on the existing
+// residency ceiling. The class B control is read per call.
+inline constexpr std::string_view kPipelineComSweepTargetEnvVar =
+    "BLACKWALL_PIPELINE_COM_SWEEP_TARGET";
+// The most states one COM cache-record sweep may evict.
+inline constexpr uint64_t kComSweepMaxEvictions = 512;
+// The largest explicit count or fraction term the switch accepts.
+inline constexpr uint64_t kMaxComSweepTargetValue = 1000000;
+
+struct ComSweepTargetSpec {
+    enum class Kind : uint8_t { kDefault = 0, kCount = 1, kFraction = 2 };
+    Kind kind = Kind::kDefault;
+    uint64_t count = 0;       // kCount: resident graphics the sweep aims to keep
+    uint64_t numerator = 0;   // kFraction: resident share to keep
+    uint64_t denominator = 0; // kFraction: share denominator
+    bool armed() const noexcept { return kind != Kind::kDefault; }
+};
+// Parses the switch text; anything but a positive decimal or "A/B" with both
+// terms positive, A <= B and each term at most kMaxComSweepTargetValue is the
+// unarmed default.
+ComSweepTargetSpec ComSweepTargetFromValue(const char* value);
+// The resident graphics count the target names for `resident_graphics`. The
+// unarmed spec answers the caller's own ceiling passed in by Sweep; a fraction
+// rounds up so a non-empty resident set never targets zero.
+uint64_t ComSweepTargetResident(const ComSweepTargetSpec& spec,
+                                uint64_t resident_graphics) noexcept;
 
 // Issue #1221: the pre-translation key of a graphics state on the COM
 // cache-record path. The caller supplies the raw console-stage digests and the
@@ -2539,6 +2581,14 @@ struct ComCacheRecordStats {
     uint64_t swept = 0;            // held states a sweep released
     uint64_t persist_failed = 0;   // states a sweep kept because persist answered false
     uint64_t resident = 0;         // states the record holds now
+    // Issue #1224: the outcome of the last sweep, reported on this existing
+    // statistics surface. Resident counts are resident graphics before and
+    // after the sweep; evicted and refused are that sweep's own outcome.
+    uint64_t sweep_resident_before = 0;
+    uint64_t sweep_resident_after = 0;
+    uint64_t sweep_evicted = 0;
+    uint64_t sweep_refused = 0;
+    uint64_t sweep_target = 0;
 };
 
 class ComPsoCacheRecord {
@@ -2547,11 +2597,17 @@ public:
 
     explicit ComPsoCacheRecord(uint64_t resident_ceiling = kDefaultPsoResidentGraphics,
                                uint64_t created_ceiling = 0,
-                               uint32_t cold_after_sweeps = kDefaultPsoColdSweeps);
+                               uint32_t cold_after_sweeps = kDefaultPsoColdSweeps,
+                               ComSweepTargetSpec sweep_target = {});
 
     // Sets the created-state ceiling; zero turns it off.
     void SetCreatedCeiling(uint64_t ceiling);
     uint64_t created_ceiling() const;
+
+    // Issue #1224: sets the per-sweep resident target; an unarmed spec leaves
+    // the sweep on the residency ceiling.
+    void SetSweepTarget(ComSweepTargetSpec target);
+    ComSweepTargetSpec sweep_target() const;
 
     // Decides one creation request for `key`. A key the record holds is a reuse
     // and never counts against the ceiling. A new key is refused (and counted)
@@ -2569,14 +2625,18 @@ public:
     uint64_t created() const;
     bool CeilingReached() const;
     // True when the shim should sweep: the resident graphics count is over the
-    // residency ceiling, or the creation cadence (every 64 creations) is due.
+    // residency ceiling, or over the named per-sweep target when one is armed,
+    // or the creation cadence (every 64 creations) is due. Below the target the
+    // trigger is unchanged.
     bool ShouldSweep() const;
 
     // Releases the cold graphics states: `persist` is asked first for each key
     // and a false answer keeps the state held; `evict` releases the caller's
     // host object and is only called after `persist` answered true. Both
     // callbacks run without the record's lock and must not call back into the
-    // record.
+    // record. Issue #1224: when a target is armed the sweep names the oldest
+    // undrawn states above the target, capped at kComSweepMaxEvictions, and
+    // records resident before and after, evictions and refusals on Stats().
     PsoEvictionOutcome Sweep(const std::function<bool(uint64_t)>& persist,
                              const std::function<void(uint64_t)>& evict);
 
@@ -2592,6 +2652,12 @@ private:
     uint64_t ceiling_refused_ = 0;
     uint64_t swept_ = 0;
     uint64_t persist_failed_ = 0;
+    ComSweepTargetSpec sweep_target_;
+    uint64_t last_sweep_resident_before_ = 0;
+    uint64_t last_sweep_resident_after_ = 0;
+    uint64_t last_sweep_evicted_ = 0;
+    uint64_t last_sweep_refused_ = 0;
+    uint64_t last_sweep_target_ = 0;
     std::unordered_set<uint64_t> held_;
 };
 

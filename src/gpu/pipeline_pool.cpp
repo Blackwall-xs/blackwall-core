@@ -4003,6 +4003,74 @@ uint64_t PsoCreatedCeilingFromValue(const char* value) {
     return parsed;
 }
 
+namespace {
+
+// Issue #1224: parses one plain decimal term of the COM sweep target, capped
+// at kMaxComSweepTargetValue. False for empty, padded or non-decimal text.
+bool ParseComSweepTargetTerm(const char* begin, const char* end, uint64_t* out) {
+    if (begin == end) return false;
+    uint64_t parsed = 0;
+    for (const char* p = begin; p != end; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > kMaxComSweepTargetValue) return false;
+    }
+    if (parsed == 0) return false;
+    *out = parsed;
+    return true;
+}
+
+}  // namespace
+
+ComSweepTargetSpec ComSweepTargetFromValue(const char* value) {
+    ComSweepTargetSpec spec;
+    if (value == nullptr || value[0] == '\0') return spec;
+    const char* slash = nullptr;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p == '/') {
+            if (slash != nullptr) return spec;
+            slash = p;
+        }
+    }
+    if (slash == nullptr) {
+        uint64_t count = 0;
+        const char* end = value;
+        while (*end != '\0') ++end;
+        if (!ParseComSweepTargetTerm(value, end, &count)) return spec;
+        spec.kind = ComSweepTargetSpec::Kind::kCount;
+        spec.count = count;
+        return spec;
+    }
+    uint64_t numerator = 0;
+    uint64_t denominator = 0;
+    if (!ParseComSweepTargetTerm(value, slash, &numerator)) return spec;
+    const char* after = slash + 1;
+    const char* end = after;
+    while (*end != '\0') ++end;
+    if (!ParseComSweepTargetTerm(after, end, &denominator)) return spec;
+    if (numerator > denominator) return spec;
+    spec.kind = ComSweepTargetSpec::Kind::kFraction;
+    spec.numerator = numerator;
+    spec.denominator = denominator;
+    return spec;
+}
+
+uint64_t ComSweepTargetResident(const ComSweepTargetSpec& spec,
+                                uint64_t resident_graphics) noexcept {
+    if (!spec.armed()) return resident_graphics;
+    if (spec.kind == ComSweepTargetSpec::Kind::kCount) return spec.count;
+    if (spec.denominator == 0) return resident_graphics;
+    // Ceiling of resident * numerator / denominator without overflowing the
+    // product for a large resident count.
+    const uint64_t whole = resident_graphics / spec.denominator;
+    const uint64_t rem = resident_graphics % spec.denominator;
+    const uint64_t result = whole * spec.numerator +
+                            (rem * spec.numerator + spec.denominator - 1) /
+                                spec.denominator;
+    if (result == 0 && resident_graphics != 0) return 1;
+    return result;
+}
+
 PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
 
 PsoBlobCache::~PsoBlobCache() {
@@ -5079,8 +5147,8 @@ bool PsoResidencyTracker::KindOf(uint64_t key, PsoKind* out) const {
     return true;
 }
 
-std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
-    std::lock_guard<std::mutex> lock(mutex_);
+std::vector<uint64_t> PsoResidencyTracker::ColdGraphicsLocked(uint64_t target_resident,
+                                                             uint64_t max_evictions) {
     ++sweep_;
     ++stats_.sweeps;
     std::vector<uint64_t> cold;
@@ -5101,11 +5169,12 @@ std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
         }
         cold.push_back(kv.first);
     }
-    // The oldest use goes first, so a sweep that cannot reach the ceiling still
+    // The oldest use goes first, so a sweep that cannot reach the target still
     // names the states whose loss costs the least.
-    uint64_t needed = resident_graphics_ > max_resident_graphics_
-                          ? resident_graphics_ - max_resident_graphics_
+    uint64_t needed = resident_graphics_ > target_resident
+                          ? resident_graphics_ - target_resident
                           : 0;
+    if (needed > max_evictions) needed = max_evictions;
     std::sort(cold.begin(), cold.end(), [this](uint64_t a, uint64_t b) {
         const auto& left = entries_.at(a);
         const auto& right = entries_.at(b);
@@ -5118,6 +5187,17 @@ std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
     if (cold.size() > needed) cold.resize(static_cast<size_t>(needed));
     stats_.candidates += cold.size();
     return cold;
+}
+
+std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ColdGraphicsLocked(max_resident_graphics_, ~0ull);
+}
+
+std::vector<uint64_t> PsoResidencyTracker::ColdGraphicsToward(uint64_t target_resident,
+                                                             uint64_t max_evictions) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ColdGraphicsLocked(target_resident, max_evictions);
 }
 
 void PsoResidencyTracker::MarkEvicted(uint64_t key) {
@@ -5379,8 +5459,11 @@ CacheDescRecordCounts ClassifyCacheDescRecordAnswer(bool succeeded, bool com_reu
 }
 
 ComPsoCacheRecord::ComPsoCacheRecord(uint64_t resident_ceiling, uint64_t created_ceiling,
-                                     uint32_t cold_after_sweeps)
-    : residency_(resident_ceiling, cold_after_sweeps), created_ceiling_(created_ceiling) {}
+                                     uint32_t cold_after_sweeps,
+                                     ComSweepTargetSpec sweep_target)
+    : residency_(resident_ceiling, cold_after_sweeps),
+      created_ceiling_(created_ceiling),
+      sweep_target_(sweep_target) {}
 
 void ComPsoCacheRecord::SetCreatedCeiling(uint64_t ceiling) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -5390,6 +5473,16 @@ void ComPsoCacheRecord::SetCreatedCeiling(uint64_t ceiling) {
 uint64_t ComPsoCacheRecord::created_ceiling() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return created_ceiling_;
+}
+
+void ComPsoCacheRecord::SetSweepTarget(ComSweepTargetSpec target) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sweep_target_ = target;
+}
+
+ComSweepTargetSpec ComPsoCacheRecord::sweep_target() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sweep_target_;
 }
 
 ComPsoCacheRecord::Decision ComPsoCacheRecord::Admit(uint64_t key, PsoKind kind,
@@ -5445,13 +5538,27 @@ bool ComPsoCacheRecord::CeilingReached() const {
 bool ComPsoCacheRecord::ShouldSweep() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (created_ == 0) return false;
-    return (created_ % 64u == 0u) ||
-           residency_.resident_graphics() > residency_.ceiling_graphics();
+    if (created_ % 64u == 0u) return true;
+    const uint64_t resident = residency_.resident_graphics();
+    if (sweep_target_.armed()) {
+        return resident > ComSweepTargetResident(sweep_target_, resident);
+    }
+    return resident > residency_.ceiling_graphics();
 }
 
 PsoEvictionOutcome ComPsoCacheRecord::Sweep(const std::function<bool(uint64_t)>& persist,
                                             const std::function<void(uint64_t)>& evict) {
-    const std::vector<uint64_t> cold = residency_.ColdGraphics();
+    std::vector<uint64_t> cold;
+    uint64_t resident_before = 0;
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resident_before = residency_.resident_graphics();
+        target = sweep_target_.armed()
+                     ? ComSweepTargetResident(sweep_target_, resident_before)
+                     : residency_.ceiling_graphics();
+        cold = residency_.ColdGraphicsToward(target, kComSweepMaxEvictions);
+    }
     const PsoEvictionOutcome outcome = PersistThenEvict(residency_, cold, persist, evict);
     std::lock_guard<std::mutex> lock(mutex_);
     for (uint64_t key : cold) {
@@ -5459,6 +5566,11 @@ PsoEvictionOutcome ComPsoCacheRecord::Sweep(const std::function<bool(uint64_t)>&
     }
     swept_ += outcome.evicted;
     persist_failed_ += outcome.persist_failed;
+    last_sweep_resident_before_ = resident_before;
+    last_sweep_resident_after_ = residency_.resident_graphics();
+    last_sweep_evicted_ = outcome.evicted;
+    last_sweep_refused_ = outcome.persist_failed;
+    last_sweep_target_ = target;
     return outcome;
 }
 
@@ -5471,6 +5583,11 @@ ComCacheRecordStats ComPsoCacheRecord::Stats() const {
     stats.swept = swept_;
     stats.persist_failed = persist_failed_;
     stats.resident = held_.size();
+    stats.sweep_resident_before = last_sweep_resident_before_;
+    stats.sweep_resident_after = last_sweep_resident_after_;
+    stats.sweep_evicted = last_sweep_evicted_;
+    stats.sweep_refused = last_sweep_refused_;
+    stats.sweep_target = last_sweep_target_;
     return stats;
 }
 

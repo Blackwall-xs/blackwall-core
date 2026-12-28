@@ -798,6 +798,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #997: cull-chain protection and the compile grace decide when a
         // state is dropped, skipped or held; they change no cached bytes and no
         // cache identity.
+        // Issue #1224: the COM cache-record per-sweep target decides which held
+        // states are evicted; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_COM_SWEEP_TARGET", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_GRACE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_GRACE_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
