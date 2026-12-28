@@ -4071,6 +4071,13 @@ uint64_t ComSweepTargetResident(const ComSweepTargetSpec& spec,
     return result;
 }
 
+// Issue #1225: the cache-desc record call ceiling parses the same plain
+// positive decimal, capped at the same ceiling, so a value outside it keeps the
+// ceiling off or saturates exactly like the created-state ceiling.
+uint64_t PsoRecordCallCeilingFromValue(const char* value) {
+    return PsoCreatedCeilingFromValue(value);
+}
+
 PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
 
 PsoBlobCache::~PsoBlobCache() {
@@ -5485,16 +5492,44 @@ ComSweepTargetSpec ComPsoCacheRecord::sweep_target() const {
     return sweep_target_;
 }
 
+void ComPsoCacheRecord::SetRecordCeiling(uint64_t ceiling) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    record_ceiling_ = ceiling;
+}
+
+uint64_t ComPsoCacheRecord::record_ceiling() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return record_ceiling_;
+}
+
+uint64_t ComPsoCacheRecord::record_calls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return record_calls_;
+}
+
 ComPsoCacheRecord::Decision ComPsoCacheRecord::Admit(uint64_t key, PsoKind kind,
-                                                     PsoChainRole role) {
+                                                     PsoChainRole role, bool record_call,
+                                                     bool* refused_by_record_ceiling) {
+    if (refused_by_record_ceiling != nullptr) *refused_by_record_ceiling = false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (held_.find(key) != held_.end() && residency_.IsResident(key)) {
         ++reused_;
+        // Issue #1225: a reuse hit is a record call and is still answered at
+        // the record call ceiling.
+        if (record_call) ++record_calls_;
         return Decision::kReuse;
     }
     // A held mark whose residency entry is gone is stale; drop it so the key
     // is created again instead of being reported as held forever.
     held_.erase(key);
+    // Issue #1225: the record call ceiling is checked before the created-state
+    // ceiling, so a new record past it is refused and counted there. Reuse
+    // hits above returned before this check and are unaffected.
+    if (record_call && record_ceiling_ != 0 && record_calls_ >= record_ceiling_) {
+        ++record_ceiling_refused_;
+        if (refused_by_record_ceiling != nullptr) *refused_by_record_ceiling = true;
+        return Decision::kRefused;
+    }
     if (created_ceiling_ != 0 && created_ >= created_ceiling_) {
         ++ceiling_refused_;
         return Decision::kRefused;
@@ -5502,6 +5537,7 @@ ComPsoCacheRecord::Decision ComPsoCacheRecord::Admit(uint64_t key, PsoKind kind,
     residency_.Track(key, kind, role);
     held_.insert(key);
     ++created_;
+    if (record_call) ++record_calls_;
     return Decision::kCreate;
 }
 
@@ -5588,6 +5624,8 @@ ComCacheRecordStats ComPsoCacheRecord::Stats() const {
     stats.sweep_evicted = last_sweep_evicted_;
     stats.sweep_refused = last_sweep_refused_;
     stats.sweep_target = last_sweep_target_;
+    stats.record_calls = record_calls_;
+    stats.record_ceiling_refused = record_ceiling_refused_;
     return stats;
 }
 

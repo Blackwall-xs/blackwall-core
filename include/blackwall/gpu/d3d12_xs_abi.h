@@ -386,11 +386,17 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
     // released, ComCeilingRefused the new creations the created-state ceiling
     // refused, and ComResident the states the record holds right now. All zero
     // while BLACKWALL_PSO_EVICT and BLACKWALL_PIPELINE_CREATED_CEILING are off.
+    // Issue #1225: ComRecordCalls counts cache-desc record calls answered
+    // (reuse hits and creations alike) and ComRecordCeilingRefused the new
+    // records the record call ceiling refused; both stay zero while
+    // BLACKWALL_PIPELINE_RECORD_CALL_CEILING is unset.
     uint64_t ComCreated;
     uint64_t ComReused;
     uint64_t ComSwept;
     uint64_t ComCeilingRefused;
     uint64_t ComResident;
+    uint64_t ComRecordCalls;
+    uint64_t ComRecordCeilingRefused;
 } D3D12XBOX_PIPELINE_CACHE_DESC_STATS;
 BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);

@@ -827,6 +827,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PIPELINE_MEMORY_RESERVE_MB", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_RECORD_CALL_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_SKIP_VS_DIGEST", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},

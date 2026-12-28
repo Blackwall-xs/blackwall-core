@@ -2506,6 +2506,14 @@ ComSweepTargetSpec ComSweepTargetFromValue(const char* value);
 // rounds up so a non-empty resident set never targets zero.
 uint64_t ComSweepTargetResident(const ComSweepTargetSpec& spec,
                                 uint64_t resident_graphics) noexcept;
+// Issue #1225: the cache-desc record call ceiling, separate from the
+// created-state ceiling. A plain positive decimal is the most cache-desc record
+// calls the path answers in one run, counted in record calls including reuse
+// hits; unset, empty, non-decimal or zero leaves the ceiling off. The class B
+// control is read per call, the same way the created-state ceiling is read.
+inline constexpr std::string_view kPsoRecordCallCeilingEnvVar =
+    "BLACKWALL_PIPELINE_RECORD_CALL_CEILING";
+uint64_t PsoRecordCallCeilingFromValue(const char* value);
 
 // Issue #1221: the pre-translation key of a graphics state on the COM
 // cache-record path. The caller supplies the raw console-stage digests and the
@@ -2589,6 +2597,10 @@ struct ComCacheRecordStats {
     uint64_t sweep_evicted = 0;
     uint64_t sweep_refused = 0;
     uint64_t sweep_target = 0;
+    // Issue #1225: cache-desc record calls answered (reuse hits and creations
+    // alike) and new records refused by the record call ceiling.
+    uint64_t record_calls = 0;
+    uint64_t record_ceiling_refused = 0;
 };
 
 class ComPsoCacheRecord {
@@ -2608,13 +2620,24 @@ public:
     // the sweep on the residency ceiling.
     void SetSweepTarget(ComSweepTargetSpec target);
     ComSweepTargetSpec sweep_target() const;
+    // Issue #1225: sets the cache-desc record call ceiling; zero turns it off.
+    void SetRecordCeiling(uint64_t ceiling);
+    uint64_t record_ceiling() const;
+    uint64_t record_calls() const;
 
     // Decides one creation request for `key`. A key the record holds is a reuse
-    // and never counts against the ceiling. A new key is refused (and counted)
-    // when a non-zero ceiling is already reached; otherwise the key is tracked
-    // as resident and counted as one creation.
+    // and never counts against the ceilings. When `record_call` is true the
+    // request is a cache-desc record call: it is counted in the record calls
+    // (reuse hits and creations alike), and at the non-zero record call ceiling
+    // a new record is refused before the created-state ceiling is asked, with
+    // `refused_by_record_ceiling` set when the caller passes it. A reuse hit is
+    // still answered at the record call ceiling. A new key is refused (and
+    // counted) when a non-zero created ceiling is already reached; otherwise
+    // the key is tracked as resident and counted as one creation.
     Decision Admit(uint64_t key, PsoKind kind = PsoKind::kGraphics,
-                   PsoChainRole role = PsoChainRole::kNone);
+                   PsoChainRole role = PsoChainRole::kNone,
+                   bool record_call = false,
+                   bool* refused_by_record_ceiling = nullptr);
     // Takes back an admitted creation whose host state could not be built, so a
     // failed compile does not spend the ceiling or stay resident.
     void Rollback(uint64_t key);
@@ -2658,6 +2681,9 @@ private:
     uint64_t last_sweep_evicted_ = 0;
     uint64_t last_sweep_refused_ = 0;
     uint64_t last_sweep_target_ = 0;
+    uint64_t record_ceiling_ = 0;
+    uint64_t record_calls_ = 0;
+    uint64_t record_ceiling_refused_ = 0;
     std::unordered_set<uint64_t> held_;
 };
 

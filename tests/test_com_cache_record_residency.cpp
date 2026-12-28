@@ -23,6 +23,11 @@
 //      repeated identical record increments reuse and not created. The
 //      record-answer classifier never counts a reuse hit as a created cache-desc
 //      state while a miss and a refusal keep their counts.
+//   6. Issue #1225: the record call ceiling parser and the device-free
+//      cache-desc record sequence: a record call counts reuse hits and creations
+//      alike, a new record past the ceiling is refused while a reuse hit is
+//      still answered, and the refusal is counted separately from the
+//      created-state ceiling.
 
 #include "sx_check.h"
 
@@ -412,6 +417,101 @@ void TestRepeatedCacheDescRecordReuses() {
     SX_REQUIRE(held.created() == 2u);
 }
 
+void TestRecordCallCeiling() {
+    // Issue #1225: the record call ceiling parses the same plain positive
+    // decimal and turns off for anything else.
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue(nullptr) == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("0") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("4096") == 4096u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue(" 4096") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("12x") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("-1") == 0u);
+    SX_REQUIRE(blackwall::gpu::PsoRecordCallCeilingFromValue("99999999999") ==
+               10000000u);
+
+    // A non-record admission (the description-level path) spends neither the
+    // record call ceiling nor its counter.
+    ComPsoCacheRecord record(/*resident_ceiling=*/4096, /*created_ceiling=*/0);
+    record.SetRecordCeiling(2);
+    SX_REQUIRE(record.record_ceiling() == 2u);
+    SX_REQUIRE(record.Admit(0x1) == ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(record.record_calls() == 0u);
+
+    // The first cache-desc record call creates and spends one record call.
+    bool refused_by_record_ceiling = false;
+    SX_REQUIRE(record.Admit(0xA, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(record.record_calls() == 1u);
+
+    // A reuse hit spends the second record call and is still answered.
+    SX_REQUIRE(record.Admit(0xA, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(record.record_calls() == 2u);
+
+    // At the ceiling a new record is refused before any creation, and the
+    // refusal is counted on the record ceiling alone.
+    SX_REQUIRE(record.Admit(0xB, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kRefused);
+    SX_REQUIRE(refused_by_record_ceiling);
+    SX_REQUIRE(!record.Holds(0xB));
+    SX_REQUIRE(record.created() == 2u);
+    SX_REQUIRE(record.Stats().ceiling_refused == 0u);
+
+    // A reuse hit is still answered at the ceiling and moves the record count
+    // past the ceiling, while a new record stays refused.
+    SX_REQUIRE(record.Admit(0xA, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(record.Admit(0xC, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kRefused);
+    SX_REQUIRE(refused_by_record_ceiling);
+    ComCacheRecordStats stats = record.Stats();
+    SX_REQUIRE(stats.record_calls == 3u);
+    SX_REQUIRE(stats.record_ceiling_refused == 2u);
+    SX_REQUIRE(stats.ceiling_refused == 0u);
+
+    // Turning the record ceiling off lets a new record through again.
+    record.SetRecordCeiling(0);
+    SX_REQUIRE(record.Admit(0xD, blackwall::gpu::PsoKind::kGraphics,
+                            blackwall::gpu::PsoChainRole::kNone, /*record_call=*/true,
+                            &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(record.record_calls() == 4u);
+
+    // A created-state ceiling refusal is not a record call ceiling refusal and
+    // does not move the record count.
+    ComPsoCacheRecord created_capped(/*resident_ceiling=*/4096, /*created_ceiling=*/1);
+    created_capped.SetRecordCeiling(8);
+    SX_REQUIRE(created_capped.Admit(0x11, blackwall::gpu::PsoKind::kGraphics,
+                                    blackwall::gpu::PsoChainRole::kNone,
+                                    /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(created_capped.Admit(0x12, blackwall::gpu::PsoKind::kGraphics,
+                                    blackwall::gpu::PsoChainRole::kNone,
+                                    /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kRefused);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    stats = created_capped.Stats();
+    SX_REQUIRE(stats.record_calls == 1u);
+    SX_REQUIRE(stats.record_ceiling_refused == 0u);
+    SX_REQUIRE(stats.ceiling_refused == 1u);
+}
+
 void TestCacheDescRecordAnswerCounts() {
     // Issue #1235: a reuse hit returns the held proxy and created no state, so
     // it never counts as a created cache-desc state, depth-only or not.
@@ -473,5 +573,6 @@ int main() {
     TestCacheDescRecordKey();
     TestRepeatedCacheDescRecordReuses();
     TestCacheDescRecordAnswerCounts();
+    TestRecordCallCeiling();
     return 0;
 }

@@ -671,3 +671,35 @@ valid pair afterwards.
 Not verified: no retail title was run; the switch-off path is the old forwarding
 and is not driven by a live test; and the WARP device staying alive is the
 synthetic evidence that a refused resolve no longer reaches the host.
+
+## Cache-desc record call ceiling (issue #1225)
+
+The COM cache-record path already had a created-state ceiling
+(`BLACKWALL_PIPELINE_CREATED_CEILING`), which bounds unique admitted states. The
+removal window tracked record calls instead (about 8755 against about 512
+unique states), so a second, separate switch bounds the calls themselves:
+`BLACKWALL_PIPELINE_RECORD_CALL_CEILING` (`kPsoRecordCallCeilingEnvVar` in
+`include/blackwall/gpu/pipeline_pool.h`) is a plain positive decimal, capped at
+10000000, read per call. Unset, empty, zero, non-decimal or padded text leaves
+the ceiling off and the record path unchanged.
+
+`ComPsoCacheRecord::Admit` (`src/gpu/pipeline_pool.cpp`) counts every cache-desc
+record call it answers, reuse hits and creations alike, in `record_calls`. A
+reuse hit is still answered from the held proxy at the ceiling. A new record is
+refused before any shader block is translated when the non-zero record call
+ceiling is reached, the refusal is counted in `record_ceiling_refused`, and
+`CreatePipelineStateCacheDescBody` (`src/shims/d3d12_xs_shim.cpp`) returns the
+named result code `E_OUTOFMEMORY` before translation and before any proxy or
+kept description is allocated. The shim logs one
+`[Blackwall][pipeline] record_ceiling armed ceiling=N` line and one bounded
+`[Blackwall][pipeline] record_ceiling_exhausted ceiling=N records=M refused=K
+result=0x<hex>` line naming the first refusal.
+
+`D3D12XBOX_PIPELINE_CACHE_DESC_STATS` (`include/blackwall/gpu/d3d12_xs_abi.h`)
+exposes the record call count and the record ceiling refusals as
+`ComRecordCalls` and `ComRecordCeilingRefused`, beside the existing
+`ComCreated`, `ComReused`, `ComSwept`, `ComCeilingRefused` and `ComResident`
+fields. `tests/test_com_cache_record_residency.cpp` and
+`tests/test_d3d12_pipeline_worker_pool.cpp` drive the device-free record
+sequence past the ceiling and check that a reuse hit is still answered, and
+`tests/test_d3d12_xs_abi.cpp` checks the statistics fields reset to zero.
