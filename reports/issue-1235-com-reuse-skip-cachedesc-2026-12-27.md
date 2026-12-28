@@ -50,7 +50,7 @@ PR: https://github.com/Blackwall-xs/blackwall-core/pull/1236
 ## Figures
 
 - No new CTest target, no new export and no new switch: 263/263 Windows CTest
-  targets, 278 managed targets, 468/468 opcodes, 604 exports unchanged.
+  targets, 279 managed targets, 468/468 opcodes, 604 exports unchanged.
 
 ## Verification
 
@@ -67,7 +67,7 @@ PR: https://github.com/Blackwall-xs/blackwall-core/pull/1236
   `tests/test_d3d12_xs_abi.cpp:1007`, a file this change does not touch (the
   same failure is recorded in the issue #1103 note).
 - `git diff --check`: clean; U+2014 in added lines: 0; no `tools/__pycache__`.
-- `python tools/check_test_labels.py`: PASS (278 managed targets).
+- `python tools/check_test_labels.py`: PASS (279 managed targets).
 - `python tools/generate_status.py --check`: up to date (opcodes=468 of 468,
   exports=604, tests 263/263 targets, 258 passed, 4 skipped on WARP).
 - `python tools/check_gates.py G1 G2 G3 G4 G5 G6 G7`: all PASS.

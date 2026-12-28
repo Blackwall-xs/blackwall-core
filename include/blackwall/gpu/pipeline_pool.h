@@ -2567,6 +2567,35 @@ struct ComCacheDescKeyInputs {
 };
 uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs);
 
+// Issue #1198: the handle-path graphics state key. A handle-path cache entry
+// used to be named by the two translated shader hashes, the root signature
+// handle, the colour format and the sample count alone, so two states with the
+// same shaders and target layout but different blend, rasterizer or
+// depth-stencil state shared one host PSO. `HandleGraphicsFixedFunctionKey`
+// carries the complete fixed-function shape and
+// `HandleGraphicsFixedFunctionDigest` folds it; the three state hashes are the
+// same digests the pipeline book records for the blend, rasterizer and
+// depth-stencil blocks. `HandleGraphicsPsoKey` mixes that digest with both
+// shader hashes, the colour format, the sample count and the root signature
+// digest, and both the in-memory cache and the blob store are keyed by it. The
+// key is device-free and a test can drive it without a device.
+struct HandleGraphicsFixedFunctionKey {
+    uint32_t primitive_topology_type = 3;  // D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    uint32_t sample_mask = 0xFFFFFFFFu;
+    uint32_t render_target_count = 1;
+    uint32_t rtv_formats[8] = {28u, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t dsv_format = 0;
+    uint32_t sample_count = 1;
+    uint64_t blend_state_hash = 0;
+    uint64_t rasterizer_state_hash = 0;
+    uint64_t depth_stencil_state_hash = 0;
+};
+uint64_t HandleGraphicsFixedFunctionDigest(const HandleGraphicsFixedFunctionKey& key);
+uint64_t HandleGraphicsPsoKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                              uint32_t rtv_format, uint32_t sample_count,
+                              uint64_t root_signature_digest,
+                              uint64_t fixed_function_digest);
+
 // Issue #1235: how one pipeline-cache description record's answer counts. A
 // record answered from the held COM cache-record proxy created no state and no
 // proxy, so it is counted as a reuse and never as a created cache-desc state;

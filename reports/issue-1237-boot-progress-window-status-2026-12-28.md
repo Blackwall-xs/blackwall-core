@@ -44,7 +44,7 @@ Local Release MSVC x64 + Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`: `
 - `build/test_boot_status.exe`: passed (0)
 - `build/test_guest_loader.exe`: passed (0)
 - `build/test_settings_catalog.exe`: passed (0)
-- `python tools/check_test_labels.py`: PASS (278 managed targets)
+- `python tools/check_test_labels.py`: PASS (279 managed targets)
 - `python tools/generate_status.py --check`: up to date
 - `python tools/check_gates.py G1 G2 G3 G4 G5 G6 G7`: PASS
 - `PYTHONDONTWRITEBYTECODE=1 python -m pytest tests/test_tools_gates.py -q -p no:cacheprovider`: 160 passed, 33 subtests passed
@@ -55,7 +55,7 @@ First CI run on `60633049` failed only `test_guest_loader` because the title was
 ## Figures
 
 - New CTest target: `test_boot_status`, labels `win32;cpu`, one target added.
-- Tree baseline after regeneration: 263/263 Windows CTest targets, 278 managed targets.
+- Tree baseline after regeneration: 263/264 Windows CTest targets, 279 managed targets.
 
 ## CI checks on PR #1239
 
