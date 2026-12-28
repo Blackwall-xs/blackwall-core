@@ -184,4 +184,64 @@ private:
 #endif
 };
 
+// Issue #1228: child guest job object containment.
+//
+// Every child guest process the bounded boot spawns is created suspended and
+// assigned to a Win32 Job Object configured with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before it is resumed. The job handle stays
+// open for the child's lifetime and closing it terminates any process still
+// assigned to it, so a child cannot outlive the runner.
+//
+// The job setup has three named stages. When a stage fails the boot names the
+// refusal and continues on the bounded fallback path (the child runs without
+// job containment), so the child exit code and the existing evidence layout
+// stay unchanged.
+inline constexpr char kChildJobRefusalCreate[] = "create";
+inline constexpr char kChildJobRefusalConfigure[] = "configure";
+inline constexpr char kChildJobRefusalAssign[] = "assign";
+
+// One Win32 Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+// Off Windows the object is inert and `Create` answers false with a refusal.
+class ChildJobObject {
+public:
+    ChildJobObject();
+    ~ChildJobObject();
+    ChildJobObject(const ChildJobObject&) = delete;
+    ChildJobObject& operator=(const ChildJobObject&) = delete;
+
+    // Creates the job and applies the kill-on-close limit. Answers false and
+    // names the refusal in `refusal` and refusal() when a step fails.
+    bool Create(std::string* refusal);
+    // Assigns one process handle (HANDLE on Windows) to the open job. Answers
+    // false and names the refusal when the assignment fails.
+    bool Assign(void* process_handle, std::string* refusal);
+    // Terminates every process assigned to the job with `exit_code`.
+    bool Terminate(unsigned long exit_code);
+    // Closes the job handle, terminating any process still assigned to it.
+    void Close() noexcept;
+    bool open() const noexcept { return handle_ != nullptr; }
+    void* native_handle() const noexcept { return handle_; }
+    // The named refusal of the last failed call, empty when none failed.
+    const std::string& refusal() const noexcept { return refusal_; }
+    // The Win32 error code of the last failed call, 0 when none failed.
+    unsigned long last_error() const noexcept { return last_error_; }
+
+private:
+    void* handle_ = nullptr;  // HANDLE on Windows
+    std::string refusal_;
+    unsigned long last_error_ = 0;
+};
+
+// Issue #1228: test-only arm hook. Forces one job setup stage to fail so the
+// named refusal path can be exercised without a real kernel failure. The arm
+// persists until it is reset or replaced.
+enum class ChildJobArmStage {
+    kNone = 0,
+    kCreate = 1,
+    kConfigure = 2,
+    kAssign = 3,
+};
+void ChildJobArmFailureForTest(ChildJobArmStage stage);
+void ChildJobResetFailureForTest();
+
 }  // namespace blackwall::runtime

@@ -174,6 +174,24 @@ into evidence.
 - It is a deterministic table over recorded fields, not a diagnosis: it names
   the evidence class a launcher can show and a person can check.
 
+## Child guest job containment refusal (issue #1228)
+
+The bounded boot contains every child guest process in a Win32 Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When the job cannot be created,
+configured or assigned, the run does not ignore the miss: it records one named
+refusal line in the boot log evidence,
+
+```
+[Blackwall][child-job] skipped reason=child-job-containment-refused stage=assign error=5
+```
+
+and continues on the bounded fallback path without job containment, so the
+child exit code and the existing evidence record layout are unchanged. The
+`stage` is `create`, `configure` or `assign`; the refusal is also carried by
+the additive `job_containment_refusal` member of the bounded boot outcome. The
+refusal is not one of the crash evidence classes in the table above and does
+not change the exit class.
+
 ## Log redaction rules and the local support bundle (issue #780)
 
 A crash evidence record and a minidump show what a failed run left behind. A

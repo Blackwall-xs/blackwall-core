@@ -937,6 +937,28 @@ by a simulated second process session in the tests rather than a real two-launch
 title round trip, and in a child-process boot the runner's input and save guards read
 the guest counters from the child run-state page.
 
+### 10.4 Child guest job containment (issue #1228)
+
+Every child guest process the bounded boot starts is created suspended with
+`CREATE_SUSPENDED`, assigned to a Win32 Job Object configured with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and then resumed. The job handle stays
+open for the child's lifetime. A forced kill terminates the job (and with it
+the child tree), and closing the job handle when the runner exits terminates
+any process still assigned to it, so a child cannot outlive the runner.
+
+The setup has three named stages: `create`, `configure` and `assign`. When a
+stage fails the boot does not ignore it: it writes one named refusal line to
+the boot log (part of the run evidence) and resumes the child on the bounded
+fallback path without job containment, so the child exit code and the existing
+evidence layout stay unchanged. The line has the form
+`[Blackwall][child-job] skipped reason=child-job-containment-refused
+stage=<stage> error=<code>`, and `BoundedBootOutcome` carries the additive
+`job_contained` and `job_containment_refusal` fields for the same answer. The
+device-free evidence is `tests/test_child_run_state.cpp` (job close kills a
+sleeping child, a normal child keeps its exit code and log, the bounded-boot
+timeout kills and reaps its child, and an armed setup failure names the
+refusal in the boot log while keeping the exit code).
+
 ## 11. Win32 file writes: per-user save root and IO journal (issue #1151)
 
 A title that saves through the Win32 file APIs instead of the XGameSave API

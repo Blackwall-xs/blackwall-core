@@ -27,6 +27,12 @@ struct BoundedBootOutcome {
     int exit_code = 0;
     uint64_t wall_ms = 0;
     std::string log_path;
+    // Issue #1228: whether the child ran inside a kill-on-close job object.
+    // `job_containment_refusal` names the setup stage that failed and is empty
+    // when the child was contained. The fields are additive and leave the
+    // child exit code and evidence layout unchanged.
+    bool job_contained = false;
+    std::string job_containment_refusal;
 };
 
 // What one bounded child asks for. `args` are the arguments after the

@@ -3,8 +3,11 @@
 
 #include "blackwall/runtime/bounded_boot.h"
 
+#include "blackwall/runtime/child_run_state.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/virtual_drive.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +71,133 @@ bool ReadEnvironmentValue(const char* name, std::string* value) {
 #endif
 
 }  // namespace
+
+// Issue #1228: the test-only job setup arm hook. One process-wide stage; it
+// persists until the test resets it.
+namespace {
+#if defined(_WIN32)
+std::atomic<int>& ChildJobArmStageStorage() {
+    static std::atomic<int> stage(static_cast<int>(ChildJobArmStage::kNone));
+    return stage;
+}
+#endif
+}  // namespace
+
+void ChildJobArmFailureForTest(ChildJobArmStage stage) {
+#if defined(_WIN32)
+    ChildJobArmStageStorage().store(static_cast<int>(stage), std::memory_order_release);
+#else
+    (void)stage;
+#endif
+}
+
+void ChildJobResetFailureForTest() {
+    ChildJobArmFailureForTest(ChildJobArmStage::kNone);
+}
+
+ChildJobObject::ChildJobObject() = default;
+
+ChildJobObject::~ChildJobObject() {
+    Close();
+}
+
+bool ChildJobObject::Create(std::string* refusal) {
+    Close();
+    refusal_.clear();
+    last_error_ = 0;
+#if defined(_WIN32)
+    const int armed = ChildJobArmStageStorage().load(std::memory_order_acquire);
+    if (armed == static_cast<int>(ChildJobArmStage::kCreate)) {
+        refusal_ = kChildJobRefusalCreate;
+        last_error_ = ERROR_ACCESS_DENIED;
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    HANDLE job = CreateJobObjectA(nullptr, nullptr);
+    if (job == nullptr) {
+        refusal_ = kChildJobRefusalCreate;
+        last_error_ = GetLastError();
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    handle_ = job;
+    if (armed == static_cast<int>(ChildJobArmStage::kConfigure)) {
+        refusal_ = kChildJobRefusalConfigure;
+        last_error_ = ERROR_ACCESS_DENIED;
+        Close();
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(handle_, JobObjectExtendedLimitInformation, &limits,
+                                 static_cast<DWORD>(sizeof(limits)))) {
+        refusal_ = kChildJobRefusalConfigure;
+        last_error_ = GetLastError();
+        Close();
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    return true;
+#else
+    refusal_ = kChildJobRefusalCreate;
+    if (refusal != nullptr) *refusal = refusal_;
+    return false;
+#endif
+}
+
+bool ChildJobObject::Assign(void* process_handle, std::string* refusal) {
+    refusal_.clear();
+    last_error_ = 0;
+#if defined(_WIN32)
+    if (handle_ == nullptr) {
+        refusal_ = kChildJobRefusalAssign;
+        last_error_ = ERROR_INVALID_HANDLE;
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    if (ChildJobArmStageStorage().load(std::memory_order_acquire) ==
+        static_cast<int>(ChildJobArmStage::kAssign)) {
+        refusal_ = kChildJobRefusalAssign;
+        last_error_ = ERROR_ACCESS_DENIED;
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    if (!AssignProcessToJobObject(handle_, static_cast<HANDLE>(process_handle))) {
+        refusal_ = kChildJobRefusalAssign;
+        last_error_ = GetLastError();
+        if (refusal != nullptr) *refusal = refusal_;
+        return false;
+    }
+    return true;
+#else
+    (void)process_handle;
+    refusal_ = kChildJobRefusalAssign;
+    if (refusal != nullptr) *refusal = refusal_;
+    return false;
+#endif
+}
+
+bool ChildJobObject::Terminate(unsigned long exit_code) {
+#if defined(_WIN32)
+    if (handle_ == nullptr) return false;
+    return TerminateJobObject(handle_, static_cast<UINT>(exit_code)) != FALSE;
+#else
+    (void)exit_code;
+    return false;
+#endif
+}
+
+void ChildJobObject::Close() noexcept {
+#if defined(_WIN32)
+    if (handle_ != nullptr) {
+        CloseHandle(handle_);
+        handle_ = nullptr;
+    }
+#else
+    handle_ = nullptr;
+#endif
+}
 
 bool EnsureDirectory(const std::string& path) {
     std::error_code error;
@@ -199,8 +329,11 @@ BoundedBootOutcome RunBoundedBoot(const BoundedBootRequest& request) {
     PROCESS_INFORMATION process{};
     std::vector<char> mutable_command(command.begin(), command.end());
     mutable_command.push_back('\0');
+    // Issue #1228: the child starts suspended so it can be assigned to a
+    // kill-on-close job object before it runs.
     const BOOL started = CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+                                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr,
+                                        &startup, &process);
     CloseHandle(nul);
     if (!started) {
         std::cerr << "[" << request.label << "] could not start the boot (" << GetLastError()
@@ -211,6 +344,42 @@ BoundedBootOutcome RunBoundedBoot(const BoundedBootRequest& request) {
     }
     outcome.ran = true;
 
+    // Issue #1228: contain the suspended child in a job object configured
+    // with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. A failed step names the refusal
+    // and records it in the boot log, then the child is resumed without job
+    // containment so the exit code and timeout behaviour stay as before.
+    ChildJobObject child_job;
+    std::string job_refusal;
+    if (child_job.Create(&job_refusal)) {
+        if (child_job.Assign(process.hProcess, &job_refusal)) {
+            outcome.job_contained = true;
+        } else {
+            child_job.Close();
+        }
+    }
+    if (!job_refusal.empty()) {
+        outcome.job_containment_refusal = job_refusal;
+        const std::string line =
+            FormatRunEvidenceChildJobRefusal(job_refusal.c_str(), child_job.last_error());
+        std::cerr << "[" << request.label << "] " << line << "\n";
+        const std::string log_line = line + "\r\n";
+        DWORD written = 0;
+        (void)WriteFile(log, log_line.data(), static_cast<DWORD>(log_line.size()), &written,
+                        nullptr);
+    }
+    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+        std::cerr << "[" << request.label << "] could not resume the boot (" << GetLastError()
+                  << ")\n";
+        TerminateProcess(process.hProcess, 0xDEADu);
+        WaitForSingleObject(process.hProcess, 5000);
+        child_job.Close();
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        CloseHandle(log);
+        restore();
+        return outcome;
+    }
+
     LARGE_INTEGER start{};
     LARGE_INTEGER frequency{};
     QueryPerformanceCounter(&start);
@@ -219,6 +388,12 @@ BoundedBootOutcome RunBoundedBoot(const BoundedBootRequest& request) {
     const DWORD waited = WaitForSingleObject(process.hProcess, timeout_ms);
     if (waited == WAIT_TIMEOUT || waited == WAIT_FAILED) {
         outcome.timed_out = true;
+        // Issue #1228: a forced kill through the job object terminates the
+        // whole child tree; the direct process termination stays as the
+        // fallback for a child that was not contained.
+        if (child_job.open()) {
+            (void)child_job.Terminate(0xDEADu);
+        }
         TerminateProcess(process.hProcess, 0xDEADu);
         WaitForSingleObject(process.hProcess, 5000);
     }
@@ -234,6 +409,9 @@ BoundedBootOutcome RunBoundedBoot(const BoundedBootRequest& request) {
     }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    // Issue #1228: closing the job kills any descendant still assigned to it
+    // and leaves no job handle open behind the runner.
+    child_job.Close();
     CloseHandle(log);
     // A child killed at the timeout (or one that died abnormally) cannot
     // release its own DOS package drive mapping, so reclaim any mapping left

@@ -28,13 +28,30 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+// Issue #1228: child guest job object containment.
+//
+// The bounded boot creates every child guest suspended, assigns it to a Win32
+// Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and resumes it.
+// These tests re-run this binary as the child and check:
+//
+//   * closing the job handle terminates a child that is still sleeping;
+//   * a normal child keeps its exit code and writes the same log evidence;
+//   * the bounded-boot timeout path kills and reaps its child cleanly;
+//   * an armed job setup failure names the refusal in the boot log and keeps
+//     the child exit code on the bounded fallback path.
+
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "blackwall/runtime/bounded_boot.h"
 #include "blackwall/runtime/child_run_state.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
 
 #if defined(_WIN32)
@@ -241,13 +258,205 @@ void TestChildRunStatePosixCleanup() {
 }
 #endif
 
+#if defined(_WIN32)
+using blackwall::runtime::BoundedBootOutcome;
+using blackwall::runtime::BoundedBootRequest;
+using blackwall::runtime::ChildJobArmStage;
+using blackwall::runtime::ChildJobObject;
+
+std::string TempFilePath(const std::string& name) {
+    std::error_code error;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path(error);
+    const std::filesystem::path base = error ? std::filesystem::path(".") : dir;
+    return (base / ("blackwall-child-job-" + std::to_string(_getpid()) + "-" + name))
+        .string();
+}
+
+// Returns true when the process was started as a synthetic child by one of the
+// tests below. The parent runs the same binary with one of these arguments.
+bool RunSyntheticChild(int argc, char** argv, int* exit_code) {
+    if (argc < 2) return false;
+    if (std::strcmp(argv[1], "--sleep-child") == 0) {
+        const unsigned long ms = argc >= 3 ? std::strtoul(argv[2], nullptr, 10) : 0;
+        Sleep(ms);
+        *exit_code = 0;
+        return true;
+    }
+    if (std::strcmp(argv[1], "--exit-child") == 0) {
+        const int code = argc >= 3 ? std::atoi(argv[2]) : 0;
+        std::printf("[child] exiting code=%d\n", code);
+        std::fflush(stdout);
+        *exit_code = code;
+        return true;
+    }
+    if (std::strcmp(argv[1], "--sleep-then-write") == 0) {
+        const unsigned long ms = argc >= 3 ? std::strtoul(argv[2], nullptr, 10) : 0;
+        const char* path = argc >= 4 ? argv[3] : "";
+        Sleep(ms);
+        if (path != nullptr && path[0] != '\0') {
+            std::FILE* file = std::fopen(path, "wb");
+            if (file != nullptr) {
+                std::fputs("late\n", file);
+                std::fclose(file);
+            }
+        }
+        *exit_code = 0;
+        return true;
+    }
+    return false;
+}
+
+// A child still sleeping is terminated when the job handle closes, so it can
+// never outlive its runner.
+void TestChildJobKillsOnClose() {
+    const std::string executable = blackwall::runtime::CurrentExecutablePath();
+    std::string command =
+        blackwall::runtime::BuildCommandLine(executable, {"--sleep-child", "60000"});
+    std::vector<char> mutable_command(command.begin(), command.end());
+    mutable_command.push_back('\0');
+
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    SX_REQUIRE(CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, FALSE,
+                              CREATE_SUSPENDED, nullptr, nullptr, &startup, &process) != FALSE);
+
+    ChildJobObject job;
+    std::string refusal;
+    SX_REQUIRE(job.Create(&refusal));
+    SX_REQUIRE(job.open());
+    SX_REQUIRE(job.Assign(process.hProcess, &refusal));
+    SX_REQUIRE(ResumeThread(process.hThread) != static_cast<DWORD>(-1));
+
+    // The child enters its 60 s sleep; closing the job must terminate it well
+    // inside the wait below.
+    Sleep(100);
+    SX_REQUIRE(WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT);
+    job.Close();
+    SX_REQUIRE(!job.open());
+    SX_REQUIRE(WaitForSingleObject(process.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD exit_code = STILL_ACTIVE;
+    SX_REQUIRE(GetExitCodeProcess(process.hProcess, &exit_code) != FALSE);
+    SX_REQUIRE(exit_code != STILL_ACTIVE);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+}
+
+// A normal child exits with the same code and writes the same log evidence as
+// before, and the boot reports it as job contained.
+void TestBoundedBootNormalChildExit() {
+    const std::string log_path = TempFilePath("normal.log");
+    std::error_code error;
+    std::filesystem::remove(log_path, error);
+
+    BoundedBootRequest request;
+    request.executable = blackwall::runtime::CurrentExecutablePath();
+    request.args = {"--exit-child", "7"};
+    request.timeout_seconds = 30;
+    request.log_path = log_path;
+    request.label = "child-job-test";
+    const BoundedBootOutcome outcome = blackwall::runtime::RunBoundedBoot(request);
+
+    SX_REQUIRE(outcome.ran);
+    SX_REQUIRE(!outcome.timed_out);
+    SX_REQUIRE(outcome.exit_code == 7);
+    SX_REQUIRE(outcome.job_contained);
+    SX_REQUIRE(outcome.job_containment_refusal.empty());
+    const std::string log = blackwall::runtime::ReadWholeFile(log_path);
+    SX_REQUIRE(log.find("[child] exiting code=7") != std::string::npos);
+    SX_REQUIRE(log.find(blackwall::kRunEvidenceChildJobRefusalReason) == std::string::npos);
+    std::filesystem::remove(log_path, error);
+}
+
+// The bounded-boot timeout path kills and reaps its child cleanly: the child
+// never reaches its late write and the timeout exit code stays the same.
+void TestBoundedBootTimeoutKillsAndReaps() {
+    const std::string marker = TempFilePath("late-marker.txt");
+    const std::string log_path = TempFilePath("timeout.log");
+    std::error_code error;
+    std::filesystem::remove(marker, error);
+    std::filesystem::remove(log_path, error);
+
+    BoundedBootRequest request;
+    request.executable = blackwall::runtime::CurrentExecutablePath();
+    request.args = {"--sleep-then-write", "60000", marker};
+    request.timeout_seconds = 1;
+    request.log_path = log_path;
+    request.label = "child-job-timeout-test";
+    const BoundedBootOutcome outcome = blackwall::runtime::RunBoundedBoot(request);
+
+    SX_REQUIRE(outcome.ran);
+    SX_REQUIRE(outcome.timed_out);
+    SX_REQUIRE(outcome.exit_code == 0xDEAD);
+    SX_REQUIRE(outcome.job_contained);
+    SX_REQUIRE(!std::filesystem::exists(marker, error));
+    std::filesystem::remove(log_path, error);
+}
+
+// Being armed to fail at a job setup stage names the refusal in the boot log
+// evidence and keeps the child exit code on the bounded fallback path.
+void TestChildJobRefusalNamedInEvidence() {
+    struct StageCase {
+        ChildJobArmStage stage;
+        const char* name;
+    };
+    const StageCase cases[] = {
+        {ChildJobArmStage::kCreate, blackwall::runtime::kChildJobRefusalCreate},
+        {ChildJobArmStage::kConfigure, blackwall::runtime::kChildJobRefusalConfigure},
+        {ChildJobArmStage::kAssign, blackwall::runtime::kChildJobRefusalAssign},
+    };
+    for (const StageCase& item : cases) {
+        const std::string log_path =
+            TempFilePath(std::string("refusal-") + item.name + ".log");
+        std::error_code error;
+        std::filesystem::remove(log_path, error);
+
+        blackwall::runtime::ChildJobArmFailureForTest(item.stage);
+        BoundedBootRequest request;
+        request.executable = blackwall::runtime::CurrentExecutablePath();
+        request.args = {"--exit-child", "5"};
+        request.timeout_seconds = 30;
+        request.log_path = log_path;
+        request.label = "child-job-refusal-test";
+        const BoundedBootOutcome outcome = blackwall::runtime::RunBoundedBoot(request);
+        blackwall::runtime::ChildJobResetFailureForTest();
+
+        SX_REQUIRE(outcome.ran);
+        SX_REQUIRE(!outcome.timed_out);
+        // The fallback path preserves the child exit code.
+        SX_REQUIRE(outcome.exit_code == 5);
+        SX_REQUIRE(!outcome.job_contained);
+        SX_REQUIRE(outcome.job_containment_refusal == item.name);
+        const std::string log = blackwall::runtime::ReadWholeFile(log_path);
+        SX_REQUIRE(log.find(blackwall::kRunEvidenceChildJobRefusalReason) != std::string::npos);
+        SX_REQUIRE(log.find(std::string("stage=") + item.name) != std::string::npos);
+        SX_REQUIRE(log.find("[child] exiting code=5") != std::string::npos);
+        std::filesystem::remove(log_path, error);
+    }
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(_WIN32)
+    int synthetic_exit_code = 0;
+    if (RunSyntheticChild(argc, argv, &synthetic_exit_code)) {
+        return synthetic_exit_code;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     TestChildRunStatePageRoundTrip();
     TestChildRunStateConcurrentConsistency();
     TestChildRunStateVersionMismatch();
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    TestChildJobKillsOnClose();
+    TestBoundedBootNormalChildExit();
+    TestBoundedBootTimeoutKillsAndReaps();
+    TestChildJobRefusalNamedInEvidence();
+#else
     TestChildRunStatePosixCleanup();
 #endif
     std::printf("[child-run-state] all checks passed\n");
