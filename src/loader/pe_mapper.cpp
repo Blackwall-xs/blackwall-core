@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -606,7 +607,19 @@ void MappedPeImage::Unmap() {
 ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
     ImportRoutingSummary summary;
     for (const auto& resolution : resolutions_) {
-        summary.Count(resolution.bucket);
+        summary.CountClass(resolution.bound_class);
+        if (resolution.predicted_class != ImportRouteClass::Unverified &&
+            resolution.bound_class != ImportRouteClass::Unverified &&
+            resolution.predicted_class != resolution.bound_class) {
+            ImportDisagreementRow row;
+            row.module = NormalizeModuleName(resolution.dll_name);
+            row.symbol = resolution.by_ordinal
+                             ? "#" + std::to_string(resolution.ordinal)
+                             : resolution.symbol_name;
+            row.predicted = resolution.predicted_class;
+            row.bound = resolution.bound_class;
+            summary.RecordDisagreement(row);
+        }
     }
     return summary;
 }
@@ -1021,6 +1034,7 @@ Status MappedPeImage::MapFileInternal(const std::string& pe_path,
         ImportBucket bucket = ImportBucket::WindowsDll;
         if (options.import_routing) {
             bucket = router_.Classify(guest_dll, sym_name, by_ordinal, ordinal).bucket;
+            res.predicted_class = ImportRouteClassFromBucket(bucket);
         }
         res.bucket = bucket;
 
@@ -1074,6 +1088,8 @@ Status MappedPeImage::MapFileInternal(const std::string& pe_path,
             iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(slot_value(res, resolved));
         } else {
             if (!options.auto_stub_missing) {
+                res.bound_class = ImportRouteClass::Missing;
+                resolutions_.push_back(std::move(res));
                 return Status::Error(StatusCode::NotFound,
                                      "Unresolved import: " + guest_dll + "!" +
                                          (by_ordinal ? ("#" + std::to_string(ordinal))
@@ -1102,6 +1118,17 @@ Status MappedPeImage::MapFileInternal(const std::string& pe_path,
                           router_.IsReplacementModule(target_dll))
                              ? ImportBucket::Replacement
                              : ImportBucket::WindowsDll;
+        }
+        res.bound_class = ImportRouteClassFromBucket(res.bucket);
+        if (!delay_load && res.predicted_class != ImportRouteClass::Unverified &&
+            res.bound_class != ImportRouteClass::Unverified &&
+            res.predicted_class != res.bound_class) {
+            ImportDisagreementRow row;
+            row.module = NormalizeModuleName(guest_dll);
+            row.symbol = by_ordinal ? "#" + std::to_string(ordinal) : sym_name;
+            row.predicted = res.predicted_class;
+            row.bound = res.bound_class;
+            std::cerr << FormatImportPredictionMiss(row) << "\n";
         }
         resolutions_.push_back(std::move(res));
         return Status::Ok();

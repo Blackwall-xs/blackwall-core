@@ -214,6 +214,18 @@ No title name, personal path or guest offset is read or written by the tool,
 the fixtures or this document: the fixture records use synthetic identifiers
 only, and every identifier is checked before it enters the matrix.
 
+## Loader import routing disagreement rows
+
+The import routing run report (`blackwall.run-report.v1`, see
+[`SCHEMAS.md`](SCHEMAS.md) section 12) records an optional additive
+`import_disagreements` member. Each row names the imported module, the symbol
+or ordinal, the offline predicted class and the class the loader bound, using
+the fixed vocabulary `replacement`, `title_dll`, `windows_dll`, `stub`, `missing`
+and `unverified`. The member is omitted when there are no disagreements, its
+pair counts are sorted and its row list is capped and deterministic. These rows
+are loader diagnostics only: they are not compatibility matrix criteria, do not
+enter the matrix cell key and do not change a cell verdict.
+
 ## Wiring
 
 `tests/test_compatibility_matrix.py` is standard-library `unittest` and runs in

@@ -131,7 +131,7 @@ int main() {
     SX_REQUIRE(resolved_stub_ord);
 
     // 3.5 Import routing table: one bucket per classification rule, with the
-    //     switch on. Bucket semantics are unit-tested by test_import_router.
+    //     switch on. Bucket semantics are unit-tested by test_loader_import_router.
     const auto routing = mapped.RoutingSummary();
     SX_REQUIRE(routing.total() == mapped.Resolutions().size());
     SX_REQUIRE(routing.replacement > 0);
@@ -152,7 +152,7 @@ int main() {
 
 
     // The post-run report records the routing counts and every logged stub.
-    // Content is verified by test_import_router; this checks the real load.
+    // Content is verified by test_loader_import_router; this checks the real load.
     {
         const std::filesystem::path report_path =
             std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_inproc_loader_report.json";

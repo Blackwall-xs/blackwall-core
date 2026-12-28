@@ -18,9 +18,11 @@
 namespace {
 
 using blackwall::ImportBucket;
+using blackwall::ImportDisagreementRow;
 using blackwall::ImportRouter;
 using blackwall::ImportRoutingSummary;
 using blackwall::ImportRoute;
+using blackwall::ImportRouteClass;
 using blackwall::StubCallRecord;
 
 std::string ReadFile(const std::filesystem::path& path) {
@@ -118,6 +120,110 @@ int main() {
     SX_REQUIRE(summary.title_dll == 1 && summary.windows_dll == 1 && summary.logged_stub == 1);
     SX_REQUIRE(summary.total() == 5);
 
+    // 6a. Fixed class vocabulary and one import per class.
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::Replacement)) ==
+               "replacement");
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::TitleDll)) ==
+               "title_dll");
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::WindowsDll)) ==
+               "windows_dll");
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::Stub)) == "stub");
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::Missing)) ==
+               "missing");
+    SX_REQUIRE(std::string(blackwall::ImportRouteClassName(ImportRouteClass::Unverified)) ==
+               "unverified");
+    SX_REQUIRE(blackwall::ImportRouteClassFromBucket(ImportBucket::Replacement) ==
+               ImportRouteClass::Replacement);
+    SX_REQUIRE(blackwall::ImportRouteClassFromBucket(ImportBucket::TitleDll) ==
+               ImportRouteClass::TitleDll);
+    SX_REQUIRE(blackwall::ImportRouteClassFromBucket(ImportBucket::WindowsDll) ==
+               ImportRouteClass::WindowsDll);
+    SX_REQUIRE(blackwall::ImportRouteClassFromBucket(ImportBucket::LoggedStub) ==
+               ImportRouteClass::Stub);
+
+    ImportRoutingSummary one_per_class;
+    one_per_class.CountClass(ImportRouteClass::Replacement);
+    one_per_class.CountClass(ImportRouteClass::TitleDll);
+    one_per_class.CountClass(ImportRouteClass::WindowsDll);
+    one_per_class.CountClass(ImportRouteClass::Stub);
+    one_per_class.CountClass(ImportRouteClass::Missing);
+    one_per_class.CountClass(ImportRouteClass::Unverified);
+    SX_REQUIRE(one_per_class.replacement == 1 && one_per_class.title_dll == 1 &&
+               one_per_class.windows_dll == 1 && one_per_class.logged_stub == 1 &&
+               one_per_class.missing == 1 && one_per_class.unverified == 1);
+    SX_REQUIRE(one_per_class.total() == 6);
+    SX_REQUIRE(one_per_class.disagreement_total == 0);
+    SX_REQUIRE(one_per_class.disagreements.empty());
+
+    // 6b. A deliberate disagreement produces the expected pair count and row,
+    //     and the prediction miss on a required import has one named line.
+    ImportDisagreementRow deliberate;
+    deliberate.module = "xmissing.dll";
+    deliberate.symbol = "XAbsentSymbol";
+    deliberate.predicted = ImportRouteClass::WindowsDll;
+    deliberate.bound = ImportRouteClass::Stub;
+    one_per_class.RecordDisagreement(deliberate);
+    SX_REQUIRE(one_per_class.disagreement_total == 1);
+    SX_REQUIRE(one_per_class.disagreement_pairs.size() == 1);
+    SX_REQUIRE(one_per_class.disagreement_pairs[0].predicted == ImportRouteClass::WindowsDll);
+    SX_REQUIRE(one_per_class.disagreement_pairs[0].bound == ImportRouteClass::Stub);
+    SX_REQUIRE(one_per_class.disagreement_pairs[0].count == 1);
+    const std::string miss_line = blackwall::FormatImportPredictionMiss(deliberate);
+    SX_REQUIRE(miss_line.find("import_routing_prediction_miss") != std::string::npos);
+    SX_REQUIRE(miss_line.find("module=xmissing.dll") != std::string::npos);
+    SX_REQUIRE(miss_line.find("symbol=XAbsentSymbol") != std::string::npos);
+    SX_REQUIRE(miss_line.find("predicted=windows_dll") != std::string::npos);
+    SX_REQUIRE(miss_line.find("bound=stub") != std::string::npos);
+
+    const std::filesystem::path disagreement_report = scratch / "disagreement.json";
+    SX_REQUIRE(blackwall::WriteRunReportJson(disagreement_report.string(), one_per_class, 0, {})
+                   .ok());
+    const std::string disagreement_json = ReadFile(disagreement_report);
+    SX_REQUIRE(disagreement_json.find("\"import_disagreements\"") != std::string::npos);
+    SX_REQUIRE(disagreement_json.find("\"total\": 1") != std::string::npos);
+    SX_REQUIRE(disagreement_json.find("\"predicted\": \"windows_dll\"") != std::string::npos);
+    SX_REQUIRE(disagreement_json.find("\"bound\": \"stub\"") != std::string::npos);
+    SX_REQUIRE(disagreement_json.find("xmissing.dll") != std::string::npos);
+    SX_REQUIRE(disagreement_json.find("XAbsentSymbol") != std::string::npos);
+
+    // 6c. Cap and determinism: 40 disagreements emit the first 32 sorted rows
+    //     and the same bytes regardless of insertion order.
+    ImportRoutingSummary capped;
+    for (size_t i = 0; i < 40; ++i) {
+        ImportDisagreementRow row;
+        row.module = "module_" + (i < 10 ? std::string("0") : std::string()) +
+                     std::to_string(i) + ".dll";
+        row.symbol = "Symbol";
+        row.predicted = (i % 2 == 0) ? ImportRouteClass::WindowsDll
+                                     : ImportRouteClass::Replacement;
+        row.bound = ImportRouteClass::Stub;
+        capped.RecordDisagreement(row);
+    }
+    const std::filesystem::path capped_a = scratch / "capped_a.json";
+    SX_REQUIRE(blackwall::WriteRunReportJson(capped_a.string(), capped, 0, {}).ok());
+    const std::string capped_json_a = ReadFile(capped_a);
+    SX_REQUIRE(capped_json_a.find("\"total\": 40") != std::string::npos);
+    SX_REQUIRE(capped_json_a.find("\"cap\": 32") != std::string::npos);
+    SX_REQUIRE(capped_json_a.find("\"truncated\": true") != std::string::npos);
+    SX_REQUIRE(capped_json_a.find("module_31.dll") != std::string::npos);
+    SX_REQUIRE(capped_json_a.find("module_32.dll") == std::string::npos);
+
+    ImportRoutingSummary capped_reversed;
+    for (size_t i = 40; i > 0; --i) {
+        ImportDisagreementRow row;
+        const size_t index = i - 1;
+        row.module = "module_" + (index < 10 ? std::string("0") : std::string()) +
+                     std::to_string(index) + ".dll";
+        row.symbol = "Symbol";
+        row.predicted = (index % 2 == 0) ? ImportRouteClass::WindowsDll
+                                         : ImportRouteClass::Replacement;
+        row.bound = ImportRouteClass::Stub;
+        capped_reversed.RecordDisagreement(row);
+    }
+    const std::filesystem::path capped_b = scratch / "capped_b.json";
+    SX_REQUIRE(blackwall::WriteRunReportJson(capped_b.string(), capped_reversed, 0, {}).ok());
+    SX_REQUIRE(ReadFile(capped_b) == capped_json_a);
+
     // 6. report.json records every logged stub and the routing counts.
     {
         StubCallRecord named;
@@ -158,12 +264,17 @@ int main() {
         SX_REQUIRE(json.find("\"hits\": 3") != std::string::npos);
         SX_REQUIRE(json.find("\"return_value\": \"0x55aa1234\"") != std::string::npos);
         SX_REQUIRE(json.find("\"stub_hits_total\": 4") != std::string::npos);
+        // A report with no disagreements keeps the older report shape: the
+        // additive member is absent, so older readers still parse it.
+        SX_REQUIRE(json.find("\"import_disagreements\"") == std::string::npos);
+        SX_REQUIRE(json.find("\"missing\": 0") != std::string::npos);
+        SX_REQUIRE(json.find("\"unverified\": 0") != std::string::npos);
     }
 
     // 7. The writer refuses an empty path instead of silently dropping the report.
     SX_REQUIRE(!blackwall::WriteRunReportJson("", summary, 0, {}).ok());
 
     std::filesystem::remove_all(scratch);
-    std::cout << "[test_import_router] PASSED\n";
+    std::cout << "[test_loader_import_router] PASSED\n";
     return 0;
 }

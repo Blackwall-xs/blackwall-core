@@ -33,6 +33,12 @@ struct PeImportResolution {
     // The routing table's decision for this import. Filled only when
     // PeMapOptions::import_routing is on; otherwise it follows the kind.
     ImportBucket bucket = ImportBucket::WindowsDll;
+    // Issue #1232: the offline prediction and the class the loader actually
+    // bound, both in the fixed run-report class vocabulary. `predicted_class`
+    // stays Unverified when the classifier did not speak; `bound_class` stays
+    // Unverified when the loader did not bind a route.
+    ImportRouteClass predicted_class = ImportRouteClass::Unverified;
+    ImportRouteClass bound_class = ImportRouteClass::Unverified;
     bool delay_load = false;
     uint64_t resolved_address = 0;
     uint32_t stub_id = 0;
