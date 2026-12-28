@@ -41,6 +41,9 @@ using blackwall::gpu::ComCacheRecordStats;
 using blackwall::gpu::ComGraphicsCacheKeyInputs;
 using blackwall::gpu::ComGraphicsCacheRecordKey;
 using blackwall::gpu::ComPsoCacheRecord;
+using blackwall::gpu::ComSweepTargetFromValue;
+using blackwall::gpu::ComSweepTargetResident;
+using blackwall::gpu::ComSweepTargetSpec;
 
 void TestCeilingParser() {
     SX_REQUIRE(blackwall::gpu::PsoCreatedCeilingFromValue(nullptr) == 0u);
@@ -166,6 +169,112 @@ void TestSweepReleasesColdAndKeepsDrawn() {
     SX_REQUIRE(record.Admit(1u) == ComPsoCacheRecord::Decision::kCreate);
     SX_REQUIRE(record.created() == before + 1u);
     SX_REQUIRE(record.Holds(1u));
+}
+
+void TestSweepToNamedTarget() {
+    // Issue #1224: the switch parser accepts a positive decimal count or an
+    // A/B fraction and leaves every invalid spelling unarmed.
+    ComSweepTargetSpec spec = ComSweepTargetFromValue(nullptr);
+    SX_REQUIRE(!spec.armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("0").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("0/4").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("1/0").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("4/3").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("1/4x").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue(" 128").armed());
+    SX_REQUIRE(!ComSweepTargetFromValue("1000001").armed());
+    spec = ComSweepTargetFromValue("128");
+    SX_REQUIRE(spec.armed());
+    SX_REQUIRE(spec.kind == ComSweepTargetSpec::Kind::kCount);
+    SX_REQUIRE(ComSweepTargetResident(spec, 512u) == 128u);
+    spec = ComSweepTargetFromValue("1/4");
+    SX_REQUIRE(spec.armed());
+    SX_REQUIRE(spec.kind == ComSweepTargetSpec::Kind::kFraction);
+    SX_REQUIRE(ComSweepTargetResident(spec, 512u) == 128u);
+    SX_REQUIRE(ComSweepTargetResident(spec, 5u) == 2u);  // rounded up
+
+    // A 512 state resident set swept against a quarter target: the first
+    // sweep opens the window, the second names the oldest undrawn states down
+    // to the target, leaves the states drawn since the first sweep and keeps a
+    // state whose persist write failed.
+    ComPsoCacheRecord record(/*resident_ceiling=*/4096, /*created_ceiling=*/0,
+                             /*cold_after_sweeps=*/1);
+    record.SetSweepTarget(ComSweepTargetFromValue("1/4"));
+    SX_REQUIRE(record.sweep_target().armed());
+    for (uint64_t key = 1; key <= 512u; ++key) {
+        SX_REQUIRE(record.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    }
+    SX_REQUIRE(record.ShouldSweep());
+    SX_REQUIRE(record.Stats().resident == 512u);
+
+    std::vector<uint64_t> released;
+    auto persist_all = [](uint64_t) { return true; };
+    auto release = [&released](uint64_t key) { released.push_back(key); };
+    SX_REQUIRE(record.Sweep(persist_all, release).evicted == 0u);
+    SX_REQUIRE(released.empty());
+
+    // Keys 510 to 512 were drawn since the last sweep and must survive.
+    record.MarkDrawn(510u);
+    record.MarkDrawn(511u);
+    record.MarkDrawn(512u);
+    const blackwall::gpu::PsoEvictionOutcome outcome = record.Sweep(
+        [](uint64_t key) { return key != 7u; }, release);
+    SX_REQUIRE(outcome.considered == 384u);
+    SX_REQUIRE(outcome.evicted == 383u);
+    SX_REQUIRE(outcome.persist_failed == 1u);
+    SX_REQUIRE(released.size() == 383u);
+    SX_REQUIRE(!record.Holds(1u));
+    SX_REQUIRE(record.Holds(7u));  // persist refused: kept resident
+    SX_REQUIRE(record.Holds(510u));
+    SX_REQUIRE(record.Holds(511u));
+    SX_REQUIRE(record.Holds(512u));
+
+    const ComCacheRecordStats stats = record.Stats();
+    SX_REQUIRE(stats.sweep_resident_before == 512u);
+    SX_REQUIRE(stats.sweep_resident_after == 129u);
+    SX_REQUIRE(stats.sweep_evicted == 383u);
+    SX_REQUIRE(stats.sweep_refused == 1u);
+    SX_REQUIRE(stats.sweep_target == 128u);
+    SX_REQUIRE(stats.resident == 129u);
+
+    // An explicit positive count is the other target form. Below the target
+    // the trigger is the residency ceiling it always was, and the sweep aims
+    // for the named count.
+    ComPsoCacheRecord counted(/*resident_ceiling=*/4096, /*created_ceiling=*/0,
+                              /*cold_after_sweeps=*/1);
+    counted.SetSweepTarget(ComSweepTargetFromValue("16"));
+    for (uint64_t key = 1; key <= 32u; ++key) {
+        SX_REQUIRE(counted.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    }
+    SX_REQUIRE(counted.Sweep(persist_all, release).evicted == 0u);
+    const blackwall::gpu::PsoEvictionOutcome counted_outcome =
+        counted.Sweep(persist_all, release);
+    SX_REQUIRE(counted_outcome.evicted == 16u);
+    SX_REQUIRE(counted.Stats().sweep_target == 16u);
+    SX_REQUIRE(counted.Stats().sweep_resident_before == 32u);
+    SX_REQUIRE(counted.Stats().sweep_resident_after == 16u);
+
+    // The eviction cap bounds one sweep: 600 states down to one can release at
+    // most kComSweepMaxEvictions here.
+    ComPsoCacheRecord capped(/*resident_ceiling=*/4096, /*created_ceiling=*/0,
+                             /*cold_after_sweeps=*/0);
+    capped.SetSweepTarget(ComSweepTargetFromValue("1"));
+    for (uint64_t key = 1; key <= 600u; ++key) {
+        SX_REQUIRE(capped.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    }
+    SX_REQUIRE(capped.Sweep(persist_all, release).evicted ==
+               blackwall::gpu::kComSweepMaxEvictions);
+
+    // Below an explicit target the trigger is unchanged and stays quiet on the
+    // residency rule.
+    ComPsoCacheRecord quiet(/*resident_ceiling=*/4096, /*created_ceiling=*/0,
+                            /*cold_after_sweeps=*/1);
+    quiet.SetSweepTarget(ComSweepTargetFromValue("100"));
+    for (uint64_t key = 1; key <= 10u; ++key) {
+        SX_REQUIRE(quiet.Admit(key) == ComPsoCacheRecord::Decision::kCreate);
+    }
+    SX_REQUIRE(!quiet.ShouldSweep());
 }
 
 void TestPreTranslationCacheRecordKey() {
@@ -359,6 +468,7 @@ int main() {
     TestCeilingParser();
     TestAdmitReuseAndCeiling();
     TestSweepReleasesColdAndKeepsDrawn();
+    TestSweepToNamedTarget();
     TestPreTranslationCacheRecordKey();
     TestCacheDescRecordKey();
     TestRepeatedCacheDescRecordReuses();

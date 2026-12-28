@@ -8270,6 +8270,13 @@ uint64_t ShimPsoCreatedCeiling() {
     return blackwall::gpu::PsoCreatedCeilingFromValue(std::getenv(name.c_str()));
 }
 
+// Issue #1224: the COM cache-record per-sweep resident target, read per call so
+// a run that changes the switch between creations is obeyed.
+blackwall::gpu::ComSweepTargetSpec ShimComSweepTarget() {
+    const std::string name(blackwall::gpu::kPipelineComSweepTargetEnvVar);
+    return blackwall::gpu::ComSweepTargetFromValue(std::getenv(name.c_str()));
+}
+
 bool PsoCreatedCeilingArmed() {
     return ShimPsoCreatedCeiling() != 0;
 }
@@ -22574,12 +22581,15 @@ void SweepComPsoCacheRecord(XboxD3D12DeviceProxy* obj) {
         });
     g_com_record_swept.fetch_add(outcome.evicted, std::memory_order_relaxed);
     ComRecordCountSub(g_com_record_resident, outcome.evicted);
-    if (TraceEnabled() && outcome.considered != 0) {
-        std::cerr << "[Blackwall][d3d12_xs] COM cache-record sweep: "
-                  << outcome.considered << " cold state(s), " << outcome.evicted
-                  << " released, " << outcome.persist_failed
-                  << " kept because their blob was not written; "
-                  << obj->com_pso_record.Stats().resident << " state(s) held\n";
+    if (TraceEnabled() && (outcome.considered != 0 || outcome.evicted != 0)) {
+        const blackwall::gpu::ComCacheRecordStats after = obj->com_pso_record.Stats();
+        std::cerr << "[Blackwall][d3d12_xs] COM cache-record sweep: resident_before="
+                  << after.sweep_resident_before << " resident_after="
+                  << after.sweep_resident_after << " target=" << after.sweep_target
+                  << " considered=" << outcome.considered
+                  << " evicted=" << outcome.evicted
+                  << " refused=" << outcome.persist_failed << " held="
+                  << after.resident << "\n";
     }
 }
 
@@ -24980,8 +24990,9 @@ intptr_t CreateGraphicsPipelineStateBody(
         }
         com_record.committed = true;
     }
-    if (com_record_armed && PsoEvictionArmed() && obj->com_pso_record.ShouldSweep()) {
-        SweepComPsoCacheRecord(obj);
+    if (com_record_armed && PsoEvictionArmed()) {
+        obj->com_pso_record.SetSweepTarget(ShimComSweepTarget());
+        if (obj->com_pso_record.ShouldSweep()) SweepComPsoCacheRecord(obj);
     }
     if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
         tracker->RecordPixelShader(reinterpret_cast<uint64_t>(proxy), pixel_shader_hash);

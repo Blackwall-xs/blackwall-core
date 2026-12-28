@@ -1,0 +1,10 @@
+# Doc notes for issue 1224
+
+[[entry]]
+title = pipeline: express the COM cache-record sweep target against its own resident set
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-c
+order = 1224
+text <<BLACKWALL_TEXT
+- [x] **pipeline: express the COM cache-record sweep target against its own resident set ([Issue #1224](https://github.com/Blackwall-xs/blackwall-core/issues/1224), `n/pipeline-com-cache-sweep`):** the COM cache-record sweep was tied to the handle-path residency tracker ceiling, so it could not name a per-sweep target for its own resident graphics set. `ComSweepTargetFromValue` and `ComSweepTargetResident` (`include/blackwall/gpu/pipeline_pool.h`, `src/gpu/pipeline_pool.cpp`) parse the class B switch `BLACKWALL_PIPELINE_COM_SWEEP_TARGET` (a plain positive decimal count or an `A/B` fraction of the current resident graphics count, rounded up; unset, empty, zero or invalid leaves the target unarmed). `PsoResidencyTracker::ColdGraphicsToward` names the oldest undrawn cold states above a caller-supplied target, capped at `kComSweepMaxEvictions`, while the existing handle-path tracker ceiling and `ColdGraphics` stay unchanged. `ComPsoCacheRecord::Sweep` persists first and evicts through `PersistThenEvict`, keeps a state whose persist write failed, and records resident before and after, evictions, refusals and the target on `ComCacheRecordStats`; the shim reads the switch per call and logs one COM cache-record sweep line naming resident before and after. Below the target the sweep trigger and cadence are unchanged. **Tests and docs.** `tests/test_com_cache_record_residency.cpp` adds the parser checks, a 512 state sweep down to a quarter target that leaves drawn states and a persist-failed state, an explicit count target, the eviction cap and the quiet trigger below target; `docs/ENV_SWITCHES.md`, `src/runtime/settings_catalog.cpp`, `tests/test_settings_catalog.cpp` and `src/gpu/warm_manifest.cpp` carry the switch. No CTest target is added. Phase C stays 100% (15.0% weighted) and Total AAA Title Readiness stays 100.0%. *(Phase C)*
+BLACKWALL_TEXT
