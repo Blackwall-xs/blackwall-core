@@ -303,6 +303,153 @@ bool ParseFaultedListText(std::string_view text, uint64_t expected_identity, uin
     return true;
 }
 
+// Issue #1229: the refusal journal text helpers. The file is one versioned
+// header, an `entries <count> <bytes>` line, one record line per refusal and
+// an FNV-1a checksum over the body between the header and the checksum line.
+// A record line is six space-separated fields: the state digest (16 hex), the
+// translator identity digest (16 hex), the failure class (decimal), the refusal
+// count (decimal), the reason length (decimal) and the bounded reason itself.
+constexpr std::string_view kRefusalJournalHeader =
+    "# Blackwall pipeline refusal journal v1";
+constexpr std::string_view kRefusalJournalChecksumPrefix = "checksum ";
+
+size_t MaxRefusalJournalFileBytes(uint32_t cap) {
+    return 160u + static_cast<size_t>(cap) * 192u;
+}
+
+bool ParseRefusalJournalText(std::string_view text, uint32_t cap,
+                             std::vector<PipelineRefusalRecord>* out) {
+    out->clear();
+    if (text.size() < kRefusalJournalHeader.size() + 2) return false;
+    if (text.compare(0, kRefusalJournalHeader.size(), kRefusalJournalHeader) != 0) return false;
+    if (text[kRefusalJournalHeader.size()] != '\n') return false;
+    if (text.back() != '\n') return false;
+    const size_t trailer_end = text.size() - 1;
+    const size_t trailer_at = text.rfind('\n', trailer_end - 1);
+    if (trailer_at == std::string_view::npos) return false;
+    const std::string_view trailer = text.substr(trailer_at + 1, trailer_end - trailer_at - 1);
+    if (trailer.size() != kRefusalJournalChecksumPrefix.size() + 16) return false;
+    if (trailer.compare(0, kRefusalJournalChecksumPrefix.size(), kRefusalJournalChecksumPrefix) !=
+        0) {
+        return false;
+    }
+    uint64_t recorded = 0;
+    if (!ParseFaultedHex16(trailer.substr(kRefusalJournalChecksumPrefix.size()), &recorded)) {
+        return false;
+    }
+    const size_t body_start = kRefusalJournalHeader.size() + 1;
+    if (trailer_at < body_start) return false;
+    const std::string_view body = text.substr(body_start, trailer_at + 1 - body_start);
+    if (WarmManifestDigest64(body.data(), body.size()) != recorded) return false;
+
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t newline = body.find('\n', pos);
+        if (newline == std::string_view::npos) return false;
+        lines.push_back(body.substr(pos, newline - pos));
+        pos = newline + 1;
+    }
+    if (lines.empty()) return false;
+    constexpr std::string_view kEntriesPrefix = "entries ";
+    if (lines[0].size() <= kEntriesPrefix.size() ||
+        lines[0].compare(0, kEntriesPrefix.size(), kEntriesPrefix) != 0) {
+        return false;
+    }
+    const std::string_view counts = lines[0].substr(kEntriesPrefix.size());
+    const size_t space = counts.find(' ');
+    if (space == std::string_view::npos) return false;
+    uint64_t count = 0;
+    uint64_t record_bytes = 0;
+    if (!ParseFaultedDecimal(counts.substr(0, space), &count)) return false;
+    if (!ParseFaultedDecimal(counts.substr(space + 1), &record_bytes)) return false;
+    if (count > cap) return false;
+    if (lines.size() != 1 + static_cast<size_t>(count)) return false;
+    uint64_t actual_bytes = 0;
+    for (size_t i = 1; i < lines.size(); ++i) {
+        const std::string_view line = lines[i];
+        std::string_view fields[6];
+        size_t field = 0;
+        size_t start = 0;
+        for (;;) {
+            const size_t cut = line.find(' ', start);
+            if (field >= 6) return false;
+            fields[field++] = cut == std::string_view::npos ? line.substr(start)
+                                                            : line.substr(start, cut - start);
+            if (cut == std::string_view::npos) break;
+            start = cut + 1;
+        }
+        if (field != 6) return false;
+        PipelineRefusalRecord record;
+        if (!ParseFaultedHex16(fields[0], &record.state_digest)) return false;
+        if (!ParseFaultedHex16(fields[1], &record.translator_identity)) return false;
+        uint64_t raw_class = 0;
+        uint64_t raw_count = 0;
+        uint64_t raw_reason_len = 0;
+        if (!ParseFaultedDecimal(fields[2], &raw_class)) return false;
+        if (!ParseFaultedDecimal(fields[3], &raw_count)) return false;
+        if (!ParseFaultedDecimal(fields[4], &raw_reason_len)) return false;
+        if (raw_class == 0 || raw_class > static_cast<uint64_t>(PipelineRefusalClass::kOther)) {
+            return false;
+        }
+        if (raw_count == 0 || raw_count > 0xffffffffull) return false;
+        if (fields[5].size() != raw_reason_len) return false;
+        if (!IsSafePipelineRefusalReason(fields[5])) return false;
+        record.failure_class = static_cast<PipelineRefusalClass>(raw_class);
+        record.count = static_cast<uint32_t>(raw_count);
+        record.reason = std::string(fields[5]);
+        for (const PipelineRefusalRecord& seen : *out) {
+            if (seen.state_digest == record.state_digest &&
+                seen.translator_identity == record.translator_identity) {
+                out->clear();
+                return false;
+            }
+        }
+        out->push_back(std::move(record));
+        actual_bytes += line.size() + 1;
+    }
+    if (actual_bytes != record_bytes) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
+bool WriteRefusalJournalFile(const std::string& path,
+                             const std::vector<PipelineRefusalRecord>& records) {
+    if (path.empty()) return false;
+    std::string record_lines;
+    for (const PipelineRefusalRecord& record : records) {
+        record_lines += HexKey(record.state_digest);
+        record_lines.push_back(' ');
+        record_lines += HexKey(record.translator_identity);
+        record_lines.push_back(' ');
+        record_lines += std::to_string(static_cast<uint32_t>(record.failure_class));
+        record_lines.push_back(' ');
+        record_lines += std::to_string(record.count);
+        record_lines.push_back(' ');
+        record_lines += std::to_string(record.reason.size());
+        record_lines.push_back(' ');
+        record_lines += record.reason;
+        record_lines.push_back('\n');
+    }
+    std::string body;
+    body += "entries ";
+    body += std::to_string(records.size());
+    body.push_back(' ');
+    body += std::to_string(record_lines.size());
+    body.push_back('\n');
+    body += record_lines;
+    std::string text;
+    text += kRefusalJournalHeader;
+    text.push_back('\n');
+    text += body;
+    text += kRefusalJournalChecksumPrefix;
+    text += HexKey(WarmManifestDigest64(body.data(), body.size()));
+    text.push_back('\n');
+    return WriteFileAtomicWithRetry(path, text.data(), text.size()).ok;
+}
+
 }  // namespace
 
 bool OnPipelineWorkerThread() noexcept { return t_pipeline_worker; }
@@ -526,6 +673,187 @@ bool FaultedPipelineStore::Contains(uint64_t key) const {
 }
 
 std::vector<uint64_t> FaultedPipelineStore::Keys() const { return keys_; }
+
+// ---------------------------------------------------------------------------
+// Issue #1229: the refusal journal
+// ---------------------------------------------------------------------------
+
+const char* PipelineRefusalClassName(PipelineRefusalClass refusal_class) noexcept {
+    switch (refusal_class) {
+        case PipelineRefusalClass::kLiftFailed: return "lift_failed";
+        case PipelineRefusalClass::kMissingBlob: return "missing_blob";
+        case PipelineRefusalClass::kOther: return "other";
+        case PipelineRefusalClass::kNone: break;
+    }
+    return "none";
+}
+
+PipelineRefusalClass PipelineRefusalClassFromCode(StatusCode code) noexcept {
+    if (code == StatusCode::Ok) return PipelineRefusalClass::kNone;
+    if (code == StatusCode::IoError) return PipelineRefusalClass::kMissingBlob;
+    return PipelineRefusalClass::kLiftFailed;
+}
+
+bool IsSafePipelineRefusalReason(std::string_view reason) noexcept {
+    if (reason.empty() || reason.size() > kMaxPipelineRefusalReasonChars) return false;
+    for (char c : reason) {
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        const bool digit = c >= '0' && c <= '9';
+        const bool separator = c == '_' || c == '-' || c == '.' || c == ':' || c == '=';
+        if (!letter && !digit && !separator) return false;
+    }
+    return true;
+}
+
+std::string SanitizePipelineRefusalReason(std::string_view reason) {
+    std::string out;
+    out.reserve(kMaxPipelineRefusalReasonChars);
+    for (char c : reason) {
+        if (out.size() >= kMaxPipelineRefusalReasonChars) break;
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        const bool digit = c >= '0' && c <= '9';
+        const bool separator = c == '_' || c == '-' || c == '.' || c == ':' || c == '=';
+        out.push_back((letter || digit || separator) ? c : '_');
+    }
+    if (out.empty()) out = "unspecified";
+    return out;
+}
+
+std::string PipelineRefusalReasonFromStatus(const Status& status) {
+    std::string reason(PipelineRefusalClassName(PipelineRefusalClassFromCode(status.code)));
+    reason.push_back(':');
+    reason += StatusCodeName(status.code);
+    return SanitizePipelineRefusalReason(reason);
+}
+
+PipelineRefusalJournal::PipelineRefusalJournal(std::string path, uint64_t translator_identity,
+                                               uint32_t cap)
+    : path_(std::move(path)),
+      translator_identity_(translator_identity),
+      cap_(cap == 0 ? kMaxPipelineRefusalRecords : cap) {}
+
+bool PipelineRefusalJournal::Load() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    records_.clear();
+    if (path_.empty()) return false;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return false;  // absent: not a refused file
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0 || static_cast<uint64_t>(size) > MaxRefusalJournalFileBytes(cap_)) {
+        ++stats_.skipped;
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::string text(static_cast<size_t>(size), '\0');
+    if (size > 0 && !in.read(text.data(), static_cast<std::streamsize>(size))) {
+        ++stats_.skipped;
+        return false;
+    }
+    std::vector<PipelineRefusalRecord> parsed;
+    if (!ParseRefusalJournalText(text, cap_, &parsed)) {
+        ++stats_.skipped;
+        return false;
+    }
+    for (PipelineRefusalRecord& record : parsed) {
+        if (record.translator_identity != translator_identity_) {
+            ++stats_.stale;
+            continue;
+        }
+        records_.push_back(std::move(record));
+    }
+    stats_.loaded += static_cast<uint64_t>(records_.size());
+    return true;
+}
+
+bool PipelineRefusalJournal::Save() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (path_.empty()) return false;
+    if (!WriteRefusalJournalFile(path_, records_)) {
+        ++stats_.write_failures;
+        return false;
+    }
+    ++stats_.written;
+    return true;
+}
+
+bool PipelineRefusalJournal::Record(uint64_t state_digest, PipelineRefusalClass failure_class,
+                                    std::string_view reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (path_.empty()) return false;
+    const std::string safe_reason = SanitizePipelineRefusalReason(reason);
+    const PipelineRefusalClass stored_class =
+        failure_class == PipelineRefusalClass::kNone ? PipelineRefusalClass::kOther : failure_class;
+    for (PipelineRefusalRecord& existing : records_) {
+        if (existing.state_digest != state_digest ||
+            existing.translator_identity != translator_identity_) {
+            continue;
+        }
+        existing.failure_class = stored_class;
+        existing.reason = safe_reason;
+        if (existing.count < 0xffffffffu) ++existing.count;
+        if (!WriteRefusalJournalFile(path_, records_)) {
+            ++stats_.write_failures;
+            return false;
+        }
+        ++stats_.written;
+        return true;
+    }
+    if (records_.size() >= cap_) {
+        records_.erase(records_.begin());
+        ++stats_.evicted;
+    }
+    PipelineRefusalRecord record;
+    record.translator_identity = translator_identity_;
+    record.state_digest = state_digest;
+    record.failure_class = stored_class;
+    record.reason = safe_reason;
+    record.count = 1;
+    records_.push_back(std::move(record));
+    if (!WriteRefusalJournalFile(path_, records_)) {
+        ++stats_.write_failures;
+        return false;
+    }
+    ++stats_.written;
+    return true;
+}
+
+bool PipelineRefusalJournal::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    records_.clear();
+    if (path_.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path_, ec)) return true;
+    std::filesystem::remove(path_, ec);
+    return !ec;
+}
+
+bool PipelineRefusalJournal::Find(uint64_t state_digest, PipelineRefusalRecord* out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PipelineRefusalRecord& record : records_) {
+        if (record.state_digest != state_digest) continue;
+        if (record.translator_identity != translator_identity_) continue;
+        if (out != nullptr) *out = record;
+        return true;
+    }
+    return false;
+}
+
+std::vector<PipelineRefusalRecord> PipelineRefusalJournal::Records() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return records_;
+}
+
+PipelineRefusalJournalStats PipelineRefusalJournal::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+bool ResetPipelineRefusalJournal(const std::string& directory) {
+    if (directory.empty()) return false;
+    PipelineRefusalJournal journal(WarmCacheRefusalJournalPath(directory), 0ull);
+    return journal.Reset();
+}
 
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
@@ -3124,7 +3452,8 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
                                WarmStartPreloadCeiling* ceiling,
-                               PipelineFrameGate* frame_gate) {
+                               PipelineFrameGate* frame_gate,
+                               PipelineRefusalJournal* refusals) {
     WarmupReport report;
     report.entries = shard.size();
     const Clock::time_point start = Clock::now();
@@ -3137,6 +3466,14 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
         // or dropped by the warm-up policies; every other state keeps the
         // policy it had.
         const bool cull_chain_protected = pool.IsCullChainProtected(entry.key);
+        // Issue #1229: a state the refusal journal already names for this
+        // translator identity is skipped instead of retried. A record written
+        // under another translator identity is stale and was dropped on load,
+        // so the state is retried as before.
+        if (!cull_chain_protected && refusals != nullptr && refusals->Find(entry.key)) {
+            ++report.refused_previously;
+            continue;
+        }
         // A bad state is skipped before the compile is ever called, which is
         // what keeps a state that cannot build from stalling every warm-up.
         if (!cull_chain_protected && pool.IsBad(entry.key)) {
@@ -3170,17 +3507,29 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
             warmed.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        const bool started = pool.Submit(entry.key, [&compile, &warmed, entry]() -> Status {
-            const Status status = compile(entry);
-            if (status.ok()) warmed.fetch_add(1, std::memory_order_relaxed);
-            return status;
-        });
+        const bool started =
+            pool.Submit(entry.key, [&compile, &warmed, entry, refusals]() -> Status {
+                const Status status = compile(entry);
+                if (status.ok()) {
+                    warmed.fetch_add(1, std::memory_order_relaxed);
+                } else if (refusals != nullptr) {
+                    // Issue #1229: remember the state as refused for this
+                    // translator identity, with a bounded reason carrying only
+                    // the failure class name and the status code name.
+                    refusals->Record(entry.key, PipelineRefusalClassFromCode(status.code),
+                                     PipelineRefusalReasonFromStatus(status));
+                }
+                return status;
+            });
         if (!started && pool.IsBad(entry.key) && !cull_chain_protected) ++report.skipped_bad;
     }
     pool.Drain();
     report.warmed = warmed.load(std::memory_order_relaxed);
-    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling -
-                     report.refused_by_memory_gate;
+    const uint64_t not_warmed = report.skipped_bad + report.deferred_by_ceiling +
+                                report.refused_by_memory_gate + report.refused_previously;
+    report.failed = report.unique > report.warmed + not_warmed
+                        ? report.unique - report.warmed - not_warmed
+                        : 0;
     if (ceiling != nullptr) report.preload_stop = ceiling->stop_reason();
     if (report.preload_stop == PreloadStopReason::kNone && report.refused_by_memory_gate != 0) {
         report.preload_stop = PreloadStopReason::kMemoryReserve;
@@ -3201,7 +3550,8 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
                                         WarmStartPreloadCeiling* ceiling,
                                         const std::function<bool()>& cancelled,
                                         PipelineFrameGate* frame_gate,
-                                        PipelinePreloadIdentity identity) {
+                                        PipelinePreloadIdentity identity,
+                                        const PipelineRefusalJournal* refusals) {
     PipelinePreloadPlan plan;
     plan.stats.entries = book.size();
     std::set<uint64_t> seen;
@@ -3221,6 +3571,19 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             ++plan.stats.refused;
             continue;
         }
+        // Issue #997: a cull-chain state under armed protection is never skipped
+        // or dropped by the preload policies.
+        const bool cull_chain_protected = known_bad.IsCullChainProtected(entry.key);
+        // Issue #1229: a state the refusal journal already names for this
+        // translator identity is skipped before the ceiling or the gate is
+        // asked, and counted as refused-previously instead of retried. A
+        // record of another translator identity is stale and ignored, and a
+        // record for another state digest never matches this state.
+        if (!cull_chain_protected && refusals != nullptr && refusals->Find(entry.key)) {
+            ++plan.stats.refused_previously;
+            ++plan.stats.refused;
+            continue;
+        }
         if (stopped_by_ceiling) {
             // The ceiling latched its first refusal: every state left is left
             // for on-demand loading, as the offline warm-up leaves it.
@@ -3236,11 +3599,6 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             ++plan.stats.cancelled;
             continue;
         }
-        // Issue #997: a cull-chain state under armed protection is never skipped
-        // or dropped by the preload policies, including the bad-key refusal, the
-        // memory gate and the ceiling deferral. Every other state keeps the
-        // policy it had.
-        const bool cull_chain_protected = known_bad.IsCullChainProtected(entry.key);
         // A state the frame pool already remembers as bad is refused before the
         // compile is ever reached, which is what keeps a state that cannot
         // build from stalling every boot. The pool is read and never written.
@@ -3321,7 +3679,8 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
     uint32_t workers,
     PipelineFrameGate* frame_gate,
     PipelinePreloadIdentity identity,
-    const std::function<Status(const PipelineBookEntry&)>& build_host_pso) {
+    const std::function<Status(const PipelineBookEntry&)>& build_host_pso,
+    std::shared_ptr<PipelineRefusalJournal> refusals) {
     auto impl = std::make_shared<Impl>();
     impl->counters = std::make_shared<PreloadCounters>();
     const std::shared_ptr<PreloadCounters> counters = impl->counters;
@@ -3329,8 +3688,8 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
         return counters->cancel_requested.load(std::memory_order_relaxed) ||
                (cancelled && cancelled());
     };
-    PipelinePreloadPlan plan =
-        PlanPipelinePreload(book, known_bad, ceiling, stop_requested, frame_gate, identity);
+    PipelinePreloadPlan plan = PlanPipelinePreload(book, known_bad, ceiling, stop_requested,
+                                                   frame_gate, identity, refusals.get());
     impl->base = plan.stats;
     impl->pool = std::make_unique<PipelineWorkerPool>(
         workers, kDefaultPipelineWaitMs, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes,
@@ -3346,12 +3705,19 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
                                 static_cast<bool>(build_host_pso) &&
                                 (entry.HasComputeHostPsoDescription() ||
                                  entry.HasGraphicsHostPsoDescription());
-        const bool submitted =
-            impl->pool->Submit(key, [counters, compile, build_host_pso, build_host, entry]() -> Status {
+        const bool submitted = impl->pool->Submit(
+            key, [counters, compile, build_host_pso, build_host, entry, refusals]() -> Status {
                 const Status status =
                     compile ? compile(entry)
                             : Status::Error(StatusCode::NotImplemented,
                                             "no preload compile sink was supplied");
+                if (!status.ok() && refusals != nullptr) {
+                    // Issue #1229: remember the state the translator refused,
+                    // keyed on its translator identity and state digest, with a
+                    // bounded reason that carries only names and codes.
+                    refusals->Record(entry.key, PipelineRefusalClassFromCode(status.code),
+                                     PipelineRefusalReasonFromStatus(status));
+                }
                 if (status.ok()) {
                     if (build_host) {
                         const Status built = build_host_pso(entry);

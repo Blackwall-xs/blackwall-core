@@ -293,6 +293,10 @@ uint64_t WarmCacheIdentity();
 // The faulted-pipeline list path inside `directory`, or empty when the
 // directory is empty.
 std::string WarmCacheFaultedListPath(const std::string& directory);
+// Issue #1229: the refusal journal path inside `directory`, or empty when the
+// directory is empty. The journal is an additive bookkeeping file beside the
+// warm book and manifest; a directory without one reads as it did before.
+std::string WarmCacheRefusalJournalPath(const std::string& directory);
 
 // ---------------------------------------------------------------------------
 // Issue #841 - the synthetic shader blob set the Stage 4 bench drives

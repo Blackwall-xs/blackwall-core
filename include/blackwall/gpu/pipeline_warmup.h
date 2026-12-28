@@ -62,6 +62,10 @@ struct WarmupOptions {
     // `prepare-shaders` looks for drawn-pipelines.txt in the book directory
     // and measures the hot set coverage only when that file is present.
     std::string hotset_path;
+    // Issue #1229: clears the refusal journal beside the book before the
+    // warm-up reads it, so states a previous translator identity refused are
+    // retried. With it false (the default) the journal is read as it stands.
+    bool reset_refusal_journal = false;
 };
 
 struct WarmupSummary {
@@ -85,6 +89,10 @@ struct WarmupSummary {
     bool manifest_written = false;
     // Issue #584: the coverage of the warm cache this warm start verified.
     WarmCacheCoverageReport coverage{};
+    // Issue #1229: refusal records the warm-up journal holds after the run,
+    // and states it skipped because the journal already named them.
+    uint64_t refusal_records = 0;
+    uint64_t refused_previously = 0;
 };
 
 // Runs one shard of the book in `options.book_directory`. A directory with no

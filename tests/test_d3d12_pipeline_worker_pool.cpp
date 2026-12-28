@@ -2458,6 +2458,147 @@ void ThePreloadBuildsGraphicsHostPso() {
 #endif
 }
 
+// Issue #1229: the refusal journal the warm preload reads beside the book. A
+// synthetic state whose lift fails writes one bounded record; a second preload
+// with the same translator identity skips it and counts refused_previously
+// instead of retrying; a changed translator identity retries; a record for
+// another state digest does not match; and the explicit reset clears records.
+void ThePreloadRefusalJournalSkipsARefusedState() {
+    TempDirectory temp("bw-preload-refusal-journal");
+    const std::string journal_path = WarmCacheRefusalJournalPath(temp.path());
+    SX_REQUIRE(journal_path == temp.child(std::string(kPipelineRefusalJournalFileName)));
+    const uint64_t translator = 0x1229aaaaull;
+    const uint64_t failed_key = 0x9101ull;
+    const uint64_t good_key = 0x9102ull;
+    const uint64_t unrelated_key = 0x9103ull;
+
+    auto make_entry = [](uint64_t key) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = 64u;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x5a5aull);
+        return entry;
+    };
+    std::vector<PipelineBookEntry> book{make_entry(failed_key), make_entry(good_key)};
+    PipelineWorkerPool frame(1, 100);
+
+    // First preload: the failed state is retried because no journal record
+    // exists yet, and its failure writes one bounded refusal record.
+    auto first_journal = std::make_shared<PipelineRefusalJournal>(journal_path, translator);
+    first_journal->Load();
+    std::atomic<int> calls{0};
+    auto first = PipelinePreloadRun::Start(
+        book, frame,
+        [&calls, failed_key](const PipelineBookEntry& entry) -> Status {
+            calls.fetch_add(1);
+            if (entry.key == failed_key) {
+                return Status::Error(StatusCode::ShaderError,
+                                     "shader lift failed under a user folder");
+            }
+            return Status::Ok();
+        },
+        nullptr, {}, 1, nullptr, PipelinePreloadIdentity::kUnchecked, {}, first_journal);
+    first->Wait();
+    SX_REQUIRE(calls.load() == 2);
+    SX_REQUIRE(first->Stats().refused_previously == 0u);
+    SX_REQUIRE(first->Stats().refused == 1u);
+    SX_REQUIRE(first->Stats().preloaded == 1u);
+    const std::vector<PipelineRefusalRecord> written = first_journal->Records();
+    SX_REQUIRE(written.size() == 1u);
+    SX_REQUIRE(written[0].translator_identity == translator);
+    SX_REQUIRE(written[0].state_digest == failed_key);
+    SX_REQUIRE(written[0].failure_class == PipelineRefusalClass::kLiftFailed);
+    SX_REQUIRE(written[0].count == 1u);
+    SX_REQUIRE(IsSafePipelineRefusalReason(written[0].reason));
+    SX_REQUIRE(written[0].reason.size() <= kMaxPipelineRefusalReasonChars);
+    {
+        std::ifstream in(journal_path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        SX_REQUIRE(!text.empty());
+        SX_REQUIRE(text.find("user folder") == std::string::npos);
+        SX_REQUIRE(text.find("lift_failed:ShaderError") != std::string::npos);
+    }
+
+    // A second preload under the same translator identity loads the record and
+    // skips the refused state instead of retrying it.
+    auto second_journal = std::make_shared<PipelineRefusalJournal>(journal_path, translator);
+    SX_REQUIRE(second_journal->Load());
+    SX_REQUIRE(second_journal->Records().size() == 1u);
+    calls.store(0);
+    auto second = PipelinePreloadRun::Start(
+        book, frame,
+        [&calls](const PipelineBookEntry&) -> Status {
+            calls.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, {}, 1, nullptr, PipelinePreloadIdentity::kUnchecked, {}, second_journal);
+    second->Wait();
+    SX_REQUIRE(calls.load() == 1);  // only the good state reaches the sink
+    SX_REQUIRE(second->Stats().refused_previously == 1u);
+    SX_REQUIRE(second->Stats().refused == 1u);
+    SX_REQUIRE(second->Stats().admitted == 1u);
+    SX_REQUIRE(second->Stats().preloaded == 1u);
+    SX_REQUIRE(second->Stats().preloaded + second->Stats().refused == second->Stats().unique);
+
+    // A record for another state digest is ignored: the unrelated entry is
+    // admitted even though the journal holds a refusal for a different key.
+    auto digest_journal = std::make_shared<PipelineRefusalJournal>(journal_path, translator);
+    SX_REQUIRE(digest_journal->Load());
+    SX_REQUIRE(!digest_journal->Find(unrelated_key));
+    const std::vector<PipelineBookEntry> unrelated_book{make_entry(unrelated_key)};
+    std::atomic<int> unrelated_calls{0};
+    auto unrelated = PipelinePreloadRun::Start(
+        unrelated_book, frame,
+        [&unrelated_calls](const PipelineBookEntry&) -> Status {
+            unrelated_calls.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, {}, 1, nullptr, PipelinePreloadIdentity::kUnchecked, {}, digest_journal);
+    unrelated->Wait();
+    SX_REQUIRE(unrelated_calls.load() == 1);
+    SX_REQUIRE(unrelated->Stats().refused_previously == 0u);
+
+    // A changed translator identity makes the old record stale and the state
+    // is retried.
+    auto changed_journal =
+        std::make_shared<PipelineRefusalJournal>(journal_path, translator ^ 0x9999ull);
+    SX_REQUIRE(changed_journal->Load());
+    SX_REQUIRE(changed_journal->Stats().stale == 1u);
+    SX_REQUIRE(changed_journal->Records().empty());
+    calls.store(0);
+    auto retried = PipelinePreloadRun::Start(
+        book, frame,
+        [&calls](const PipelineBookEntry&) -> Status {
+            calls.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, {}, 1, nullptr, PipelinePreloadIdentity::kUnchecked, {}, changed_journal);
+    retried->Wait();
+    SX_REQUIRE(calls.load() == 2);
+    SX_REQUIRE(retried->Stats().refused_previously == 0u);
+
+    // The explicit reset clears the refusal records, so a preload under the
+    // original identity retries the previously refused state again.
+    SX_REQUIRE(ResetPipelineRefusalJournal(temp.path()));
+    SX_REQUIRE(!std::filesystem::exists(journal_path));
+    auto after_reset = std::make_shared<PipelineRefusalJournal>(journal_path, translator);
+    after_reset->Load();
+    SX_REQUIRE(after_reset->Records().empty());
+    calls.store(0);
+    auto after_reset_run = PipelinePreloadRun::Start(
+        book, frame,
+        [&calls](const PipelineBookEntry&) -> Status {
+            calls.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, {}, 1, nullptr, PipelinePreloadIdentity::kUnchecked, {}, after_reset);
+    after_reset_run->Wait();
+    SX_REQUIRE(calls.load() == 2);
+    SX_REQUIRE(after_reset_run->Stats().refused_previously == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -2494,6 +2635,7 @@ int main() {
     ThePreloadKeepsFramePoolKeysSeparate();
     ThePreloadChecksTheBookIdentityAndBuildsComputeHostPso();
     ThePreloadBuildsGraphicsHostPso();
+    ThePreloadRefusalJournalSkipsARefusedState();
     TheFamilyPrefetchQueuesSiblingsOnce();
     AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
     AQueuedFamilyLiftJobKeepsItsCacheAlive();

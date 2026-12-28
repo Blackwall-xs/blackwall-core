@@ -60,10 +60,12 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/settings_catalog.h"
 
+using namespace blackwall;
 using namespace blackwall::gpu;
 
 namespace {
@@ -1391,6 +1393,193 @@ void TheGraphicsHostPsoDescriptionNeedsEveryField() {
     }
 }
 
+// Issue #1229: the refusal journal round trip, the bounded reason text, the
+// stale-identity and mismatched-digest rules, and the explicit reset.
+void TheRefusalJournalRoundTripsAndBoundsItsReason() {
+    TempDirectory temp("bw-refusal-journal");
+    const std::string path = WarmCacheRefusalJournalPath(temp.path());
+    SX_REQUIRE(path == temp.child(std::string(kPipelineRefusalJournalFileName)));
+    const uint64_t translator = 0x1229aaaa00000001ull;
+    const uint64_t state = 0x12290000000000a1ull;
+    const uint64_t other_state = 0x12290000000000a2ull;
+    {
+        PipelineRefusalJournal journal(path, translator);
+        SX_REQUIRE(journal.armed());
+        SX_REQUIRE(!journal.Load());  // absent is not a refused file
+        SX_REQUIRE(journal.Stats().skipped == 0u);
+        SX_REQUIRE(!journal.Find(state));
+        // A reason built from a failing status carries only the failure class
+        // name and the status code name, never the message text.
+        const Status failed = Status::Error(StatusCode::ShaderError,
+                                            "could not read a path under a user folder");
+        const std::string reason = PipelineRefusalReasonFromStatus(failed);
+        SX_REQUIRE(reason == "lift_failed:ShaderError");
+        SX_REQUIRE(IsSafePipelineRefusalReason(reason));
+        SX_REQUIRE(std::string(PipelineRefusalClassName(PipelineRefusalClass::kLiftFailed)) ==
+                   "lift_failed");
+        SX_REQUIRE(std::string(PipelineRefusalClassName(PipelineRefusalClass::kMissingBlob)) ==
+                   "missing_blob");
+        SX_REQUIRE(PipelineRefusalClassFromCode(StatusCode::IoError) ==
+                   PipelineRefusalClass::kMissingBlob);
+        SX_REQUIRE(PipelineRefusalClassFromCode(StatusCode::OutOfMemory) ==
+                   PipelineRefusalClass::kLiftFailed);
+        SX_REQUIRE(PipelineRefusalReasonFromStatus(Status::Error(StatusCode::IoError, "x")) ==
+                   "missing_blob:IoError");
+        // Recording the same state twice increments its count and writes one
+        // record, not two.
+        SX_REQUIRE(journal.Record(state, PipelineRefusalClass::kLiftFailed, reason));
+        SX_REQUIRE(journal.Record(state, PipelineRefusalClass::kLiftFailed, reason));
+        const std::vector<PipelineRefusalRecord> records = journal.Records();
+        SX_REQUIRE(records.size() == 1u);
+        SX_REQUIRE(records[0].translator_identity == translator);
+        SX_REQUIRE(records[0].state_digest == state);
+        SX_REQUIRE(records[0].failure_class == PipelineRefusalClass::kLiftFailed);
+        SX_REQUIRE(records[0].count == 2u);
+        SX_REQUIRE(IsSafePipelineRefusalReason(records[0].reason));
+        SX_REQUIRE(journal.Find(state));
+        PipelineRefusalRecord found;
+        SX_REQUIRE(journal.Find(state, &found));
+        SX_REQUIRE(found.count == 2u);
+        SX_REQUIRE(!journal.Find(other_state));
+
+        // The sanitizer replaces every character outside the bounded set and
+        // truncates at the cap, so no separator or message text survives.
+        const std::string dirty = SanitizePipelineRefusalReason(
+            "folder/sub/secret title.pak failed to lift");
+        SX_REQUIRE(IsSafePipelineRefusalReason(dirty));
+        SX_REQUIRE(dirty.find('/') == std::string::npos);
+        SX_REQUIRE(dirty.find(' ') == std::string::npos);
+        SX_REQUIRE(dirty.size() <= kMaxPipelineRefusalReasonChars);
+        SX_REQUIRE(SanitizePipelineRefusalReason("") == "unspecified");
+        const std::string too_long(kMaxPipelineRefusalReasonChars + 64u, 'a');
+        SX_REQUIRE(SanitizePipelineRefusalReason(too_long).size() ==
+                   kMaxPipelineRefusalReasonChars);
+        SX_REQUIRE(!IsSafePipelineRefusalReason(too_long));
+    }
+    const std::string text = ReadText(path);
+    SX_REQUIRE(text.rfind("# Blackwall pipeline refusal journal v1", 0) == 0u);
+    SX_REQUIRE(text.find("user folder") == std::string::npos);
+    {
+        PipelineRefusalJournal restored(path, translator);
+        SX_REQUIRE(restored.Load());
+        SX_REQUIRE(restored.Records().size() == 1u);
+        SX_REQUIRE(restored.Find(state));
+        SX_REQUIRE(restored.Stats().loaded == 1u);
+        SX_REQUIRE(restored.Records()[0].count == 2u);
+    }
+    // A changed translator identity makes the old record stale: nothing loads
+    // and the state is retried.
+    {
+        PipelineRefusalJournal changed(path, translator ^ 0x446ull);
+        SX_REQUIRE(changed.Load());
+        SX_REQUIRE(changed.Stats().stale == 1u);
+        SX_REQUIRE(changed.Records().empty());
+        SX_REQUIRE(!changed.Find(state));
+    }
+    // A torn or foreign journal is refused and counted; nothing is loaded.
+    SX_REQUIRE(WriteBytes(path, "not a refusal journal\n"));
+    {
+        PipelineRefusalJournal refused(path, translator);
+        SX_REQUIRE(!refused.Load());
+        SX_REQUIRE(refused.Stats().skipped == 1u);
+        SX_REQUIRE(refused.Records().empty());
+    }
+    // The explicit reset clears the records and removes the file.
+    {
+        PipelineRefusalJournal journal(path, translator);
+        SX_REQUIRE(journal.Record(state, PipelineRefusalClass::kOther, "other:OutOfMemory"));
+        SX_REQUIRE(std::filesystem::exists(path));
+        SX_REQUIRE(journal.Reset());
+        SX_REQUIRE(!std::filesystem::exists(path));
+        SX_REQUIRE(journal.Records().empty());
+    }
+    // The directory reset helper clears the same file and accepts an absent
+    // journal as already clear.
+    {
+        PipelineRefusalJournal journal(path, translator);
+        SX_REQUIRE(journal.Record(state, PipelineRefusalClass::kOther, "other:OutOfMemory"));
+        SX_REQUIRE(ResetPipelineRefusalJournal(temp.path()));
+        SX_REQUIRE(!std::filesystem::exists(path));
+        SX_REQUIRE(ResetPipelineRefusalJournal(temp.path()));
+        SX_REQUIRE(!ResetPipelineRefusalJournal(std::string()));
+    }
+}
+
+// Issue #1229: the warm preload loop records a state that fails to lift,
+// skips it on the next run under the same translator identity, and retries it
+// when the journal is cleared. The manifest verifier still accepts a book with
+// or without refusal records.
+void TheWarmupRecordsAndSkipsRefusedStates() {
+    TempDirectory temp("bw-warmup-refusal");
+    const std::string root = temp.path();
+    // The entry names a shader blob that is absent beside the book, so the
+    // warm-up translation fails and writes one refusal record.
+    WritePipeline(root, 0x1229ull, "graphics", PipelineBookShaderBlobName(0x1229ull), "");
+    const std::string journal_path = WarmCacheRefusalJournalPath(root);
+    SX_REQUIRE(!std::filesystem::exists(journal_path));
+
+    WarmupOptions options;
+    options.book_directory = root;
+    options.workers = 1;
+    const WarmupSummary first = WarmPipelineBook(options);
+    SX_REQUIRE(first.report.unique == 1u);
+    SX_REQUIRE(first.report.failed == 1u);
+    SX_REQUIRE(first.report.refused_previously == 0u);
+    SX_REQUIRE(first.refusal_records == 1u);
+    SX_REQUIRE(std::filesystem::exists(journal_path));
+    {
+        PipelineRefusalJournal journal(journal_path,
+                                       blackwall::rdna2::CurrentTranslatorIdentity().digest);
+        SX_REQUIRE(journal.Load());
+        SX_REQUIRE(journal.Records().size() == 1u);
+        SX_REQUIRE(journal.Records()[0].state_digest == 0x1229ull);
+        SX_REQUIRE(journal.Records()[0].failure_class == PipelineRefusalClass::kMissingBlob);
+        SX_REQUIRE(journal.Records()[0].count == 1u);
+        SX_REQUIRE(IsSafePipelineRefusalReason(journal.Records()[0].reason));
+    }
+
+    // A second warm-up under the same translator identity skips the state and
+    // counts it refused-previously instead of translating it again.
+    const WarmupSummary second = WarmPipelineBook(options);
+    SX_REQUIRE(second.report.unique == 1u);
+    SX_REQUIRE(second.report.refused_previously == 1u);
+    SX_REQUIRE(second.report.warmed == 0u);
+    SX_REQUIRE(second.report.failed == 0u);
+
+    // The explicit reset option clears the refusal journal so the state is
+    // retried (the pool's own bad-key journal is cleared too, so the compile
+    // reaches the translator again).
+    options.reset_refusal_journal = true;
+    SX_REQUIRE(std::filesystem::remove(temp.child(std::string(kPipelineJournalFileName))));
+    const WarmupSummary cleared = WarmPipelineBook(options);
+    SX_REQUIRE(cleared.report.refused_previously == 0u);
+    SX_REQUIRE(cleared.report.failed == 1u);
+    SX_REQUIRE(cleared.refusal_records == 1u);
+    SX_REQUIRE(std::filesystem::exists(journal_path));  // retried and refused again
+
+    // The refusal journal beside the book is a Blackwall bookkeeping file: the
+    // manifest builder never counts it as foreign and verify still passes.
+    SX_REQUIRE(IsBlackwallWarmFileName(kPipelineRefusalJournalFileName));
+    const WarmManifestBuildResult built = BuildWarmManifest(root);
+    SX_REQUIRE(built.ok);
+    SX_REQUIRE(built.ignored_foreign == 0u);
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.mismatched == 0u);
+
+    // A book with no refusal records still builds and verifies as before.
+    TempDirectory clean("bw-warmup-refusal-clean");
+    WritePipeline(clean.path(), 0x1230ull, "graphics", "", "");
+    SX_REQUIRE(!std::filesystem::exists(WarmCacheRefusalJournalPath(clean.path())));
+    const WarmManifestBuildResult clean_built = BuildWarmManifest(clean.path());
+    SX_REQUIRE(clean_built.ok);
+    const WarmManifestVerify clean_verify = VerifyWarmManifest(clean.path());
+    SX_REQUIRE(clean_verify.present);
+    SX_REQUIRE(!clean_verify.damaged);
+    SX_REQUIRE(clean_verify.mismatched == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -1399,6 +1588,8 @@ int main() {
     TheBookHeaderAndStateShapeRoundTrip();
     TheManifestCoversTheRootSignatureBlobAndHeader();
     TheGraphicsHostPsoDescriptionNeedsEveryField();
+    TheRefusalJournalRoundTripsAndBoundsItsReason();
+    TheWarmupRecordsAndSkipsRefusedStates();
     VerifyReportsMismatchAndMissingWithoutDeleting();
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();

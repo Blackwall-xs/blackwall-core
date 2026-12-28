@@ -364,7 +364,8 @@ bool IsBlackwallWarmArtifactName(std::string_view name) {
 bool IsBlackwallWarmFileName(std::string_view name) {
     if (IsBlackwallWarmArtifactName(name)) return true;
     return name == kPipelineBookFileName || name == kPipelineJournalFileName ||
-           name == kPipelineFaultedListFileName || name == kWarmManifestFileName;
+           name == kPipelineFaultedListFileName ||
+           name == kPipelineRefusalJournalFileName || name == kWarmManifestFileName;
 }
 
 WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
@@ -1007,6 +1008,12 @@ std::string WarmCacheFaultedListPath(const std::string& directory) {
     if (directory.empty()) return {};
     return (std::filesystem::path(directory) /
             std::string(kPipelineFaultedListFileName)).string();
+}
+
+std::string WarmCacheRefusalJournalPath(const std::string& directory) {
+    if (directory.empty()) return {};
+    return (std::filesystem::path(directory) /
+            std::string(kPipelineRefusalJournalFileName)).string();
 }
 
 // ---------------------------------------------------------------------------
