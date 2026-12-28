@@ -1,9 +1,13 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/runtime/settings_catalog.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <string_view>
 
@@ -278,6 +282,19 @@ const SettingsCatalogRow kCatalogRows[] = {
     { "BLACKWALL_ZERO_INDIRECT_AT_CLOSE", "bool", "off", "Exact 1 arms the list-close zeroing of unused indirect argument records (PlanIndirectCloseZero and ApplyIndirectCloseZero in include/blackwall/gpu/coherence.h), a class B switch off by default (issue #1077). With the switch on, a command list remembers the shape of every ExecuteIndirect call it records whose argument buffer and count buffer (when one is read) the CPU can map; when the list closes, the count words of the records past the call's effective count (the count-buffer word bounded by the call's own maximum, or every record with no count buffer) are zeroed in the argument buffer, so a stale or never-written count there cannot become a draw or dispatch of undefined size. Used records are never touched. Any other value or unset records nothing and leaves the argument buffer unchanged. The shadow sync stats carry IndirectCloseZeroedRecords, IndirectCloseZeroedWords and IndirectCloseCloses.", "none", "read at use", "src/gpu/coherence.cpp, src/shims/d3d12_xs_shim.cpp (name in include/blackwall/gpu/coherence.h)" },
 };
 
+// Issue #1201: a value cut to a short, printable token. Control characters
+// and spaces become an underscore, and a value longer than
+// kArmedSettingsSwitchValueMax keeps only its first characters.
+std::string ShortEnvValueToken(const char* value) {
+    std::string token;
+    for (size_t i = 0; value[i] != '\0' && token.size() < kArmedSettingsSwitchValueMax; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(value[i]);
+        token.push_back(ch >= 0x21 && ch <= 0x7E ? static_cast<char>(ch) : '_');
+    }
+    if (token.empty()) token = "set";
+    return token;
+}
+
 const std::vector<SettingsCatalogRow>& CatalogRowsStorage() {
     static const std::vector<SettingsCatalogRow> rows(kCatalogRows,
         kCatalogRows + sizeof(kCatalogRows) / sizeof(kCatalogRows[0]));
@@ -291,6 +308,29 @@ const std::vector<SettingsCatalogRow>& SettingsCatalog::Rows() {
 
 bool SettingsCatalog::IsKnownSchemaTag(const char* tag) {
     return tag != nullptr && std::string_view(tag) == kSchema;
+}
+
+ArmedSettingsSwitches CollectArmedSettingsSwitches() {
+    ArmedSettingsSwitches collected;
+    for (const SettingsCatalogRow& row : SettingsCatalog::Rows()) {
+        const char* value = std::getenv(row.name.c_str());
+        if (value == nullptr || value[0] == '\0') continue;
+        ++collected.total;
+        ArmedSettingsSwitch armed;
+        armed.name = row.name;
+        // A path-valued switch is a set flag only: the report never carries a
+        // directory or file path from the environment.
+        armed.value = row.type == "path" ? std::string("set") : ShortEnvValueToken(value);
+        collected.switches.push_back(std::move(armed));
+    }
+    std::sort(collected.switches.begin(), collected.switches.end(),
+              [](const ArmedSettingsSwitch& left, const ArmedSettingsSwitch& right) {
+                  return left.name < right.name;
+              });
+    if (collected.switches.size() > kArmedSettingsSwitchLimit) {
+        collected.switches.resize(kArmedSettingsSwitchLimit);
+    }
+    return collected;
 }
 
 std::string FormatSettingsCatalogJson() {

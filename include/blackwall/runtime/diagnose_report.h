@@ -135,6 +135,12 @@ struct UncleanEndInfo {
     bool safe_mode = false;
 };
 
+// Issue #1201: one armed runner environment switch the boot report carried.
+struct DiagnoseArmedEnvSwitch {
+    std::string name;
+    std::string value;
+};
+
 // Issue #848: the bounded boot's own `blackwall.boot-report/1` document folded
 // into the diagnose report. `state` is "parsed" when the artifact parsed,
 // "missing" when the run requested a report and none was written, "malformed"
@@ -183,6 +189,12 @@ struct BootReportInfo {
     uint64_t removal_com_resident = 0;
     uint64_t removal_com_swept = 0;
     uint64_t removal_com_ceiling_refused = 0;
+    // Issue #1201: the armed runner environment switches the boot report
+    // carried in its additive `armed_env_switches` object, set only when the
+    // document carried one so an older fixture keeps its shape.
+    bool has_armed_env_switches = false;
+    uint64_t armed_env_switches_count = 0;
+    std::vector<DiagnoseArmedEnvSwitch> armed_env_switches;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.

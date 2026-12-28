@@ -159,6 +159,25 @@ struct BootSwapchainOutcome {
     bool present_attempted = false;
 };
 
+// Issue #1201: one runner environment switch from the settings catalog that is
+// set in the process environment, with its value as a short token. A
+// path-valued switch carries the token "set" and never the path.
+struct BootArmedEnvSwitch {
+    std::string name;
+    std::string value;
+};
+
+// Issue #1201: the armed runner environment switches in effect when the report
+// was formatted, emitted as the additive `armed_env_switches` object. `count`
+// is how many catalog switches the process environment set, and `switches`
+// lists at most 32 of them in sorted name order. `present` is false only for
+// a document written before the member existed.
+struct BootArmedEnvSwitches {
+    bool present = false;
+    uint64_t count = 0;
+    std::vector<BootArmedEnvSwitch> switches;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -245,6 +264,8 @@ struct BootReport {
     // emitted as `swapchain` only when a swapchain creation was attempted.
     BootSwapchainOutcome swapchain;
     BootUncleanEnd unclean_end;               // issue #759
+    // Issue #1201: the armed runner environment switches.
+    BootArmedEnvSwitches armed_env_switches;
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;

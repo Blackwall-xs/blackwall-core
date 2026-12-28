@@ -28,6 +28,7 @@
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/version.hpp"
 
 #if defined(_WIN32)
@@ -123,6 +124,20 @@ BootAudioSilentFallback QueryAudioSilentFallback() {
     fact.count = stats.SilentFallbacks;
     fact.occurred = stats.SilentFallback != 0 || stats.SilentFallbacks != 0;
 #endif
+    return fact;
+}
+
+// Issue #1201: the armed runner environment switches the settings catalog
+// knows, read from the process environment when the report is formatted.
+BootArmedEnvSwitches QueryArmedEnvSwitches() {
+    BootArmedEnvSwitches fact;
+    fact.present = true;
+    const blackwall::ArmedSettingsSwitches collected =
+        blackwall::CollectArmedSettingsSwitches();
+    fact.count = collected.total;
+    for (const blackwall::ArmedSettingsSwitch& armed : collected.switches) {
+        fact.switches.push_back(BootArmedEnvSwitch{armed.name, armed.value});
+    }
     return fact;
 }
 
@@ -381,6 +396,29 @@ std::string FormatBootReportJson(const BootReport& report) {
         out += "    \"present_attempted\": " + JsonBool(chain.present_attempted) + "\n";
         out += "  },\n";
     }
+
+    // Issue #1201: additive armed environment switches object, always written
+    // by this build. A report that carries a collected member keeps it; a
+    // live report reads the catalog switches from the process environment.
+    const BootArmedEnvSwitches armed_env = report.armed_env_switches.present
+                                               ? report.armed_env_switches
+                                               : QueryArmedEnvSwitches();
+    out += "  \"armed_env_switches\": {\n";
+    out += "    \"count\": " + JsonCount(armed_env.count) + ",\n";
+    out += "    \"switches\": [";
+    if (!armed_env.switches.empty()) {
+        out += "\n";
+        for (size_t i = 0; i < armed_env.switches.size(); ++i) {
+            out += "      {\n";
+            out += "        \"name\": " + JsonEscape(armed_env.switches[i].name) + ",\n";
+            out += "        \"value\": " + JsonEscape(armed_env.switches[i].value) + "\n";
+            out += "      }";
+            out += (i + 1 < armed_env.switches.size()) ? ",\n" : "\n";
+        }
+        out += "    ";
+    }
+    out += "]\n";
+    out += "  },\n";
 
     // Issue #768: additive member, written only when the run fell back to the
     // silent XAudio2 output engine; a run with no fallback keeps the earlier
@@ -677,6 +715,41 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
         }
         if (!read_bool(audio_fallback, "occurred", &report.audio_silent_fallback.occurred)) return false;
         if (!read_count(audio_fallback, "count", &report.audio_silent_fallback.count)) return false;
+    }
+
+    // Issue #1201: the armed environment switches object is optional; an older
+    // document without it parses with present false, and a wrong type is
+    // refused.
+    const diag::Json* armed_env = doc.Find("armed_env_switches");
+    if (armed_env != nullptr) {
+        if (armed_env->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"armed_env_switches\" is not an object";
+            return false;
+        }
+        report.armed_env_switches.present = true;
+        if (!read_count(armed_env, "count", &report.armed_env_switches.count)) return false;
+        const diag::Json* switches = armed_env->Find("switches");
+        if (switches != nullptr) {
+            if (switches->type != diag::Json::Type::kArray) {
+                *err = "boot report member \"armed_env_switches.switches\" is not an array";
+                return false;
+            }
+            for (const diag::Json& entry : switches->array) {
+                if (entry.type != diag::Json::Type::kObject) {
+                    *err = "an \"armed_env_switches\" entry is not an object";
+                    return false;
+                }
+                const diag::Json* name = entry.Find("name");
+                const diag::Json* value = entry.Find("value");
+                if (name == nullptr || name->type != diag::Json::Type::kString ||
+                    value == nullptr || value->type != diag::Json::Type::kString) {
+                    *err = "an \"armed_env_switches\" entry has no string name or value";
+                    return false;
+                }
+                report.armed_env_switches.switches.push_back(
+                    BootArmedEnvSwitch{name->text, value->text});
+            }
+        }
     }
 
     // Issue #759: the unclean-end members are additive; a document written

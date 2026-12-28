@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -45,5 +46,30 @@ public:
 // Renders the catalog as one pretty-printed JSON document under schema
 // blackwall.settings-catalog/1, one member per line.
 std::string FormatSettingsCatalogJson();
+
+// Issue #1201: one runner switch from the settings catalog that is set in the
+// process environment, with its value as a short token. A path-valued switch
+// carries the token "set" and never the path.
+struct ArmedSettingsSwitch {
+    std::string name;
+    std::string value;
+};
+
+// Issue #1201: the armed runner environment switches the settings catalog
+// knows, sorted by switch name. `total` is how many catalog switches are set
+// in the process environment; `switches` holds at most
+// kArmedSettingsSwitchLimit of them, so a bounded list never hides that more
+// were set.
+inline constexpr size_t kArmedSettingsSwitchLimit = 32;
+inline constexpr size_t kArmedSettingsSwitchValueMax = 16;
+
+struct ArmedSettingsSwitches {
+    uint64_t total = 0;
+    std::vector<ArmedSettingsSwitch> switches;
+};
+
+// Collects the catalog switches that are set to a non-empty value in the
+// process environment when it is called.
+ArmedSettingsSwitches CollectArmedSettingsSwitches();
 
 }  // namespace blackwall
