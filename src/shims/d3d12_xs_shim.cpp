@@ -29118,6 +29118,7 @@ intptr_t CreatePipelineStateCacheDescBody(
         size_t size;
         const uint8_t* metadata;
         size_t metadata_size;
+        bool structure = false;  // a leading fixed-function/input-signature block
     };
     CacheCodeBlock blocks[2 + kCacheDescSlotCount] = {};
     uint32_t block_count = 0;
@@ -29128,7 +29129,7 @@ intptr_t CreatePipelineStateCacheDescBody(
         if (code != 0 && size != 0 && size <= kCacheDescMaxCodeBytes &&
             CacheDescRangeReadable(reinterpret_cast<const void*>(code),
                                    static_cast<size_t>(size))) {
-            blocks[block_count++] = {code, static_cast<size_t>(size), nullptr, 0u};
+            blocks[block_count++] = {code, static_cast<size_t>(size), nullptr, 0u, true};
         }
     }
     for (size_t i = 0; i < kCacheDescSlotCount && block_count < 2 + kCacheDescSlotCount; ++i) {
@@ -29149,7 +29150,7 @@ intptr_t CreatePipelineStateCacheDescBody(
                 meta_ptr = reinterpret_cast<const uint8_t*>(meta);
                 meta_bytes = static_cast<size_t>(meta_size);
             }
-            blocks[block_count++] = {code, static_cast<size_t>(size), meta_ptr, meta_bytes};
+            blocks[block_count++] = {code, static_cast<size_t>(size), meta_ptr, meta_bytes, false};
         }
     }
     if (block_count == 0) {
@@ -29179,6 +29180,7 @@ intptr_t CreatePipelineStateCacheDescBody(
     // The copy is taken behind the same bounds check that captured the
     // pointer, so nothing is read twice from memory that may change.
     std::vector<std::vector<uint8_t>> meta_copy(2 + kCacheDescSlotCount);
+    std::vector<size_t> meta_copy_bytes(2 + kCacheDescSlotCount, 0u);
     for (uint32_t i = 0; i < block_count && i < 2 + kCacheDescSlotCount; ++i) {
         if (blocks[i].metadata == nullptr || blocks[i].metadata_size == 0u ||
             blocks[i].metadata_size > 0x1000u) {
@@ -29186,95 +29188,9 @@ intptr_t CreatePipelineStateCacheDescBody(
         }
         meta_copy[i].resize(blocks[i].metadata_size);
         std::memcpy(meta_copy[i].data(), blocks[i].metadata, blocks[i].metadata_size);
+        meta_copy_bytes[i] = blocks[i].metadata_size;
         blocks[i].metadata = meta_copy[i].data();
     }
-    // Issue #1235: the record's pre-translation key. On the armed COM
-    // cache-record path a repeated record is admitted and answered here from
-    // the held proxy before any block is translated, any host description is
-    // built or any proxy or kept description is allocated: only the block scan,
-    // the metadata copy and the digests below run. A created record is
-    // admitted under this same raw record key and handed to the creation path
-    // as its pre-admission, so the reuse lookup and the store name one record.
-    // With both COM cache-record switches off nothing here runs.
-    ComRecordPreAdmission com_pre_admission;
-    struct CacheDescRecordAdmission {
-        XboxD3D12DeviceProxy* device = nullptr;
-        uint64_t key = 0;
-        bool live = false;
-        ~CacheDescRecordAdmission() {
-            if (!live) return;
-            device->com_pso_record.Rollback(key);
-            ComRecordCountSub(g_com_record_created, 1);
-            ComRecordCountSub(g_com_record_resident, 1);
-        }
-    } cache_desc_admission{obj, 0, false};
-    if (ComPsoCacheRecordArmed()) {
-        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
-        record_key_inputs.root_signature_digest = root_sig_contract;
-        record_key_inputs.record_size = static_cast<uint32_t>(record_size);
-        record_key_inputs.block_count = block_count;
-        // Issue #1238: only the raw code blocks and the record shape key the
-        // early admission. The copied metadata is excluded: the console cache
-        // walker moves it, its bytes and sizes vary between repeated requests
-        // for the same record, and folding it made every early key miss
-        // (round 55H com_reused=0 against round 55G's 7914 reuses).
-        for (uint32_t i = 0;
-             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
-            record_key_inputs.code_digests[i] = blackwall::HashShaderBytes(
-                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
-            record_key_inputs.code_sizes[i] = static_cast<uint64_t>(blocks[i].size);
-        }
-        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
-        XboxD3D12SimpleObjectProxy* held = nullptr;
-        // The chain role is not known before the stages are translated; the
-        // early admission names the plain graphics role.
-        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
-            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held);
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
-            held != nullptr) {
-            *out = held;
-            const blackwall::gpu::CacheDescRecordCounts counts =
-                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
-            // A reuse hit created no state, so the created counter must not
-            // move; the rule lives in the device-free classifier.
-            if (counts.created) {
-                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (TraceEnabled() && counts.reused) {
-                char detail[56] = {};
-                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
-                              record_size);
-                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
-            }
-            return 0;
-        }
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
-            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
-            if (TraceEnabled()) {
-                CacheRecordRefused(seen, pDesc, record_size, "created ceiling reached",
-                                   static_cast<uint32_t>(E_OUTOFMEMORY));
-            }
-            return static_cast<intptr_t>(E_OUTOFMEMORY);
-        }
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
-            cache_desc_admission.key = record_key;
-            cache_desc_admission.live = true;
-            com_pre_admission.key = record_key;
-            com_pre_admission.created = true;
-        }
-    }
-    // The record's second block is its input-signature blob: it names the
-    // vertex attributes the vertex stage reads through the console's vertex
-    // fetch, which the console hands the program outside the root signature
-    // (issue #301).  Decoded, the list is what the lift names the program's
-    // vertex inputs after and what the host description states as its input
-    // layout, so both name the same elements.  A blob that does not decode
-    // leaves the stage metadata without one and the vertex loads on the
-    // fallback they had.
-    std::vector<blackwall::rdna2::CacheInputElement> cache_inputs;
-    std::vector<std::string> cache_input_names;
-    std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
-    uint64_t cache_input_hash = 0;
     // Issue #831: the record's own fixed-function block rides one of the two
     // lead blocks (the other may hold the input-signature blob).  It is tried
     // before the input-signature decode so a block carrying the fixed-function
@@ -29282,7 +29198,9 @@ intptr_t CreatePipelineStateCacheDescBody(
     // blend, rasterizer, depth-stencil, render-target, sample and topology
     // fields of the host state; a block that claims the layout but does not
     // decode is logged with its named reason and dumped, and the record keeps
-    // the documented defaults.
+    // the documented defaults.  Issue #1241: the decode runs before the
+    // pre-translation key so the key can fold the record's fixed-function
+    // shape without translating any stage.
     blackwall::CacheFixedFunctionState cache_fx{};
     int fixed_function_lead = -1;
     int fixed_function_block_index = -1;
@@ -29344,6 +29262,105 @@ intptr_t CreatePipelineStateCacheDescBody(
     } else {
         g_pso_cache_fx_defaulted.fetch_add(1, std::memory_order_relaxed);
     }
+    // Issue #1235: the record's pre-translation key. On the armed COM
+    // cache-record path a repeated record is admitted and answered here from
+    // the held proxy before any block is translated, any host description is
+    // built or any proxy or kept description is allocated: only the block scan,
+    // the metadata copy, the fixed-function decode and the digests below run.
+    // A created record is admitted under this same record key and handed to
+    // the creation path as its pre-admission, so the reuse lookup and the store
+    // name one record. With both COM cache-record switches off nothing here
+    // runs. Issue #1241: the key folds only the stable identity fields (the
+    // root signature digest, the stage-slot code digests, and the decodable
+    // fixed-function shape), not the two leading structure blocks, the copied
+    // metadata or the record size word: the console cache walker rewrites
+    // those between repeated requests for one record, so folding them made
+    // every early admission miss in round 55H and 55I.
+    ComRecordPreAdmission com_pre_admission;
+    struct CacheDescRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool live = false;
+        ~CacheDescRecordAdmission() {
+            if (!live) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } cache_desc_admission{obj, 0, false};
+    if (ComPsoCacheRecordArmed()) {
+        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
+        record_key_inputs.root_signature_digest = root_sig_contract;
+        // Issue #1241: only the stage-slot blocks name the record's identity;
+        // the two leading structure blocks vary between repeated requests.
+        uint32_t stage_block_count = 0;
+        for (uint32_t i = 0;
+             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
+            if (blocks[i].structure) continue;
+            record_key_inputs.code_digests[stage_block_count] = blackwall::HashShaderBytes(
+                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
+            record_key_inputs.code_sizes[stage_block_count] =
+                static_cast<uint64_t>(blocks[i].size);
+            ++stage_block_count;
+        }
+        record_key_inputs.block_count = stage_block_count;
+        record_key_inputs.render_target_count = cache_fx.num_render_targets;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            record_key_inputs.rtv_formats[i] = cache_fx.rtv_formats[i];
+        }
+        record_key_inputs.dsv_format = cache_fx.dsv_format;
+        record_key_inputs.sample_count = cache_fx.sample_count;
+        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        // The chain role is not known before the stages are translated; the
+        // early admission names the plain graphics role.
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held);
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
+            held != nullptr) {
+            *out = held;
+            const blackwall::gpu::CacheDescRecordCounts counts =
+                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
+            // A reuse hit created no state, so the created counter must not
+            // move; the rule lives in the device-free classifier.
+            if (counts.created) {
+                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (TraceEnabled() && counts.reused) {
+                char detail[56] = {};
+                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
+                              record_size);
+                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
+            }
+            return 0;
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                CacheRecordRefused(seen, pDesc, record_size, "created ceiling reached",
+                                   static_cast<uint32_t>(E_OUTOFMEMORY));
+            }
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
+            cache_desc_admission.key = record_key;
+            cache_desc_admission.live = true;
+            com_pre_admission.key = record_key;
+            com_pre_admission.created = true;
+        }
+    }
+    // The record's second block is its input-signature blob: it names the
+    // vertex attributes the vertex stage reads through the console's vertex
+    // fetch, which the console hands the program outside the root signature
+    // (issue #301).  Decoded, the list is what the lift names the program's
+    // vertex inputs after and what the host description states as its input
+    // layout, so both name the same elements.  A blob that does not decode
+    // leaves the stage metadata without one and the vertex loads on the
+    // fallback they had.
+    std::vector<blackwall::rdna2::CacheInputElement> cache_inputs;
+    std::vector<std::string> cache_input_names;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
+    uint64_t cache_input_hash = 0;
     // i316: which lead block the input-signature decode consumed, if any. That
     // block is the record's vertex-attribute list, not a stage program, so the
     // translation pass below skips it instead of handing a record structure to
