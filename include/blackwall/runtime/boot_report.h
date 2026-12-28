@@ -26,6 +26,7 @@
 
 #include "blackwall/core/config.h"
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/d3d12_xs_vtable_map.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/version.hpp"
 
@@ -266,6 +267,11 @@ struct BootReport {
     BootUncleanEnd unclean_end;               // issue #759
     // Issue #1201: the armed runner environment switches.
     BootArmedEnvSwitches armed_env_switches;
+    // Issue #1202: the bounded top-N unnamed probe slots a run hit, each named
+    // mechanically from its table position and carrying its call count. Emitted
+    // as `probe_slots` only when at least one probe was called; a run that
+    // called no probe writes no member and keeps the earlier document.
+    std::vector<gpu::d3d12x::VtableProbeSlotHit> probe_slots;
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;
@@ -318,6 +324,12 @@ void ApplyBootGuestExitFault(BootReport* report, uint32_t code);
 // the boot report. An empty directory, or one that does not exist, answers a
 // zeroed report with measured=false rather than failing.
 BootWarmCacheStats MeasureBootWarmCache(const std::string& book_directory);
+
+// Issue #1202: the bounded top-N unnamed probe slot hits the loaded d3d12_xs
+// shim holds, read through its exported telemetry query. Empty when no shim is
+// loaded into this process (the child path, or a boot that never loaded it),
+// when no probe was called, or off Windows.
+std::vector<gpu::d3d12x::VtableProbeSlotHit> QueryLoadedVtableProbeSlots();
 
 // The report as one pretty-printed JSON document, one member per line, with a
 // trailing newline. It carries the members named in the header comment and no

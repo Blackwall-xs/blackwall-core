@@ -1999,6 +1999,56 @@ void TestDirectoryRecordMatrixFields() {
     SX_REQUIRE(bare_verdict.status == PlayabilityStatus::kPass);
 }
 
+// Issue #1202: the boot report's bounded top-N unnamed probe slot list is read
+// additively into the run evidence record, the descriptor strings keep their
+// mechanical table-position form and a malformed list is refused.
+void TestProbeSlotsBootReportMembers() {
+    TempDirectory temp("bw-run-evidence-probe-slots");
+    RunFixture fixture;
+    fixture.boot_report =
+        std::string("{\"schema\":\"") + kRunEvidenceBootReportSchema +
+        "\",\"exit_class\":\"clean\",\"frames_presented\":3700,"
+        "\"device_lost\":false,\"fault\":null,\"probe_slots\":["
+        "{\"descriptor\":\"device.probe[46]\",\"calls\":2},"
+        "{\"descriptor\":\"command_list.probe[88]\",\"calls\":1}]}";
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json,
+                        "\"probe_slots\":[{\"descriptor\":\"device.probe[46]\",\"calls\":2},"
+                        "{\"descriptor\":\"command_list.probe[88]\",\"calls\":1}]"));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+
+    // A boot report without the member keeps the record without the member.
+    fixture.boot_report = BootReportText("clean", 3700, false, "");
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult bare_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(bare_result.ok);
+    SX_REQUIRE(!Contains(bare_result.record_json, "\"probe_slots\""));
+
+    // A zero call count is refused as malformed.
+    fixture.boot_report =
+        std::string("{\"schema\":\"") + kRunEvidenceBootReportSchema +
+        "\",\"exit_class\":\"clean\",\"frames_presented\":3700,"
+        "\"device_lost\":false,\"fault\":null,\"probe_slots\":["
+        "{\"descriptor\":\"device.probe[46]\",\"calls\":0}]}";
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult bad_result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(!bad_result.ok);
+    SX_REQUIRE(Contains(bad_result.error, "boot_report.probe_slots"));
+
+    // The live accumulator without a loaded d3d12_xs shim states no member.
+    RunEvidenceConfig config = PassConfig();
+    RunEvidenceAccumulator acc(config);
+    acc.MarkRunStart(0);
+    ArmPassingRun(&acc);
+    SX_REQUIRE(!Contains(acc.RecordJson(), "\"probe_slots\""));
+}
+
 // Issue #941: the live accumulator states the four matrix key members when the
 // config sets them and emits each only when set.
 void TestAccumulatorMatrixFields() {
@@ -2691,6 +2741,7 @@ int main(int argc, char** argv) {
     TestCliExitCodes();
     TestBuiltVerifierAcceptsWriterOutput();
     TestDirectoryRecordMatrixFields();
+    TestProbeSlotsBootReportMembers();
     TestAccumulatorMatrixFields();
     TestExitClassForChildExit();
     TestFinalizeChildRunEvidenceRecord();

@@ -651,6 +651,26 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     out += record.boot_fault.empty() ? std::string("null") : Quote(record.boot_fault);
     out += "}";
 
+    // Issue #1202: additive member, emitted only when at least one unnamed
+    // probe slot was called; a record with no probe hit keeps its earlier
+    // shape. The list is bounded to the top N entries.
+    if (!record.probe_slots.empty()) {
+        const size_t count =
+            record.probe_slots.size() < gpu::d3d12x::kVtableProbeSlotTopN
+                ? record.probe_slots.size()
+                : gpu::d3d12x::kVtableProbeSlotTopN;
+        out += ",\"probe_slots\":[";
+        for (size_t i = 0; i < count; ++i) {
+            if (i != 0) out += ",";
+            out += "{\"descriptor\":";
+            out += Quote(record.probe_slots[i].descriptor);
+            out += ",\"calls\":";
+            out += std::to_string(record.probe_slots[i].calls);
+            out += "}";
+        }
+        out += "]";
+    }
+
     out += ",\"sustained\":{\"presented_fps\":";
     out += Fixed3(record.presented_fps);
     out += ",\"seconds\":";
@@ -1074,6 +1094,9 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecordLocked() const {
     record.has_runner_version = !record_.runner_version.empty();
     record.runner_version = record_.runner_version;
     record.build = record_.build;
+    // Issue #1202: the loaded shim's bounded top-N probe slot hits, empty when
+    // no probe was called or no shim is loaded.
+    record.probe_slots = runtime::QueryLoadedVtableProbeSlots();
     record.boot_has_exit_class = true;
     record.boot_exit_class = exit_class_;
     record.boot_has_frames_presented = true;
@@ -1793,6 +1816,39 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
     if (StringMember(&boot_doc, "date", &record.date)) {
         record.has_date = !record.date.empty();
+    }
+    // Issue #1202: the optional bounded top-N unnamed probe slot hits the boot
+    // report carries, read additively; a boot report without the member leaves
+    // the record with no probe_slots member.
+    if (const Json* probe_slots = Member(&boot_doc, "probe_slots")) {
+        if (probe_slots->type != Json::Type::kArray) {
+            return Refuse(std::string("invalid artifact ") + kRunEvidenceBootReportFile +
+                          ": boot_report.probe_slots is not an array");
+        }
+        for (const Json& item : probe_slots->array) {
+            if (item.type != Json::Type::kObject) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceBootReportFile +
+                              ": boot_report.probe_slots carries a non-object entry");
+            }
+            const Json* descriptor = Member(&item, "descriptor");
+            if (descriptor == nullptr || descriptor->type != Json::Type::kString ||
+                descriptor->text.empty()) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceBootReportFile +
+                              ": boot_report.probe_slots entry has no descriptor string");
+            }
+            uint64_t calls = 0;
+            if (!CountMember(&item, "calls", &calls) || calls == 0) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceBootReportFile +
+                              ": boot_report.probe_slots entry has no whole positive calls "
+                              "count");
+            }
+            if (record.probe_slots.size() < gpu::d3d12x::kVtableProbeSlotTopN) {
+                gpu::d3d12x::VtableProbeSlotHit hit;
+                hit.descriptor = descriptor->text;
+                hit.calls = calls;
+                record.probe_slots.push_back(hit);
+            }
+        }
     }
     // Issue #1105: the build identity the boot report carries, read
     // additively; a boot report without it leaves the member absent.

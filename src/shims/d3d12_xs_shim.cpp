@@ -196,6 +196,15 @@ std::string SelectedAdapterDescription() {
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
 
+// Issue #1202: the mechanical probe descriptors in the slot map take their
+// interface token from the ABI's interface kind, so the two lists must agree.
+static_assert(d3d12x::kVtableInterfaceDevice == D3D12XBOX_VTABLE_INTERFACE_DEVICE);
+static_assert(d3d12x::kVtableInterfaceCommandQueue == D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE);
+static_assert(d3d12x::kVtableInterfaceCommandList == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST);
+static_assert(d3d12x::kVtableInterfaceDmaCommandList == D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST);
+static_assert(d3d12x::kVtableInterfaceDxgiDevice == D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE);
+static_assert(d3d12x::kVtableInterfacePipelineLibrary == D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY);
+
 #if defined(_WIN32)
 // Issue #578: the process-wide card-memory residency priority policy state.
 // The policy itself is the device-free ResidencyPriorityPolicy; this wiring
@@ -39128,7 +39137,8 @@ bool VtableMapMatchesSelection(const VtableMapSelection& selection) {
     }
     for (size_t i = 0; i < selection.table_count; ++i) {
         const auto& entry = selection.map[i];
-        if (entry.slot != i || entry.name == nullptr || entry.name[0] == '\0') return false;
+        const char* entry_name = entry.Name();
+        if (entry.slot != i || entry_name == nullptr || entry_name[0] == '\0') return false;
         // Slots 0 to 2 are the shared IUnknown prefix, which every table carries
         // from the start, so they are never probes. Every slot past the prefix
         // is a probe when it still points at the template's traced stub.
@@ -39157,8 +39167,9 @@ int32_t D3D12XboxGetVtableSlotMap(uint32_t interface_kind,
             out_entries[i].Slot = entry.slot;
             out_entries[i].State = entry.probe ? D3D12XBOX_VTABLE_SLOT_STATE_PROBE
                                                : D3D12XBOX_VTABLE_SLOT_STATE_WIRED;
+            const char* entry_name = entry.Name();
             std::snprintf(out_entries[i].Name, sizeof(out_entries[i].Name), "%s",
-                          entry.name != nullptr ? entry.name : "");
+                          entry_name != nullptr ? entry_name : "");
         }
     }
     return 0;
