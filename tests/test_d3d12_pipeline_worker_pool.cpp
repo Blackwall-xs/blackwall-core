@@ -2859,6 +2859,79 @@ void TheCacheDescRecordCallCeilingRefusesNewRecords() {
     SX_REQUIRE(stats.ceiling_refused == 0u);
 }
 
+// Issue #1196: the eviction switch resolves an unset value against the boot
+// mode, an explicit off spelling always turns it off, and any other value arms
+// it as before.
+void TheResidentSweepSwitchResolvesAgainstTheBootMode() {
+    SX_REQUIRE(!PsoEvictionSwitchFromValue(nullptr, false));
+    SX_REQUIRE(PsoEvictionSwitchFromValue(nullptr, true));
+    SX_REQUIRE(PsoEvictionSwitchFromValue("", true));
+    SX_REQUIRE(!PsoEvictionSwitchFromValue("0", true));
+    SX_REQUIRE(!PsoEvictionSwitchFromValue("off", true));
+    SX_REQUIRE(!PsoEvictionSwitchFromValue("OFF", true));
+    SX_REQUIRE(!PsoEvictionSwitchFromValue("false", true));
+    SX_REQUIRE(!PsoEvictionSwitchFromValue("no", true));
+    SX_REQUIRE(PsoEvictionSwitchFromValue("1", false));
+    SX_REQUIRE(PsoEvictionSwitchFromValue("on", false));
+    SX_REQUIRE(PsoEvictionSwitchFromValue("yes", false));
+    SX_REQUIRE(PsoEvictionSwitchFromValue("anything", false));
+    // The documented interactive ceiling stays the named default.
+    SX_REQUIRE(PsoResidentCeilingFromValue(nullptr) == kDefaultPsoResidentGraphics);
+    SX_REQUIRE(kDefaultPsoResidentGraphics == 4096u);
+}
+
+// Issue #1196: a synthetic sequence that crosses the ceiling releases the oldest
+// cold graphics state only after its blob write succeeded and refuses to release
+// a state whose persist failed.
+void TheResidentSweepPersistsBeforeReleasingColdGraphics() {
+    PsoResidencyTracker tracker(/*max_resident_graphics=*/2, /*cold_after_sweeps=*/1);
+    tracker.Track(1, PsoKind::kGraphics);
+    tracker.Track(2, PsoKind::kGraphics);
+    tracker.Track(3, PsoKind::kGraphics);
+    tracker.Track(4, PsoKind::kGraphics);
+    tracker.MarkDrawn(4);
+    SX_REQUIRE(tracker.resident_graphics() == 4u);
+    SX_REQUIRE(tracker.ceiling_graphics() == 2u);
+
+    // The first consultation opens the cold window; the second names the two
+    // oldest undrawn states over the ceiling.
+    SX_REQUIRE(tracker.ColdGraphics().empty());
+    const std::vector<uint64_t> cold = tracker.ColdGraphics();
+    SX_REQUIRE(cold.size() == 2u);
+    SX_REQUIRE(cold[0] == 1u);
+    SX_REQUIRE(cold[1] == 2u);
+
+    std::vector<std::string> events;
+    std::vector<uint64_t> blobs;
+    const PsoEvictionOutcome outcome = PersistThenEvict(
+        tracker, cold,
+        [&events, &blobs](uint64_t key) {
+            events.push_back("persist:" + std::to_string(key));
+            if (key == 2u) return false;
+            blobs.push_back(key);
+            return true;
+        },
+        [&events, &blobs](uint64_t key) {
+            events.push_back("evict:" + std::to_string(key));
+            // The blob of the state being released is already on disk.
+            SX_REQUIRE(std::find(blobs.begin(), blobs.end(), key) != blobs.end());
+        });
+
+    SX_REQUIRE(outcome.considered == 2u);
+    SX_REQUIRE(outcome.persisted == 1u);
+    SX_REQUIRE(outcome.persist_failed == 1u);
+    SX_REQUIRE(outcome.evicted == 1u);
+    SX_REQUIRE(events.size() == 3u);
+    SX_REQUIRE(events[0] == "persist:1");
+    SX_REQUIRE(events[1] == "evict:1");
+    SX_REQUIRE(events[2] == "persist:2");
+    SX_REQUIRE(!tracker.IsResident(1));
+    SX_REQUIRE(tracker.IsResident(2));
+    SX_REQUIRE(tracker.IsResident(3));
+    SX_REQUIRE(tracker.IsResident(4));
+    SX_REQUIRE(tracker.resident_graphics() == 3u);
+}
+
 }  // namespace
 
 int main() {
@@ -2900,6 +2973,8 @@ int main() {
     AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
     AQueuedFamilyLiftJobKeepsItsCacheAlive();
     TheCacheDescRecordCallCeilingRefusesNewRecords();
+    TheResidentSweepSwitchResolvesAgainstTheBootMode();
+    TheResidentSweepPersistsBeforeReleasingColdGraphics();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

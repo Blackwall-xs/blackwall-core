@@ -1776,6 +1776,11 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     // while every creation succeeds.
     uint64_t ResourceCreateFailures;
     uint64_t ResourceCreateRemovals;
+    // Issue #1196: cold graphics states a residency sweep (handle path or COM
+    // cache-record path) kept resident because their blob write failed, and
+    // which therefore counted as a refused eviction. Cumulative for the device
+    // plus the process-wide COM sweep; zero until a persist refusal happens.
+    uint64_t PsoEvictionRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

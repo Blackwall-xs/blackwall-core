@@ -1427,6 +1427,9 @@ struct D3D12XsDeviceState {
     std::atomic<uint64_t> pso_blob_misses{0};
     std::atomic<uint64_t> pso_blob_persist_failures{0};
     uint64_t pso_cold_evictions = 0;
+    // Issue #1196: cold states a sweep kept resident because their blob write
+    // was refused, reported beside PsoColdEvictions on the statistics surface.
+    uint64_t pso_eviction_refused = 0;
     // F57: how many hashes the hot drawn-PSO record drained into the hot set,
     // and how many states a hot-set release or a headroom shed released.
     uint64_t pso_hotset_drains = 0;
@@ -8321,13 +8324,29 @@ blackwall::gpu::PsoTranslationCertificate PsoCertificateOf(D3D12XsDeviceState& d
 // Whether cold graphics states are released from host memory. It is off unless the
 // run asks for it: releasing a state changes what a later creation costs, so it is
 // a decision the run makes and not one a shim makes for it.
+// Issue #1196: the runner publishes BLACKWALL_HEADLESS=0 for an interactive boot
+// and 1 for a headless run. A test or shim invocation that never published the
+// value is not treated as interactive, so the sweep stays off there as it was.
+bool ShimInteractiveBootMode() {
+    const char* value = std::getenv("BLACKWALL_HEADLESS");
+    if (value == nullptr || value[0] == 0) return false;
+    std::string lower(value);
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return lower == "0" || lower == "off" || lower == "false" || lower == "no";
+}
+
+// Whether cold graphics states are released from host memory. Issue #1196: an
+// unset switch resolves armed on an interactive boot, an explicit off spelling
+// keeps the old off behaviour, and any other value arms it as before.
 bool PsoEvictionArmed() {
     // Read on each call rather than remembered, so a run that turns the switch on or
     // off between devices is obeyed, and so a test can drive a sweep without having
     // to order itself against every other test in the process.
     const std::string name(blackwall::gpu::kPsoEvictEnvVar);
-    const char* value = std::getenv(name.c_str());
-    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+    return blackwall::gpu::PsoEvictionSwitchFromValue(std::getenv(name.c_str()),
+                                                       ShimInteractiveBootMode());
 }
 
 uint32_t ShimPsoResidentCeiling() {
@@ -8384,6 +8403,7 @@ bool ComPsoCacheRecordArmed() {
 std::atomic<uint64_t> g_com_record_created{0};
 std::atomic<uint64_t> g_com_record_reused{0};
 std::atomic<uint64_t> g_com_record_swept{0};
+std::atomic<uint64_t> g_com_record_eviction_refused{0};
 std::atomic<uint64_t> g_com_record_ceiling_refused{0};
 std::atomic<uint64_t> g_com_record_resident{0};
 std::atomic<uint64_t> g_com_record_calls{0};
@@ -9185,16 +9205,19 @@ blackwall::gpu::PsoEvictionOutcome PersistAndReleaseCached(
 void SweepPsoResidency(D3D12XsDeviceState& dev) {
     if (!PsoEvictionArmed()) return;
     if (dev.pso_cache.empty()) return;
+    const uint64_t resident_before = dev.pso_residency.resident_graphics();
     const std::vector<uint64_t> cold = dev.pso_residency.ColdGraphics();
     if (cold.empty()) return;
     const blackwall::gpu::PsoEvictionOutcome outcome = PersistAndReleaseCached(dev, cold);
     dev.pso_cold_evictions += outcome.evicted;
+    dev.pso_eviction_refused += outcome.persist_failed;
     dev.pso_blob_persist_failures += outcome.persist_failed;
     if (TraceEnabled() && outcome.considered != 0) {
         std::cerr << "[Blackwall][d3d12_xs] F29 sweep: " << outcome.considered
                   << " cold state(s), " << outcome.evicted << " released, "
                   << outcome.persist_failed << " kept because their blob was not written; "
-                  << dev.pso_residency.resident_graphics() << " graphics state(s) resident\n";
+                  << "resident_before=" << resident_before
+                  << " resident_after=" << dev.pso_residency.resident_graphics() << "\n";
     }
 }
 
@@ -23232,6 +23255,8 @@ void SweepComPsoCacheRecord(XboxD3D12DeviceProxy* obj) {
             }
         });
     g_com_record_swept.fetch_add(outcome.evicted, std::memory_order_relaxed);
+    g_com_record_eviction_refused.fetch_add(outcome.persist_failed,
+                                            std::memory_order_relaxed);
     ComRecordCountSub(g_com_record_resident, outcome.evicted);
     if (TraceEnabled() && (outcome.considered != 0 || outcome.evicted != 0)) {
         const blackwall::gpu::ComCacheRecordStats after = obj->com_pso_record.Stats();
@@ -32521,6 +32546,7 @@ extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
     g_com_record_created.store(0, std::memory_order_relaxed);
     g_com_record_reused.store(0, std::memory_order_relaxed);
     g_com_record_swept.store(0, std::memory_order_relaxed);
+    g_com_record_eviction_refused.store(0, std::memory_order_relaxed);
     g_com_record_ceiling_refused.store(0, std::memory_order_relaxed);
     g_com_record_resident.store(0, std::memory_order_relaxed);
     g_com_record_calls.store(0, std::memory_order_relaxed);
@@ -38908,7 +38934,11 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoCompileGraceHeld = compile_grace.held;
     out_stats->PsoCompileGracePromoted = compile_grace.promoted;
     out_stats->PsoCompileGraceExpired = compile_grace.expired;
-    out_stats->PsoColdEvictions = dev.pso_cold_evictions;
+    out_stats->PsoColdEvictions = dev.pso_cold_evictions +
+                                 g_com_record_swept.load(std::memory_order_relaxed);
+    out_stats->PsoEvictionRefused =
+        dev.pso_eviction_refused +
+        g_com_record_eviction_refused.load(std::memory_order_relaxed);
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);
     // Issue #1104: guarded pipeline-compile failures and latched removals.

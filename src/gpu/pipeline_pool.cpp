@@ -4052,6 +4052,15 @@ uint64_t PsoDriverFileIdentity(const std::string& path) {
     return hash == 0 ? 1ull : hash;
 }
 
+// Issue #1196: the eviction switch resolved for one boot. The parser is
+// device-free so the shim and a synthetic test read the same rule.
+bool PsoEvictionSwitchFromValue(const char* value, bool interactive_boot) {
+    if (value == nullptr || value[0] == 0) return interactive_boot;
+    const std::string text = LowerAsciiText(value);
+    if (text == "0" || text == "off" || text == "false" || text == "no") return false;
+    return true;
+}
+
 uint32_t PsoResidentCeilingFromValue(const char* value) {
     if (value == nullptr || value[0] == '\0') {
         return kDefaultPsoResidentGraphics;

@@ -492,6 +492,22 @@ cache-affecting look-alike key moves the digest, that a near-miss spelling
 leaves it unchanged, and that a classification name misspelled or missing
 from the settings catalogue fails naming the offending key.
 
+## Resident graphics state sweep (issue #1196)
+
+An interactive boot (the runner publishes `BLACKWALL_HEADLESS=0`) arms the
+resident graphics state sweep by default. `BLACKWALL_PSO_EVICT` keeps an
+explicit off spelling (`0`, `off`, `false`, `no`) that restores the previous
+off behaviour, and an unset value on a headless or unspecified boot stays off.
+The documented ceiling is `BLACKWALL_PSO_RESIDENT_MAX`, whose unset value
+resolves to 4096 graphics states on an interactive boot.
+
+Once the live resident graphics state count passes the ceiling, a sweep walks
+the residency tracker oldest undrawn first, writes each cold state's driver
+blob, and releases the state only after that write succeeded. A state whose
+blob write is refused stays resident. Each sweep logs one line naming
+`resident_before` and `resident_after`, and `D3D12XBOX_PIPELINE_CACHE_STATS`
+reports `PsoColdEvictions` and `PsoEvictionRefused` beside the resident count.
+
 ## Limits
 
 - The content digest is integrity evidence against truncation, edits and
