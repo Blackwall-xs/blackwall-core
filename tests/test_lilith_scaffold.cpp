@@ -274,9 +274,11 @@ int main() {
         SX_REQUIRE(find_env("BLACKWALL_USER_CUSTOM") == "keep_me");
         SX_REQUIRE(find_env("NO_COLOR") == "1");
 
-        const lilith::StageCommand play_cmd = lilith::BuildStageCommand(lilith::LaunchStage::kPlay, cfg);
+        const lilith::StageCommand play_cmd = lilith::BuildStageCommand(
+            lilith::LaunchStage::kPlay, cfg, {}, false, "C:\\Logs\\run");
         SX_REQUIRE(!play_cmd.below_normal_priority);
         SX_REQUIRE(play_cmd.command_line.find("boot") != std::string::npos);
+        SX_REQUIRE(play_cmd.command_line.find("--run-dir") != std::string::npos);
         SX_REQUIRE(play_cmd.command_line.find("--safe-mode") != std::string::npos);
 
         const lilith::StageCommand warm_cmd =

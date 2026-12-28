@@ -250,7 +250,8 @@ StageCommand BuildStageCommand(
     LaunchStage stage,
     const LauncherConfig& cfg,
     const std::filesystem::path& book_dir,
-    bool dry_run) {
+    bool dry_run,
+    const std::filesystem::path& run_dir) {
     StageCommand cmd;
     cmd.stage = stage;
     cmd.executable = cfg.runner_path.empty() ? "blackwall" : cfg.runner_path;
@@ -259,6 +260,10 @@ StageCommand BuildStageCommand(
         case LaunchStage::kPlay:
             cmd.args.push_back("boot");
             cmd.args.push_back(cfg.package_dir);
+            if (!run_dir.empty()) {
+                cmd.args.push_back("--run-dir");
+                cmd.args.push_back(run_dir.string());
+            }
             if (cfg.safe_mode) {
                 cmd.args.push_back("--safe-mode");
             }

@@ -64,7 +64,8 @@ StageCommand BuildStageCommand(
     LaunchStage stage,
     const LauncherConfig& cfg,
     const std::filesystem::path& book_dir = {},
-    bool dry_run = false);
+    bool dry_run = false,
+    const std::filesystem::path& run_dir = {});
 
 // ENV-7: Formats the headless --dry-run / --print-plan JSON document without spawning anything.
 std::string FormatDryRunPlanJson(
