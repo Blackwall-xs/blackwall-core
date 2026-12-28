@@ -22,6 +22,7 @@
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/boot_status.h"
 #include "blackwall/runtime/bringup_watchdog.h"
 #include "blackwall/runtime/thread_sampler.h"
 #include "blackwall/runtime/guest_breakpoints.h"
@@ -302,6 +303,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // observed frames and was never finished writes its fallback record here.
     ResetRunEvidenceSession();
 
+    // Issue #1237: a fresh boot starts in the boot phase; each stage timer
+    // moves the phase the pre-first-frame window status shows.
+    runtime::SetBootStatusPhase(runtime::BootStatusPhase::Boot);
+
     // Issue #1015: one atomic latch coordinates the two terminating paths (the
     // frame-stall watchdog hook and the off-thread frame-cap monitor) and the
     // normal teardown: only the thread that flips it from false to true writes
@@ -403,7 +408,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         BootClock::time_point started = BootClock::now();
         bool stopped = false;
         StageTimer(runtime::BootReport* r, const char* s)
-            : report(r), stage(s), started(BootClock::now()) {}
+            : report(r), stage(s), started(BootClock::now()) {
+            runtime::SetBootStatusPhase(runtime::BootStatusPhaseFromName(s));
+        }
         void Stop() {
             if (stopped) return;
             stopped = true;
