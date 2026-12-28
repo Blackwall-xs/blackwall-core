@@ -22,7 +22,30 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
+
+constexpr int kCompactBaseWidth = 760;
+constexpr int kCompactBaseHeight = 360;
+constexpr int kExpandedBaseHeight = 620;
+constexpr int kMinBaseWidth = 640;
+constexpr int kMinBaseHeight = 340;
+
+struct FontSet {
+    ImFont* body = nullptr;
+    ImFont* title = nullptr;
+    ImFont* mono = nullptr;
+};
 
 ImVec4 ToImVec4(std::uint32_t rgba) {
     float c[4] = {};
@@ -49,7 +72,7 @@ ImVec4 SignalToImVec4(lilith::LogSignal sig) {
     return ToImVec4(lilith::Palette::kTextPrimary);
 }
 
-void ApplyBlackwallDesignSystem(ImGuiStyle& style, float dpi_scale) {
+void ApplyBlackwallDesignSystem(ImGuiStyle& style, float layout_scale) {
     style = ImGuiStyle();
     ImGui::StyleColorsDark(&style);
 
@@ -63,8 +86,8 @@ void ApplyBlackwallDesignSystem(ImGuiStyle& style, float dpi_scale) {
     style.ChildBorderSize = 1.0f;
     style.FrameBorderSize = 1.0f;
     style.WindowPadding = ImVec2(20.0f, 20.0f);
-    style.FramePadding = ImVec2(14.0f, 8.0f);
-    style.ItemSpacing = ImVec2(10.0f, 10.0f);
+    style.FramePadding = ImVec2(12.0f, 7.0f);
+    style.ItemSpacing = ImVec2(10.0f, 8.0f);
 
     style.Colors[ImGuiCol_WindowBg] = ToImVec4(lilith::Palette::kBackground);
     style.Colors[ImGuiCol_ChildBg] = ToImVec4(lilith::Palette::kPanel);
@@ -81,48 +104,133 @@ void ApplyBlackwallDesignSystem(ImGuiStyle& style, float dpi_scale) {
     style.Colors[ImGuiCol_ButtonActive] = ToImVec4(lilith::Palette::kBorderFocus);
     style.Colors[ImGuiCol_PlotHistogram] = ToImVec4(lilith::Palette::kAccentPrimary);
 
-    style.ScaleAllSizes(lilith::ClampDpiScale(dpi_scale));
+    // Override remaining ImGui default blue accents.
+    style.Colors[ImGuiCol_CheckMark] = ToImVec4(lilith::Palette::kAccentPrimary);
+    style.Colors[ImGuiCol_SliderGrab] = ToImVec4(lilith::Palette::kAccentPrimary);
+    style.Colors[ImGuiCol_SliderGrabActive] = ToImVec4(lilith::Palette::kAccentHover);
+    style.Colors[ImGuiCol_ScrollbarBg] = ToImVec4(lilith::Palette::kPanel);
+    style.Colors[ImGuiCol_ScrollbarGrab] = ToImVec4(lilith::Palette::kBorderCard);
+    style.Colors[ImGuiCol_ScrollbarGrabHovered] = ToImVec4(lilith::Palette::kBorderFocus);
+    style.Colors[ImGuiCol_ScrollbarGrabActive] = ToImVec4(lilith::Palette::kAccentPrimary);
+    style.Colors[ImGuiCol_Header] = ToImVec4(lilith::Palette::kSurfaceElevated);
+    style.Colors[ImGuiCol_HeaderHovered] = ToImVec4(lilith::Palette::kBorderCard);
+    style.Colors[ImGuiCol_HeaderActive] = ToImVec4(lilith::Palette::kBorderFocus);
+    style.Colors[ImGuiCol_Separator] = ToImVec4(lilith::Palette::kBorderSubtle);
+    style.Colors[ImGuiCol_SeparatorHovered] = ToImVec4(lilith::Palette::kBorderCard);
+    style.Colors[ImGuiCol_SeparatorActive] = ToImVec4(lilith::Palette::kAccentPrimary);
+    style.Colors[ImGuiCol_NavHighlight] = ToImVec4(lilith::Palette::kAccentPrimary);
+
+    ImVec4 sel = ToImVec4(lilith::Palette::kAccentPrimary);
+    sel.w = 0.35f;
+    style.Colors[ImGuiCol_TextSelectedBg] = sel;
+
+    style.ScaleAllSizes(lilith::ClampDpiScale(layout_scale));
 }
 
-void RebuildFontsForDpi(ImGuiIO& io, SDL_Renderer* renderer, float dpi_scale, bool recreate_device_objects) {
-    io.Fonts->Clear();
-    ImFontConfig font_cfg;
-    font_cfg.SizePixels = std::round(15.0f * lilith::ClampDpiScale(dpi_scale));
-    font_cfg.OversampleH = 2;
-    font_cfg.OversampleV = 2;
-
-    bool loaded_system_font = false;
+ImFont* LoadFirstAvailableFont(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
     std::error_code ec;
-#if defined(_WIN32)
-    const char* candidates[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"};
-#else
-    const char* candidates[] = {
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    };
-#endif
-    for (const char* path : candidates) {
-        if (std::filesystem::exists(path, ec) && !ec) {
-            if (io.Fonts->AddFontFromFileTTF(path, font_cfg.SizePixels, &font_cfg) != nullptr) {
-                loaded_system_font = true;
-                break;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::filesystem::exists(candidates[i], ec) && !ec) {
+            ImFontConfig cfg;
+            cfg.SizePixels = size_px;
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 2;
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg)) {
+                return f;
             }
         }
     }
-    if (!loaded_system_font) {
-        io.Fonts->AddFontDefault(&font_cfg);
+    return nullptr;
+}
+
+FontSet RebuildFontsForDpi(
+    ImGuiIO& io,
+    SDL_Renderer* renderer,
+    float layout_scale,
+    float pixel_density,
+    bool recreate_device_objects) {
+    io.Fonts->Clear();
+
+    const float raster_scale = lilith::ClampDpiScale(layout_scale * pixel_density);
+    const float body_px = std::round(15.0f * raster_scale);
+    const float title_px = std::round(19.0f * raster_scale);
+    const float mono_px = std::round(13.5f * raster_scale);
+
+#if defined(_WIN32)
+    const char* body_candidates[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"};
+    const char* title_candidates[] = {"C:\\Windows\\Fonts\\seguisb.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\arialbd.ttf"};
+    const char* mono_candidates[] = {"C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\lucon.ttf"};
+#else
+    const char* body_candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    };
+    const char* title_candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    };
+    const char* mono_candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    };
+#endif
+
+    FontSet fonts;
+    fonts.body = LoadFirstAvailableFont(io, body_candidates, std::size(body_candidates), body_px);
+    if (fonts.body == nullptr) {
+        ImFontConfig fallback_cfg;
+        fallback_cfg.SizePixels = body_px;
+        fonts.body = io.Fonts->AddFontDefault(&fallback_cfg);
     }
+
+    fonts.title = LoadFirstAvailableFont(io, title_candidates, std::size(title_candidates), title_px);
+    if (fonts.title == nullptr) {
+        fonts.title = fonts.body;
+    }
+
+    fonts.mono = LoadFirstAvailableFont(io, mono_candidates, std::size(mono_candidates), mono_px);
+    if (fonts.mono == nullptr) {
+        fonts.mono = fonts.body;
+    }
+
     io.Fonts->Build();
-    io.FontGlobalScale = 1.0f;
+    io.FontGlobalScale = 1.0f / lilith::ClampDpiScale(pixel_density);
 
     if (recreate_device_objects && renderer != nullptr) {
         ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
         ImGui_ImplSDLRenderer3_CreateDeviceObjects();
     }
+    return fonts;
 }
 
-// Creates a procedural 32x32 Blackwall monolith icon surface for both the native
-// window icon and the subtle tiled background motif.
+void EnableDarkWindowTitleBar(SDL_Window* window) {
+#if defined(_WIN32)
+    if (window == nullptr) {
+        return;
+    }
+    HWND hwnd = static_cast<HWND>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (hwnd == nullptr) {
+        return;
+    }
+    HMODULE dwmapi = LoadLibraryA("dwmapi.dll");
+    if (dwmapi == nullptr) {
+        return;
+    }
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto set_attr = reinterpret_cast<DwmSetWindowAttributeFn>(
+        GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
+    if (set_attr != nullptr) {
+        constexpr DWORD kDwmwaUseImmutableDarkMode = 20;
+        const BOOL enabled = TRUE;
+        set_attr(hwnd, kDwmwaUseImmutableDarkMode, &enabled, sizeof(enabled));
+    }
+    FreeLibrary(dwmapi);
+#else
+    (void)window;
+#endif
+}
+
 SDL_Surface* CreateBlackwallIconSurface() {
     constexpr int kSize = 32;
     SDL_Surface* surf = SDL_CreateSurface(kSize, kSize, SDL_PIXELFORMAT_RGBA32);
@@ -171,17 +279,6 @@ SDL_Surface* CreateBlackwallIconSurface() {
     return surf;
 }
 
-void DrawCornerBrackets(ImDrawList* draw_list, ImVec2 min, ImVec2 max, float len, float thickness, ImU32 color) {
-    draw_list->AddLine(min, ImVec2(min.x + len, min.y), color, thickness);
-    draw_list->AddLine(min, ImVec2(min.x, min.y + len), color, thickness);
-    draw_list->AddLine(ImVec2(max.x - len, min.y), ImVec2(max.x, min.y), color, thickness);
-    draw_list->AddLine(ImVec2(max.x, min.y), ImVec2(max.x, min.y + len), color, thickness);
-    draw_list->AddLine(ImVec2(min.x, max.y - len), ImVec2(min.x, max.y), color, thickness);
-    draw_list->AddLine(ImVec2(min.x, max.y), ImVec2(min.x + len, max.y), color, thickness);
-    draw_list->AddLine(ImVec2(max.x - len, max.y), ImVec2(max.x, max.y), color, thickness);
-    draw_list->AddLine(ImVec2(max.x, max.y - len), ImVec2(max.x, max.y), color, thickness);
-}
-
 void DrawPillProgressBar(ImDrawList* draw_list, ImVec2 pos, ImVec2 size, float fraction, const char* label, float scale) {
     const float clamped = (std::max)(0.0f, (std::min)(1.0f, fraction));
     const float radius = size.y * 0.5f;
@@ -209,8 +306,41 @@ void DrawPillProgressBar(ImDrawList* draw_list, ImVec2 pos, ImVec2 size, float f
 
 std::filesystem::path DiscoverSiblingRunner(const char* argv0) {
     std::error_code ec;
-    if (argv0 != nullptr && argv0[0] != '\0') {
-        const std::filesystem::path exe_dir = std::filesystem::absolute(argv0, ec).parent_path();
+    std::filesystem::path exe_dir;
+
+#if defined(_WIN32)
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            buf.clear();
+            break;
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            break;
+        }
+        if (buf.size() >= 32768) {
+            buf.clear();
+            break;
+        }
+        buf.resize(buf.size() * 2, L'\0');
+    }
+    if (!buf.empty()) {
+        exe_dir = std::filesystem::path(buf).parent_path();
+    }
+#else
+    const std::filesystem::path self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self_exe.empty()) {
+        exe_dir = self_exe.parent_path();
+    }
+#endif
+
+    if (exe_dir.empty() && argv0 != nullptr && argv0[0] != '\0') {
+        exe_dir = std::filesystem::absolute(argv0, ec).parent_path();
+    }
+
+    if (!exe_dir.empty()) {
 #if defined(_WIN32)
         const std::filesystem::path candidate = exe_dir / "blackwall.exe";
 #else
@@ -221,6 +351,17 @@ std::filesystem::path DiscoverSiblingRunner(const char* argv0) {
         }
     }
     return {};
+}
+
+void OpenDirectoryInExplorer(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+#if defined(_WIN32)
+    ShellExecuteW(nullptr, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    const std::string url = "file://" + dir.string();
+    SDL_OpenURL(url.c_str());
+#endif
 }
 
 struct FolderDialogState {
@@ -318,10 +459,10 @@ int main(int argc, char** argv) {
             stage = lilith::LaunchStage::kDoctor;
         }
         const std::filesystem::path book_dir = std::filesystem::path(cfg.cache_root) / "pipeline-book";
-        const std::filesystem::path unclean_dir = std::filesystem::path(cfg.data_root) / "logs";
+        const std::filesystem::path logs_dir = std::filesystem::path(cfg.data_root) / "logs";
         const lilith::EnvBuildResult env_res =
-            lilith::BuildChildEnvironment(cfg, lilith::CaptureProcessEnvironment(), unclean_dir);
-        const lilith::StageCommand cmd = lilith::BuildStageCommand(stage, cfg, book_dir, true);
+            lilith::BuildChildEnvironment(cfg, lilith::CaptureProcessEnvironment(), logs_dir);
+        const lilith::StageCommand cmd = lilith::BuildStageCommand(stage, cfg, book_dir, true, logs_dir);
         std::printf("%s", lilith::FormatDryRunPlanJson(cfg, cmd, env_res).c_str());
         return 0;
     }
@@ -347,18 +488,31 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    constexpr int kBaseWidth = 980;
-    constexpr int kBaseHeight = 640;
     SDL_Window* window = SDL_CreateWindow(
         "Lilith - Blackwall Launcher",
-        kBaseWidth,
-        kBaseHeight,
+        kCompactBaseWidth,
+        kCompactBaseHeight,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         std::fprintf(stderr, "lilith: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
+
+    EnableDarkWindowTitleBar(window);
+
+    float display_scale = lilith::ClampDpiScale(SDL_GetWindowDisplayScale(window));
+    float pixel_density = lilith::ClampDpiScale(SDL_GetWindowPixelDensity(window));
+    float layout_scale = lilith::ClampDpiScale(display_scale / pixel_density);
+
+    SDL_SetWindowSize(
+        window,
+        static_cast<int>(std::lround(static_cast<float>(kCompactBaseWidth) * layout_scale)),
+        static_cast<int>(std::lround(static_cast<float>(kCompactBaseHeight) * layout_scale)));
+    SDL_SetWindowMinimumSize(
+        window,
+        static_cast<int>(std::lround(static_cast<float>(kMinBaseWidth) * layout_scale)),
+        static_cast<int>(std::lround(static_cast<float>(kMinBaseHeight) * layout_scale)));
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
@@ -370,14 +524,8 @@ int main(int argc, char** argv) {
     SDL_SetRenderVSync(renderer, 1);
 
     SDL_Surface* icon_surface = CreateBlackwallIconSurface();
-    SDL_Texture* motif_texture = nullptr;
     if (icon_surface != nullptr) {
         SDL_SetWindowIcon(window, icon_surface);
-        motif_texture = SDL_CreateTextureFromSurface(renderer, icon_surface);
-        if (motif_texture != nullptr) {
-            SDL_SetTextureBlendMode(motif_texture, SDL_BLENDMODE_BLEND);
-            SDL_SetTextureAlphaMod(motif_texture, 14);
-        }
         SDL_DestroySurface(icon_surface);
     }
 
@@ -386,9 +534,8 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
 
-    float active_scale = lilith::ClampDpiScale(SDL_GetWindowDisplayScale(window));
-    ApplyBlackwallDesignSystem(ImGui::GetStyle(), active_scale);
-    RebuildFontsForDpi(io, renderer, active_scale, false);
+    ApplyBlackwallDesignSystem(ImGui::GetStyle(), layout_scale);
+    FontSet fonts = RebuildFontsForDpi(io, renderer, layout_scale, pixel_density, false);
 
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
@@ -398,6 +545,13 @@ int main(int argc, char** argv) {
                     std::string("Lilith ") + lilith::kVersionString + " initialized.");
     for (const auto& w : load_res.warnings) {
         log_buffer.Push(lilith::LogSignal::kWarn, "config", w);
+    }
+
+    std::string inline_error_banner;
+    if (cfg.runner_path.empty()) {
+        inline_error_banner =
+            "Runner executable not found beside Lilith. Place blackwall alongside lilith or pass --runner.";
+        log_buffer.Push(lilith::LogSignal::kWarn, "lilith", inline_error_banner);
     }
 
     DoctorState doctor_state;
@@ -465,6 +619,15 @@ int main(int argc, char** argv) {
     float progress_fraction = 0.0f;
     std::string progress_label = "Idle";
     bool show_log_drawer = false;
+    bool show_settings = false;
+    bool last_expanded = false;
+
+    int edit_gpu_idx = (cfg.gpu_backend == "vulkan") ? 1 : 0;
+    int edit_frame_cap = cfg.frame_cap;
+    int edit_pipeline_workers = cfg.pipeline_workers;
+    char edit_save_root[512] = {};
+    std::snprintf(edit_save_root, sizeof(edit_save_root), "%s", cfg.save_root.c_str());
+
     bool running = true;
     float clear_rgba[4] = {};
     lilith::RgbaToFloat4(lilith::Palette::kBackground, clear_rgba);
@@ -482,14 +645,36 @@ int main(int argc, char** argv) {
                 } else {
                     log_buffer.Push(lilith::LogSignal::kWarn, "lilith",
                                     "Stop the active run before closing the launcher.");
+                    show_log_drawer = true;
                 }
-            } else if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED &&
+            } else if ((event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
+                        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
                        event.window.windowID == SDL_GetWindowID(window)) {
-                const float next_scale = lilith::ClampDpiScale(SDL_GetWindowDisplayScale(window));
-                if (std::fabs(next_scale - active_scale) > 0.01f) {
-                    active_scale = next_scale;
-                    ApplyBlackwallDesignSystem(ImGui::GetStyle(), active_scale);
-                    RebuildFontsForDpi(io, renderer, active_scale, true);
+                const float next_display = lilith::ClampDpiScale(SDL_GetWindowDisplayScale(window));
+                const float next_density = lilith::ClampDpiScale(SDL_GetWindowPixelDensity(window));
+                const float next_layout = lilith::ClampDpiScale(next_display / next_density);
+                if (std::fabs(next_layout - layout_scale) > 0.01f ||
+                    std::fabs(next_density - pixel_density) > 0.01f) {
+                    const float ratio = next_layout / layout_scale;
+                    layout_scale = next_layout;
+                    display_scale = next_display;
+                    pixel_density = next_density;
+
+                    int cur_w = 0;
+                    int cur_h = 0;
+                    SDL_GetWindowSize(window, &cur_w, &cur_h);
+                    SDL_SetWindowMinimumSize(
+                        window,
+                        static_cast<int>(std::lround(static_cast<float>(kMinBaseWidth) * layout_scale)),
+                        static_cast<int>(std::lround(static_cast<float>(kMinBaseHeight) * layout_scale)));
+                    if (cur_w > 0 && cur_h > 0) {
+                        SDL_SetWindowSize(
+                            window,
+                            static_cast<int>(std::lround(static_cast<float>(cur_w) * ratio)),
+                            static_cast<int>(std::lround(static_cast<float>(cur_h) * ratio)));
+                    }
+                    ApplyBlackwallDesignSystem(ImGui::GetStyle(), layout_scale);
+                    fonts = RebuildFontsForDpi(io, renderer, layout_scale, pixel_density, true);
                 }
             }
         }
@@ -500,21 +685,25 @@ int main(int argc, char** argv) {
             if (folder_dialog.has_result) {
                 folder_dialog.has_result = false;
                 if (!folder_dialog.error.empty()) {
+                    inline_error_banner = folder_dialog.error;
                     log_buffer.Push(lilith::LogSignal::kWarn, "browse", folder_dialog.error);
                 } else if (!folder_dialog.selected_path.empty()) {
                     std::string pkg_err;
                     if (lilith::ValidatePackageDirectory(folder_dialog.selected_path, pkg_err)) {
                         cfg.package_dir = folder_dialog.selected_path;
+                        inline_error_banner.clear();
                         std::vector<std::string> save_errs;
                         if (lilith::SaveConfigToFile(config_path, cfg, val_opts, save_errs)) {
                             log_buffer.Push(lilith::LogSignal::kPass, "config",
                                             "Selected package: " + cfg.package_dir);
                         } else {
+                            inline_error_banner = save_errs.empty() ? "Failed to save config." : save_errs.front();
                             for (const auto& se : save_errs) {
                                 log_buffer.Push(lilith::LogSignal::kFail, "config", se);
                             }
                         }
                     } else {
+                        inline_error_banner = pkg_err;
                         log_buffer.Push(lilith::LogSignal::kFail, "browse", pkg_err);
                     }
                 }
@@ -544,7 +733,7 @@ int main(int argc, char** argv) {
                         const lilith::EnvBuildResult retry_env =
                             lilith::BuildChildEnvironment(retry_cfg, lilith::CaptureProcessEnvironment(), logs_dir);
                         const lilith::StageCommand retry_cmd =
-                            lilith::BuildStageCommand(lilith::LaunchStage::kPlay, retry_cfg);
+                            lilith::BuildStageCommand(lilith::LaunchStage::kPlay, retry_cfg, {}, false, logs_dir);
                         std::string spawn_err;
                         if (child_runner.Start(retry_cmd, retry_env, logs_dir, log_buffer, false, spawn_err)) {
                             progress_fraction = 0.25f;
@@ -553,6 +742,8 @@ int main(int argc, char** argv) {
                             active_run_is_play = false;
                             progress_fraction = 1.0f;
                             progress_label = "Safe-mode retry failed to start";
+                            inline_error_banner = spawn_err;
+                            show_log_drawer = true;
                             log_buffer.Push(lilith::LogSignal::kFail, "safe-mode", spawn_err);
                         }
                     } else {
@@ -590,6 +781,7 @@ int main(int argc, char** argv) {
                                                  : "Complete (100%)";
                             crash_banner = {};
                             retry_logs_banner.clear();
+                            inline_error_banner.clear();
                         } else if (run_res.outcome == lilith::RunOutcome::kStoppedByUser) {
                             progress_fraction = 0.0f;
                             progress_label = "Stopped";
@@ -600,6 +792,7 @@ int main(int argc, char** argv) {
                                                  : run_res.named_failure;
                             crash_banner = cls;
                             retry_logs_banner = safe_retry_state.FormatFailureSummary();
+                            show_log_drawer = true;
                             log_buffer.Push(lilith::LogSignal::kFail, "crash", retry_logs_banner);
                             if (!cls.actionable_warning.empty()) {
                                 log_buffer.Push(lilith::LogSignal::kWarn, "crash", cls.actionable_warning);
@@ -626,6 +819,7 @@ int main(int argc, char** argv) {
                         progress_label = run_res.named_failure.empty()
                                              ? ("Failed (exit " + std::to_string(run_res.exit_code) + ")")
                                              : run_res.named_failure;
+                        show_log_drawer = true;
                     }
                 }
             }
@@ -633,6 +827,21 @@ int main(int argc, char** argv) {
             progress_fraction = 0.5f + 0.45f * (0.5f + 0.5f * std::sin(static_cast<float>(SDL_GetTicks()) * 0.003f));
             if (progress_label != "Running (Safe Mode)...") {
                 progress_label = "Running...";
+            }
+        }
+
+        const bool is_expanded = show_log_drawer || show_settings;
+        if (is_expanded != last_expanded) {
+            last_expanded = is_expanded;
+            int cur_w = 0;
+            int cur_h = 0;
+            SDL_GetWindowSize(window, &cur_w, &cur_h);
+            const int target_h = static_cast<int>(std::lround(
+                static_cast<float>(is_expanded ? kExpandedBaseHeight : kCompactBaseHeight) * layout_scale));
+            if (is_expanded && cur_h < target_h) {
+                SDL_SetWindowSize(window, cur_w, target_h);
+            } else if (!is_expanded && cur_h > target_h) {
+                SDL_SetWindowSize(window, cur_w, target_h);
             }
         }
 
@@ -651,24 +860,15 @@ int main(int argc, char** argv) {
 
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
-        // Subtle tiled Blackwall icon background motif.
-        if (motif_texture != nullptr) {
-            const float tile_step = 72.0f * active_scale;
-            const float tile_size = 28.0f * active_scale;
-            for (float y = viewport->WorkPos.y + 12.0f; y < viewport->WorkPos.y + viewport->WorkSize.y; y += tile_step) {
-                for (float x = viewport->WorkPos.x + 12.0f; x < viewport->WorkPos.x + viewport->WorkSize.x; x += tile_step) {
-                    draw_list->AddImage(
-                        reinterpret_cast<ImTextureID>(motif_texture),
-                        ImVec2(x, y),
-                        ImVec2(x + tile_size, y + tile_size));
-                }
-            }
-        }
+        const float outer_pad = 16.0f * layout_scale;
+        const float inner_pad_x = 24.0f * layout_scale;
+        const float inner_pad_y = 18.0f * layout_scale;
+        const float card_radius = lilith::Palette::kRadiusCard * layout_scale;
 
-        const ImVec2 card_min(viewport->WorkPos.x + 24.0f * active_scale,
-                              viewport->WorkPos.y + 24.0f * active_scale);
-        const ImVec2 card_max(viewport->WorkPos.x + viewport->WorkSize.x - 24.0f * active_scale,
-                              viewport->WorkPos.y + viewport->WorkSize.y - 24.0f * active_scale);
+        const ImVec2 card_min(viewport->WorkPos.x + outer_pad,
+                              viewport->WorkPos.y + outer_pad);
+        const ImVec2 card_max(viewport->WorkPos.x + viewport->WorkSize.x - outer_pad,
+                              viewport->WorkPos.y + viewport->WorkSize.y - outer_pad);
         draw_list->AddRectFilledMultiColor(
             card_min,
             card_max,
@@ -676,27 +876,27 @@ int main(int argc, char** argv) {
             ToImU32(lilith::Palette::kCardGradientTop),
             ToImU32(lilith::Palette::kCardGradientBottom),
             ToImU32(lilith::Palette::kCardGradientBottom));
-        draw_list->AddRect(card_min, card_max, ToImU32(lilith::Palette::kBorderCard),
-                           lilith::Palette::kRadiusCard * active_scale);
+        draw_list->AddRect(card_min, card_max, ToImU32(lilith::Palette::kBorderCard), card_radius);
+
+        // Clip left accent bar to the rounded card bounds so it does not protrude at corners.
+        draw_list->PushClipRect(card_min, card_max, true);
         draw_list->AddRectFilled(
-            card_min,
-            ImVec2(card_min.x + lilith::Palette::kAccentBarWidth * active_scale, card_max.y),
+            ImVec2(card_min.x, card_min.y + card_radius * 0.5f),
+            ImVec2(card_min.x + lilith::Palette::kAccentBarWidth * layout_scale, card_max.y - card_radius * 0.5f),
             ToImU32(lilith::Palette::kAccentPrimary));
-        DrawCornerBrackets(
-            draw_list,
-            card_min,
-            card_max,
-            14.0f * active_scale,
-            1.5f * active_scale,
-            ToImU32(lilith::Palette::kBorderFocus));
+        draw_list->PopClipRect();
 
-        ImGui::SetCursorScreenPos(ImVec2(card_min.x + 24.0f * active_scale, card_min.y + 20.0f * active_scale));
+        const float content_w = (std::max)(240.0f * layout_scale, card_max.x - card_min.x - inner_pad_x * 2.0f);
+        ImGui::SetCursorScreenPos(ImVec2(card_min.x + inner_pad_x, card_min.y + inner_pad_y));
         ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(card_min.x + inner_pad_x + content_w);
 
-        ImGui::TextColored(ToImVec4(lilith::Palette::kTextPrimary), "LILITH // BLACKWALL LAUNCHER");
+        // Header row
+        ImGui::PushFont(fonts.title);
+        ImGui::TextColored(ToImVec4(lilith::Palette::kTextPrimary), "LILITH");
+        ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextColored(ToImVec4(lilith::Palette::kTextMuted), "v%s (%.0f%% DPI)",
-                           lilith::kVersionString, active_scale * 100.0f);
+        ImGui::TextColored(ToImVec4(lilith::Palette::kTextMuted), "Blackwall Launcher v%s", lilith::kVersionString);
 
         // Non-gating Doctor status line (FAC-1..FAC-3).
         {
@@ -730,63 +930,40 @@ int main(int argc, char** argv) {
                 pkg_ok ? ToImVec4(lilith::Palette::kSignalPass) : ToImVec4(lilith::Palette::kSignalFail),
                 pkg_ok ? "[VALID]" : "[INVALID]");
             ImGui::SameLine();
+            ImGui::PushFont(fonts.mono);
             ImGui::TextColored(ToImVec4(lilith::Palette::kTextSecondary), "%s", cfg.package_dir.c_str());
+            ImGui::PopFont();
         }
 
         ImGui::Spacing();
         const bool is_running = child_runner.IsRunning();
 
-        // Control 1: Browse Game Folder
+        // Primary action row: Browse Game Folder + Play / Stop
         ImGui::BeginDisabled(is_running);
         if (ImGui::Button("Browse Game Folder")) {
             SDL_ShowOpenFolderDialog(OnFolderDialogResult, &folder_dialog, window,
                                      cfg.package_dir.empty() ? nullptr : cfg.package_dir.c_str(), false);
         }
-        ImGui::SameLine();
-
-        // Control 2: Recompile (warm-pipeline-cache)
-        if (ImGui::Button("Recompile")) {
-            const std::filesystem::path book_dir = std::filesystem::path(cfg.cache_root) / "pipeline-book";
-            std::error_code ec;
-            if (!std::filesystem::exists(book_dir, ec)) {
-                progress_fraction = 0.0f;
-                progress_label = "no-book";
-                log_buffer.Push(lilith::LogSignal::kWarn, "warmup",
-                                "no-book: no recorded pipeline book at " + book_dir.string());
-            } else {
-                const std::filesystem::path logs_dir = std::filesystem::path(cfg.data_root) / "logs";
-                const lilith::EnvBuildResult env_res =
-                    lilith::BuildChildEnvironment(cfg, lilith::CaptureProcessEnvironment(), logs_dir);
-                const lilith::StageCommand cmd =
-                    lilith::BuildStageCommand(lilith::LaunchStage::kWarmup, cfg, book_dir, false);
-                std::string spawn_err;
-                if (child_runner.Start(cmd, env_res, logs_dir, log_buffer, false, spawn_err)) {
-                    progress_fraction = 0.2f;
-                    progress_label = "Running...";
-                    cfg.last_warmup_env_hash = env_res.env_hash;
-                    cfg.last_warmup_utc = lilith::CurrentUtcTimestampIso();
-                } else {
-                    log_buffer.Push(lilith::LogSignal::kFail, "warmup", spawn_err);
-                }
-            }
-        }
         ImGui::EndDisabled();
 
         ImGui::SameLine();
-        // Control 4: Play / Stop
         ImGui::PushStyleColor(ImGuiCol_Button, ToImVec4(lilith::Palette::kAccentPrimary));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ToImVec4(lilith::Palette::kAccentHover));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ToImVec4(0xB80710FFU));
         if (!is_running) {
             if (ImGui::Button("Play")) {
+                inline_error_banner.clear();
                 std::vector<std::string> errs;
                 lilith::ConfigValidationOptions play_opts = val_opts;
                 play_opts.require_runner_path = true;
                 play_opts.require_package_dir = true;
                 if (!lilith::ValidateConfigForSave(cfg, play_opts, errs)) {
+                    inline_error_banner = errs.empty() ? "Configuration validation failed." : errs.front();
                     for (const auto& e : errs) {
                         log_buffer.Push(lilith::LogSignal::kFail, "play", e);
                     }
                     progress_label = "Validation failed";
+                    show_log_drawer = true;
                 } else {
                     const std::filesystem::path logs_dir = std::filesystem::path(cfg.data_root) / "logs";
                     crash_banner = {};
@@ -803,7 +980,7 @@ int main(int argc, char** argv) {
                     const lilith::EnvBuildResult env_res =
                         lilith::BuildChildEnvironment(cfg, lilith::CaptureProcessEnvironment(), logs_dir);
                     const lilith::StageCommand cmd =
-                        lilith::BuildStageCommand(lilith::LaunchStage::kPlay, cfg);
+                        lilith::BuildStageCommand(lilith::LaunchStage::kPlay, cfg, {}, false, logs_dir);
                     std::string spawn_err;
                     if (child_runner.Start(cmd, env_res, logs_dir, log_buffer, false, spawn_err)) {
                         active_run_is_play = true;
@@ -811,6 +988,9 @@ int main(int argc, char** argv) {
                         progress_label = cfg.safe_mode ? "Running (Safe Mode)..." : "Running...";
                     } else {
                         lilith::ClearUncleanEndMarker(logs_dir);
+                        inline_error_banner = spawn_err;
+                        progress_label = "Failed to start";
+                        show_log_drawer = true;
                         log_buffer.Push(lilith::LogSignal::kFail, "play", spawn_err);
                     }
                 }
@@ -821,14 +1001,14 @@ int main(int argc, char** argv) {
                 child_runner.RequestStop(2000);
             }
         }
-        ImGui::PopStyleColor(2);
+        ImGui::PopStyleColor(3);
 
         ImGui::Spacing();
-        // Control 3: 999px Pill Progress Bar
+        // Full-width responsive pill progress bar
         {
             const ImVec2 bar_pos = ImGui::GetCursorScreenPos();
-            const ImVec2 bar_size(460.0f * active_scale, 22.0f * active_scale);
-            DrawPillProgressBar(draw_list, bar_pos, bar_size, progress_fraction, progress_label.c_str(), active_scale);
+            const ImVec2 bar_size(content_w, 22.0f * layout_scale);
+            DrawPillProgressBar(draw_list, bar_pos, bar_size, progress_fraction, progress_label.c_str(), layout_scale);
             ImGui::Dummy(bar_size);
         }
 
@@ -854,10 +1034,20 @@ int main(int argc, char** argv) {
         }
         ImGui::EndDisabled();
 
-        // Crash / Unclean-End Status Banner (CRASH-1, CRASH-5, CRASH-6, SAFE-2)
-        if (unclean_prev_banner) {
+        // Inline error / warning / crash banners
+        if (!inline_error_banner.empty()) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ToImVec4(lilith::Palette::kSurfaceElevated));
-            ImGui::BeginChild("CrashBanner", ImVec2(card_max.x - card_min.x - 48.0f * active_scale, 46.0f * active_scale), true);
+            ImGui::BeginChild("InlineErrorBanner", ImVec2(content_w, 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            ImGui::TextColored(ToImVec4(lilith::Palette::kSignalFail), "[ERROR]");
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", inline_error_banner.c_str());
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (unclean_prev_banner) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ToImVec4(lilith::Palette::kSurfaceElevated));
+            ImGui::BeginChild("CrashBanner", ImVec2(content_w, 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
             ImGui::TextColored(ToImVec4(lilith::Palette::kSignalWarn),
                                "[UNCLEAN END] Previous session ended uncleanly. Safe Mode is recommended.");
             ImGui::SameLine();
@@ -871,7 +1061,8 @@ int main(int argc, char** argv) {
             ImGui::PopStyleColor();
         } else if (crash_banner.matched && crash_banner.crash_class != "clean-exit") {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ToImVec4(lilith::Palette::kSurfaceElevated));
-            ImGui::BeginChild("CrashBanner", ImVec2(card_max.x - card_min.x - 48.0f * active_scale, 76.0f * active_scale), true);
+            ImGui::BeginChild("CrashBanner", ImVec2(content_w, 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
             ImGui::TextColored(ToImVec4(lilith::Palette::kSignalFail),
                                "[CRASH: %s (%s)] %s",
                                crash_banner.crash_class.c_str(),
@@ -892,6 +1083,14 @@ int main(int argc, char** argv) {
         ImGui::Spacing();
         if (ImGui::Button(show_log_drawer ? "Hide Log Drawer" : "Show Log Drawer")) {
             show_log_drawer = !show_log_drawer;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(show_settings ? "Hide Settings" : "Settings")) {
+            show_settings = !show_settings;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open Logs Folder")) {
+            OpenDirectoryInExplorer(std::filesystem::path(cfg.data_root) / "logs");
         }
         ImGui::SameLine();
         if (ImGui::Button("Export Support Zip")) {
@@ -915,26 +1114,76 @@ int main(int argc, char** argv) {
                                 "Exported local support zip: " + zip_path.string() +
                                 " (manifest: " + (bundle_dir / "manifest.json").string() + ")");
             } else {
+                inline_error_banner = export_err;
                 log_buffer.Push(lilith::LogSignal::kFail, "diagnostics", export_err);
             }
         }
 
+        if (show_settings) {
+            ImGui::BeginChild("SettingsPanel", ImVec2(content_w, 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            ImGui::BeginDisabled(is_running);
+
+            const char* backends[] = {"d3d12", "vulkan"};
+            ImGui::SetNextItemWidth(180.0f * layout_scale);
+            ImGui::Combo("GPU Backend", &edit_gpu_idx, backends, 2);
+
+            ImGui::SetNextItemWidth(180.0f * layout_scale);
+            if (ImGui::InputInt("Frame Cap (-1 = uncapped)", &edit_frame_cap)) {
+                edit_frame_cap = std::clamp(edit_frame_cap, -1, 1000);
+            }
+
+            ImGui::SetNextItemWidth(180.0f * layout_scale);
+            if (ImGui::InputInt("Pipeline Workers (0 = auto)", &edit_pipeline_workers)) {
+                edit_pipeline_workers = std::clamp(edit_pipeline_workers, 0, 128);
+            }
+
+            ImGui::SetNextItemWidth(content_w * 0.6f);
+            ImGui::InputText("Save Root (optional)", edit_save_root, sizeof(edit_save_root));
+
+            if (ImGui::Button("Save Settings")) {
+                lilith::LauncherConfig candidate = cfg;
+                candidate.gpu_backend = backends[edit_gpu_idx];
+                candidate.frame_cap = std::clamp(edit_frame_cap, -1, 1000);
+                candidate.pipeline_workers = std::clamp(edit_pipeline_workers, 0, 128);
+                candidate.save_root = edit_save_root;
+
+                std::vector<std::string> save_errs;
+                if (lilith::SaveConfigToFile(config_path, candidate, val_opts, save_errs)) {
+                    cfg = std::move(candidate);
+                    inline_error_banner.clear();
+                    log_buffer.Push(lilith::LogSignal::kPass, "config", "Settings saved.");
+                } else {
+                    inline_error_banner = save_errs.empty() ? "Failed to save settings." : save_errs.front();
+                    for (const auto& se : save_errs) {
+                        log_buffer.Push(lilith::LogSignal::kFail, "config", se);
+                    }
+                }
+            }
+
+            ImGui::EndDisabled();
+            ImGui::EndChild();
+        }
+
         if (show_log_drawer) {
-            const float avail_h = (std::max)(120.0f * active_scale, card_max.y - ImGui::GetCursorScreenPos().y - 24.0f * active_scale);
-            const float avail_w = (std::max)(240.0f * active_scale, card_max.x - card_min.x - 48.0f * active_scale);
-            ImGui::BeginChild("LogDrawer", ImVec2(avail_w, avail_h), true);
+            const float avail_h = (std::max)(120.0f * layout_scale,
+                                             card_max.y - ImGui::GetCursorScreenPos().y - inner_pad_y);
+            ImGui::BeginChild("LogDrawer", ImVec2(content_w, avail_h), ImGuiChildFlags_Borders);
+            ImGui::PushFont(fonts.mono);
             const auto entries = log_buffer.Snapshot();
             for (const auto& entry : entries) {
                 ImGui::TextColored(SignalToImVec4(entry.signal), "[%s]", lilith::LogSignalTag(entry.signal));
                 ImGui::SameLine();
-                ImGui::TextUnformatted(entry.text.c_str());
+                ImGui::TextWrapped("%s", entry.text.c_str());
             }
             if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) {
                 ImGui::SetScrollHereY(1.0f);
             }
+            ImGui::PopFont();
             ImGui::EndChild();
         }
 
+        ImGui::PopTextWrapPos();
         ImGui::EndGroup();
         ImGui::End();
         ImGui::Render();
@@ -950,9 +1199,6 @@ int main(int argc, char** argv) {
     }
     if (win_events_thread.joinable()) {
         win_events_thread.join();
-    }
-    if (motif_texture != nullptr) {
-        SDL_DestroyTexture(motif_texture);
     }
 
     ImGui_ImplSDLRenderer3_Shutdown();

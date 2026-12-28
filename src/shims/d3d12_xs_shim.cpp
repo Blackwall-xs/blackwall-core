@@ -20599,6 +20599,7 @@ DWORD WINAPI PresentWindowThread(void* param) {
     wc.hInstance = GetModuleHandleA(nullptr);
     wc.lpszClassName = cls_name;
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     RegisterClassExA(&wc);
 
     const bool hidden = PresentWindowHiddenByEnvironment();
