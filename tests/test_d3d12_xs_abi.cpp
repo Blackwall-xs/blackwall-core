@@ -1448,6 +1448,9 @@ int RunResourceCreateRemovalLatchProbe() {
     SX_CHECK(text.find("reason=0x887A0005") != std::string::npos);
     FormatResourceCreateRemovalLog(nullptr, 0, "CreatePlacedResource", 1, 2);
 
+    // Issue #1223: start from known-zero COM cache-record counters so the
+    // published removal snapshot's zero-default keys are checked.
+    BlackwallResetPipelineCacheDescStats();
     blackwall::gpu::ResetDeviceRemovalState();
     blackwall::gpu::DeviceRemovalStateFixed before;
     blackwall::gpu::ReadDeviceRemovalStateFixed(&before);
@@ -1479,6 +1482,20 @@ int RunResourceCreateRemovalLatchProbe() {
     SX_CHECK(latched.readable);
     SX_CHECK(latched.removed);
     SX_CHECK_EQ(latched.hresult, static_cast<int32_t>(0x887A0005u));
+    // Issue #1223: the removal snapshot carries the five COM cache-record
+    // counters, zero here because the COM cache-record path never ran.
+    SX_CHECK_EQ(latched.snapshot.com_created, uint64_t{0});
+    SX_CHECK_EQ(latched.snapshot.com_reused, uint64_t{0});
+    SX_CHECK_EQ(latched.snapshot.com_resident, uint64_t{0});
+    SX_CHECK_EQ(latched.snapshot.com_swept, uint64_t{0});
+    SX_CHECK_EQ(latched.snapshot.com_ceiling_refused, uint64_t{0});
+    const std::string removal_line =
+        blackwall::gpu::FormatDeviceRemovalSnapshot(latched.snapshot);
+    SX_CHECK(removal_line.find("com_created=0") != std::string::npos);
+    SX_CHECK(removal_line.find("com_reused=0") != std::string::npos);
+    SX_CHECK(removal_line.find("com_resident=0") != std::string::npos);
+    SX_CHECK(removal_line.find("com_swept=0") != std::string::npos);
+    SX_CHECK(removal_line.find("com_ceiling_refused=0") != std::string::npos);
 
     // A second failed creation with another removal reason counts its own
     // failure and removal, but the latch keeps the first reason and a plain
@@ -1505,6 +1522,7 @@ int RunResourceCreateRemovalLatchProbe() {
     SX_CHECK(plain.empty());
     blackwall::gpu::ReadDeviceRemovalStateFixed(&latched);
     SX_CHECK_EQ(latched.hresult, static_cast<int32_t>(0x887A0005u));
+    blackwall::gpu::ResetDeviceRemovalState();
     return 0;
 }
 
@@ -2895,6 +2913,126 @@ int RunRootBindingPromotionWarpProbe() {
                  "multi-register table fell back, and switch off kept counters zero\n";
     return 0;
 }
+
+// Issue #1223: a COM cache-record pipeline creation on a parity device is
+// counted by the shim, and a removal published through the resource-creation
+// latch carries the live COM cache-record counters into the removal snapshot.
+int RunComCacheRecordRemovalSnapshotProbe() {
+    std::string saved_ceiling;
+    const char* existing = std::getenv("BLACKWALL_PIPELINE_CREATED_CEILING");
+    const bool had_ceiling = existing != nullptr;
+    if (had_ceiling) saved_ceiling = existing;
+    _putenv_s("BLACKWALL_PIPELINE_CREATED_CEILING", "1");
+    // The console COM proxies are what a real title is handed.
+    std::string saved_real_title;
+    const char* existing_real_title = std::getenv("BLACKWALL_REAL_TITLE");
+    const bool had_real_title = existing_real_title != nullptr;
+    if (had_real_title) saved_real_title = existing_real_title;
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+    BlackwallResetPipelineCacheDescStats();
+    blackwall::gpu::ResetDeviceRemovalState();
+
+    void* device = nullptr;
+    SX_CHECK_EQ(CreateParityDevice(0x20001u, &device), 0);
+    SX_CHECK(device != nullptr);
+
+    const std::string vs_src = R"(
+        float4 main(uint vid : SV_VertexID) : SV_POSITION {
+            float2 p[3] = { float2(0.0, 0.7), float2(0.7, -0.7), float2(-0.7, -0.7) };
+            return float4(p[vid], 0.0, 1.0);
+        }
+    )";
+    const std::string ps_src = R"(
+        float4 main() : SV_TARGET { return float4(1.0, 0.5, 0.25, 1.0); }
+    )";
+    std::vector<uint8_t> vs_dxbc, ps_dxbc;
+    SX_CHECK(blackwall::CompileHlslToDxbc(vs_src, "main", "vs_5_0", vs_dxbc).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(ps_src, "main", "ps_5_0", ps_dxbc).ok());
+
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameter.Constants.ShaderRegister = 0;
+    parameter.Constants.RegisterSpace = 0;
+    parameter.Constants.Num32BitValues = 4;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 1;
+    rs_desc.pParameters = &parameter;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* rs_blob = nullptr;
+    ID3DBlob* rs_errors = nullptr;
+    SX_CHECK(SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                   &rs_blob, &rs_errors)));
+    SX_CHECK(rs_blob != nullptr);
+    constexpr int kDevCreateRootSignature = 16;
+    constexpr int kDevCreateGraphicsPipelineState = 10;
+    void* root_signature = nullptr;
+    const intptr_t rs_hr =
+        CallSlot(device, kDevCreateRootSignature, uintptr_t{0}, rs_blob->GetBufferPointer(),
+                 rs_blob->GetBufferSize(), static_cast<void*>(nullptr), &root_signature);
+    rs_blob->Release();
+    if (rs_errors != nullptr) rs_errors->Release();
+    SX_CHECK_EQ(rs_hr, intptr_t{0});
+    SX_CHECK(root_signature != nullptr);
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_signature);
+    pso_desc.VS = {vs_dxbc.data(), vs_dxbc.size()};
+    pso_desc.PS = {ps_dxbc.data(), ps_dxbc.size()};
+    pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 1;
+    pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso_desc.SampleDesc.Count = 1;
+    void* pso = nullptr;
+    SX_CHECK_EQ(CallSlot(device, kDevCreateGraphicsPipelineState, &pso_desc,
+                         static_cast<void*>(nullptr), &pso),
+                intptr_t{0});
+    SX_CHECK(pso != nullptr);
+
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS com_stats{};
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&com_stats), 0);
+    SX_CHECK_EQ(com_stats.ComCreated, uint64_t{1});
+    SX_CHECK_EQ(com_stats.ComResident, uint64_t{1});
+    SX_CHECK_EQ(com_stats.ComReused, uint64_t{0});
+    SX_CHECK_EQ(com_stats.ComSwept, uint64_t{0});
+    SX_CHECK_EQ(com_stats.ComCeilingRefused, uint64_t{0});
+
+    SX_CHECK_EQ(D3D12XboxNoteResourceCreateFailure(
+                    "CreateCommittedResource", static_cast<int32_t>(0x887A0005u),
+                    static_cast<int32_t>(0x887A0005u)),
+                0);
+    blackwall::gpu::DeviceRemovalStateFixed removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+    SX_CHECK(removal.readable);
+    SX_CHECK(removal.removed);
+    SX_CHECK_EQ(removal.snapshot.com_created, uint64_t{1});
+    SX_CHECK_EQ(removal.snapshot.com_reused, uint64_t{0});
+    SX_CHECK_EQ(removal.snapshot.com_resident, uint64_t{1});
+    SX_CHECK_EQ(removal.snapshot.com_swept, uint64_t{0});
+    SX_CHECK_EQ(removal.snapshot.com_ceiling_refused, uint64_t{0});
+
+    CallSlot(pso, kRelease);
+    CallSlot(root_signature, kRelease);
+    CallSlot(device, kRelease);
+    blackwall::gpu::ResetDeviceRemovalState();
+    BlackwallResetPipelineCacheDescStats();
+    if (had_ceiling) {
+        _putenv_s("BLACKWALL_PIPELINE_CREATED_CEILING", saved_ceiling.c_str());
+    } else {
+        _putenv_s("BLACKWALL_PIPELINE_CREATED_CEILING", "");
+    }
+    if (had_real_title) {
+        _putenv_s("BLACKWALL_REAL_TITLE", saved_real_title.c_str());
+    } else {
+        _putenv_s("BLACKWALL_REAL_TITLE", "");
+    }
+    return 0;
+}
 #endif
 
 // Issue #1227: the device-free screenshot formatter. The readback-to-image
@@ -3026,6 +3164,13 @@ int RunXDisplayCaptureWarpProbe() {
     SX_CHECK(path.empty());
     SX_CHECK_EQ(count_files(), std::size_t{0});
 
+    // Issue #1207: a fresh swapchain outcome page before the present path runs.
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcomeFixed chain_before;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&chain_before);
+    SX_CHECK(chain_before.readable);
+    SX_CHECK(!chain_before.attempted);
+
     uint64_t capture_device_handle = 0;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS capture_params{};
     capture_params.Version = 1;
@@ -3101,6 +3246,20 @@ int RunXDisplayCaptureWarpProbe() {
     const intptr_t present_hr =
         CallSlot(queue, 32, uintptr_t{1}, reinterpret_cast<uintptr_t>(plane_words), uintptr_t{0});
     SX_CHECK_EQ(present_hr, intptr_t{0});
+
+    // Issue #1207: the live present path published the created swapchain with
+    // its size and format and noted the first present attempt.
+    blackwall::gpu::SwapchainOutcomeFixed chain;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&chain);
+    SX_CHECK(chain.readable);
+    SX_CHECK(chain.attempted);
+    SX_CHECK(chain.created);
+    SX_CHECK_EQ(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(chain.result)),
+                std::string("ok"));
+    SX_CHECK_EQ(chain.width, static_cast<uint32_t>(kCaptureWidth));
+    SX_CHECK_EQ(chain.height, static_cast<uint32_t>(kCaptureHeight));
+    SX_CHECK_EQ(chain.format, static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+    SX_CHECK(chain.present_attempted);
 
     SX_CHECK_EQ(capture("warp-probe", &path, &reason), 0);
     SX_CHECK(reason == "ok");
@@ -3660,6 +3819,8 @@ int main() {
     if (RunResolveValidationWarpProbe() != 0) return 1;
     if (RunRootBindingPromotionWarpProbe() != 0) return 1;
     if (RunXDisplayCaptureWarpProbe() != 0) return 1;
+    // Issue #1223: the COM cache-record counters reach the removal snapshot.
+    if (RunComCacheRecordRemovalSnapshotProbe() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName

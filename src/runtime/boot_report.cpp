@@ -25,6 +25,7 @@
 #include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/version.hpp"
@@ -228,6 +229,12 @@ void ApplyBootDeviceRemovalSnapshot(BootReport* report,
     report->device_removal = snapshot;
 }
 
+void ApplyBootSwapchainOutcome(BootReport* report,
+                               const BootSwapchainOutcome& outcome) {
+    if (report == nullptr || !outcome.present) return;
+    report->swapchain = outcome;
+}
+
 BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
                                    const BootModeSettings& mode) {
     BootSwitches switches;
@@ -331,6 +338,8 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"fault_class\": " + JsonEscape(report.fault_class) + ",\n";
     out += "  \"fault\": " + JsonStringOrNull(report.fault) + ",\n";
     out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
+    // Issue #1208: additive last stage mark, written on every exit path.
+    out += "  \"last_stage\": " + JsonStringOrNull(report.last_stage) + ",\n";
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
 
@@ -348,7 +357,28 @@ std::string FormatBootReportJson(const BootReport& report) {
         out += "    \"frames_presented\": " + JsonCount(removal.frames_presented) + ",\n";
         out += "    \"in_flight_compiles\": " + JsonCount(removal.in_flight_compiles) + ",\n";
         out += "    \"ms_since_boot\": " + JsonCount(removal.ms_since_boot) + ",\n";
-        out += "    \"compiles_created\": " + JsonCount(removal.compiles_created) + "\n";
+        out += "    \"compiles_created\": " + JsonCount(removal.compiles_created) + ",\n";
+        // Issue #1223: the COM cache-record counters at that same removal.
+        out += "    \"com_created\": " + JsonCount(removal.com_created) + ",\n";
+        out += "    \"com_reused\": " + JsonCount(removal.com_reused) + ",\n";
+        out += "    \"com_resident\": " + JsonCount(removal.com_resident) + ",\n";
+        out += "    \"com_swept\": " + JsonCount(removal.com_swept) + ",\n";
+        out += "    \"com_ceiling_refused\": " + JsonCount(removal.com_ceiling_refused) + "\n";
+        out += "  },\n";
+    }
+
+    // Issue #1207: additive member, written only when the shim attempted a
+    // swapchain; a run that never tried to create one keeps the earlier
+    // document byte for byte.
+    if (report.swapchain.present) {
+        const BootSwapchainOutcome& chain = report.swapchain;
+        out += "  \"swapchain\": {\n";
+        out += "    \"created\": " + JsonBool(chain.created) + ",\n";
+        out += "    \"result\": " + JsonEscape(chain.result) + ",\n";
+        out += "    \"width\": " + JsonCount(chain.width) + ",\n";
+        out += "    \"height\": " + JsonCount(chain.height) + ",\n";
+        out += "    \"format\": " + JsonCount(chain.format) + ",\n";
+        out += "    \"present_attempted\": " + JsonBool(chain.present_attempted) + "\n";
         out += "  },\n";
     }
 
@@ -562,6 +592,8 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "fault_class", &report.fault_class)) return false;
     if (!read_string(&doc, "fault", &report.fault)) return false;
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
+    // Issue #1208: optional additive stage mark; an older document reads empty.
+    if (!read_string(&doc, "last_stage", &report.last_stage)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
 
@@ -593,6 +625,46 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
                         &report.device_removal.ms_since_boot)) return false;
         if (!read_count(device_removal, "compiles_created",
                         &report.device_removal.compiles_created)) return false;
+        // Issue #1223: the COM cache-record counters are additive; an older
+        // document without them reads every one of them as zero.
+        if (!read_count(device_removal, "com_created",
+                        &report.device_removal.com_created)) return false;
+        if (!read_count(device_removal, "com_reused",
+                        &report.device_removal.com_reused)) return false;
+        if (!read_count(device_removal, "com_resident",
+                        &report.device_removal.com_resident)) return false;
+        if (!read_count(device_removal, "com_swept",
+                        &report.device_removal.com_swept)) return false;
+        if (!read_count(device_removal, "com_ceiling_refused",
+                        &report.device_removal.com_ceiling_refused)) return false;
+    }
+
+    // Issue #1207: the swapchain outcome is optional; an older document
+    // without it parses with an absent outcome and a wrong type is refused.
+    const diag::Json* swapchain = doc.Find("swapchain");
+    if (swapchain != nullptr) {
+        if (swapchain->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"swapchain\" is not an object";
+            return false;
+        }
+        report.swapchain.present = true;
+        if (!read_bool(swapchain, "created", &report.swapchain.created)) return false;
+        if (!read_string(swapchain, "result", &report.swapchain.result)) return false;
+        uint64_t width = 0;
+        uint64_t height = 0;
+        uint64_t format = 0;
+        if (!read_count(swapchain, "width", &width)) return false;
+        if (!read_count(swapchain, "height", &height)) return false;
+        if (!read_count(swapchain, "format", &format)) return false;
+        if (width > 0xFFFFFFFFull || height > 0xFFFFFFFFull || format > 0xFFFFFFFFull) {
+            *err = "boot report member \"swapchain\" size or format is out of range";
+            return false;
+        }
+        report.swapchain.width = static_cast<uint32_t>(width);
+        report.swapchain.height = static_cast<uint32_t>(height);
+        report.swapchain.format = static_cast<uint32_t>(format);
+        if (!read_bool(swapchain, "present_attempted",
+                       &report.swapchain.present_attempted)) return false;
     }
 
     // Issue #768: the silent fallback member is optional; an older document
@@ -767,6 +839,10 @@ bool BootReportArmedForFault() noexcept {
 void BootReportCrashObserver(const CrashFaultInfo& info) {
     if (!g_fault_armed.exchange(false, std::memory_order_acq_rel)) return;
     BootReport report = g_fault_report;
+    // Issue #1208: the stage mark at the moment of the fault names where the
+    // boot died, past whatever the armed snapshot carried.
+    const std::string live_stage = CurrentBootTraceStage();
+    if (!live_stage.empty()) report.last_stage = live_stage;
     ApplyBootFault(&report, info.code, info.fault_address);
     (void)WriteBootReportJson(g_fault_path, report);
 }

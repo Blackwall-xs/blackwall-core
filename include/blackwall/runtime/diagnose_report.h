@@ -151,6 +151,9 @@ struct BootReportInfo {
     std::string fault_code;         // the report's own "0x%08X" text or empty
     uint32_t fault_code_value = 0;  // the same code as a number, 0 when none
     std::string fault;              // the first fault line, empty when none
+    // Issue #1208: the last boot stage mark the report carried, empty when the
+    // document was written before the member existed.
+    std::string last_stage;
     bool device_lost = false;
     std::string device_lost_reason;
     // Issue #834: the boot report's presented frame count and maximum-frames
@@ -173,6 +176,13 @@ struct BootReportInfo {
     uint64_t removal_in_flight_compiles = 0;
     uint64_t removal_ms_since_boot = 0;
     uint64_t removal_compiles_created = 0;
+    // Issue #1223: the COM cache-record counters the boot report's removal
+    // snapshot carried; all zero when the report stated none of them.
+    uint64_t removal_com_created = 0;
+    uint64_t removal_com_reused = 0;
+    uint64_t removal_com_resident = 0;
+    uint64_t removal_com_swept = 0;
+    uint64_t removal_com_ceiling_refused = 0;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.

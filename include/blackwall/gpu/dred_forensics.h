@@ -161,6 +161,15 @@ struct DeviceRemovalSnapshot {
     uint64_t in_flight_compiles = 0;
     uint64_t ms_since_boot = 0;
     uint64_t compiles_created = 0;
+    // Issue #1223: the COM cache-record counters the shim held at that same
+    // first removal. They are the process-wide values the cache-description
+    // stats export also answers, and every one of them is zero when the COM
+    // cache-record path never ran.
+    uint64_t com_created = 0;
+    uint64_t com_reused = 0;
+    uint64_t com_resident = 0;
+    uint64_t com_swept = 0;
+    uint64_t com_ceiling_refused = 0;
 };
 
 void PublishDeviceRemoval(int32_t hresult);
@@ -185,6 +194,62 @@ void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out);
 // Clears the first removal record for a new boot. Called by the runner at boot
 // start and by tests.
 void ResetDeviceRemovalState();
+
+// Issue #1207: the swapchain creation outcome and the first present attempt
+// the d3d12_xs shim observed in this process. The shim publishes the outcome
+// from EnsurePresentSwapChain and the first present attempt from the present
+// path into one page every module of the process maps, named by the process id
+// in the same shape the removal latch page uses. The first creation attempt
+// wins, so a second queue cannot overwrite the outcome the run first observed,
+// and the present-attempt flag only ever moves from false to true. The tokens
+// are short words: "ok" for a created chain, "no-window", "no-factory" or
+// "create-failed" for a refusal and "not-attempted" when nothing was tried.
+enum class SwapchainCreateOutcome : int32_t {
+    kNotAttempted = 0,
+    kCreated = 1,
+    kNoWindow = 2,
+    kNoFactory = 3,
+    kCreateFailed = 4,
+};
+
+const char* SwapchainCreateOutcomeToken(int32_t outcome) noexcept;
+
+struct SwapchainOutcome {
+    bool attempted = false;
+    bool created = false;
+    SwapchainCreateOutcome result = SwapchainCreateOutcome::kNotAttempted;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    bool present_attempted = false;
+};
+
+// Publishes the first swapchain creation outcome. A later publish keeps the
+// first outcome; when the page lock is held the publish is dropped rather than
+// blocking, so a present path never waits on a stalled publisher.
+void PublishSwapchainOutcome(const SwapchainOutcome& outcome);
+
+// Raises the first-present-attempt flag on the same page.
+void PublishSwapchainPresentAttempt();
+
+struct SwapchainOutcomeFixed {
+    // False when the page lock was held at the read; the fields below are then
+    // the defaults and not trustworthy.
+    bool readable = true;
+    bool attempted = false;
+    bool created = false;
+    int32_t result = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    bool present_attempted = false;
+};
+
+void ReadSwapchainOutcomeFixed(SwapchainOutcomeFixed* out);
+
+// Clears the swapchain outcome record for a new boot. Called by the runner at
+// boot start and by tests.
+void ResetSwapchainOutcome();
 
 // The capture as the block of text a log or a crash report carries. The block
 // starts with a `DRED forensics` line, states what the settings objects allowed,

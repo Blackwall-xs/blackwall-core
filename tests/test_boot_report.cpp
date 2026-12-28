@@ -30,6 +30,7 @@
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
@@ -459,6 +460,228 @@ void TestDeviceRemovalBootReportFields() {
     blackwall::gpu::ResetDeviceRemovalState();
 }
 
+// Issue #1223: the COM cache-record counters a first removal carried ride into
+// the boot report and the diagnose report, while an older report without the
+// five keys parses unchanged and leaves every counter at zero.
+void TestDeviceRemovalComCacheCounters() {
+    BootReport report;
+    report.exit_class = BootExitClass::HostFault;
+    report.device_lost = true;
+    report.device_lost_reason = "removed";
+    report.device_removal.present = true;
+    report.device_removal.tracked_gpu_bytes = 0x1000u;
+    report.device_removal.com_created = 11u;
+    report.device_removal.com_reused = 7u;
+    report.device_removal.com_resident = 4u;
+    report.device_removal.com_swept = 2u;
+    report.device_removal.com_ceiling_refused = 1u;
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    SX_REQUIRE(Contains(json, "\"com_created\": 11"));
+    SX_REQUIRE(Contains(json, "\"com_reused\": 7"));
+    SX_REQUIRE(Contains(json, "\"com_resident\": 4"));
+    SX_REQUIRE(Contains(json, "\"com_swept\": 2"));
+    SX_REQUIRE(Contains(json, "\"com_ceiling_refused\": 1"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(parsed.device_removal.present);
+    SX_REQUIRE(parsed.device_removal.com_created == 11u);
+    SX_REQUIRE(parsed.device_removal.com_reused == 7u);
+    SX_REQUIRE(parsed.device_removal.com_resident == 4u);
+    SX_REQUIRE(parsed.device_removal.com_swept == 2u);
+    SX_REQUIRE(parsed.device_removal.com_ceiling_refused == 1u);
+
+    // An older report whose removal object carries none of the new keys parses
+    // unchanged and reads every counter as zero.
+    const char* const kOldReport =
+        "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"host-fault\","
+        "\"device_lost\":true,\"device_lost_reason\":\"removed\","
+        "\"device_removal\":{\"tracked_gpu_bytes\":4096,\"gpu_budget_bytes\":0,"
+        "\"gpu_usage_bytes\":0,\"peak_commit_bytes\":0,\"rss_bytes\":0,"
+        "\"frames_presented\":0,\"in_flight_compiles\":0,\"ms_since_boot\":0,"
+        "\"compiles_created\":0}}";
+    BootReport old_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(kOldReport, &old_parsed, &error));
+    SX_REQUIRE(old_parsed.device_removal.present);
+    SX_REQUIRE(old_parsed.device_removal.tracked_gpu_bytes == 4096u);
+    SX_REQUIRE(old_parsed.device_removal.com_created == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_reused == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_resident == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_swept == 0u);
+    SX_REQUIRE(old_parsed.device_removal.com_ceiling_refused == 0u);
+
+    // The diagnose finding and JSON name the same five counters.
+    blackwall::diagnose::DiagnoseOptions options;
+    options.package = "synthetic";
+    blackwall::diagnose::BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 900;
+    blackwall::diagnose::ArtifactSummary artifacts;
+    artifacts.boot_report = json;
+    const blackwall::diagnose::DiagnoseReport diagnosed =
+        blackwall::diagnose::BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(diagnosed.boot_report.present);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_created == 11u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_reused == 7u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_resident == 4u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_swept == 2u);
+    SX_REQUIRE(diagnosed.boot_report.removal_com_ceiling_refused == 1u);
+    const std::string diagnose_json = blackwall::diagnose::FormatDiagnoseJson(diagnosed);
+    SX_REQUIRE(Contains(diagnose_json, "\"com_created\":11"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_reused\":7"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_resident\":4"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_swept\":2"));
+    SX_REQUIRE(Contains(diagnose_json, "\"com_ceiling_refused\":1"));
+    const std::string diagnose_markdown =
+        blackwall::diagnose::FormatDiagnoseMarkdown(diagnosed);
+    SX_REQUIRE(Contains(diagnose_markdown,
+                        "com_created=11 com_reused=7 com_resident=4 com_swept=2 "
+                        "com_ceiling_refused=1"));
+}
+
+// Issue #1207: the swapchain outcome page feeds the additive `swapchain`
+// object of the boot report. A synthetic refused chain reports its failure
+// token and a not-attempted present, a created chain reports its size, format
+// and first present attempt, and a report with no attempt writes no member.
+void TestBootReportSwapchainOutcome() {
+    BootReport clean = CleanReportFixture();
+    const std::string clean_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(!Contains(clean_json, "swapchain"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(clean_json, &parsed, &error));
+    SX_REQUIRE(!parsed.swapchain.present);
+
+    // The public tokens the report writes for each page result.
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNotAttempted))) ==
+               "not-attempted");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreated))) == "ok");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNoWindow))) ==
+               "no-window");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNoFactory))) ==
+               "no-factory");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreateFailed))) ==
+               "create-failed");
+
+    // A never-attempted outcome leaves the report unchanged.
+    BootReport untouched = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome absent;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&untouched, absent);
+    SX_REQUIRE(!Contains(blackwall::runtime::FormatBootReportJson(untouched), "swapchain"));
+
+    // A synthetic refused swapchain: the failure token and no present attempt.
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcome refused;
+    refused.attempted = true;
+    refused.created = false;
+    refused.result = blackwall::gpu::SwapchainCreateOutcome::kCreateFailed;
+    refused.width = 1920;
+    refused.height = 1080;
+    refused.format = 28;
+    blackwall::gpu::PublishSwapchainOutcome(refused);
+    blackwall::gpu::SwapchainOutcomeFixed page;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(page.readable);
+    SX_REQUIRE(page.attempted);
+    SX_REQUIRE(!page.created);
+    SX_REQUIRE(page.result ==
+               static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreateFailed));
+    SX_REQUIRE(page.width == 1920);
+    SX_REQUIRE(page.height == 1080);
+    SX_REQUIRE(page.format == 28);
+    SX_REQUIRE(!page.present_attempted);
+
+    BootReport refused_report = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome refused_outcome;
+    refused_outcome.present = true;
+    refused_outcome.created = page.created;
+    refused_outcome.result = blackwall::gpu::SwapchainCreateOutcomeToken(page.result);
+    refused_outcome.width = page.width;
+    refused_outcome.height = page.height;
+    refused_outcome.format = page.format;
+    refused_outcome.present_attempted = page.present_attempted;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&refused_report, refused_outcome);
+    const std::string refused_json = blackwall::runtime::FormatBootReportJson(refused_report);
+    SX_REQUIRE(Contains(refused_json, "\"swapchain\": {"));
+    SX_REQUIRE(Contains(refused_json, "\"created\": false"));
+    SX_REQUIRE(Contains(refused_json, "\"result\": \"create-failed\""));
+    SX_REQUIRE(Contains(refused_json, "\"width\": 1920"));
+    SX_REQUIRE(Contains(refused_json, "\"height\": 1080"));
+    SX_REQUIRE(Contains(refused_json, "\"format\": 28"));
+    SX_REQUIRE(Contains(refused_json, "\"present_attempted\": false"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(refused_json, &parsed, &error));
+    SX_REQUIRE(parsed.swapchain.present);
+    SX_REQUIRE(!parsed.swapchain.created);
+    SX_REQUIRE(parsed.swapchain.result == "create-failed");
+    SX_REQUIRE(parsed.swapchain.width == 1920);
+    SX_REQUIRE(parsed.swapchain.height == 1080);
+    SX_REQUIRE(parsed.swapchain.format == 28);
+    SX_REQUIRE(!parsed.swapchain.present_attempted);
+
+    // A later publish keeps the first outcome; a created chain reports its
+    // size and format after a fresh reset, then its first present attempt.
+    blackwall::gpu::PublishSwapchainOutcome(refused);
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(!page.created);
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcome created;
+    created.attempted = true;
+    created.created = true;
+    created.result = blackwall::gpu::SwapchainCreateOutcome::kCreated;
+    created.width = 1280;
+    created.height = 720;
+    created.format = 28;
+    blackwall::gpu::PublishSwapchainOutcome(created);
+    blackwall::gpu::PublishSwapchainPresentAttempt();
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(page.attempted);
+    SX_REQUIRE(page.created);
+    SX_REQUIRE(page.width == 1280);
+    SX_REQUIRE(page.height == 720);
+    SX_REQUIRE(page.format == 28);
+    SX_REQUIRE(page.present_attempted);
+
+    BootReport created_report = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome created_outcome;
+    created_outcome.present = true;
+    created_outcome.created = page.created;
+    created_outcome.result = blackwall::gpu::SwapchainCreateOutcomeToken(page.result);
+    created_outcome.width = page.width;
+    created_outcome.height = page.height;
+    created_outcome.format = page.format;
+    created_outcome.present_attempted = page.present_attempted;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&created_report, created_outcome);
+    const std::string created_json = blackwall::runtime::FormatBootReportJson(created_report);
+    SX_REQUIRE(Contains(created_json, "\"created\": true"));
+    SX_REQUIRE(Contains(created_json, "\"result\": \"ok\""));
+    SX_REQUIRE(Contains(created_json, "\"width\": 1280"));
+    SX_REQUIRE(Contains(created_json, "\"height\": 720"));
+    SX_REQUIRE(Contains(created_json, "\"format\": 28"));
+    SX_REQUIRE(Contains(created_json, "\"present_attempted\": true"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(created_json, &parsed, &error));
+    SX_REQUIRE(parsed.swapchain.present);
+    SX_REQUIRE(parsed.swapchain.created);
+    SX_REQUIRE(parsed.swapchain.result == "ok");
+    SX_REQUIRE(parsed.swapchain.width == 1280);
+    SX_REQUIRE(parsed.swapchain.height == 720);
+    SX_REQUIRE(parsed.swapchain.format == 28);
+    SX_REQUIRE(parsed.swapchain.present_attempted);
+
+    // A wrong-typed member is refused like every other known member.
+    const std::string wrong_type = ReplaceOnce(
+        clean_json, "\"device_lost\": false",
+        "\"device_lost\": false,\n  \"swapchain\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "swapchain"));
+    blackwall::gpu::ResetSwapchainOutcome();
+}
+
 #if defined(_WIN32)
 struct ProcessResult {
     bool started = false;
@@ -788,6 +1011,9 @@ void TestCleanSyntheticBootThroughRunner() {
     }
     SX_REQUIRE(saw_inspect);
     SX_REQUIRE(saw_guest);
+    // Issue #1208: a clean run reports its final stage mark.
+    SX_REQUIRE(report.last_stage == "first present");
+    SX_REQUIRE(Contains(text, "\"last_stage\": \"first present\""));
     // No package name, package path, binary directory or guest address.
     SX_REQUIRE(!Contains(text, "default_boot_probe"));
     SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
@@ -1752,6 +1978,9 @@ void TestFaultedSyntheticGuestThroughRunner() {
         if (stage.stage == "map") saw_map = true;
     }
     SX_REQUIRE(saw_map);
+    // Issue #1208: the synthetic guest fault reports the stage reached.
+    SX_REQUIRE(!report.last_stage.empty());
+    SX_REQUIRE(Contains(text, "\"last_stage\":"));
     // Issue #925: the crash path flushes the live evidence session after the
     // crash evidence record is written, naming the crash class and the fault
     // line; the record fails no_fatal_fault naming the crash class.
@@ -1797,6 +2026,8 @@ void TestFaultedSyntheticGuestThroughRunner() {
     SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=no"));
     SX_REQUIRE(child_report.frames.presented == 0);
     SX_REQUIRE(child_report.frames.refused == 0);
+    // Issue #1208: the child path's final stage mark is the bounded wait.
+    SX_REQUIRE(child_report.last_stage == "wait");
     SX_REQUIRE(!Contains(child_text, "fault_probe"));
     SX_REQUIRE(!Contains(child_text, "140000000"));
     SX_REQUIRE(!Contains(child_text, "0x14"));
@@ -3286,11 +3517,54 @@ void TestVersionOutputThroughRunner() {
 
 }  // namespace
 
+// Issue #1208: the last completed boot stage is additive, tolerated absent by
+// the reader and filled from the live mark on the fault path.
+void TestLastStageInBootReport() {
+    BootReport report = CleanReportFixture();
+    report.last_stage = "first state";
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    SX_REQUIRE(Contains(json, "\"last_stage\": \"first state\""));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(parsed.last_stage == "first state");
+
+    // An older document without the member parses unchanged, with the stage
+    // empty, and a wrong type is refused.
+    const std::string older = ReplaceOnce(
+        json, "  \"last_stage\": \"first state\",\n", "");
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(older, &parsed, &error));
+    SX_REQUIRE(parsed.last_stage.empty());
+    const std::string wrong_type =
+        ReplaceOnce(json, "\"last_stage\": \"first state\"", "\"last_stage\": 7");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "last_stage"));
+
+    // The live mark reaches the report the crash observer writes.
+    const std::string path = TempPath("blackwall_boot_report_last_stage.json");
+    std::remove(path.c_str());
+    BootReport armed = CleanReportFixture();
+    blackwall::SetBootTraceStage("guest");
+    SX_REQUIRE(blackwall::CurrentBootTraceStage() == "guest");
+    blackwall::runtime::ArmBootReportForFault(path, armed);
+    blackwall::runtime::BootReportCrashObserver(CrashFaultInfo{0xC0000005u,
+                                                              blackwall::kGuestBase + 0x11u});
+    BootReport loaded;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(path), &loaded, &error));
+    SX_REQUIRE(loaded.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(loaded.last_stage == "guest");
+    blackwall::SetBootTraceStage("");
+    std::remove(path.c_str());
+}
+
 int main() {
     TestCleanReportRoundTrip();
+    TestLastStageInBootReport();
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();
+    TestDeviceRemovalComCacheCounters();
+    TestBootReportSwapchainOutcome();
     TestBuildIdentityInBootReport();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();

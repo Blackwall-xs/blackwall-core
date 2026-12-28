@@ -296,6 +296,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Issue #837: clear the first-removal record for a new boot so a removal
     // left by an earlier BootPackage call in this process cannot leak in.
     gpu::ResetDeviceRemovalState();
+    // Issue #1207: clear the swapchain outcome record for the same reason.
+    gpu::ResetSwapchainOutcome();
 
     // Issue #1015: drop any live run-evidence session an earlier in-process
     // boot armed so this boot's switches re-arm a fresh session instead of
@@ -306,6 +308,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Issue #1237: a fresh boot starts in the boot phase; each stage timer
     // moves the phase the pre-first-frame window status shows.
     runtime::SetBootStatusPhase(runtime::BootStatusPhase::Boot);
+    // Issue #1208: a fresh boot starts with no stage mark so an earlier
+    // in-process boot's last stage never leaks into this report.
+    SetBootTraceStage("");
 
     // Issue #1015: one atomic latch coordinates the two terminating paths (the
     // frame-stall watchdog hook and the off-thread frame-cap monitor) and the
@@ -318,6 +323,22 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                                           std::memory_order_acq_rel);
     };
     (void)claim_process_exit;
+    // Issue #1207: folds the swapchain outcome the shim published into the
+    // report; a run that never attempted a swapchain leaves the member absent.
+    const auto collect_swapchain_outcome = [&]() {
+        gpu::SwapchainOutcomeFixed chain;
+        gpu::ReadSwapchainOutcomeFixed(&chain);
+        if (!chain.readable || !chain.attempted) return;
+        runtime::BootSwapchainOutcome outcome;
+        outcome.present = true;
+        outcome.created = chain.created;
+        outcome.result = gpu::SwapchainCreateOutcomeToken(chain.result);
+        outcome.width = chain.width;
+        outcome.height = chain.height;
+        outcome.format = chain.format;
+        outcome.present_attempted = chain.present_attempted;
+        runtime::ApplyBootSwapchainOutcome(&last_boot_report_, outcome);
+    };
 
 #if defined(_WIN32)
     // Issue #1015: the native entry path changes the working directory to the
@@ -410,6 +431,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         StageTimer(runtime::BootReport* r, const char* s)
             : report(r), stage(s), started(BootClock::now()) {
             runtime::SetBootStatusPhase(runtime::BootStatusPhaseFromName(s));
+            // Issue #1208: the stage reached is the mark the report carries if
+            // the boot leaves before the next stage starts.
+            if (report != nullptr && stage != nullptr) report->last_stage = stage;
+            SetBootTraceStage(s);
         }
         void Stop() {
             if (stopped) return;
@@ -431,6 +456,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         void Finish() {
             if (!wanted || written || report == nullptr || status == nullptr) return;
             written = true;
+            // Issue #1208: the live mark is the most recent stage the run
+            // reached, including the shim's first state and first present.
+            const std::string live_stage = CurrentBootTraceStage();
+            if (!live_stage.empty()) report->last_stage = live_stage;
             runtime::DisarmBootReportForFault();
             *status = runtime::WriteBootReportJson(path, *report);
             if (!status->ok()) {
@@ -1543,6 +1572,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                     runtime::FrameStallExitFrameCounts();
                 last_boot_report_.frames = stall_frames;
                 last_boot_report_.exit_class = runtime::BootExitClass::Stall;
+                collect_swapchain_outcome();
                 // Issue #759: the watchdog's controlled exit is a clean exit
                 // for the marker, so it deletes it.
                 finalize_terminated_exit(kRunEvidenceExitStall, stall_frames.presented,
@@ -1661,6 +1691,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                             last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
                             const runtime::BootFrameCounts counts = QueryShimFrameCounts();
                             last_boot_report_.frames = counts;
+                            collect_swapchain_outcome();
                             finalize_terminated_exit(kRunEvidenceExitDeviceLost, counts.presented,
                                                      nullptr, true);
                             vfs::UnmapPackageDrive();
@@ -1679,6 +1710,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                             last_boot_report_.device_lost = true;
                             last_boot_report_.device_lost_reason = "removed";
                         }
+                        collect_swapchain_outcome();
                         finalize_terminated_exit(kRunEvidenceExitClean, stats.FramesPresented,
                                                  "clean exit");
                         // Release the package drive mapping before terminating:
@@ -1848,8 +1880,16 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             removal_snapshot.in_flight_compiles = removal.snapshot.in_flight_compiles;
             removal_snapshot.ms_since_boot = removal.snapshot.ms_since_boot;
             removal_snapshot.compiles_created = removal.snapshot.compiles_created;
+            removal_snapshot.com_created = removal.snapshot.com_created;
+            removal_snapshot.com_reused = removal.snapshot.com_reused;
+            removal_snapshot.com_resident = removal.snapshot.com_resident;
+            removal_snapshot.com_swept = removal.snapshot.com_swept;
+            removal_snapshot.com_ceiling_refused = removal.snapshot.com_ceiling_refused;
             runtime::ApplyBootDeviceRemovalSnapshot(&last_boot_report_, removal_snapshot);
         }
+        // Issue #1207: the swapchain outcome and first present attempt the
+        // shim published into the shared page ride along into the report.
+        collect_swapchain_outcome();
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
             last_boot_report_.device_lost = true;
             if (last_boot_report_.device_lost_reason == "none") {
@@ -1911,7 +1951,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                 " ms_since_boot=" +
                                 std::to_string(snapshot.ms_since_boot) +
                                 " compiles_created=" +
-                                std::to_string(snapshot.compiles_created) + ")";
+                                std::to_string(snapshot.compiles_created) +
+                                " com_created=" +
+                                std::to_string(snapshot.com_created) +
+                                " com_reused=" +
+                                std::to_string(snapshot.com_reused) +
+                                " com_resident=" +
+                                std::to_string(snapshot.com_resident) +
+                                " com_swept=" +
+                                std::to_string(snapshot.com_swept) +
+                                " com_ceiling_refused=" +
+                                std::to_string(snapshot.com_ceiling_refused) + ")";
             }
             return Status::Error(StatusCode::DeviceError, removal_line);
         }

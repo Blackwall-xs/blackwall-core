@@ -71,6 +71,7 @@
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/boot_status.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -2386,7 +2387,12 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     if (presented) blackwall::runtime::FrameStallNotePresented();
     // Issue #1109: the same one relaxed increment counts the presented frame
     // for the memory and frame snapshot the first device removal publishes.
-    if (presented) g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
+    if (presented) {
+        // Issue #1208: the first presented frame is a boot stage mark.
+        if (g_frames_presented_total.fetch_add(1, std::memory_order_relaxed) == 0) {
+            blackwall::SetBootTraceStage("first present");
+        }
+    }
     // Issue #747: a refused present is published to the child-process run-state
     // page. A presented frame is published by InputEvidenceNotePresentedFrame on
     // the present paths that call it, and by the queue present path directly.
@@ -6672,6 +6678,14 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
     return gate;
 }
 
+// Issue #1223: the process-wide COM cache-record counters, defined beside the
+// cache-description stats export below and read here into the removal snapshot.
+extern std::atomic<uint64_t> g_com_record_created;
+extern std::atomic<uint64_t> g_com_record_reused;
+extern std::atomic<uint64_t> g_com_record_resident;
+extern std::atomic<uint64_t> g_com_record_swept;
+extern std::atomic<uint64_t> g_com_record_ceiling_refused;
+
 // Issue #1109: the memory and frame snapshot the first removal publishes. Every
 // figure is read without allocating; the removal record's own publish uses a
 // try-lock on its page. A figure the host does not answer stays zero.
@@ -6684,6 +6698,15 @@ blackwall::gpu::DeviceRemovalSnapshot CaptureDeviceRemovalSnapshot(ID3D12Device*
     snapshot.frames_presented = g_frames_presented_total.load(std::memory_order_relaxed);
     snapshot.in_flight_compiles = DriverCompileGate().in_flight_fast();
     snapshot.compiles_created = DriverCompileGate().acquisitions_fast();
+    // Issue #1223: the COM cache-record counters at the same moment. With the
+    // path unarmed they are all zero, which is the same zero-default the
+    // snapshot reports when the page was never written.
+    snapshot.com_created = g_com_record_created.load(std::memory_order_relaxed);
+    snapshot.com_reused = g_com_record_reused.load(std::memory_order_relaxed);
+    snapshot.com_resident = g_com_record_resident.load(std::memory_order_relaxed);
+    snapshot.com_swept = g_com_record_swept.load(std::memory_order_relaxed);
+    snapshot.com_ceiling_refused =
+        g_com_record_ceiling_refused.load(std::memory_order_relaxed);
 #if defined(_WIN32)
     // Milliseconds since the host booted, the clock the memory telemetry and
     // the log timestamps share.
@@ -19604,6 +19627,9 @@ struct XboxD3D12CommandQueueProxy {
     UINT swap_h = 0;
     DXGI_FORMAT swap_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     bool present_init_attempted = false;
+    // Issue #1207: the first present attempt is noted on the swapchain outcome
+    // page once per queue.
+    bool present_attempt_published = false;
     // F35: the chain presents in HDR10 (PQ over Rec.2020) when the title asked
     // for it and the back buffer is 10-bit.
     bool swap_hdr10 = false;
@@ -21569,17 +21595,38 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     if (!obj || obj->present_init_attempted || !obj->pc_device || !obj->pc_queue) return;
     obj->present_init_attempted = true;
 
-    StartPresentWindow(obj);
-    if (!obj->present_hwnd) return;
+    // Issue #1207: the requested extent and format ride with every outcome, so
+    // a refused chain still names the size it asked for in the boot report.
+    const UINT requested_w = (w > 0) ? w : 1920;
+    const UINT requested_h = (h > 0) ? h : 1080;
+    const DXGI_FORMAT requested_fmt = NormalizeSwapChainFormat(src_fmt);
+    const auto publish_outcome = [&](bool created,
+                                     blackwall::gpu::SwapchainCreateOutcome result) {
+        blackwall::gpu::SwapchainOutcome outcome;
+        outcome.attempted = true;
+        outcome.created = created;
+        outcome.result = result;
+        outcome.width = static_cast<uint32_t>(requested_w);
+        outcome.height = static_cast<uint32_t>(requested_h);
+        outcome.format = static_cast<uint32_t>(requested_fmt);
+        blackwall::gpu::PublishSwapchainOutcome(outcome);
+    };
 
-    IDXGIFactory4* factory = nullptr;
-    if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+    StartPresentWindow(obj);
+    if (!obj->present_hwnd) {
+        publish_outcome(false, blackwall::gpu::SwapchainCreateOutcome::kNoWindow);
         return;
     }
 
-    obj->swap_w = (w > 0) ? w : 1920;
-    obj->swap_h = (h > 0) ? h : 1080;
-    obj->swap_fmt = NormalizeSwapChainFormat(src_fmt);
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+        publish_outcome(false, blackwall::gpu::SwapchainCreateOutcome::kNoFactory);
+        return;
+    }
+
+    obj->swap_w = requested_w;
+    obj->swap_h = requested_h;
+    obj->swap_fmt = requested_fmt;
 
     DXGI_SWAP_CHAIN_DESC1 sc_desc = {};
     sc_desc.Width = obj->swap_w;
@@ -21604,12 +21651,18 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     factory->MakeWindowAssociation(obj->present_hwnd, DXGI_MWA_NO_ALT_ENTER);
     factory->Release();
     if (FAILED(hr) || !sc1) {
+        publish_outcome(false, blackwall::gpu::SwapchainCreateOutcome::kCreateFailed);
         std::cerr << "[Blackwall][d3d12_xs] CreateSwapChainForHwnd failed hr=0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
         return;
     }
     sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&obj->swapchain));
     sc1->Release();
+    if (obj->swapchain != nullptr) {
+        publish_outcome(true, blackwall::gpu::SwapchainCreateOutcome::kCreated);
+    } else {
+        publish_outcome(false, blackwall::gpu::SwapchainCreateOutcome::kCreateFailed);
+    }
     if (obj->swap_hdr10 && obj->swapchain != nullptr) {
         const HRESULT cs_hr =
             obj->swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
@@ -22060,6 +22113,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                 if (SUCCEEDED(obj->present_list->Close())) {
                     ID3D12CommandList* lists[] = {obj->present_list};
                     obj->pc_queue->ExecuteCommandLists(1, lists);
+                    // Issue #1207: note the first present attempt on the
+                    // swapchain outcome page the boot report reads.
+                    if (!obj->present_attempt_published) {
+                        obj->present_attempt_published = true;
+                        blackwall::gpu::PublishSwapchainPresentAttempt();
+                    }
                     HRESULT present_hr = obj->swapchain->Present(0, 0);
                     if (present_hr != S_OK) {
                         // A present the output did not take is counted as a frame
@@ -29975,7 +30034,10 @@ intptr_t CreatePipelineStateCacheDescBody(
             // A reuse hit created no state, so the created counter must not
             // move; the rule lives in the device-free classifier.
             if (counts.created) {
-                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+                // Issue #1208: the first pipeline state created is a stage mark.
+                if (g_pso_cache_created.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    blackwall::SetBootTraceStage("first state");
+                }
             }
             if (TraceEnabled() && counts.reused) {
                 char detail[56] = {};
@@ -30385,7 +30447,10 @@ intptr_t CreatePipelineStateCacheDescBody(
     const blackwall::gpu::CacheDescRecordCounts counts =
         blackwall::gpu::ClassifyCacheDescRecordAnswer(hr == 0, false, !has_pixel_stage);
     if (counts.created) {
-        g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        // Issue #1208: the first pipeline state created is a stage mark.
+        if (g_pso_cache_created.fetch_add(1, std::memory_order_relaxed) == 0) {
+            blackwall::SetBootTraceStage("first state");
+        }
         if (counts.depth_only) {
             g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
         }
@@ -32864,7 +32929,10 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
     blackwall::runtime::FrameStallNotePresented();
     // Issue #1109: and the removal snapshot's presented frame count.
-    g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
+    // Issue #1208: the first presented frame is a boot stage mark.
+    if (g_frames_presented_total.fetch_add(1, std::memory_order_relaxed) == 0) {
+        blackwall::SetBootTraceStage("first present");
+    }
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
