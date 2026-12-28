@@ -29777,98 +29777,6 @@ intptr_t CreatePipelineStateCacheDescBody(
     } else {
         g_pso_cache_fx_defaulted.fetch_add(1, std::memory_order_relaxed);
     }
-    // Issue #1235: the record's pre-translation key. On the armed COM
-    // cache-record path a repeated record is admitted and answered here from
-    // the held proxy before any block is translated, any host description is
-    // built or any proxy or kept description is allocated: only the block scan,
-    // the metadata copy, the fixed-function decode and the digests below run.
-    // A created record is admitted under this same record key and handed to
-    // the creation path as its pre-admission, so the reuse lookup and the store
-    // name one record. With both COM cache-record switches off nothing here
-    // runs. Issue #1241: the key folds only the stable identity fields (the
-    // root signature digest, the stage-slot code digests, and the decodable
-    // fixed-function shape), not the two leading structure blocks, the copied
-    // metadata or the record size word: the console cache walker rewrites
-    // those between repeated requests for one record, so folding them made
-    // every early admission miss in round 55H and 55I.
-    ComRecordPreAdmission com_pre_admission;
-    struct CacheDescRecordAdmission {
-        XboxD3D12DeviceProxy* device = nullptr;
-        uint64_t key = 0;
-        bool live = false;
-        ~CacheDescRecordAdmission() {
-            if (!live) return;
-            device->com_pso_record.Rollback(key);
-            ComRecordCountSub(g_com_record_created, 1);
-            ComRecordCountSub(g_com_record_resident, 1);
-        }
-    } cache_desc_admission{obj, 0, false};
-    if (ComPsoCacheRecordArmed()) {
-        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
-        record_key_inputs.root_signature_digest = root_sig_contract;
-        // Issue #1241: only the stage-slot blocks name the record's identity;
-        // the two leading structure blocks vary between repeated requests.
-        uint32_t stage_block_count = 0;
-        for (uint32_t i = 0;
-             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
-            if (blocks[i].structure) continue;
-            record_key_inputs.code_digests[stage_block_count] = blackwall::HashShaderBytes(
-                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
-            record_key_inputs.code_sizes[stage_block_count] =
-                static_cast<uint64_t>(blocks[i].size);
-            ++stage_block_count;
-        }
-        record_key_inputs.block_count = stage_block_count;
-        record_key_inputs.render_target_count = cache_fx.num_render_targets;
-        for (uint32_t i = 0; i < 8u; ++i) {
-            record_key_inputs.rtv_formats[i] = cache_fx.rtv_formats[i];
-        }
-        record_key_inputs.dsv_format = cache_fx.dsv_format;
-        record_key_inputs.sample_count = cache_fx.sample_count;
-        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
-        XboxD3D12SimpleObjectProxy* held = nullptr;
-        // The chain role is not known before the stages are translated; the
-        // early admission names the plain graphics role. Issue #1225: this is a
-        // cache-desc record call, counted toward the record call ceiling.
-        bool refused_by_record_ceiling = false;
-        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
-            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held,
-            /*record_call=*/true, &refused_by_record_ceiling);
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
-            held != nullptr) {
-            *out = held;
-            const blackwall::gpu::CacheDescRecordCounts counts =
-                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
-            // A reuse hit created no state, so the created counter must not
-            // move; the rule lives in the device-free classifier.
-            if (counts.created) {
-                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (TraceEnabled() && counts.reused) {
-                char detail[56] = {};
-                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
-                              record_size);
-                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
-            }
-            return 0;
-        }
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
-            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
-            if (TraceEnabled()) {
-                CacheRecordRefused(seen, pDesc, record_size,
-                                   refused_by_record_ceiling ? "record call ceiling reached"
-                                                             : "created ceiling reached",
-                                   static_cast<uint32_t>(E_OUTOFMEMORY));
-            }
-            return static_cast<intptr_t>(E_OUTOFMEMORY);
-        }
-        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
-            cache_desc_admission.key = record_key;
-            cache_desc_admission.live = true;
-            com_pre_admission.key = record_key;
-            com_pre_admission.created = true;
-        }
-    }
     // The record's second block is its input-signature blob: it names the
     // vertex attributes the vertex stage reads through the console's vertex
     // fetch, which the console hands the program outside the root signature
@@ -29964,6 +29872,136 @@ intptr_t CreatePipelineStateCacheDescBody(
         desc.InputLayout.pInputElementDescs = cache_input_elements.data();
         desc.InputLayout.NumElements = static_cast<UINT>(cache_input_elements.size());
     }
+
+    // Issue #1261: decode each stage block's metadata before the early key so
+    // its decoded shape (root layout, used tables and stage signature) is part
+    // of the reuse identity. This is the same decode the translation pass uses;
+    // a block whose metadata refuses keeps the fallback and folds as zero.
+    for (uint32_t i = 0; i < block_count && i < 2 + kCacheDescSlotCount; ++i) {
+        if (blocks[i].metadata == nullptr) continue;
+        const blackwall::Status decoded = blackwall::DecodePipelineCacheStageMetadata(
+            blocks[i].metadata, blocks[i].metadata_size, stage_meta[i]);
+        if (decoded.ok()) {
+            stage_meta_valid[i] = true;
+        } else if (TraceEnabled()) {
+            static std::atomic<uint32_t> s_meta_logged{0};
+            if (s_meta_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                blackwall::gdk::LogDeviceCallTraceNoThrow(
+                    stderr,
+                    "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) metadata was "
+                    "refused: %s\n",
+                    i, blocks[i].metadata_size,
+                    decoded.message.empty() ? "unknown reason" : decoded.message.c_str());
+            }
+            CacheRefusedBlockDump(seen, pDesc, i, blocks[i].metadata_size,
+                                  blocks[i].metadata, "refused-meta", nullptr, 0u);
+        }
+    }
+    // Issue #1235: the record's pre-translation key. On the armed COM
+    // cache-record path a repeated record is admitted and answered here from
+    // the held proxy before any block is translated, any host description is
+    // built or any proxy or kept description is allocated: only the block scan,
+    // the metadata copy, the fixed-function decode, the input-signature decode,
+    // the metadata decode and the shape digests below run. A created record is
+    // admitted under this same record key and handed to the creation path as
+    // its pre-admission, so the reuse lookup and the store name one record.
+    // With both COM cache-record switches off nothing here runs. Issue #1241:
+    // the key excludes the two leading structure blocks, the copied metadata
+    // bytes and the record size word, because the console cache walker rewrites
+    // them between repeated requests for one record. Issue #1261: the key folds
+    // the decoded fixed-function state, the decoded input signature and each
+    // stage block's decoded metadata shape, so records whose decoded states
+    // differ never collide into one held proxy while a repeated record whose
+    // raw structure bytes moved still reuses.
+    ComRecordPreAdmission com_pre_admission;
+    struct CacheDescRecordAdmission {
+        XboxD3D12DeviceProxy* device = nullptr;
+        uint64_t key = 0;
+        bool live = false;
+        ~CacheDescRecordAdmission() {
+            if (!live) return;
+            device->com_pso_record.Rollback(key);
+            ComRecordCountSub(g_com_record_created, 1);
+            ComRecordCountSub(g_com_record_resident, 1);
+        }
+    } cache_desc_admission{obj, 0, false};
+    if (ComPsoCacheRecordArmed()) {
+        blackwall::gpu::ComCacheDescKeyInputs record_key_inputs{};
+        record_key_inputs.root_signature_digest = root_sig_contract;
+        // Issue #1261: the decoded state inputs join the key, so records whose
+        // blend, rasterizer, depth-stencil, topology, vertex layout or stage
+        // metadata differ never share a held proxy.
+        record_key_inputs.fixed_function_digest =
+            blackwall::HashCacheFixedFunctionShape(cache_fx);
+        record_key_inputs.input_signature_digest =
+            blackwall::HashCacheInputSignatureShape(cache_inputs);
+        // Issue #1241: only the stage-slot blocks name the record's identity;
+        // the two leading structure blocks vary between repeated requests.
+        uint32_t stage_block_count = 0;
+        for (uint32_t i = 0;
+             i < block_count && i < blackwall::gpu::kComCacheDescMaxBlocks; ++i) {
+            if (blocks[i].structure) continue;
+            record_key_inputs.code_digests[stage_block_count] = blackwall::HashShaderBytes(
+                reinterpret_cast<const uint8_t*>(blocks[i].code), blocks[i].size);
+            record_key_inputs.code_sizes[stage_block_count] =
+                static_cast<uint64_t>(blocks[i].size);
+            record_key_inputs.stage_metadata_digests[stage_block_count] =
+                stage_meta_valid[i]
+                    ? blackwall::HashCacheStageMetadataShape(stage_meta[i])
+                    : 0u;
+            ++stage_block_count;
+        }
+        record_key_inputs.block_count = stage_block_count;
+        record_key_inputs.render_target_count = cache_fx.num_render_targets;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            record_key_inputs.rtv_formats[i] = cache_fx.rtv_formats[i];
+        }
+        record_key_inputs.dsv_format = cache_fx.dsv_format;
+        record_key_inputs.sample_count = cache_fx.sample_count;
+        const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
+        XboxD3D12SimpleObjectProxy* held = nullptr;
+        // The chain role is not known before the stages are translated; the
+        // early admission names the plain graphics role. Issue #1225: this is a
+        // cache-desc record call, counted toward the record call ceiling.
+        bool refused_by_record_ceiling = false;
+        const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
+            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held,
+            /*record_call=*/true, &refused_by_record_ceiling);
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
+            held != nullptr) {
+            *out = held;
+            const blackwall::gpu::CacheDescRecordCounts counts =
+                blackwall::gpu::ClassifyCacheDescRecordAnswer(true, true, false);
+            // A reuse hit created no state, so the created counter must not
+            // move; the rule lives in the device-free classifier.
+            if (counts.created) {
+                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (TraceEnabled() && counts.reused) {
+                char detail[56] = {};
+                std::snprintf(detail, sizeof(detail), "rec#%u sz%zu reused", seen,
+                              record_size);
+                blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
+            }
+            return 0;
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+            g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                CacheRecordRefused(seen, pDesc, record_size,
+                                   refused_by_record_ceiling ? "record call ceiling reached"
+                                                             : "created ceiling reached",
+                                   static_cast<uint32_t>(E_OUTOFMEMORY));
+            }
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kCreate) {
+            cache_desc_admission.key = record_key;
+            cache_desc_admission.live = true;
+            com_pre_admission.key = record_key;
+            com_pre_admission.created = true;
+        }
+    }
     for (uint32_t i = 0; i < block_count; ++i) {
         // The blocks the record's structure decoders consumed are not stage
         // programs: the input-signature blob is the vertex-attribute list and
@@ -29974,30 +30012,13 @@ intptr_t CreatePipelineStateCacheDescBody(
             continue;
         }
         uint64_t lift_contract = root_sig_contract ^ cache_input_hash;
-        if (blocks[i].metadata != nullptr) {
-            const blackwall::Status decoded = blackwall::DecodePipelineCacheStageMetadata(
-                blocks[i].metadata, blocks[i].metadata_size, stage_meta[i]);
-            if (decoded.ok()) {
-                stage_meta_valid[i] = true;
-                stage_meta[i].inputs = cache_inputs;
-                // The contract folds what the lift reads: the signature, the
-                // input-signature blob and the stage's own rows.
-                lift_contract = lift_contract ^
-                                blackwall::HashShaderBytes(blocks[i].metadata,
-                                                           blocks[i].metadata_size);
-            } else if (TraceEnabled()) {
-                static std::atomic<uint32_t> s_meta_logged{0};
-                if (s_meta_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    blackwall::gdk::LogDeviceCallTraceNoThrow(
-                        stderr,
-                        "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) metadata was "
-                        "refused: %s\n",
-                        i, blocks[i].metadata_size,
-                        decoded.message.empty() ? "unknown reason" : decoded.message.c_str());
-                }
-                CacheRefusedBlockDump(seen, pDesc, i, blocks[i].metadata_size,
-                                      blocks[i].metadata, "refused-meta", nullptr, 0u);
-            }
+        if (blocks[i].metadata != nullptr && stage_meta_valid[i]) {
+            stage_meta[i].inputs = cache_inputs;
+            // The contract folds what the lift reads: the signature, the
+            // input-signature blob and the stage's own rows.
+            lift_contract = lift_contract ^
+                            blackwall::HashShaderBytes(blocks[i].metadata,
+                                                       blocks[i].metadata_size);
         }
         const blackwall::Status st = TranslateComShaderStage(
             obj, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size, translated[i],

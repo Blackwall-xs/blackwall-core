@@ -5433,7 +5433,13 @@ uint64_t ComCacheDescRecordKey(const ComCacheDescKeyInputs& inputs) {
     for (uint32_t i = 0; i < count; ++i) {
         digest = ComKeyFold(digest, inputs.code_digests[i]);
         digest = ComKeyFold(digest, inputs.code_sizes[i]);
+        digest = ComKeyFold(digest, inputs.stage_metadata_digests[i]);
     }
+    // Issue #1261: fold the decoded state inputs, not only the raw stage code
+    // and the render-target shape, so distinct blend, rasterizer, depth-stencil,
+    // topology, input-layout or metadata states never collide on one key.
+    digest = ComKeyFold(digest, inputs.fixed_function_digest);
+    digest = ComKeyFold(digest, inputs.input_signature_digest);
     digest = ComKeyFold(digest, inputs.render_target_count);
     const uint32_t targets =
         inputs.render_target_count < 8u ? inputs.render_target_count : 8u;
