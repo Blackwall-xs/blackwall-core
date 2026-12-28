@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "blackwall/core/thread_placement.h"
@@ -91,5 +92,148 @@ std::string PrioritySummary(PriorityMode mode, WorkerScaling scaling,
 // Reads the demand switch `BLACKWALL_THREAD_PRIORITY=demand`. Any other value
 // (or unset) answers Default: demand is opt-in, not on by default.
 PriorityMode PriorityDemandFromEnvironment();
+
+// ---------------------------------------------------------------------------
+// Issue #1205: the title thread priority ceiling
+// ---------------------------------------------------------------------------
+// A title that raises its own job threads above normal can starve the runner's
+// frame-submitting and translation threads on the small and hybrid hosts most
+// users own. The classifier below is pure over the two host facts the ceiling
+// needs: the logical processor count and the number of distinct efficiency
+// classes the host reports. Small and hybrid hosts clamp title threads to the
+// normal class ceiling; a large uniform host leaves them alone.
+
+// Priority values matching the Windows THREAD_PRIORITY_* constants, kept as
+// plain integers so the classifier and ceiling are device-free and portable.
+inline constexpr int kThreadPriorityIdle = -15;
+inline constexpr int kThreadPriorityLowest = -2;
+inline constexpr int kThreadPriorityBelowNormal = -1;
+inline constexpr int kThreadPriorityNormal = 0;
+inline constexpr int kThreadPriorityAboveNormal = 1;
+inline constexpr int kThreadPriorityHighest = 2;
+inline constexpr int kThreadPriorityTimeCritical = 15;
+
+// Hosts with at most this many logical processors are the small class. Twelve
+// logical processors (a 6-core SMT or 12-core single-thread host) is still
+// small; the console class of host shapes leaves room for only a few threads
+// above normal before the frame thread is starved.
+inline constexpr uint32_t kSmallHostMaxLogicalProcessors = 16;
+// Two or more distinct efficiency classes means the host mixes core kinds.
+inline constexpr uint32_t kHybridHostMinEfficiencyClasses = 2;
+
+enum class HostPriorityClass : uint8_t {
+    Small = 0,
+    LargeUniform = 1,
+    Hybrid = 2,
+};
+
+// "small", "large-uniform" or "hybrid".
+const char* HostPriorityClassName(HostPriorityClass host_class) noexcept;
+
+// Pure host classifier: a host reporting two or more efficiency classes is
+// hybrid; otherwise a host with at most kSmallHostMaxLogicalProcessors logical
+// processors is small; anything else is large and uniform. Zero logical
+// processors (unknown) stays large and uniform so an unreadable host is never
+// clamped.
+HostPriorityClass ClassifyHostPriorityClass(uint32_t logical_processors,
+                                            uint32_t distinct_efficiency_classes) noexcept;
+
+// The priority ceiling for a host class: normal on small and hybrid hosts,
+// no ceiling (time critical) on a large uniform host.
+int PriorityCeilingForHostClass(HostPriorityClass host_class) noexcept;
+bool HostClassClampsTitlePriority(HostPriorityClass host_class) noexcept;
+
+struct HostPriorityProfile {
+    uint32_t logical_processors = 0;
+    uint32_t distinct_efficiency_classes = 1;
+    HostPriorityClass host_class = HostPriorityClass::LargeUniform;
+};
+
+// Pure profile from the two host facts.
+HostPriorityProfile ClassifyHostPriorityProfile(uint32_t logical_processors,
+                                                uint32_t distinct_efficiency_classes) noexcept;
+// Reads the host topology once; the host's cores do not change under a run.
+HostPriorityProfile QueryHostPriorityProfile();
+
+// The BLACKWALL_THREAD_PRIORITY_CEILING switch: auto (default), on or off,
+// case-insensitive. Unset, empty or any other value is auto.
+enum class ThreadPriorityCeilingMode : uint8_t {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+};
+inline constexpr std::string_view kThreadPriorityCeilingEnvVar =
+    "BLACKWALL_THREAD_PRIORITY_CEILING";
+
+const char* ThreadPriorityCeilingModeName(ThreadPriorityCeilingMode mode) noexcept;
+ThreadPriorityCeilingMode ThreadPriorityCeilingModeFromValue(const char* value);
+ThreadPriorityCeilingMode ThreadPriorityCeilingModeFromEnvironment();
+
+// The resolved ceiling of one run. Auto clamps on small and hybrid hosts, on
+// clamps on any host and off never clamps.
+struct PriorityCeiling {
+    ThreadPriorityCeilingMode mode = ThreadPriorityCeilingMode::Auto;
+    HostPriorityClass host_class = HostPriorityClass::LargeUniform;
+    bool clamps = false;
+    int ceiling = kThreadPriorityTimeCritical;
+};
+
+PriorityCeiling DerivePriorityCeiling(ThreadPriorityCeilingMode mode,
+                                      const HostPriorityProfile& host) noexcept;
+
+// Lower `priority` to `ceiling` when it sits above it.
+int ClampPriorityToCeiling(int priority, int ceiling) noexcept;
+
+struct TitleThreadPriorityClampDecision {
+    bool clamp = false;
+    bool exempt_runner_raised = false;
+    bool exempt_recording = false;
+    int before = kThreadPriorityNormal;
+    int after = kThreadPriorityNormal;
+};
+
+// Pure clamp decision for one thread. A thread the runner itself raised is
+// never lowered, a recording thread is exempt, and a priority at or below the
+// ceiling is left untouched.
+TitleThreadPriorityClampDecision DecideTitleThreadPriorityClamp(
+    int current_priority, const PriorityCeiling& ceiling, bool runner_raised,
+    bool recording_thread) noexcept;
+
+// One bounded log line for a clamp.
+std::string FormatTitleThreadPriorityClampLine(
+    uint32_t thread_id, const PriorityCeiling& ceiling,
+    const TitleThreadPriorityClampDecision& decision);
+
+struct TitleThreadPriorityClampStats {
+    uint64_t considered = 0;
+    uint64_t clamped = 0;
+    uint64_t unchanged = 0;
+    uint64_t exempt_runner_raised = 0;
+    uint64_t exempt_recording = 0;
+    uint64_t failed = 0;
+};
+
+TitleThreadPriorityClampStats TitleThreadPriorityClampStatsSnapshot() noexcept;
+void ResetTitleThreadPriorityClampStatsForTest() noexcept;
+
+// The runner's own raised-thread registry and the recording-thread exemption.
+// The title attach callback consults both before it ever writes a priority.
+void NoteRunnerRaisedThread(uint32_t thread_id) noexcept;
+void MarkCurrentThreadRaisedByRunner() noexcept;
+bool ThreadPriorityRaisedByRunner(uint32_t thread_id) noexcept;
+void MarkCurrentThreadAsRecording() noexcept;
+void NoteRecordingThread(uint32_t thread_id) noexcept;
+bool ThreadPriorityIsRecording(uint32_t thread_id) noexcept;
+bool ThreadNameMarksRecording(const char* name) noexcept;
+
+// Reads the calling thread's priority, applies the class ceiling once, counts
+// the clamp and writes one bounded [Blackwall][title-priority] line.
+bool ApplyTitleThreadPriorityCeilingToCurrentThread();
+
+// Query and set the calling thread's priority; false when the platform has no
+// priority control.
+bool QueryCurrentThreadPriority(int* out_priority) noexcept;
+bool SetCurrentThreadPriority(int priority) noexcept;
+uint32_t CurrentThreadIdForPriorityCeiling() noexcept;
 
 }  // namespace blackwall

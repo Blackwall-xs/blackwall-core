@@ -96,6 +96,9 @@ public:
     uint32_t efficiency_core_count() const noexcept { return efficiency_cores_; }
     uint32_t ccd_count() const noexcept { return ccds_; }
     uint32_t max_smt_width() const noexcept { return max_smt_width_; }
+    // The number of distinct efficiency classes the host reported. One is a
+    // uniform host; two or more is a hybrid host.
+    uint32_t distinct_efficiency_classes() const noexcept { return distinct_efficiency_classes_; }
     // True when the host reports more than one core class, i.e. the placement
     // can actually prefer a core rather than pick any.
     bool heterogeneous() const noexcept { return heterogeneous_; }
@@ -109,6 +112,7 @@ private:
     uint32_t efficiency_cores_ = 0;
     uint32_t ccds_ = 0;
     uint32_t max_smt_width_ = 1;
+    uint32_t distinct_efficiency_classes_ = 1;
     bool heterogeneous_ = false;
 };
 
