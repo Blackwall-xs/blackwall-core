@@ -27,9 +27,11 @@ constexpr uint8_t kOpcodeMovR64 = 0x8B;
 constexpr uint8_t kSibNoBase = 0x25;
 constexpr size_t kLoadBytes = 9;
 
-uint8_t ModRmFor(int reg) {
+#if defined(_WIN32)
+[[maybe_unused]] uint8_t ModRmFor(int reg) {
     return static_cast<uint8_t>(0x04 | ((reg & 7) << 3));
 }
+#endif
 
 bool IsTlsArrayLoadAt(const uint8_t* code, size_t size, size_t at, uint8_t* target_register) {
     if (at + kLoadBytes > size) {
@@ -49,6 +51,7 @@ bool IsTlsArrayLoadAt(const uint8_t* code, size_t size, size_t at, uint8_t* targ
     return true;
 }
 
+#if defined(_WIN32)
 // The thunk page is generated, not assembled: each thunk keeps every register
 // and the flags the patched `mov` would have left intact, calls the provider
 // once, and writes the pointer it returned into the register the original
@@ -153,7 +156,6 @@ void EmitThunk(Emit* emit, int target, void* provider) {
     emit->Byte(0xC3);  // ret
 }
 
-#if defined(_WIN32)
 // Makes [first, first + size) writable and reports the protection that was in
 // place, so the caller can put it back once the bytes are written.
 bool MakeWritable(void* first, size_t size, DWORD* saved) {

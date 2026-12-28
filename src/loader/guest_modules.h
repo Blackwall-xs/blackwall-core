@@ -99,6 +99,7 @@ bool DescribeModuleFixed(const void* address, FixedModuleDescription* out);
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol);
 
+#if defined(_WIN32)
 // Guest window-title overrides so a guest-created or guest-updated host window
 // displays Blackwall's own title instead of the guest's internal window name.
 HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name,
@@ -106,6 +107,7 @@ HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR win
                                  HWND parent, HMENU menu, HINSTANCE instance, LPVOID param);
 int WINAPI GuestSetWindowTextA(HWND window, LPCSTR text);
 int WINAPI GuestSetWindowTextW(HWND window, LPCWSTR text);
+#endif
 
 // The console-shape VirtualFree: a release with a nonzero size
 // and console bits is the placeholder-split/decommit shape the console
