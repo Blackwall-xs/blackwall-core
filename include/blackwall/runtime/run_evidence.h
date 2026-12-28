@@ -52,6 +52,7 @@
 
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/d3d12_xs_vtable_map.h"
 #include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/save_evidence.h"
@@ -415,6 +416,10 @@ struct RunEvidenceRecord {
     // Issue #1105: additive build identity, emitted as the "build" object when
     // present. An older record or boot report without it stays valid.
     BuildIdentity build;
+    // Issue #1202: the bounded top-N unnamed probe slot hits a run called,
+    // each named mechanically from its table position. Absent (empty) when no
+    // probe was called, so the record states no probe_slots member.
+    std::vector<gpu::d3d12x::VtableProbeSlotHit> probe_slots;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without

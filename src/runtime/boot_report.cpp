@@ -23,6 +23,16 @@
 #include <string_view>
 
 #include "blackwall/audio/xaudio2_abi.h"
+#if defined(_MSC_VER)
+// The shared ABI header carries anonymous structs and unions, which MSVC /W4
+// reports as C4201; the warning is turned off for that include only.
+#pragma warning(push)
+#pragma warning(disable : 4201)
+#endif
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/boot_trace.h"
@@ -141,12 +151,52 @@ BootArmedEnvSwitches QueryArmedEnvSwitches() {
     return fact;
 }
 
+// Issue #1202: the top-N unnamed probe slot hits as the loaded d3d12_xs shim
+// counts them. The shim is a DLL with its own copy of the library, so the
+// counters are reachable only through the telemetry query it exports; the
+// formatter and the live evidence writer ask the module already loaded into
+// this process. No module loaded leaves the list empty.
+std::vector<gpu::d3d12x::VtableProbeSlotHit> QueryLoadedVtableProbeSlotsImpl() {
+    std::vector<gpu::d3d12x::VtableProbeSlotHit> out;
+#if defined(_WIN32)
+    const HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return out;
+    using TelemetryFn = int32_t (*)(D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY*, uint32_t, uint32_t*);
+    const TelemetryFn query = reinterpret_cast<TelemetryFn>(
+        GetProcAddress(shim, "D3D12XboxGetVtableSlotTelemetry"));
+    if (query == nullptr) return out;
+    uint32_t count = 0;
+    if (query(nullptr, 0, &count) != 0 || count == 0) return out;
+    // A corrupt or runaway count never allocates unbounded memory here.
+    const uint32_t bounded = count > 4096u ? 4096u : count;
+    std::vector<D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY> entries(bounded);
+    uint32_t filled = 0;
+    if (query(entries.data(), bounded, &filled) != 0) return out;
+    if (filled > bounded) filled = bounded;
+    std::vector<gpu::d3d12x::VtableProbeCount> counts;
+    counts.reserve(filled);
+    for (uint32_t i = 0; i < filled; ++i) {
+        gpu::d3d12x::VtableProbeCount entry;
+        entry.interface_kind = entries[i].InterfaceKind;
+        entry.slot = entries[i].Slot;
+        entry.calls = entries[i].CallCount;
+        counts.push_back(entry);
+    }
+    out = gpu::d3d12x::BuildVtableProbeSlotTopN(counts);
+#endif
+    return out;
+}
+
 constexpr uint32_t kDxgiDeviceRemoved = 0x887A0005u;
 constexpr uint32_t kDxgiDeviceHung = 0x887A0006u;
 constexpr uint32_t kDxgiDeviceReset = 0x887A0007u;
 constexpr uint32_t kDxgiDriverInternalError = 0x887A0020u;
 
 }  // namespace
+
+std::vector<gpu::d3d12x::VtableProbeSlotHit> QueryLoadedVtableProbeSlots() {
+    return QueryLoadedVtableProbeSlotsImpl();
+}
 
 const char* BootExitClassName(BootExitClass exit_class) noexcept {
     switch (exit_class) {
@@ -357,6 +407,29 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"last_stage\": " + JsonStringOrNull(report.last_stage) + ",\n";
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
+
+    // Issue #1202: additive member, written only when at least one unnamed
+    // probe slot was called; a run that called no probe keeps the earlier
+    // document. The loaded shim is asked first, and the report's own list is
+    // used when no shim answered (a parsed or synthetic document).
+    std::vector<gpu::d3d12x::VtableProbeSlotHit> probe_slots = report.probe_slots;
+    const std::vector<gpu::d3d12x::VtableProbeSlotHit> live_probes =
+        QueryLoadedVtableProbeSlotsImpl();
+    if (!live_probes.empty()) probe_slots = live_probes;
+    if (probe_slots.size() > gpu::d3d12x::kVtableProbeSlotTopN) {
+        probe_slots.resize(gpu::d3d12x::kVtableProbeSlotTopN);
+    }
+    if (!probe_slots.empty()) {
+        out += "  \"probe_slots\": [\n";
+        for (size_t i = 0; i < probe_slots.size(); ++i) {
+            out += "    {\n";
+            out += "      \"descriptor\": " + JsonEscape(probe_slots[i].descriptor) + ",\n";
+            out += "      \"calls\": " + JsonCount(probe_slots[i].calls) + "\n";
+            out += "    }";
+            out += (i + 1 < probe_slots.size()) ? ",\n" : "\n";
+        }
+        out += "  ],\n";
+    }
 
     // Issue #1109: additive member, written only when the removal latch
     // published a memory and frame snapshot with the first removal; a healthy
@@ -634,6 +707,39 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "last_stage", &report.last_stage)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    // Issue #1202: the probe slot list is optional; an older document without
+    // it carries no entries, a malformed entry is refused.
+    const diag::Json* probe_slots = doc.Find("probe_slots");
+    if (probe_slots != nullptr) {
+        if (probe_slots->type != diag::Json::Type::kArray) {
+            *err = "boot report member \"probe_slots\" is not an array";
+            return false;
+        }
+        for (const diag::Json& item : probe_slots->array) {
+            if (item.type != diag::Json::Type::kObject) {
+                *err = "boot report member \"probe_slots\" carries a non-object entry";
+                return false;
+            }
+            const diag::Json* descriptor = item.Find("descriptor");
+            if (descriptor == nullptr || descriptor->type != diag::Json::Type::kString ||
+                descriptor->text.empty()) {
+                *err = "boot report probe_slots entry has no descriptor string";
+                return false;
+            }
+            uint64_t calls = 0;
+            if (!read_count(&item, "calls", &calls) || calls == 0) {
+                *err = "boot report probe_slots entry has no whole positive calls count";
+                return false;
+            }
+            if (report.probe_slots.size() < gpu::d3d12x::kVtableProbeSlotTopN) {
+                gpu::d3d12x::VtableProbeSlotHit hit;
+                hit.descriptor = descriptor->text;
+                hit.calls = calls;
+                report.probe_slots.push_back(hit);
+            }
+        }
+    }
 
     // Issue #1109: the device-removal snapshot is optional; an older document
     // without it parses with an absent snapshot and a wrong type is refused.

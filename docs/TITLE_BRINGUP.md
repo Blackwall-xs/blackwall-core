@@ -525,6 +525,7 @@ One JSON object per title run, on one host:
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
 | `build` | object | Optional, additive (issue #1105): the configure-time build identity (`commit`, `dirty`, `build_type`, `compiler`, `date`) of the binary that wrote the record; stated by the live writer and read from `boot-report.json` by the directory builder; absent in older records |
+| `probe_slots` | array | Optional, additive (issue #1202): a bounded top-N list of the unnamed probe slots a run called, each entry `{descriptor, calls}` where `descriptor` is the mechanical table-position form `<interface>.probe[<slot>]` (for example `device.probe[46]`). Absent when no probe was called, so a run that hit none keeps its earlier record |
 | `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window), and the optional `gpu_p95_us` (nearest-rank p95 per-frame GPU execution time in microseconds, compared against the tier's `gpu_time_p95_ms` ceiling when present). Older records without it still parse and fail `frame_pacing` with the missing fields named, and a record without `gpu_p95_us` keeps its earlier verdict |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above. When it also carries the AV-sync quality members (`within_budget`, `failure_count`, `underrun_events`, `overrun_events` and optionally `worst_drift_samples`), `audio_present` requires `within_budget` true and `failure_count` zero and names the worst drift and the starvation counts in its detail; a legacy record with only `present` passes on presence and names the absent quality fields in the detail |
@@ -988,6 +989,31 @@ recording the presented back buffer moves only pointers and their reference
 counts. The device-free formatter and WARP present-path evidence is in
 `tests/test_d3d12_xs_abi.cpp`, and the no-bridge Capture slot refusal and zero
 written files are checked in `tests/test_xgameruntime_abi.cpp`.
+
+### 10.6 Unnamed probe slot naming and the probe list (issue #1202)
+
+Every unnamed probe slot of the device, command-list, DMA command-list and DXGI
+device vtable maps now carries a stable mechanical descriptor derived from its
+table position, `<interface>.probe[<slot>]` (for example `device.probe[46]`,
+`command_list.probe[88]`, `dma_command_list.probe[7]` and
+`dxgi_device.probe[8]`). It names no console method and is computed by
+`MakeVtableProbeDescriptor` in
+[`../include/blackwall/gpu/d3d12_xs_vtable_map.h`](../include/blackwall/gpu/d3d12_xs_vtable_map.h)
+from the interface token and the slot index. The wired slots keep their method
+names, the unnamed refusal answer stays `E_NOTIMPL`, and the per-slot telemetry
+counters are unchanged. `VtableSlotInfo::Name()` answers the descriptor for a
+probe slot and the method name for a wired slot, so the exported slot map
+(`D3D12XboxGetVtableSlotMap`) names every entry.
+
+When at least one probe was called, the run evidence and the boot report carry a
+bounded top-N list (`kVtableProbeSlotTopN`, 8 entries) built by
+`BuildVtableProbeSlotTopN`: zero counts are dropped, entries are ordered by call
+count descending and then by interface kind and slot ascending, and each entry
+is `{descriptor, calls}`. The boot report writes the additive `probe_slots`
+array and the run evidence record carries the same list; a run that called no
+probe writes no member and keeps its earlier document. The live reader asks the
+loaded `d3d12_xs` shim through `D3D12XboxGetVtableSlotTelemetry`, so no shim
+loaded (the child path, or a boot that never loaded it) leaves the list empty.
 
 ## 11. Win32 file writes: per-user save root and IO journal (issue #1151)
 

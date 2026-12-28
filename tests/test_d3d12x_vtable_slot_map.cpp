@@ -32,6 +32,8 @@
 #pragma warning(pop)
 #endif
 #include "blackwall/gpu/d3d12_xs_vtable_map.h"
+#include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/run_evidence.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -112,14 +114,21 @@ int CheckTableMap(uint32_t interface_kind, const VtableSlotInfo* header_map, siz
         SX_CHECK(entry.Name[0] != '\0');
         // The DLL's map is the header's map.
         SX_CHECK_EQ(entry.Slot, static_cast<uint32_t>(header_map[slot].slot));
-        SX_CHECK_EQ(std::string(entry.Name), std::string(header_map[slot].name));
+        SX_CHECK_EQ(std::string(entry.Name), std::string(header_map[slot].Name()));
         const uint32_t expected_state = header_map[slot].probe
                                             ? D3D12XBOX_VTABLE_SLOT_STATE_PROBE
                                             : D3D12XBOX_VTABLE_SLOT_STATE_WIRED;
         SX_CHECK_EQ(entry.State, expected_state);
         if (entry.State == D3D12XBOX_VTABLE_SLOT_STATE_PROBE) {
             counts.probe += 1;
-            SX_CHECK(std::strcmp(entry.Name, "probe") == 0);
+            // Issue #1202: every probe slot resolves to the mechanical
+            // descriptor of its table position, which the DLL exports too.
+            const VtableProbeDescriptor expected =
+                MakeVtableProbeDescriptor(interface_kind, slot);
+            SX_CHECK(entry.Name[0] != '\0');
+            SX_CHECK(std::strcmp(entry.Name, expected.c_str()) == 0);
+            SX_CHECK(header_map[slot].Name() != nullptr);
+            SX_CHECK(std::strcmp(header_map[slot].Name(), expected.c_str()) == 0);
         } else {
             SX_CHECK_EQ(entry.State, D3D12XBOX_VTABLE_SLOT_STATE_WIRED);
             counts.wired += 1;
@@ -259,6 +268,93 @@ int CheckProbesStayedCounted() {
 
 }  // namespace
 
+// Issue #1202: one probe driven through the synthetic table reaches the run
+// evidence and the boot report as a bounded top-N entry with its count, and a
+// run that called no probe carries neither member.
+int CheckProbeSlotsInEvidence() {
+    SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
+    // No probe called yet: neither the boot report nor the record names one.
+    {
+        blackwall::runtime::BootReport report;
+        report.runner_version = "test";
+        report.exit_class = blackwall::runtime::BootExitClass::Clean;
+        const std::string json = blackwall::runtime::FormatBootReportJson(report);
+        SX_CHECK(json.find("probe_slots") == std::string::npos);
+    }
+    {
+        blackwall::RunEvidenceAccumulator accumulator;
+        const std::string json = accumulator.RecordJson();
+        SX_CHECK(json.find("probe_slots") == std::string::npos);
+    }
+
+    // Drive device probe slot 46 twice and command-list probe slot 88 once.
+    void* device_probe = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 46,
+                                              &device_probe),
+                0);
+    SX_CHECK(device_probe != nullptr);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(device_probe)(nullptr, 0, 0, 0), kNotImplemented);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(device_probe)(nullptr, 0, 0, 0), kNotImplemented);
+    void* list_probe = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(
+                    D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, 88, &list_probe),
+                0);
+    SX_CHECK(list_probe != nullptr);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(list_probe)(nullptr, 0, 0, 0), kNotImplemented);
+
+    // The boot report carries the top-N list, ordered by call count.
+    {
+        blackwall::runtime::BootReport report;
+        report.runner_version = "test";
+        report.exit_class = blackwall::runtime::BootExitClass::Clean;
+        const std::string json = blackwall::runtime::FormatBootReportJson(report);
+        SX_CHECK(json.find("\"probe_slots\"") != std::string::npos);
+        SX_CHECK(json.find("device.probe[46]") != std::string::npos);
+        SX_CHECK(json.find("command_list.probe[88]") != std::string::npos);
+        SX_CHECK(json.find("\"calls\": 2") != std::string::npos);
+        SX_CHECK(json.find("\"calls\": 1") != std::string::npos);
+        SX_CHECK(json.find("device.probe[46]") < json.find("command_list.probe[88]"));
+        blackwall::runtime::BootReport parsed;
+        std::string error;
+        SX_CHECK(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+        SX_CHECK_EQ(parsed.probe_slots.size(), size_t{2});
+        SX_CHECK(parsed.probe_slots[0].descriptor == "device.probe[46]");
+        SX_CHECK_EQ(parsed.probe_slots[0].calls, uint64_t{2});
+        SX_CHECK(parsed.probe_slots[1].descriptor == "command_list.probe[88]");
+        SX_CHECK_EQ(parsed.probe_slots[1].calls, uint64_t{1});
+    }
+
+    // The live run evidence record carries the same list with its counts.
+    {
+        blackwall::RunEvidenceAccumulator accumulator;
+        const std::string json = accumulator.RecordJson();
+        SX_CHECK(json.find("\"probe_slots\"") != std::string::npos);
+        SX_CHECK(json.find("{\"descriptor\":\"device.probe[46]\",\"calls\":2}") !=
+                 std::string::npos);
+        SX_CHECK(json.find("{\"descriptor\":\"command_list.probe[88]\",\"calls\":1}") !=
+                 std::string::npos);
+    }
+
+    // The bounded top-N list drops zero counts, orders by count descending and
+    // keeps at most kVtableProbeSlotTopN entries.
+    {
+        std::vector<VtableProbeCount> counts;
+        counts.push_back({kVtableInterfaceDevice, 46, 0});
+        for (uint32_t index = 0; index < 12; ++index) {
+            counts.push_back({kVtableInterfaceCommandList, 90 + index,
+                              static_cast<uint64_t>(index + 1)});
+        }
+        const std::vector<VtableProbeSlotHit> top = BuildVtableProbeSlotTopN(counts);
+        SX_CHECK_EQ(top.size(), kVtableProbeSlotTopN);
+        SX_CHECK_EQ(top[0].calls, uint64_t{12});
+        SX_CHECK(top[0].descriptor == "command_list.probe[101]");
+        SX_CHECK_EQ(top[top.size() - 1].calls, uint64_t{5});
+    }
+
+    SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
+    return 0;
+}
+
 int main() {
     // The header's own map is complete before the DLL is asked anything.
     static_assert(kDeviceVtableSlotMap.size() == kDeviceVtableSlotCount);
@@ -266,25 +362,51 @@ int main() {
     static_assert(kDmaCmdListVtableSlotMap.size() == kDmaCmdListVtableSlotCount);
     static_assert(kDxgiDeviceVtableSlotMap.size() == kDxgiDeviceVtableSlotCount);
     static_assert(kPipelineLibraryVtableSlotMap.size() == kPipelineLibraryVtableSlotCount);
+    // Issue #1202: every slot, probe or wired, resolves to a non-empty name;
+    // a probe slot resolves to the mechanical descriptor of its table position.
     for (size_t i = 0; i < kDeviceVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kDeviceVtableSlotMap[i].slot, static_cast<uint16_t>(i));
-        SX_CHECK(kDeviceVtableSlotMap[i].name != nullptr);
-        SX_CHECK(kDeviceVtableSlotMap[i].name[0] != '\0');
+        SX_CHECK(kDeviceVtableSlotMap[i].Name() != nullptr);
+        SX_CHECK(kDeviceVtableSlotMap[i].Name()[0] != '\0');
+        if (kDeviceVtableSlotMap[i].probe) {
+            SX_CHECK(std::strcmp(kDeviceVtableSlotMap[i].Name(),
+                                 MakeVtableProbeDescriptor(kVtableInterfaceDevice,
+                                                           static_cast<uint32_t>(i))
+                                     .c_str()) == 0);
+        }
     }
     for (size_t i = 0; i < kCmdListVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kCmdListVtableSlotMap[i].slot, static_cast<uint16_t>(i));
-        SX_CHECK(kCmdListVtableSlotMap[i].name != nullptr);
-        SX_CHECK(kCmdListVtableSlotMap[i].name[0] != '\0');
+        SX_CHECK(kCmdListVtableSlotMap[i].Name() != nullptr);
+        SX_CHECK(kCmdListVtableSlotMap[i].Name()[0] != '\0');
+        if (kCmdListVtableSlotMap[i].probe) {
+            SX_CHECK(std::strcmp(kCmdListVtableSlotMap[i].Name(),
+                                 MakeVtableProbeDescriptor(kVtableInterfaceCommandList,
+                                                           static_cast<uint32_t>(i))
+                                     .c_str()) == 0);
+        }
     }
     for (size_t i = 0; i < kDmaCmdListVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kDmaCmdListVtableSlotMap[i].slot, static_cast<uint16_t>(i));
-        SX_CHECK(kDmaCmdListVtableSlotMap[i].name != nullptr);
-        SX_CHECK(kDmaCmdListVtableSlotMap[i].name[0] != '\0');
+        SX_CHECK(kDmaCmdListVtableSlotMap[i].Name() != nullptr);
+        SX_CHECK(kDmaCmdListVtableSlotMap[i].Name()[0] != '\0');
+        if (kDmaCmdListVtableSlotMap[i].probe) {
+            SX_CHECK(std::strcmp(kDmaCmdListVtableSlotMap[i].Name(),
+                                 MakeVtableProbeDescriptor(kVtableInterfaceDmaCommandList,
+                                                           static_cast<uint32_t>(i))
+                                     .c_str()) == 0);
+        }
     }
     for (size_t i = 0; i < kDxgiDeviceVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kDxgiDeviceVtableSlotMap[i].slot, static_cast<uint16_t>(i));
-        SX_CHECK(kDxgiDeviceVtableSlotMap[i].name != nullptr);
-        SX_CHECK(kDxgiDeviceVtableSlotMap[i].name[0] != '\0');
+        SX_CHECK(kDxgiDeviceVtableSlotMap[i].Name() != nullptr);
+        SX_CHECK(kDxgiDeviceVtableSlotMap[i].Name()[0] != '\0');
+        if (kDxgiDeviceVtableSlotMap[i].probe) {
+            SX_CHECK(std::strcmp(kDxgiDeviceVtableSlotMap[i].Name(),
+                                 MakeVtableProbeDescriptor(kVtableInterfaceDxgiDevice,
+                                                           static_cast<uint32_t>(i))
+                                     .c_str()) == 0);
+        }
     }
     for (size_t i = 0; i < kPipelineLibraryVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kPipelineLibraryVtableSlotMap[i].slot, static_cast<uint16_t>(i));
@@ -373,6 +495,7 @@ int main() {
     SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(99, nullptr, 0, &count), -2);
 
     if (CheckProbesStayedCounted() != 0) return 1;
+    if (CheckProbeSlotsInEvidence() != 0) return 1;
 
     // The shared-handle stats surface starts at zero after a reset (the
     // null-self dispatch of the shared-handle trio above counted refusals) and

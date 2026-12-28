@@ -25,9 +25,12 @@
 // added without a map entry therefore fails its test instead of turning into an
 // unnamed probe.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace blackwall::gpu::d3d12x {
 
@@ -50,12 +53,122 @@ struct VtableProbeRange {
     uint16_t last;
 };
 
+// Issue #1202: the interface-kind values of the tables this map covers match
+// `D3D12XBOX_VTABLE_INTERFACE_KIND` in d3d12_xs_abi.h (the shim asserts the
+// agreement). The token is the stable prefix of a mechanical probe descriptor.
+inline constexpr uint32_t kVtableInterfaceDevice = 0;
+inline constexpr uint32_t kVtableInterfaceCommandQueue = 1;
+inline constexpr uint32_t kVtableInterfaceCommandList = 2;
+inline constexpr uint32_t kVtableInterfaceDmaCommandList = 3;
+inline constexpr uint32_t kVtableInterfaceDxgiDevice = 4;
+inline constexpr uint32_t kVtableInterfacePipelineLibrary = 5;
+
+inline constexpr size_t kVtableProbeSlotNameMax = 32;
+// Issue #1202: the bound on the top-N hit list the boot report and the run
+// evidence record carry.
+inline constexpr size_t kVtableProbeSlotTopN = 8;
+
+constexpr const char* VtableInterfaceToken(uint32_t interface_kind) noexcept {
+    switch (interface_kind) {
+        case kVtableInterfaceDevice: return "device";
+        case kVtableInterfaceCommandQueue: return "command_queue";
+        case kVtableInterfaceCommandList: return "command_list";
+        case kVtableInterfaceDmaCommandList: return "dma_command_list";
+        case kVtableInterfaceDxgiDevice: return "dxgi_device";
+        case kVtableInterfacePipelineLibrary: return "pipeline_library";
+        default: return "interface";
+    }
+}
+
+// Issue #1202: the mechanical descriptor of one probe table position, written
+// `<interface>.probe[<slot>]` (for example `device.probe[46]`). It is derived
+// only from the interface kind and the slot, so it is stable across builds and
+// never invents a console method name.
+struct VtableProbeDescriptor {
+    std::array<char, kVtableProbeSlotNameMax> text{};
+    const char* c_str() const noexcept { return text.data(); }
+};
+
+constexpr VtableProbeDescriptor MakeVtableProbeDescriptor(uint32_t interface_kind,
+                                                          uint32_t slot) noexcept {
+    VtableProbeDescriptor out{};
+    size_t at = 0;
+    const char* token = VtableInterfaceToken(interface_kind);
+    for (size_t i = 0; token[i] != '\0' && at + 1 < out.text.size(); ++i) {
+        out.text[at++] = token[i];
+    }
+    const char suffix[] = ".probe[";
+    for (size_t i = 0; suffix[i] != '\0' && at + 1 < out.text.size(); ++i) {
+        out.text[at++] = suffix[i];
+    }
+    char digits[12] = {};
+    size_t digit_count = 0;
+    uint32_t value = slot;
+    do {
+        digits[digit_count++] = static_cast<char>('0' + value % 10u);
+        value /= 10u;
+    } while (value != 0u && digit_count < sizeof(digits));
+    while (digit_count > 0 && at + 1 < out.text.size()) {
+        out.text[at++] = digits[--digit_count];
+    }
+    if (at + 1 < out.text.size()) out.text[at++] = ']';
+    out.text[at] = '\0';
+    return out;
+}
+
+// Issue #1202: one hit probe slot and its call count, as the boot report and
+// the run evidence record carry it.
+struct VtableProbeSlotHit {
+    std::string descriptor;
+    uint64_t calls = 0;
+};
+
+// Issue #1202: one raw per-slot probe counter, before sorting and bounding.
+struct VtableProbeCount {
+    uint32_t interface_kind = 0;
+    uint32_t slot = 0;
+    uint64_t calls = 0;
+};
+
+// Issue #1202: the bounded top-N list of hit probe slots. Entries with no
+// calls are dropped, the rest are ordered by call count descending and then by
+// interface kind and slot ascending, and every entry is named with the
+// mechanical descriptor of its table position.
+inline std::vector<VtableProbeSlotHit> BuildVtableProbeSlotTopN(
+    const std::vector<VtableProbeCount>& counts,
+    size_t limit = kVtableProbeSlotTopN) {
+    std::vector<VtableProbeCount> hit;
+    hit.reserve(counts.size());
+    for (const VtableProbeCount& count : counts) {
+        if (count.calls != 0) hit.push_back(count);
+    }
+    std::sort(hit.begin(), hit.end(), [](const VtableProbeCount& a, const VtableProbeCount& b) {
+        if (a.calls != b.calls) return a.calls > b.calls;
+        if (a.interface_kind != b.interface_kind) return a.interface_kind < b.interface_kind;
+        return a.slot < b.slot;
+    });
+    if (hit.size() > limit) hit.resize(limit);
+    std::vector<VtableProbeSlotHit> out;
+    out.reserve(hit.size());
+    for (const VtableProbeCount& count : hit) {
+        out.push_back(VtableProbeSlotHit{
+            MakeVtableProbeDescriptor(count.interface_kind, count.slot).c_str(), count.calls});
+    }
+    return out;
+}
+
 // One slot's entry in the map: the slot index, whether it is an intentional
-// probe, and its method name (or "probe" for an intentional probe).
+// probe, and its method name. A probe slot also carries the mechanical
+// descriptor of its table position, which `Name()` answers in place of the
+// placeholder so the exported map names every slot.
 struct VtableSlotInfo {
     uint16_t slot = 0;
     bool probe = false;
     const char* name = nullptr;
+    std::array<char, kVtableProbeSlotNameMax> probe_descriptor{};
+    const char* Name() const noexcept {
+        return probe ? probe_descriptor.data() : name;
+    }
 };
 
 inline constexpr VtableSlotName kWiredDeviceSlots[] = {
@@ -305,22 +418,28 @@ inline constexpr VtableSlotName kWiredPipelineLibrarySlots[] = {
 
 template <uint32_t SlotCount, size_t WiredCount, size_t ProbeCount>
 constexpr std::array<VtableSlotInfo, SlotCount> BuildVtableSlotMap(
-    const VtableSlotName (&wired)[WiredCount], const VtableProbeRange (&probes)[ProbeCount]) {
+    uint32_t interface_kind, const VtableSlotName (&wired)[WiredCount],
+    const VtableProbeRange (&probes)[ProbeCount]) {
     std::array<VtableSlotInfo, SlotCount> map{};
     for (uint32_t slot = 0; slot < SlotCount; ++slot) {
-        map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), false, nullptr};
+        map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), false, nullptr, {}};
     }
     for (size_t i = 0; i < WiredCount; ++i) {
         const VtableSlotName& entry = wired[i];
         if (entry.slot >= SlotCount || entry.name == nullptr || entry.name[0] == '\0') continue;
-        map[entry.slot] = VtableSlotInfo{entry.slot, false, entry.name};
+        map[entry.slot] = VtableSlotInfo{entry.slot, false, entry.name, {}};
     }
     for (size_t i = 0; i < ProbeCount; ++i) {
         const VtableProbeRange& range = probes[i];
         if (range.first > range.last || range.first >= SlotCount) continue;
         const uint32_t last = range.last < SlotCount ? range.last : SlotCount - 1;
         for (uint32_t slot = range.first; slot <= last; ++slot) {
-            map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), true, "probe"};
+            VtableSlotInfo info{};
+            info.slot = static_cast<uint16_t>(slot);
+            info.probe = true;
+            info.name = "probe";
+            info.probe_descriptor = MakeVtableProbeDescriptor(interface_kind, slot).text;
+            map[slot] = info;
         }
     }
     return map;
@@ -332,24 +451,28 @@ constexpr std::array<VtableSlotInfo, SlotCount> BuildWiredOnlyVtableSlotMap(
     const VtableSlotName (&wired)[WiredCount]) {
     std::array<VtableSlotInfo, SlotCount> map{};
     for (uint32_t slot = 0; slot < SlotCount; ++slot) {
-        map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), false, nullptr};
+        map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), false, nullptr, {}};
     }
     for (size_t i = 0; i < WiredCount; ++i) {
         const VtableSlotName& entry = wired[i];
         if (entry.slot >= SlotCount || entry.name == nullptr || entry.name[0] == '\0') continue;
-        map[entry.slot] = VtableSlotInfo{entry.slot, false, entry.name};
+        map[entry.slot] = VtableSlotInfo{entry.slot, false, entry.name, {}};
     }
     return map;
 }
 
 inline constexpr std::array<VtableSlotInfo, kDeviceVtableSlotCount> kDeviceVtableSlotMap =
-    BuildVtableSlotMap<kDeviceVtableSlotCount>(kWiredDeviceSlots, kDeviceProbeSlots);
+    BuildVtableSlotMap<kDeviceVtableSlotCount>(kVtableInterfaceDevice, kWiredDeviceSlots,
+                                               kDeviceProbeSlots);
 inline constexpr std::array<VtableSlotInfo, kCmdListVtableSlotCount> kCmdListVtableSlotMap =
-    BuildVtableSlotMap<kCmdListVtableSlotCount>(kWiredCmdListSlots, kCmdListProbeSlots);
+    BuildVtableSlotMap<kCmdListVtableSlotCount>(kVtableInterfaceCommandList, kWiredCmdListSlots,
+                                               kCmdListProbeSlots);
 inline constexpr std::array<VtableSlotInfo, kDmaCmdListVtableSlotCount> kDmaCmdListVtableSlotMap =
-    BuildVtableSlotMap<kDmaCmdListVtableSlotCount>(kWiredDmaCmdListSlots, kDmaCmdListProbeSlots);
+    BuildVtableSlotMap<kDmaCmdListVtableSlotCount>(kVtableInterfaceDmaCommandList,
+                                                  kWiredDmaCmdListSlots, kDmaCmdListProbeSlots);
 inline constexpr std::array<VtableSlotInfo, kDxgiDeviceVtableSlotCount> kDxgiDeviceVtableSlotMap =
-    BuildVtableSlotMap<kDxgiDeviceVtableSlotCount>(kWiredDxgiDeviceSlots, kDxgiDeviceProbeSlots);
+    BuildVtableSlotMap<kDxgiDeviceVtableSlotCount>(kVtableInterfaceDxgiDevice,
+                                                  kWiredDxgiDeviceSlots, kDxgiDeviceProbeSlots);
 inline constexpr std::array<VtableSlotInfo, kPipelineLibraryVtableSlotCount>
     kPipelineLibraryVtableSlotMap =
         BuildWiredOnlyVtableSlotMap<kPipelineLibraryVtableSlotCount>(kWiredPipelineLibrarySlots);
