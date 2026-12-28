@@ -16,6 +16,7 @@
 #include "blackwall/loader/thread_lifecycle.h"
 #include "blackwall/loader/title_thread_attach.h"
 #include "blackwall/runtime/hle_api.h"
+#include "blackwall/runtime/boot_status.h"
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -1137,6 +1138,8 @@ HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR windo
                       window_name ? window_name : "(null)");
         std::fputs(line, stderr);
         std::fflush(stderr);
+    } else {
+        runtime::AttachBootStatusToWindow(window);
     }
     return window;
 }
@@ -1154,6 +1157,8 @@ HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR win
                       window_name ? window_name : L"(null)");
         std::fputs(line, stderr);
         std::fflush(stderr);
+    } else {
+        runtime::AttachBootStatusToWindow(window);
     }
     return window;
 }

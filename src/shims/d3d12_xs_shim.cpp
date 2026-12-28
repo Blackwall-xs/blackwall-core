@@ -69,6 +69,7 @@
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/boot_status.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -20472,8 +20473,51 @@ void ToggleFullscreen(HWND hwnd) {
     restore = FullscreenRestore{};
 }
 
+// Issue #1245: the present window paints the pre-first-frame boot status from
+// its own window procedure. A subclass installed after CreateWindowEx did not
+// paint reliably (the visible window stayed white), so the black background,
+// animated logo and status line live directly in BlackwallPresentWndProc and
+// stop as soon as a frame has been presented.
+constexpr UINT_PTR kPresentStatusTimerId = 0xB101;
+constexpr UINT_PTR kPresentAnimationTimerId = 0xB102;
+constexpr UINT kPresentStatusTimerMs = 1000;
+constexpr UINT kPresentAnimationMs = 40;
+
 LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND:
+        if (blackwall::runtime::BootStatusSurfaceActive()) return 1;
+        break;
+    case WM_PAINT:
+        if (blackwall::runtime::BootStatusSurfaceActive()) {
+            PAINTSTRUCT paint = {};
+            HDC dc = BeginPaint(hwnd, &paint);
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            blackwall::runtime::PaintBootStatusSurface(dc, client.right - client.left,
+                                                       client.bottom - client.top);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == kPresentStatusTimerId || wp == kPresentAnimationTimerId) {
+            if (!blackwall::runtime::BootStatusSurfaceActive()) {
+                KillTimer(hwnd, kPresentStatusTimerId);
+                KillTimer(hwnd, kPresentAnimationTimerId);
+                SetWindowTextA(hwnd, blackwall::runtime::kBootStatusBaseTitle);
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+            if (wp == kPresentStatusTimerId) {
+                SetWindowTextA(hwnd, blackwall::runtime::CurrentBootStatusTitle().c_str());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1 << 29))) {  // Alt+Enter
             if (!(lp & (1 << 30))) ToggleFullscreen(hwnd);
@@ -20486,6 +20530,8 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY: {
+        KillTimer(hwnd, kPresentStatusTimerId);
+        KillTimer(hwnd, kPresentAnimationTimerId);
         FullscreenRestore* restore = WindowFullscreenRestore(hwnd);
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
         delete restore;
@@ -20547,8 +20593,22 @@ DWORD WINAPI PresentWindowThread(void* param) {
     if (hwnd) {
         FullscreenRestore* restore = new FullscreenRestore{};
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(restore));
+        // Issue #1245: this is the window the owner actually sees before the
+        // first presented frame. Its own window procedure paints the boot
+        // status, and the timers keep the logo animating and the status line
+        // current until a frame presents; then the timers stop and the base
+        // title returns.
+        if (blackwall::runtime::BootStatusSurfaceActive()) {
+            // Leave the base title at creation: the one-second status timer owns
+            // the title update, so a frame presented before the first tick never
+            // leaves a stale status line behind.
+            SetTimer(hwnd, kPresentStatusTimerId, kPresentStatusTimerMs, nullptr);
+            SetTimer(hwnd, kPresentAnimationTimerId, kPresentAnimationMs, nullptr);
+        }
         if (!hidden) {
             ShowWindow(hwnd, SW_SHOW);
+            RedrawWindow(hwnd, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
             UpdateWindow(hwnd);
         }
     }
@@ -31660,6 +31720,12 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
         g_com_record_ceiling_refused.load(std::memory_order_relaxed);
     out_stats->ComResident = g_com_record_resident.load(std::memory_order_relaxed);
     return 0;
+}
+
+// Issue #1237: frames the shim has presented, so the pre-first-frame window
+// status can restore the base title once a real frame has landed.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallPresentedFrameCount() {
+    return g_frames_presented_total.load(std::memory_order_relaxed);
 }
 
 extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
