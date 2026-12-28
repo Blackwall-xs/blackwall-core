@@ -315,6 +315,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_BCPACK_CACHE_DIR", "path"},
     {"BLACKWALL_BDD_NEWEST_AT_ROOT", "bool"},
     {"BLACKWALL_BVH_SOFTWARE_RAYNODES", "bool"},
+    {"BLACKWALL_BOOT_STATUS", "bool"},
     {"BLACKWALL_BOOT_TRACE", "bool"},
     {"BLACKWALL_BUFAHEAD_PRECOPY", "bool"},
     {"BLACKWALL_CACHE_DUMP_DIR", "path"},

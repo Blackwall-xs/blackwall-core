@@ -300,6 +300,7 @@ add_library(blackwall_core STATIC
     src/runtime/spare_heap_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/boot_status.cpp
     src/runtime/x64_prologue_relocator.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
@@ -1170,6 +1171,10 @@ if(WIN32)
     # calls through one generated tracing thunk to prove it reaches the import
     # it was built for and records the call.
     blackwall_add_test(test_boot_trace tests/test_boot_trace.cpp)
+    # Issue #1237: the pre-first-frame window status formatting and its switch.
+    blackwall_add_test(test_boot_status tests/test_boot_status.cpp)
+    blackwall_enable_warnings(test_boot_status)
+    set_tests_properties(test_boot_status PROPERTIES LABELS "win32;cpu")
     # I277: the last-N shim result ring behind the first-chance fault tracer,
     # and the SEH wrapper that prints it on the second pass of a fault a guest
     # handler let through. The ring is held against the inert and the armed
@@ -1460,6 +1465,7 @@ if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_symbolizer.cpp)
     blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)
     blackwall_enable_warnings_for_source(src/runtime/boot_trace.cpp)
+    blackwall_enable_warnings_for_source(src/runtime/boot_status.cpp)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
