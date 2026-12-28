@@ -438,7 +438,6 @@ void AttachBootStatusToWindow(void* native_window) {
     SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BootStatusWindowProc));
     SetTimer(hwnd, kBootStatusTimerId, kBootStatusTimerMs, nullptr);
     SetTimer(hwnd, kBootStatusAnimationTimerId, kBootStatusAnimationMs, nullptr);
-    SetWindowTextA(hwnd, FormatBootStatusTitle(snapshot).c_str());
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 #else
