@@ -29,6 +29,15 @@ ambiguous it is hidden: any value under a sensitive key is hidden whether or
 not it looks like a credential. Placeholders never match a rule, so a second
 pass leaves the output unchanged and reports nothing.
 
+Content safety (issue #1230). The same tool carries a report content-safety
+checker: it parses a report text and flags any contiguous eight-byte window of
+supplied section data, spelled either as its raw ASCII/UTF-8 bytes or as its
+hex spelling (any letter case, optional `0x` byte prefixes and any run of
+separator characters between bytes). Two exemptions are stated and applied:
+windows covered by a declared legitimate name string, and low-entropy padding
+windows made of one repeated padding byte (`0x00`, `0xCC`, `0xFF`, `0x90` or
+`0x20`). The standard library only.
+
 Bundle caps (the doc table and these constants must agree; the drift test in
 tests/test_redaction_check.py holds them together):
 
@@ -47,16 +56,21 @@ Usage:
     python tools/redaction_check.py PATH [--redacted-out PATH]
         [--manifest-out PATH] [--max-bytes N]
     python tools/redaction_check.py --list-rules
+    python tools/redaction_check.py --content-safety REPORT --section-data PATH
+        [--section-name NAME ...]
 
 Exit status:
-  0 - the file was processed and the residual scan found no class left
-  1 - the redacted text still matches a class (a rule bug; never expected)
+  0 - the file was processed and the residual scan found no class left, or
+      the content-safety check found no section window in the report
+  1 - the redacted text still matches a class (a rule bug; never expected),
+      or the content-safety check flagged a window
   2 - usage error or unreadable input
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import namedtuple
 import os
 import re
 import sys
@@ -307,6 +321,134 @@ def total(values):
     return sum(values.values())
 
 
+# Content-safety contract (issue #1230). A report carries names, counts and
+# codes only and never program bytes: no contiguous window of the supplied
+# section data may appear in report text, raw or as hex. The window size, the
+# padding bytes and the exemptions are stated in docs/CRASH_EVIDENCE.md.
+CONTENT_SAFETY_WINDOW_BYTES = 8
+CONTENT_SAFETY_PADDING_BYTES = (0x00, 0xCC, 0xFF, 0x90, 0x20)
+
+# Hex spelling: each byte is two hex digits with an optional 0x prefix, and
+# any run of whitespace, comma, semicolon, colon, underscore or dash may sit
+# between bytes. Letter case is ignored through the inline flag.
+_HEX_SEPARATOR = r"[\s,;:_-]*"
+_HEX_BYTE_PREFIX = r"(?:0x)?"
+
+ContentSafetyFinding = namedtuple("ContentSafetyFinding", "spelling window offset")
+
+
+def content_safety_windows(section_data, names=(), window=CONTENT_SAFETY_WINDOW_BYTES):
+    """Return the non-exempt windows of section data as a set of bytes.
+
+    A window is exempt when every byte is the same padding byte from
+    CONTENT_SAFETY_PADDING_BYTES, or when it is a contiguous substring of one
+    of the declared legitimate name strings in names.
+    """
+    section_bytes = (
+        section_data.encode("utf-8")
+        if isinstance(section_data, str)
+        else bytes(section_data)
+    )
+    name_bytes = [
+        name.encode("utf-8") if isinstance(name, str) else bytes(name)
+        for name in names
+    ]
+    windows = set()
+    if window <= 0 or len(section_bytes) < window:
+        return windows
+    for offset in range(len(section_bytes) - window + 1):
+        candidate = section_bytes[offset:offset + window]
+        if (
+            candidate[0] in CONTENT_SAFETY_PADDING_BYTES
+            and candidate == bytes((candidate[0],)) * window
+        ):
+            continue
+        if any(candidate in name for name in name_bytes):
+            continue
+        windows.add(candidate)
+    return windows
+
+
+def _raw_spelling(window_bytes):
+    """The window as report text, or None when it is not valid UTF-8."""
+    try:
+        return window_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _hex_spelling_pattern(window_bytes):
+    parts = ["%02x" % byte for byte in window_bytes]
+    return re.compile(
+        r"(?i)"
+        + _HEX_BYTE_PREFIX
+        + (_HEX_SEPARATOR + _HEX_BYTE_PREFIX).join(parts)
+    )
+
+
+def content_safety_findings(
+    report_text, section_data, names=(), window=CONTENT_SAFETY_WINDOW_BYTES
+):
+    """Every occurrence in report_text of a non-exempt section window.
+
+    Returns a list of ContentSafetyFinding(spelling, window, offset) where
+    spelling is "raw" (ASCII/UTF-8 bytes) or "hex" (hex spelling), window is
+    the offending bytes and offset is its start in report_text. Raw matches
+    are reported first for each window, then hex matches.
+    """
+    findings = []
+    for window_bytes in sorted(content_safety_windows(section_data, names, window)):
+        raw = _raw_spelling(window_bytes)
+        if raw:
+            start = 0
+            while True:
+                index = report_text.find(raw, start)
+                if index < 0:
+                    break
+                findings.append(ContentSafetyFinding("raw", window_bytes, index))
+                start = index + len(raw)
+        for match in _hex_spelling_pattern(window_bytes).finditer(report_text):
+            findings.append(ContentSafetyFinding("hex", window_bytes, match.start()))
+    findings.sort(key=lambda finding: (finding.offset, finding.spelling, finding.window))
+    return findings
+
+
+def content_safety_clean(
+    report_text, section_data, names=(), window=CONTENT_SAFETY_WINDOW_BYTES
+):
+    """True when report_text carries no non-exempt section window."""
+    return not content_safety_findings(report_text, section_data, names, window)
+
+
+def format_content_safety_report(
+    report_text, section_data, names=(), window=CONTENT_SAFETY_WINDOW_BYTES
+):
+    """Deterministic content-safety summary, one line per flagged window."""
+    windows = content_safety_windows(section_data, names, window)
+    findings = content_safety_findings(report_text, section_data, names, window)
+    lines = [
+        "content-safety: window_bytes=%d windows=%d violations=%d"
+        % (window, len(windows), len(findings))
+    ]
+    for finding in findings:
+        lines.append(
+            "violation spelling=%s window=%s at=%d"
+            % (finding.spelling, finding.window.hex(), finding.offset)
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_content_safety(report_path, section_path, names, window=CONTENT_SAFETY_WINDOW_BYTES):
+    """Read one report text and one section file, print the summary, return an exit code."""
+    with open(report_path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+        report_text = handle.read()
+    with open(section_path, "rb") as handle:
+        section_data = handle.read()
+    summary = format_content_safety_report(report_text, section_data, names, window)
+    sys.stdout.write(summary)
+    return 0 if content_safety_clean(report_text, section_data, names, window) else 1
+
+
 def build_manifest(source_name, byte_count, truncated, classes):
     """The single-file support-bundle manifest of schema blackwall.support-bundle-manifest/1."""
     return {
@@ -367,6 +509,11 @@ def format_rules():
     lines.append("bundle-cap-bytes=%d" % BUNDLE_CAP_BYTES)
     lines.append("opt-in-dump-cap-bytes=%d" % OPT_IN_DUMP_CAP_BYTES)
     lines.append("opt-in-dump-default=%s" % ("included" if OPT_IN_DUMP_DEFAULT else "excluded"))
+    lines.append("content-safety-window-bytes=%d" % CONTENT_SAFETY_WINDOW_BYTES)
+    lines.append(
+        "content-safety-padding-bytes=%s"
+        % ",".join("%02x" % byte for byte in CONTENT_SAFETY_PADDING_BYTES)
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -422,13 +569,43 @@ def main(argv=None):
         help="keep only the first N bytes of the input (0 keeps the whole file)",
     )
     parser.add_argument("--list-rules", action="store_true", help="print the rule and cap table and exit")
+    parser.add_argument(
+        "--content-safety",
+        metavar="REPORT",
+        help="check a report text for windows of supplied section data",
+    )
+    parser.add_argument(
+        "--section-data",
+        metavar="PATH",
+        help="the supplied section data file for --content-safety",
+    )
+    parser.add_argument(
+        "--section-name",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a declared legitimate name string exempt from --content-safety",
+    )
     args = parser.parse_args(argv)
 
     if args.list_rules:
         sys.stdout.write(format_rules())
         return 0
+    if args.content_safety:
+        if not args.section_data:
+            parser.error("--content-safety requires --section-data")
+        if not os.path.isfile(args.content_safety) or not os.path.isfile(args.section_data):
+            sys.stderr.write("redaction-check: cannot read input file\n")
+            return 2
+        try:
+            return run_content_safety(
+                args.content_safety, args.section_data, args.section_name
+            )
+        except OSError as error:
+            sys.stderr.write("redaction-check: %s\n" % error.strerror)
+            return 2
     if not args.path:
-        parser.error("PATH is required unless --list-rules is given")
+        parser.error("PATH is required unless --list-rules or --content-safety is given")
     if args.max_bytes < 0:
         parser.error("--max-bytes must be zero or positive")
     if not os.path.isfile(args.path):

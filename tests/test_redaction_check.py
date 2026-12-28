@@ -8,6 +8,7 @@ drive-letter and rooted home-path spellings are built from parts so this test
 file carries no path a hygiene gate would flag.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -21,6 +22,9 @@ TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 DOCS_DIR = os.path.join(REPO_ROOT, "docs")
 FIXTURE_PATH = os.path.join(
     REPO_ROOT, "tests", "fixtures", "redaction", "support-bundle-fixture.log"
+)
+CONTENT_SAFETY_FIXTURE_PATH = os.path.join(
+    REPO_ROOT, "tests", "fixtures", "redaction", "content_safety_fixture.py"
 )
 CRASH_DOC = os.path.join(DOCS_DIR, "CRASH_EVIDENCE.md")
 FRAME_DOC = os.path.join(DOCS_DIR, "FRAME_LOG.md")
@@ -45,6 +49,15 @@ FIXTURE_SECRETS = (
     "player.one@example.invalid",
     "2535410000000001",
 )
+
+
+def load_content_safety_fixture():
+    spec = importlib.util.spec_from_file_location(
+        "content_safety_fixture", CONTENT_SAFETY_FIXTURE_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def read_text(path):
@@ -935,6 +948,200 @@ class TestSupportBundleAssembler(unittest.TestCase):
         self.assertIn("../tools/support_bundle.py", section)
         self.assertIn("never uploads", section.lower())
         self.assertIn("--include-dump", section)
+
+
+class TestContentSafety(unittest.TestCase):
+    def setUp(self):
+        self.fixture = load_content_safety_fixture()
+        self.section = self.fixture.synthetic_section()
+        self.names = self.fixture.LEGITIMATE_NAMES
+
+    def test_seeded_clean_report_passes(self):
+        for seed in (self.fixture.SEED, self.fixture.SEED + 1, self.fixture.SEED + 7):
+            with self.subTest(seed=seed):
+                section = self.fixture.synthetic_section(seed)
+                report = self.fixture.clean_report(seed)
+                windows = redaction_check.content_safety_windows(section, self.names)
+                self.assertGreater(len(windows), 0)
+                findings = redaction_check.content_safety_findings(report, section, self.names)
+                self.assertEqual(findings, [])
+                self.assertTrue(
+                    redaction_check.content_safety_clean(report, section, self.names)
+                )
+                summary = redaction_check.format_content_safety_report(
+                    report, section, self.names
+                )
+                first = summary.splitlines()[0]
+                self.assertEqual(
+                    first,
+                    "content-safety: window_bytes=8 windows=%d violations=0"
+                    % len(windows),
+                )
+
+    def test_tampered_reports_fail(self):
+        for kind in self.fixture.TAMPER_KINDS:
+            with self.subTest(kind=kind):
+                report = self.fixture.tampered_report(kind)
+                findings = redaction_check.content_safety_findings(
+                    report, self.section, self.names
+                )
+                self.assertGreaterEqual(len(findings), 1)
+                self.assertFalse(
+                    redaction_check.content_safety_clean(report, self.section, self.names)
+                )
+                self.assertTrue(
+                    any(finding.spelling == "hex" for finding in findings)
+                    or kind == "copied-section-string"
+                )
+                summary = redaction_check.format_content_safety_report(
+                    report, self.section, self.names
+                )
+                self.assertIn("violations=", summary)
+                self.assertNotIn("violations=0", summary)
+
+    def test_copied_section_string_is_flagged_raw(self):
+        raw = self.fixture.raw_window(self.section)
+        report = self.fixture.tampered_report("copied-section-string")
+        findings = redaction_check.content_safety_findings(report, self.section, self.names)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].spelling, "raw")
+        self.assertEqual(findings[0].window, raw)
+        self.assertEqual(
+            report[findings[0].offset:findings[0].offset + len(raw)], raw.decode("ascii")
+        )
+
+    def test_hex_spellings_are_flagged_with_case_and_separators(self):
+        window = self.fixture.seeded_window(self.section)
+        for spelling in self.fixture.hex_spellings(window):
+            with self.subTest(spelling=spelling):
+                report = self.fixture.clean_report() + "hex_dump=%s\n" % spelling
+                findings = redaction_check.content_safety_findings(
+                    report, self.section, self.names
+                )
+                self.assertIn(("hex", window), [(f.spelling, f.window) for f in findings])
+
+    def test_json_field_tamper_is_flagged(self):
+        report = self.fixture.tampered_report("json-field")
+        document = json.loads(report)
+        self.assertIn("leaked_field", document)
+        findings = redaction_check.content_safety_findings(report, self.section, self.names)
+        self.assertGreaterEqual(len(findings), 1)
+        self.assertTrue(all(finding.spelling == "hex" for finding in findings))
+
+    def test_legitimate_name_string_is_exempt_only_when_declared(self):
+        name = self.fixture.LEGITIMATE_NAMES[0]
+        report = "section=%s\n" % name
+        self.assertTrue(
+            redaction_check.content_safety_clean(report, self.section, self.names)
+        )
+        self.assertFalse(redaction_check.content_safety_clean(report, self.section))
+
+    def test_low_entropy_padding_windows_are_exempt(self):
+        for byte in redaction_check.CONTENT_SAFETY_PADDING_BYTES:
+            with self.subTest(byte=byte):
+                hex_padding = " ".join(["%02x" % byte] * 8)
+                report = "padding_run=%s\n" % hex_padding
+                self.assertTrue(
+                    redaction_check.content_safety_clean(report, self.section, self.names)
+                )
+                self.assertEqual(
+                    redaction_check.content_safety_findings(report, self.section),
+                    [],
+                )
+
+    def test_non_padding_repeated_byte_is_not_exempt(self):
+        for byte in (0x41, 0x7A, 0x01):
+            with self.subTest(byte=byte):
+                section = bytes((byte,)) * 16
+                report = "repeated=%s\n" % (("%02x" % byte) * 8)
+                self.assertEqual(len(redaction_check.content_safety_windows(section)), 1)
+                self.assertFalse(redaction_check.content_safety_clean(report, section))
+
+    def test_short_section_has_no_windows(self):
+        self.assertEqual(redaction_check.content_safety_windows(b"1234567"), set())
+        self.assertTrue(redaction_check.content_safety_clean("1234567", b"1234567"))
+
+    def test_cli_content_safety_clean_tampered_and_usage_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            section_path = os.path.join(directory, "section.bin")
+            with open(section_path, "wb") as handle:
+                handle.write(self.section)
+            clean_path = os.path.join(directory, "clean.md")
+            with open(clean_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(self.fixture.clean_report())
+            command = [
+                "--content-safety",
+                clean_path,
+                "--section-data",
+                section_path,
+            ]
+            for name in self.names:
+                command.extend(["--section-name", name])
+            clean = run_tool(*command)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertIn("violations=0", clean.stdout)
+            for kind in self.fixture.TAMPER_KINDS:
+                with self.subTest(kind=kind):
+                    tampered_path = os.path.join(directory, "%s.md" % kind)
+                    with open(tampered_path, "w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(self.fixture.tampered_report(kind))
+                    result = run_tool(
+                        "--content-safety",
+                        tampered_path,
+                        "--section-data",
+                        section_path,
+                        "--section-name",
+                        self.names[0],
+                        "--section-name",
+                        self.names[1],
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertNotIn("violations=0", result.stdout)
+                    self.assertIn("violation spelling=", result.stdout)
+            self.assertEqual(run_tool("--content-safety", clean_path).returncode, 2)
+            self.assertEqual(
+                run_tool(
+                    "--content-safety",
+                    clean_path,
+                    "--section-data",
+                    os.path.join(directory, "missing.bin"),
+                ).returncode,
+                2,
+            )
+
+    def test_list_rules_names_content_safety_constants(self):
+        result = run_tool("--list-rules")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(
+            "content-safety-window-bytes=%d" % redaction_check.CONTENT_SAFETY_WINDOW_BYTES,
+            result.stdout,
+        )
+        self.assertIn(
+            "content-safety-padding-bytes=%s"
+            % ",".join("%02x" % byte for byte in redaction_check.CONTENT_SAFETY_PADDING_BYTES),
+            result.stdout,
+        )
+
+    def test_crash_evidence_doc_carries_the_contract_and_test_line(self):
+        doc = read_text(CRASH_DOC)
+        flat = re.sub(r"\s+", " ", doc)
+        self.assertIn("### The report content-safety checker (issue #1230)", doc)
+        self.assertIn(
+            "no eight-byte window of supplied section data may appear in a report", flat
+        )
+        self.assertIn("tests/test_redaction_check.py", doc)
+        self.assertIn("TestContentSafety", doc)
+        self.assertIn("--content-safety", doc)
+        self.assertIn("low-entropy padding", doc)
+
+    def test_content_safety_files_pass_g1(self):
+        files = [
+            os.path.join(TOOLS_DIR, "redaction_check.py"),
+            os.path.abspath(__file__),
+            CONTENT_SAFETY_FIXTURE_PATH,
+            CRASH_DOC,
+        ]
+        self.assertEqual(check_gates.gate_g1_hits(files), [])
 
 
 if __name__ == "__main__":
