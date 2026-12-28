@@ -155,7 +155,7 @@ EMITTERS = (
             ("runner_version", "exit_class", "frames_presented", "frames_refused",
              "frames_missed", "frames_late", "fault_class", "fault", "fault_code",
              "device_lost", "device_lost_reason", "warm_cache", "stages", "switches"),
-            ("max_frames_stops", "build", "last_stage")),
+            ("max_frames_stops", "build", "last_stage", "swapchain")),
     Emitter("boot_plan",
             ("const", "include/blackwall/runtime/boot_plan.h", "kBootPlanSchema"),
             "src/runtime/boot_plan.cpp",

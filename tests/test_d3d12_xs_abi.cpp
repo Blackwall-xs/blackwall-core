@@ -3164,6 +3164,13 @@ int RunXDisplayCaptureWarpProbe() {
     SX_CHECK(path.empty());
     SX_CHECK_EQ(count_files(), std::size_t{0});
 
+    // Issue #1207: a fresh swapchain outcome page before the present path runs.
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcomeFixed chain_before;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&chain_before);
+    SX_CHECK(chain_before.readable);
+    SX_CHECK(!chain_before.attempted);
+
     uint64_t capture_device_handle = 0;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS capture_params{};
     capture_params.Version = 1;
@@ -3239,6 +3246,20 @@ int RunXDisplayCaptureWarpProbe() {
     const intptr_t present_hr =
         CallSlot(queue, 32, uintptr_t{1}, reinterpret_cast<uintptr_t>(plane_words), uintptr_t{0});
     SX_CHECK_EQ(present_hr, intptr_t{0});
+
+    // Issue #1207: the live present path published the created swapchain with
+    // its size and format and noted the first present attempt.
+    blackwall::gpu::SwapchainOutcomeFixed chain;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&chain);
+    SX_CHECK(chain.readable);
+    SX_CHECK(chain.attempted);
+    SX_CHECK(chain.created);
+    SX_CHECK_EQ(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(chain.result)),
+                std::string("ok"));
+    SX_CHECK_EQ(chain.width, static_cast<uint32_t>(kCaptureWidth));
+    SX_CHECK_EQ(chain.height, static_cast<uint32_t>(kCaptureHeight));
+    SX_CHECK_EQ(chain.format, static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+    SX_CHECK(chain.present_attempted);
 
     SX_CHECK_EQ(capture("warp-probe", &path, &reason), 0);
     SX_CHECK(reason == "ok");

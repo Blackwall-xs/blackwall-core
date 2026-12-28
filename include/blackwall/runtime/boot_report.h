@@ -141,6 +141,24 @@ struct BootDeviceRemovalSnapshot {
     uint64_t com_ceiling_refused = 0;
 };
 
+// Issue #1207: the swapchain creation outcome and the first present attempt
+// the d3d12_xs shim published for the run, folded into the report as the
+// additive `swapchain` object. `present` is true only when a swapchain
+// creation was attempted; a boot that never tried to create one writes no
+// `swapchain` member and keeps the earlier document. `result` is a short
+// token: "ok" for a created chain, "no-window", "no-factory" or
+// "create-failed" for a refusal, and "not-attempted" when nothing was tried.
+// `width`, `height` and `format` are the requested DXGI values.
+struct BootSwapchainOutcome {
+    bool present = false;
+    bool created = false;
+    std::string result = "not-attempted";
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    bool present_attempted = false;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -223,6 +241,9 @@ struct BootReport {
     // Issue #1109: the memory and frame snapshot taken at the first removal,
     // emitted as `device_removal` only when a removal was recorded.
     BootDeviceRemovalSnapshot device_removal;
+    // Issue #1207: the swapchain creation outcome and first present attempt,
+    // emitted as `swapchain` only when a swapchain creation was attempted.
+    BootSwapchainOutcome swapchain;
     BootUncleanEnd unclean_end;               // issue #759
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
@@ -260,6 +281,12 @@ void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult);
 // the report unchanged, so a run that recorded no removal writes nothing new.
 void ApplyBootDeviceRemovalSnapshot(BootReport* report,
                                     const BootDeviceRemovalSnapshot& snapshot);
+
+// Issue #1207: attaches the published swapchain creation outcome. An outcome
+// that was never attempted leaves the report unchanged, so a run with no
+// swapchain attempt writes nothing new.
+void ApplyBootSwapchainOutcome(BootReport* report,
+                               const BootSwapchainOutcome& outcome);
 
 // Applies an exception code a child-process guest left behind as its exit
 // code: the exit class becomes GuestFault and the fault fields are filled from
