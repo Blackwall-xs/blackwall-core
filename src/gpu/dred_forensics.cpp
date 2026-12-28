@@ -122,6 +122,75 @@ struct SharedDeviceRemovalState {
     volatile long long com_ceiling_refused;
 };
 
+// Issue #1207: the swapchain creation outcome and first present attempt, in one
+// page every module of the process maps (named by the process id, the same
+// shape as the removal latch page). Fixed-width words under one try-lock; the
+// result is one of the `SwapchainCreateOutcome` values.
+struct SharedSwapchainOutcomeState {
+    volatile long lock;
+    volatile long attempted;
+    volatile long created;
+    volatile long result;
+    volatile long width;
+    volatile long height;
+    volatile long format;
+    volatile long present_attempted;
+};
+
+#if defined(_WIN32)
+
+SharedSwapchainOutcomeState* SharedSwapchainOutcomePage() {
+    static SharedSwapchainOutcomeState* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t name[64] = L"Local\\BlackwallSwapchainOutcome-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        unsigned long value = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedSwapchainOutcomeState), name);
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedSwapchainOutcomeState));
+            if (view != nullptr) {
+                page = static_cast<SharedSwapchainOutcomeState*>(view);
+            }
+        }
+    });
+    static SharedSwapchainOutcomeState local{};
+    return page != nullptr ? page : &local;
+}
+
+bool TryLockSwapchainOutcome(SharedSwapchainOutcomeState& page) {
+    return InterlockedCompareExchange(&page.lock, 1, 0) == 0;
+}
+
+void UnlockSwapchainOutcome(SharedSwapchainOutcomeState& page) {
+    InterlockedExchange(&page.lock, 0);
+}
+
+#else
+
+SharedSwapchainOutcomeState* SharedSwapchainOutcomePage() {
+    static SharedSwapchainOutcomeState local{};
+    return &local;
+}
+
+bool TryLockSwapchainOutcome(SharedSwapchainOutcomeState&) { return true; }
+void UnlockSwapchainOutcome(SharedSwapchainOutcomeState&) {}
+
+#endif
+
 #if defined(_WIN32)
 
 SharedDeviceRemovalState* SharedDeviceRemovalPage() {
@@ -423,6 +492,70 @@ void ResetDeviceRemovalState() {
     page.com_swept = 0;
     page.com_ceiling_refused = 0;
     UnlockDeviceRemoval(page);
+}
+
+const char* SwapchainCreateOutcomeToken(int32_t outcome) noexcept {
+    switch (static_cast<SwapchainCreateOutcome>(outcome)) {
+        case SwapchainCreateOutcome::kNotAttempted: return "not-attempted";
+        case SwapchainCreateOutcome::kCreated: return "ok";
+        case SwapchainCreateOutcome::kNoWindow: return "no-window";
+        case SwapchainCreateOutcome::kNoFactory: return "no-factory";
+        case SwapchainCreateOutcome::kCreateFailed: return "create-failed";
+    }
+    return "unknown";
+}
+
+void PublishSwapchainOutcome(const SwapchainOutcome& outcome) {
+    SharedSwapchainOutcomeState& page = *SharedSwapchainOutcomePage();
+    if (!TryLockSwapchainOutcome(page)) return;
+    if (page.attempted == 0 && outcome.attempted) {
+        page.attempted = 1;
+        page.created = outcome.created ? 1 : 0;
+        page.result = static_cast<long>(outcome.result);
+        page.width = static_cast<long>(outcome.width);
+        page.height = static_cast<long>(outcome.height);
+        page.format = static_cast<long>(outcome.format);
+    }
+    if (outcome.present_attempted) page.present_attempted = 1;
+    UnlockSwapchainOutcome(page);
+}
+
+void PublishSwapchainPresentAttempt() {
+    SharedSwapchainOutcomeState& page = *SharedSwapchainOutcomePage();
+    if (!TryLockSwapchainOutcome(page)) return;
+    page.present_attempted = 1;
+    UnlockSwapchainOutcome(page);
+}
+
+void ReadSwapchainOutcomeFixed(SwapchainOutcomeFixed* out) {
+    if (out == nullptr) return;
+    *out = SwapchainOutcomeFixed{};
+    SharedSwapchainOutcomeState& page = *SharedSwapchainOutcomePage();
+    if (!TryLockSwapchainOutcome(page)) {
+        out->readable = false;
+        return;
+    }
+    out->attempted = page.attempted != 0;
+    out->created = page.created != 0;
+    out->result = static_cast<int32_t>(page.result);
+    out->width = static_cast<uint32_t>(page.width);
+    out->height = static_cast<uint32_t>(page.height);
+    out->format = static_cast<uint32_t>(page.format);
+    out->present_attempted = page.present_attempted != 0;
+    UnlockSwapchainOutcome(page);
+}
+
+void ResetSwapchainOutcome() {
+    SharedSwapchainOutcomeState& page = *SharedSwapchainOutcomePage();
+    if (!TryLockSwapchainOutcome(page)) return;
+    page.attempted = 0;
+    page.created = 0;
+    page.result = 0;
+    page.width = 0;
+    page.height = 0;
+    page.format = 0;
+    page.present_attempted = 0;
+    UnlockSwapchainOutcome(page);
 }
 
 std::string FormatDeviceRemovalSnapshot(const DeviceRemovalSnapshot& snapshot) {

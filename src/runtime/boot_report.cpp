@@ -229,6 +229,12 @@ void ApplyBootDeviceRemovalSnapshot(BootReport* report,
     report->device_removal = snapshot;
 }
 
+void ApplyBootSwapchainOutcome(BootReport* report,
+                               const BootSwapchainOutcome& outcome) {
+    if (report == nullptr || !outcome.present) return;
+    report->swapchain = outcome;
+}
+
 BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
                                    const BootModeSettings& mode) {
     BootSwitches switches;
@@ -358,6 +364,21 @@ std::string FormatBootReportJson(const BootReport& report) {
         out += "    \"com_resident\": " + JsonCount(removal.com_resident) + ",\n";
         out += "    \"com_swept\": " + JsonCount(removal.com_swept) + ",\n";
         out += "    \"com_ceiling_refused\": " + JsonCount(removal.com_ceiling_refused) + "\n";
+        out += "  },\n";
+    }
+
+    // Issue #1207: additive member, written only when the shim attempted a
+    // swapchain; a run that never tried to create one keeps the earlier
+    // document byte for byte.
+    if (report.swapchain.present) {
+        const BootSwapchainOutcome& chain = report.swapchain;
+        out += "  \"swapchain\": {\n";
+        out += "    \"created\": " + JsonBool(chain.created) + ",\n";
+        out += "    \"result\": " + JsonEscape(chain.result) + ",\n";
+        out += "    \"width\": " + JsonCount(chain.width) + ",\n";
+        out += "    \"height\": " + JsonCount(chain.height) + ",\n";
+        out += "    \"format\": " + JsonCount(chain.format) + ",\n";
+        out += "    \"present_attempted\": " + JsonBool(chain.present_attempted) + "\n";
         out += "  },\n";
     }
 
@@ -616,6 +637,34 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
                         &report.device_removal.com_swept)) return false;
         if (!read_count(device_removal, "com_ceiling_refused",
                         &report.device_removal.com_ceiling_refused)) return false;
+    }
+
+    // Issue #1207: the swapchain outcome is optional; an older document
+    // without it parses with an absent outcome and a wrong type is refused.
+    const diag::Json* swapchain = doc.Find("swapchain");
+    if (swapchain != nullptr) {
+        if (swapchain->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"swapchain\" is not an object";
+            return false;
+        }
+        report.swapchain.present = true;
+        if (!read_bool(swapchain, "created", &report.swapchain.created)) return false;
+        if (!read_string(swapchain, "result", &report.swapchain.result)) return false;
+        uint64_t width = 0;
+        uint64_t height = 0;
+        uint64_t format = 0;
+        if (!read_count(swapchain, "width", &width)) return false;
+        if (!read_count(swapchain, "height", &height)) return false;
+        if (!read_count(swapchain, "format", &format)) return false;
+        if (width > 0xFFFFFFFFull || height > 0xFFFFFFFFull || format > 0xFFFFFFFFull) {
+            *err = "boot report member \"swapchain\" size or format is out of range";
+            return false;
+        }
+        report.swapchain.width = static_cast<uint32_t>(width);
+        report.swapchain.height = static_cast<uint32_t>(height);
+        report.swapchain.format = static_cast<uint32_t>(format);
+        if (!read_bool(swapchain, "present_attempted",
+                       &report.swapchain.present_attempted)) return false;
     }
 
     // Issue #768: the silent fallback member is optional; an older document

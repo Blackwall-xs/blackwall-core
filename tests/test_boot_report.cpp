@@ -540,6 +540,148 @@ void TestDeviceRemovalComCacheCounters() {
                         "com_ceiling_refused=1"));
 }
 
+// Issue #1207: the swapchain outcome page feeds the additive `swapchain`
+// object of the boot report. A synthetic refused chain reports its failure
+// token and a not-attempted present, a created chain reports its size, format
+// and first present attempt, and a report with no attempt writes no member.
+void TestBootReportSwapchainOutcome() {
+    BootReport clean = CleanReportFixture();
+    const std::string clean_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(!Contains(clean_json, "swapchain"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(clean_json, &parsed, &error));
+    SX_REQUIRE(!parsed.swapchain.present);
+
+    // The public tokens the report writes for each page result.
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNotAttempted))) ==
+               "not-attempted");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreated))) == "ok");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNoWindow))) ==
+               "no-window");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kNoFactory))) ==
+               "no-factory");
+    SX_REQUIRE(std::string(blackwall::gpu::SwapchainCreateOutcomeToken(
+                   static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreateFailed))) ==
+               "create-failed");
+
+    // A never-attempted outcome leaves the report unchanged.
+    BootReport untouched = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome absent;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&untouched, absent);
+    SX_REQUIRE(!Contains(blackwall::runtime::FormatBootReportJson(untouched), "swapchain"));
+
+    // A synthetic refused swapchain: the failure token and no present attempt.
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcome refused;
+    refused.attempted = true;
+    refused.created = false;
+    refused.result = blackwall::gpu::SwapchainCreateOutcome::kCreateFailed;
+    refused.width = 1920;
+    refused.height = 1080;
+    refused.format = 28;
+    blackwall::gpu::PublishSwapchainOutcome(refused);
+    blackwall::gpu::SwapchainOutcomeFixed page;
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(page.readable);
+    SX_REQUIRE(page.attempted);
+    SX_REQUIRE(!page.created);
+    SX_REQUIRE(page.result ==
+               static_cast<int32_t>(blackwall::gpu::SwapchainCreateOutcome::kCreateFailed));
+    SX_REQUIRE(page.width == 1920);
+    SX_REQUIRE(page.height == 1080);
+    SX_REQUIRE(page.format == 28);
+    SX_REQUIRE(!page.present_attempted);
+
+    BootReport refused_report = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome refused_outcome;
+    refused_outcome.present = true;
+    refused_outcome.created = page.created;
+    refused_outcome.result = blackwall::gpu::SwapchainCreateOutcomeToken(page.result);
+    refused_outcome.width = page.width;
+    refused_outcome.height = page.height;
+    refused_outcome.format = page.format;
+    refused_outcome.present_attempted = page.present_attempted;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&refused_report, refused_outcome);
+    const std::string refused_json = blackwall::runtime::FormatBootReportJson(refused_report);
+    SX_REQUIRE(Contains(refused_json, "\"swapchain\": {"));
+    SX_REQUIRE(Contains(refused_json, "\"created\": false"));
+    SX_REQUIRE(Contains(refused_json, "\"result\": \"create-failed\""));
+    SX_REQUIRE(Contains(refused_json, "\"width\": 1920"));
+    SX_REQUIRE(Contains(refused_json, "\"height\": 1080"));
+    SX_REQUIRE(Contains(refused_json, "\"format\": 28"));
+    SX_REQUIRE(Contains(refused_json, "\"present_attempted\": false"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(refused_json, &parsed, &error));
+    SX_REQUIRE(parsed.swapchain.present);
+    SX_REQUIRE(!parsed.swapchain.created);
+    SX_REQUIRE(parsed.swapchain.result == "create-failed");
+    SX_REQUIRE(parsed.swapchain.width == 1920);
+    SX_REQUIRE(parsed.swapchain.height == 1080);
+    SX_REQUIRE(parsed.swapchain.format == 28);
+    SX_REQUIRE(!parsed.swapchain.present_attempted);
+
+    // A later publish keeps the first outcome; a created chain reports its
+    // size and format after a fresh reset, then its first present attempt.
+    blackwall::gpu::PublishSwapchainOutcome(refused);
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(!page.created);
+    blackwall::gpu::ResetSwapchainOutcome();
+    blackwall::gpu::SwapchainOutcome created;
+    created.attempted = true;
+    created.created = true;
+    created.result = blackwall::gpu::SwapchainCreateOutcome::kCreated;
+    created.width = 1280;
+    created.height = 720;
+    created.format = 28;
+    blackwall::gpu::PublishSwapchainOutcome(created);
+    blackwall::gpu::PublishSwapchainPresentAttempt();
+    blackwall::gpu::ReadSwapchainOutcomeFixed(&page);
+    SX_REQUIRE(page.attempted);
+    SX_REQUIRE(page.created);
+    SX_REQUIRE(page.width == 1280);
+    SX_REQUIRE(page.height == 720);
+    SX_REQUIRE(page.format == 28);
+    SX_REQUIRE(page.present_attempted);
+
+    BootReport created_report = CleanReportFixture();
+    blackwall::runtime::BootSwapchainOutcome created_outcome;
+    created_outcome.present = true;
+    created_outcome.created = page.created;
+    created_outcome.result = blackwall::gpu::SwapchainCreateOutcomeToken(page.result);
+    created_outcome.width = page.width;
+    created_outcome.height = page.height;
+    created_outcome.format = page.format;
+    created_outcome.present_attempted = page.present_attempted;
+    blackwall::runtime::ApplyBootSwapchainOutcome(&created_report, created_outcome);
+    const std::string created_json = blackwall::runtime::FormatBootReportJson(created_report);
+    SX_REQUIRE(Contains(created_json, "\"created\": true"));
+    SX_REQUIRE(Contains(created_json, "\"result\": \"ok\""));
+    SX_REQUIRE(Contains(created_json, "\"width\": 1280"));
+    SX_REQUIRE(Contains(created_json, "\"height\": 720"));
+    SX_REQUIRE(Contains(created_json, "\"format\": 28"));
+    SX_REQUIRE(Contains(created_json, "\"present_attempted\": true"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(created_json, &parsed, &error));
+    SX_REQUIRE(parsed.swapchain.present);
+    SX_REQUIRE(parsed.swapchain.created);
+    SX_REQUIRE(parsed.swapchain.result == "ok");
+    SX_REQUIRE(parsed.swapchain.width == 1280);
+    SX_REQUIRE(parsed.swapchain.height == 720);
+    SX_REQUIRE(parsed.swapchain.format == 28);
+    SX_REQUIRE(parsed.swapchain.present_attempted);
+
+    // A wrong-typed member is refused like every other known member.
+    const std::string wrong_type = ReplaceOnce(
+        clean_json, "\"device_lost\": false",
+        "\"device_lost\": false,\n  \"swapchain\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "swapchain"));
+    blackwall::gpu::ResetSwapchainOutcome();
+}
+
 #if defined(_WIN32)
 struct ProcessResult {
     bool started = false;
@@ -3422,6 +3564,7 @@ int main() {
     TestFaultedSyntheticGuest();
     TestDeviceRemovalBootReportFields();
     TestDeviceRemovalComCacheCounters();
+    TestBootReportSwapchainOutcome();
     TestBuildIdentityInBootReport();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
