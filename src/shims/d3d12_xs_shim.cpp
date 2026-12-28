@@ -71,6 +71,7 @@
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/boot_status.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -2386,7 +2387,12 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     if (presented) blackwall::runtime::FrameStallNotePresented();
     // Issue #1109: the same one relaxed increment counts the presented frame
     // for the memory and frame snapshot the first device removal publishes.
-    if (presented) g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
+    if (presented) {
+        // Issue #1208: the first presented frame is a boot stage mark.
+        if (g_frames_presented_total.fetch_add(1, std::memory_order_relaxed) == 0) {
+            blackwall::SetBootTraceStage("first present");
+        }
+    }
     // Issue #747: a refused present is published to the child-process run-state
     // page. A presented frame is published by InputEvidenceNotePresentedFrame on
     // the present paths that call it, and by the queue present path directly.
@@ -29859,7 +29865,10 @@ intptr_t CreatePipelineStateCacheDescBody(
             // A reuse hit created no state, so the created counter must not
             // move; the rule lives in the device-free classifier.
             if (counts.created) {
-                g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+                // Issue #1208: the first pipeline state created is a stage mark.
+                if (g_pso_cache_created.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    blackwall::SetBootTraceStage("first state");
+                }
             }
             if (TraceEnabled() && counts.reused) {
                 char detail[56] = {};
@@ -30381,7 +30390,10 @@ intptr_t CreatePipelineStateCacheDescBody(
     const blackwall::gpu::CacheDescRecordCounts counts =
         blackwall::gpu::ClassifyCacheDescRecordAnswer(hr == 0, false, !has_pixel_stage);
     if (counts.created) {
-        g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        // Issue #1208: the first pipeline state created is a stage mark.
+        if (g_pso_cache_created.fetch_add(1, std::memory_order_relaxed) == 0) {
+            blackwall::SetBootTraceStage("first state");
+        }
         if (counts.depth_only) {
             g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
         }
@@ -32860,7 +32872,10 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
     blackwall::runtime::FrameStallNotePresented();
     // Issue #1109: and the removal snapshot's presented frame count.
-    g_frames_presented_total.fetch_add(1, std::memory_order_relaxed);
+    // Issue #1208: the first presented frame is a boot stage mark.
+    if (g_frames_presented_total.fetch_add(1, std::memory_order_relaxed) == 0) {
+        blackwall::SetBootTraceStage("first present");
+    }
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);

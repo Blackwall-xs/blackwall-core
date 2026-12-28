@@ -1055,6 +1055,7 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
             (void)runtime::ParseBootReportFaultCode(parsed.fault_code,
                                                     &report.boot_report.fault_code_value);
             report.boot_report.fault = parsed.fault;
+            report.boot_report.last_stage = parsed.last_stage;
             report.boot_report.device_lost = parsed.device_lost;
             report.boot_report.device_lost_reason = parsed.device_lost_reason;
             // Issue #834: the capped boot's presented frame count and cap stop
@@ -1434,6 +1435,10 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
             }
             object.Set("fault_class", Json::MakeString(boot_report.fault_class));
             object.Set("fault_code", Json::MakeString(boot_report.fault_code));
+            // Issue #1208: emitted only when the report carried a stage mark.
+            if (!boot_report.last_stage.empty()) {
+                object.Set("last_stage", Json::MakeString(boot_report.last_stage));
+            }
             object.Set("device_lost", Json::MakeBool(boot_report.device_lost));
             object.Set("device_lost_reason", Json::MakeString(boot_report.device_lost_reason));
             // Issue #1109: the removal snapshot, emitted only when the boot
@@ -1634,7 +1639,13 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
                 out << ", max frames stops " << report.boot_report.max_frames_stops;
             }
             out << ", fault class `" << CodeText(report.boot_report.fault_class)
-                << "`, fault code `" << code_text << "`, device lost "
+                << "`, fault code `" << code_text << "`";
+            // Issue #1208: the last boot stage reached, printed once when the
+            // report carried one, so an older fixture keeps its Markdown.
+            if (!report.boot_report.last_stage.empty()) {
+                out << ", last stage `" << CodeText(report.boot_report.last_stage) << "`";
+            }
+            out << ", device lost "
                 << (report.boot_report.device_lost ? "yes" : "no") << " ("
                 << CodeText(report.boot_report.device_lost_reason) << ")";
             // Issue #1109: the same device-removal line names the memory and

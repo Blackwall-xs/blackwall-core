@@ -1424,6 +1424,9 @@ void TestBootReportInput() {
         SX_REQUIRE(report.boot_report.fault_class == "access-violation");
         SX_REQUIRE(report.boot_report.fault_code == "0xC0000005");
         SX_REQUIRE(report.boot_report.fault_code_value == 0xC0000005u);
+        // Issue #1208: an older report without last_stage keeps the shape.
+        SX_REQUIRE(report.boot_report.last_stage.empty());
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find("last stage") == std::string::npos);
         SX_REQUIRE(!report.boot_report.device_lost);
         SX_REQUIRE(report.boot_report.device_lost_reason == "none");
         const std::string json = FormatDiagnoseJson(report);
@@ -1965,6 +1968,34 @@ void TestMalformedLaunchFlagsAreUsageErrors() {
                                     "--package-drive", "HH"}) == 2);
 }
 
+// Issue #1208: a report carrying the last stage mark prints it once in the
+// readable diagnose form and carries it in the JSON.
+void TestBootReportLastStagePrintedOnce() {
+    const char* const kBootReportGuestFaultStage =
+        "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+        "\"exit_class\":\"guest-fault\",\"fault_class\":\"access-violation\","
+        "\"fault_code\":\"0xC0000005\",\"last_stage\":\"first state\","
+        "\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+    DiagnoseOptions options;
+    options.package = "bundle";
+    options.report_path = "artifacts/boot-report.json";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    outcome.wall_ms = 900;
+    ArtifactSummary artifacts;
+    artifacts.boot_report = kBootReportGuestFaultStage;
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.boot_report.present);
+    SX_REQUIRE(report.boot_report.last_stage == "first state");
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"last_stage\":\"first state\"") != std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find(", last stage `first state`") != std::string::npos);
+    // Printed once: one Markdown header line carries the member.
+    SX_REQUIRE(markdown.find("last stage") == markdown.rfind("last stage"));
+}
+
 }  // namespace
 
 int main() {
@@ -1984,6 +2015,7 @@ int main() {
 
     TestBootLaunchFlags();
     TestBootReportInput();
+    TestBootReportLastStagePrintedOnce();
     TestUncleanEndMarkerSwitchUnset();
     TestUncleanEndMarkerMissing();
     TestUncleanEndMarkerValid();

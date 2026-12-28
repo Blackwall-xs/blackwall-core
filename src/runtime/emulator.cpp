@@ -306,6 +306,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Issue #1237: a fresh boot starts in the boot phase; each stage timer
     // moves the phase the pre-first-frame window status shows.
     runtime::SetBootStatusPhase(runtime::BootStatusPhase::Boot);
+    // Issue #1208: a fresh boot starts with no stage mark so an earlier
+    // in-process boot's last stage never leaks into this report.
+    SetBootTraceStage("");
 
     // Issue #1015: one atomic latch coordinates the two terminating paths (the
     // frame-stall watchdog hook and the off-thread frame-cap monitor) and the
@@ -410,6 +413,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         StageTimer(runtime::BootReport* r, const char* s)
             : report(r), stage(s), started(BootClock::now()) {
             runtime::SetBootStatusPhase(runtime::BootStatusPhaseFromName(s));
+            // Issue #1208: the stage reached is the mark the report carries if
+            // the boot leaves before the next stage starts.
+            if (report != nullptr && stage != nullptr) report->last_stage = stage;
+            SetBootTraceStage(s);
         }
         void Stop() {
             if (stopped) return;
@@ -431,6 +438,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         void Finish() {
             if (!wanted || written || report == nullptr || status == nullptr) return;
             written = true;
+            // Issue #1208: the live mark is the most recent stage the run
+            // reached, including the shim's first state and first present.
+            const std::string live_stage = CurrentBootTraceStage();
+            if (!live_stage.empty()) report->last_stage = live_stage;
             runtime::DisarmBootReportForFault();
             *status = runtime::WriteBootReportJson(path, *report);
             if (!status->ok()) {

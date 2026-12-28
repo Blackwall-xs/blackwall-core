@@ -25,6 +25,7 @@
 #include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/version.hpp"
@@ -331,6 +332,8 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"fault_class\": " + JsonEscape(report.fault_class) + ",\n";
     out += "  \"fault\": " + JsonStringOrNull(report.fault) + ",\n";
     out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
+    // Issue #1208: additive last stage mark, written on every exit path.
+    out += "  \"last_stage\": " + JsonStringOrNull(report.last_stage) + ",\n";
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
 
@@ -568,6 +571,8 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "fault_class", &report.fault_class)) return false;
     if (!read_string(&doc, "fault", &report.fault)) return false;
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
+    // Issue #1208: optional additive stage mark; an older document reads empty.
+    if (!read_string(&doc, "last_stage", &report.last_stage)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
 
@@ -785,6 +790,10 @@ bool BootReportArmedForFault() noexcept {
 void BootReportCrashObserver(const CrashFaultInfo& info) {
     if (!g_fault_armed.exchange(false, std::memory_order_acq_rel)) return;
     BootReport report = g_fault_report;
+    // Issue #1208: the stage mark at the moment of the fault names where the
+    // boot died, past whatever the armed snapshot carried.
+    const std::string live_stage = CurrentBootTraceStage();
+    if (!live_stage.empty()) report.last_stage = live_stage;
     ApplyBootFault(&report, info.code, info.fault_address);
     (void)WriteBootReportJson(g_fault_path, report);
 }
