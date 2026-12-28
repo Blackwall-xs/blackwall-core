@@ -959,6 +959,36 @@ sleeping child, a normal child keeps its exit code and log, the bounded-boot
 timeout kills and reaps its child, and an armed setup failure names the
 refusal in the boot log while keeping the exit code).
 
+### 10.5 XDisplay Capture screenshot (issue #1227)
+
+The XDisplay Capture table (`{A4F1AEE2}` and its `{22E672D7}` interface) now
+answers its three slots instead of the old unimplemented refusal. Slot 3 takes
+an optional capture name and asks the d3d12_xs shim to read back the last
+presented back buffer; slot 4 returns the size of the written image path and
+slot 5 copies that path out. The shim keeps the last presented back buffer
+pointer beside the frame log, copies it into a bounded staging readback, turns
+the readback into one bottom-up 24-bit BMP image and writes a small text
+capture record (schema `blackwall-xdisplay-capture v1`, with the image name,
+dimensions, pixel format, byte size and presented frame number) into the run
+directory beside `BLACKWALL_FRAME_LOG_PATH`. No user path and no title name is
+written to the record.
+
+The image cap is 16 MiB over the whole file (`kScreenshotMaxImageBytes`), the
+readback is bounded to 64 MiB, and supported back-buffer formats are
+`R8G8B8A8_UNORM` (and its sRGB alias) and `B8G8R8A8_UNORM` (and its sRGB
+alias). Every refusal fails closed, writes nothing and records a named reason in
+the `[Blackwall][xdisplay-capture] refused reason=<name>` line: `no-swapchain-yet`
+when no swap chain has presented a frame (or the shim bridge is not loaded),
+`unsupported-format` for a pixel format outside the two supported families,
+`oversize` when the image or readback crosses its cap, `no-run-directory` when
+no frame log path names the run directory, `readback-failed` when the staging
+copy or fence wait fails, and `write-failed` when either output file cannot be
+written. With no capture requested the present path keeps its allocation count:
+recording the presented back buffer moves only pointers and their reference
+counts. The device-free formatter and WARP present-path evidence is in
+`tests/test_d3d12_xs_abi.cpp`, and the no-bridge Capture slot refusal and zero
+written files are checked in `tests/test_xgameruntime_abi.cpp`.
+
 ## 11. Win32 file writes: per-user save root and IO journal (issue #1151)
 
 A title that saves through the Win32 file APIs instead of the XGameSave API

@@ -29,6 +29,7 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/frame_capture.h"
 #include "blackwall/runtime/av_trace.h"
 
 #define SX_CHECK(cond)                                                          \
@@ -2893,12 +2894,265 @@ int RunRootBindingPromotionWarpProbe() {
 }
 #endif
 
+// Issue #1227: the device-free screenshot formatter. The readback-to-image
+// conversion keeps the bottom-up BMP order, the cap refuses an oversize image
+// before any pixel is copied and an unsupported pixel format names its
+// refusal.
+int RunXDisplayCaptureFormatterProbe() {
+    using namespace blackwall::gpu::capture;
+    // Two rows of two RGBA pixels: top row red, green; bottom row blue, white.
+    const std::uint8_t rgba[16] = {
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    };
+    ScreenshotFormatRequest request;
+    request.width = 2;
+    request.height = 2;
+    request.row_pitch = 8;
+    request.format = ScreenshotPixelFormat::kRgba8;
+    std::vector<std::uint8_t> image;
+    SX_CHECK(FormatScreenshotBmp(rgba, sizeof(rgba), request, &image) == ScreenshotStatus::kOk);
+    SX_CHECK_EQ(image.size(), std::size_t{54} + 8u * 2u);
+    SX_CHECK(image[0] == 'B' && image[1] == 'M');
+    // Bottom-up BMP: row 0 is the bottom row (blue, white), BGR order.
+    SX_CHECK(image[54] == 255 && image[55] == 0 && image[56] == 0);
+    SX_CHECK(image[57] == 255 && image[58] == 255 && image[59] == 255);
+    SX_CHECK(image[62] == 0 && image[63] == 0 && image[64] == 255);
+    SX_CHECK(image[65] == 0 && image[66] == 255 && image[67] == 0);
+
+    // The same pixels as BGRA keep their channel order.
+    const std::uint8_t bgra[16] = {
+        0, 0, 255, 255, 0, 255, 0, 255,
+        255, 0, 0, 255, 255, 255, 255, 255,
+    };
+    request.format = ScreenshotPixelFormat::kBgra8;
+    SX_CHECK(FormatScreenshotBmp(bgra, sizeof(bgra), request, &image) == ScreenshotStatus::kOk);
+    SX_CHECK(image[54] == 255 && image[55] == 0 && image[56] == 0);
+
+    // A cap below the image size refuses before copying anything.
+    request.format = ScreenshotPixelFormat::kRgba8;
+    request.max_image_bytes = 60;
+    SX_CHECK(FormatScreenshotBmp(rgba, sizeof(rgba), request, &image) ==
+             ScreenshotStatus::kOversize);
+    SX_CHECK(image.empty());
+    request.max_image_bytes = kScreenshotMaxImageBytes;
+
+    // An unsupported format and an unreadable readback have their own names.
+    request.format = ScreenshotPixelFormat::kUnsupported;
+    SX_CHECK(FormatScreenshotBmp(rgba, sizeof(rgba), request, &image) ==
+             ScreenshotStatus::kUnsupportedFormat);
+    request.format = ScreenshotPixelFormat::kRgba8;
+    SX_CHECK(FormatScreenshotBmp(nullptr, 0, request, &image) ==
+             ScreenshotStatus::kInvalidReadback);
+    SX_CHECK(FormatScreenshotBmp(rgba, 4, request, &image) == ScreenshotStatus::kInvalidReadback);
+
+    // Very large dimensions cross the cap on the arithmetic alone.
+    ScreenshotFormatRequest huge;
+    huge.width = 65536;
+    huge.height = 65536;
+    huge.row_pitch = 65536u * 4u;
+    huge.format = ScreenshotPixelFormat::kRgba8;
+    SX_CHECK(FormatScreenshotBmp(rgba, sizeof(rgba), huge, &image) == ScreenshotStatus::kOversize);
+
+    ScreenshotRecord record;
+    record.image_name = "capture.bmp";
+    record.width = 2;
+    record.height = 2;
+    record.pixel_format = std::string(ScreenshotPixelFormatName(ScreenshotPixelFormat::kRgba8));
+    record.image_bytes = 70;
+    record.frame = 3;
+    const std::string text = FormatScreenshotRecord(record);
+    SX_CHECK(text.find("blackwall-xdisplay-capture v1") != std::string::npos);
+    SX_CHECK(text.find("image=capture.bmp") != std::string::npos);
+    SX_CHECK(text.find("width=2") != std::string::npos);
+    SX_CHECK(text.find("frame=3") != std::string::npos);
+    SX_CHECK(text.size() <= kScreenshotRecordMaxBytes);
+    SX_CHECK(std::string(ScreenshotStatusName(ScreenshotStatus::kNoSwapchain)) == "no-swapchain-yet");
+    SX_CHECK(std::string(ScreenshotStatusName(ScreenshotStatus::kOversize)) == "oversize");
+    SX_CHECK(std::string(ScreenshotStatusName(ScreenshotStatus::kUnsupportedFormat)) ==
+             "unsupported-format");
+    return 0;
+}
+
+#if defined(_WIN32)
+// Issue #1227: the WARP present path and a capture request. With no swap chain
+// yet the bridge refuses with a named reason and writes nothing; after one
+// presented frame the Capture request writes one image and one capture record
+// beside the frame log and answers the written image path.
+int RunXDisplayCaptureWarpProbe() {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("blackwall_xdisplay_capture_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    SX_CHECK(std::filesystem::create_directories(dir, ec));
+
+    char* previous_path = nullptr;
+    size_t previous_len = 0;
+    _dupenv_s(&previous_path, &previous_len, "BLACKWALL_FRAME_LOG_PATH");
+    std::string saved_path = previous_path ? previous_path : "";
+    const bool had_path = previous_path != nullptr;
+    std::free(previous_path);
+    const std::filesystem::path frame_log = dir / "frame-log.txt";
+    SX_CHECK(_putenv_s("BLACKWALL_FRAME_LOG_PATH", frame_log.string().c_str()) == 0);
+
+    const auto count_files = [&]() -> size_t {
+        size_t files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec)) ++files;
+        }
+        return files;
+    };
+    const auto capture = [&](const char* name, std::string* path, std::string* reason) -> int32_t {
+        char path_buffer[1024] = {};
+        char reason_buffer[128] = {};
+        size_t used = 0;
+        const int32_t status = BlackwallXDisplayCapture(name, path_buffer, sizeof(path_buffer), &used,
+                                                       reason_buffer, sizeof(reason_buffer));
+        if (path) path->assign(path_buffer, used);
+        if (reason) *reason = reason_buffer;
+        return status;
+    };
+
+    // No swap chain yet: a named refusal and zero written files.
+    std::string path;
+    std::string reason;
+    SX_CHECK_EQ(capture("before-present", &path, &reason),
+                static_cast<int32_t>(blackwall::gpu::capture::ScreenshotStatus::kNoSwapchain));
+    SX_CHECK(reason == "no-swapchain-yet");
+    SX_CHECK(path.empty());
+    SX_CHECK_EQ(count_files(), std::size_t{0});
+
+    uint64_t capture_device_handle = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS capture_params{};
+    capture_params.Version = 1;
+    capture_params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&capture_params, &capture_device_handle), 0);
+    void* device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(capture_device_handle, &device), 0);
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandQueue, &queue_desc,
+                        static_cast<void*>(nullptr), &queue)));
+    void* allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                        static_cast<void*>(nullptr), &allocator)));
+    void* list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list)));
+    void* fence = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), &fence)));
+
+    constexpr UINT kCaptureWidth = 64;
+    constexpr UINT kCaptureHeight = 64;
+    D3D12_RESOURCE_DESC texture_desc{};
+    texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture_desc.Width = kCaptureWidth;
+    texture_desc.Height = kCaptureHeight;
+    texture_desc.DepthOrArraySize = 1;
+    texture_desc.MipLevels = 1;
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    texture_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    void* source_texture = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommittedResource, &heap_props, uintptr_t{0},
+                        &texture_desc, uintptr_t{D3D12_RESOURCE_STATE_RENDER_TARGET},
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                        &source_texture)));
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+    rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_heap_desc.NumDescriptors = 1;
+    void* rtv_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &rtv_heap_desc,
+                        static_cast<void*>(nullptr), &rtv_heap)));
+    const uintptr_t rtv = static_cast<uintptr_t>(CallSlot(rtv_heap, kF43HeapCpuStart));
+    ASSERT_OK((CallSlot(device, kDevCreateRenderTargetView, source_texture,
+                        static_cast<void*>(nullptr), rtv)));
+    const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    CallSlot(list, kF43ListClearRenderTargetView, rtv, clear, uintptr_t{0},
+             static_cast<void*>(nullptr));
+    ASSERT_OK((CallSlot(list, kF43ListClose)));
+    void* lists[] = {list};
+    ASSERT_OK((CallSlot(queue, kF43QueueExecuteCommandLists, uintptr_t{1}, lists,
+                        uintptr_t{0})));
+    // The synthetic guest device's queue is the later SDK layout, where Signal
+    // sits two slots after the old position (see test_live_frame_capture).
+    ASSERT_OK((CallSlot(queue, 16, fence, uintptr_t{1}, uintptr_t{0})));
+    for (int spins = 0; static_cast<uint64_t>(CallSlot(fence, kF43FenceGetCompletedValue)) < 1u;
+         ++spins) {
+        SX_CHECK(spins < 20000);
+        Sleep(1);
+    }
+
+    // Present the cleared texture through the guest queue's PresentX path.
+    uint64_t plane_words[3] = {1, 1, reinterpret_cast<uint64_t>(source_texture)};
+    // This guest device's queue is the later SDK table, whose PresentX sits at
+    // slot 32 (the earlier table has it at slot 30).
+    const intptr_t present_hr =
+        CallSlot(queue, 32, uintptr_t{1}, reinterpret_cast<uintptr_t>(plane_words), uintptr_t{0});
+    SX_CHECK_EQ(present_hr, intptr_t{0});
+
+    SX_CHECK_EQ(capture("warp-probe", &path, &reason), 0);
+    SX_CHECK(reason == "ok");
+    SX_CHECK(!path.empty());
+    const std::filesystem::path image_path(path);
+    const std::filesystem::path record_path = image_path.parent_path() / "warp-probe.capture.txt";
+    SX_CHECK(std::filesystem::exists(image_path));
+    SX_CHECK(std::filesystem::exists(record_path));
+    SX_CHECK_EQ(count_files(), std::size_t{2});
+    SX_CHECK(image_path.parent_path() == dir);
+
+    std::ifstream image_in(image_path, std::ios::binary);
+    std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(image_in)),
+                                    std::istreambuf_iterator<char>());
+    SX_CHECK(image.size() > 54u);
+    SX_CHECK(image[0] == 'B' && image[1] == 'M');
+    // The clear colour is in the bottom row: BGR (191, 128, 64) +/- 2.
+    SX_CHECK(std::abs(static_cast<int>(image[54]) - 191) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(image[55]) - 128) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(image[56]) - 64) <= 2);
+    std::ifstream record_in(record_path, std::ios::binary);
+    const std::string record_text((std::istreambuf_iterator<char>(record_in)),
+                                  std::istreambuf_iterator<char>());
+    SX_CHECK(record_text.find("image=warp-probe.bmp") != std::string::npos);
+    SX_CHECK(record_text.find("width=64") != std::string::npos);
+    SX_CHECK(record_text.find("height=64") != std::string::npos);
+    SX_CHECK(record_text.find("format=R8G8B8A8_UNORM") != std::string::npos);
+
+    CallSlot(source_texture, kRelease);
+    CallSlot(rtv_heap, kRelease);
+    CallSlot(fence, kRelease);
+    CallSlot(list, kRelease);
+    CallSlot(allocator, kRelease);
+    CallSlot(queue, kRelease);
+    CallSlot(device, kRelease);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(capture_device_handle), 0);
+
+    if (had_path) {
+        _putenv_s("BLACKWALL_FRAME_LOG_PATH", saved_path.c_str());
+    } else {
+        _putenv_s("BLACKWALL_FRAME_LOG_PATH", "");
+    }
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+#endif
+
 int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
     // Issue #936: the device-free proxy slot exception boundary probe.
     if (RunProxySlotExceptionBoundaryProbe() != 0) return 1;
+    // Issue #1227: the device-free screenshot formatter probe.
+    if (RunXDisplayCaptureFormatterProbe() != 0) return 1;
     // Issue #832: the device-free pipeline-cache description counter probe.
     if (RunPipelineCacheDescStatsProbe() != 0) return 1;
     // Issue #846: the command-allocator fallback split, before the parity device
@@ -3402,6 +3656,7 @@ int main() {
     if (RunCopyShapeCompatibilityWarpProbe() != 0) return 1;
     if (RunResolveValidationWarpProbe() != 0) return 1;
     if (RunRootBindingPromotionWarpProbe() != 0) return 1;
+    if (RunXDisplayCaptureWarpProbe() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName

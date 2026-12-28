@@ -26,6 +26,10 @@
 #include <system_error>
 #include <utility>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace blackwall::xgr {
 namespace {
 
@@ -2271,8 +2275,71 @@ XGameResult BLACKWALL_GDK_CALLBACK DisplayAcquireDeferral(void*, void** out_def)
     return XGR_S_OK;
 }
 void BLACKWALL_GDK_CALLBACK DisplayCloseDeferral(void*, void*) {}
-// No capture path exists, so a screenshot request is refused as unimplemented.
-XGameResult BLACKWALL_GDK_CALLBACK DisplayTakeScreenshot(void*, const char*) { return XGR_E_NOTIMPL; }
+// Issue #1227: the XDisplay Capture table. The screenshot itself is the
+// d3d12_xs shim's readback of the last presented back buffer: this table
+// resolves the bridge from the loaded shim and forwards the request. With no
+// shim, or with no swap chain yet, the bridge answers a named refusal and
+// writes nothing. Slot 3 requests a capture, slot 4 answers the written path
+// size and slot 5 copies the written path out.
+using XDisplayCaptureFn = int32_t (*)(const char*, char*, size_t, size_t*, char*, size_t);
+
+XDisplayCaptureFn ResolveXDisplayCapture() {
+#if defined(_WIN32)
+    HMODULE module = GetModuleHandleW(L"d3d12_xs.dll");
+    if (!module) return nullptr;
+    return reinterpret_cast<XDisplayCaptureFn>(GetProcAddress(module, "BlackwallXDisplayCapture"));
+#else
+    return nullptr;
+#endif
+}
+
+std::mutex g_xdisplay_capture_mutex;
+std::string g_xdisplay_last_capture_path;
+
+XGameResult BLACKWALL_GDK_CALLBACK DisplayTakeScreenshot(void*, const char* requested_name) {
+    char path[1024] = {};
+    size_t used = 0;
+    char reason[96] = {};
+    int32_t status = 8;  // ScreenshotStatus::kBridgeUnavailable
+    XDisplayCaptureFn capture = ResolveXDisplayCapture();
+    if (capture) {
+        status = capture(requested_name, path, sizeof(path), &used, reason, sizeof(reason));
+    } else {
+        std::snprintf(reason, sizeof(reason), "capture-bridge-unavailable");
+        std::fprintf(stderr, "[Blackwall][xdisplay-capture] refused reason=%s\n", reason);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_xdisplay_capture_mutex);
+        if (status == 0) {
+            g_xdisplay_last_capture_path.assign(path, used);
+        } else {
+            g_xdisplay_last_capture_path.clear();
+        }
+    }
+    return status == 0 ? XGR_S_OK : XGR_E_FAIL;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK DisplayCapturePathSize(void*, size_t* out_size) {
+    if (!out_size) return XGR_E_POINTER;
+    std::lock_guard<std::mutex> lock(g_xdisplay_capture_mutex);
+    if (g_xdisplay_last_capture_path.empty()) return XGR_E_NOTFOUND;
+    *out_size = g_xdisplay_last_capture_path.size() + 1;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK DisplayCapturePath(void*, size_t size, char* out, size_t* used) {
+    if (!out) return XGR_E_POINTER;
+    std::lock_guard<std::mutex> lock(g_xdisplay_capture_mutex);
+    if (g_xdisplay_last_capture_path.empty()) {
+        if (used) *used = 0;
+        return XGR_E_NOTFOUND;
+    }
+    const size_t needed = g_xdisplay_last_capture_path.size() + 1;
+    if (used) *used = needed;
+    if (size < needed) return kInsufficientBuffer;
+    std::memcpy(out, g_xdisplay_last_capture_path.c_str(), needed);
+    return XGR_S_OK;
+}
 
 const Slot kHdrVtbl[5] = {
     reinterpret_cast<Slot>(&TableQueryInterface),
@@ -2294,8 +2361,8 @@ const Slot kCaptureVtbl[6] = {
     reinterpret_cast<Slot>(&TableAddRef),
     reinterpret_cast<Slot>(&TableRelease),
     reinterpret_cast<Slot>(&DisplayTakeScreenshot),
-    reinterpret_cast<Slot>(&DisplayTakeScreenshot),
-    reinterpret_cast<Slot>(&DisplayTakeScreenshot),
+    reinterpret_cast<Slot>(&DisplayCapturePathSize),
+    reinterpret_cast<Slot>(&DisplayCapturePath),
 };
 
 // ===========================================================================

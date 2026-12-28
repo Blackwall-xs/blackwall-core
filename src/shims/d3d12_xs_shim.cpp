@@ -90,6 +90,8 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/gpu/live_frame_capture.h"
+#include "blackwall/gpu/frame_capture.h"
+#include "blackwall/runtime/frame_log.h"
 #include "blackwall/gpu/diagnostic_hud_feed.h"
 #include "blackwall/audio/av_sync_live.h"
 #include "blackwall/core/memory_hotspots.h"
@@ -19629,11 +19631,19 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyAddRef(void* self, uintptr_t, uintptr_
         static_cast<XboxD3D12CommandQueueProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
+// Issue #1227: the XDisplay capture source keeps a raw pointer to the queue
+// whose back buffer it last recorded (never a strong reference, so a title's
+// queue release still destroys it) and one reference on that back buffer. The
+// queue's final release forgets the source and drops the back buffer reference
+// before the swap chain and device are torn down.
+void ForgetPresentedCaptureSource(XboxD3D12CommandQueueProxy* obj);
+
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
+        ForgetPresentedCaptureSource(obj);
         if (obj->present_event) CloseHandle(obj->present_event);
         ReleaseShadowFlush(obj->shadow_flush);
         obj->shadow_flush = nullptr;
@@ -20829,6 +20839,368 @@ void DumpResourceToBmp(
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1227: the XDisplay Capture bridge
+// ---------------------------------------------------------------------------
+//
+// The present path records the back buffer it just presented in a process-wide
+// source guarded by a mutex. With no capture requested that is one pointer
+// exchange and an AddRef/Release pair on the ring's buffers and no heap
+// allocation, so the per-frame path keeps its allocation count. A Capture slot
+// call later copies that last presented back buffer into one bounded readback
+// and formatter pass and fails closed with a named reason before writing
+// anything when there is no swap chain yet, the format is unsupported or the
+// image would cross the cap.
+struct XDisplayCaptureSource {
+    std::mutex mutex;
+    XboxD3D12CommandQueueProxy* queue = nullptr;
+    ID3D12Resource* back_buffer = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t serial = 0;
+};
+
+XDisplayCaptureSource& PresentedCaptureSource() {
+    static auto* source = new XDisplayCaptureSource();
+    return *source;
+}
+
+void ForgetPresentedCaptureSource(XboxD3D12CommandQueueProxy* obj) {
+    if (!obj) return;
+    XDisplayCaptureSource& source = PresentedCaptureSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.queue != obj) return;
+    if (source.back_buffer) source.back_buffer->Release();
+    source.back_buffer = nullptr;
+    source.queue = nullptr;
+    source.width = 0;
+    source.height = 0;
+    source.format = DXGI_FORMAT_UNKNOWN;
+}
+
+void NotePresentedBackBuffer(XboxD3D12CommandQueueProxy* obj, ID3D12Resource* bb) {
+    if (!obj || !bb) return;
+    XDisplayCaptureSource& source = PresentedCaptureSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    source.queue = obj;
+    if (source.back_buffer != bb) {
+        if (source.back_buffer) source.back_buffer->Release();
+        bb->AddRef();
+        source.back_buffer = bb;
+    }
+    source.width = obj->swap_w;
+    source.height = obj->swap_h;
+    source.format = obj->swap_fmt;
+    ++source.serial;
+}
+
+namespace {
+
+void StoreCaptureString(char* buffer, size_t capacity, size_t* used, const std::string& value) {
+    if (used) *used = value.size();
+    if (buffer && capacity > 0) {
+        const size_t count = std::min(capacity - 1, value.size());
+        std::memcpy(buffer, value.data(), count);
+        buffer[count] = '\0';
+    }
+}
+
+std::filesystem::path CaptureRunDirectory() {
+    const char* frame_log = std::getenv(blackwall::kFrameLogPathName);
+    if (frame_log && frame_log[0] != '\0') {
+        const std::filesystem::path log_path(frame_log);
+        const std::filesystem::path parent = log_path.parent_path();
+        return parent.empty() ? std::filesystem::path(".") : parent;
+    }
+    return {};
+}
+
+std::string SanitizeCaptureStem(const char* requested) {
+    std::string name = requested ? std::filesystem::path(requested).filename().string() : std::string();
+    std::string stem;
+    for (char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.') {
+            stem.push_back(c);
+        }
+    }
+    if (stem.size() >= 4) {
+        std::string tail = stem.substr(stem.size() - 4);
+        for (char& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (tail == ".bmp") stem.resize(stem.size() - 4);
+    }
+    if (stem.empty() || stem == "." || stem == "..") {
+        static std::atomic<uint64_t> serial{0};
+        stem = "capture-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    return stem;
+}
+
+blackwall::gpu::capture::ScreenshotPixelFormat CapturePixelFormat(DXGI_FORMAT format) {
+    using blackwall::gpu::capture::ScreenshotPixelFormat;
+    switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return ScreenshotPixelFormat::kRgba8;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return ScreenshotPixelFormat::kBgra8;
+        default:
+            return ScreenshotPixelFormat::kUnsupported;
+    }
+}
+
+}  // namespace
+
+extern "C" BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayCapture(
+    const char* requested_name, char* out_path, size_t out_path_capacity,
+    size_t* out_path_used, char* out_reason, size_t out_reason_capacity) {
+    using namespace blackwall::gpu::capture;
+    const auto refuse = [&](ScreenshotStatus status, const char* detail) -> int32_t {
+        const char* name = ScreenshotStatusName(status);
+        StoreCaptureString(out_path, out_path_capacity, out_path_used, std::string());
+        StoreCaptureString(out_reason, out_reason_capacity, nullptr, name);
+        std::fprintf(stderr, "[Blackwall][xdisplay-capture] refused reason=%s", name);
+        if (detail && detail[0] != '\0') std::fprintf(stderr, " detail=%s", detail);
+        std::fprintf(stderr, "\n");
+        return static_cast<int32_t>(status);
+    };
+
+    ID3D12Device* source_device = nullptr;
+    ID3D12CommandQueue* source_command_queue = nullptr;
+    ID3D12Resource* source_buffer = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t serial = 0;
+    {
+        XDisplayCaptureSource& source = PresentedCaptureSource();
+        std::lock_guard<std::mutex> lock(source.mutex);
+        if (!source.queue || !source.back_buffer || !source.queue->swapchain) {
+            return refuse(ScreenshotStatus::kNoSwapchain, nullptr);
+        }
+        // Take our own references on the device, queue and back buffer while
+        // the source lock is held, rather than a reference on the queue proxy:
+        // that proxy is destroyed by the title's own last Release and must not
+        // be kept alive by a capture or by merely having recorded a present.
+        source_device = source.queue->pc_device;
+        if (source_device) source_device->AddRef();
+        source_command_queue = source.queue->pc_queue;
+        if (source_command_queue) source_command_queue->AddRef();
+        source_buffer = source.back_buffer;
+        source_buffer->AddRef();
+        width = source.width;
+        height = source.height;
+        format = source.format;
+        serial = source.serial;
+    }
+    const auto release_source = [&]() {
+        if (source_buffer) source_buffer->Release();
+        if (source_command_queue) source_command_queue->Release();
+        if (source_device) source_device->Release();
+    };
+
+    const ScreenshotPixelFormat pixel_format = CapturePixelFormat(format);
+    if (pixel_format == ScreenshotPixelFormat::kUnsupported) {
+        release_source();
+        return refuse(ScreenshotStatus::kUnsupportedFormat, "pixel format not RGBA8 or BGRA8");
+    }
+    if (width == 0 || height == 0) {
+        release_source();
+        return refuse(ScreenshotStatus::kInvalidReadback, "empty back buffer extent");
+    }
+    const uint64_t bmp_stride = ((static_cast<uint64_t>(width) * 3u + 3u) & ~3ull);
+    const uint64_t image_bytes = kScreenshotBmpHeaderBytes + bmp_stride * height;
+    if (image_bytes > kScreenshotMaxImageBytes) {
+        release_source();
+        return refuse(ScreenshotStatus::kOversize, "image over the size cap");
+    }
+
+    const std::filesystem::path directory = CaptureRunDirectory();
+    if (directory.empty()) {
+        release_source();
+        return refuse(ScreenshotStatus::kNoRunDirectory, "no frame log path beside the capture");
+    }
+    std::error_code dir_ec;
+    std::filesystem::create_directories(directory, dir_ec);
+    if (dir_ec) {
+        release_source();
+        return refuse(ScreenshotStatus::kWriteFailed, "run directory not created");
+    }
+
+    ID3D12Device* device = source_device;
+    ID3D12CommandQueue* queue = source_command_queue;
+    if (!device || !queue) {
+        release_source();
+        return refuse(ScreenshotStatus::kNoSwapchain, "no host device behind the swap chain");
+    }
+
+    const D3D12_RESOURCE_DESC desc = source_buffer->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT num_rows = 0;
+    UINT64 row_size = 0;
+    UINT64 total_bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &num_rows, &row_size, &total_bytes);
+    if (total_bytes == 0 || footprint.Footprint.RowPitch == 0 ||
+        total_bytes > 64ull * 1024ull * 1024ull) {
+        release_source();
+        return refuse(ScreenshotStatus::kOversize, "readback over the memory bound");
+    }
+
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    (void)num_rows;
+    (void)row_size;
+    const auto release_gpu = [&]() {
+        if (event) CloseHandle(event);
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (allocator) allocator->Release();
+        if (readback) readback->Release();
+    };
+
+    D3D12_HEAP_PROPERTIES readback_heap{};
+    readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC readback_desc{};
+    readback_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    readback_desc.Width = total_bytes;
+    readback_desc.Height = 1;
+    readback_desc.DepthOrArraySize = 1;
+    readback_desc.MipLevels = 1;
+    readback_desc.SampleDesc.Count = 1;
+    readback_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(
+            &readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource),
+            reinterpret_cast<void**>(&readback))) ||
+        !readback) {
+        release_gpu();
+        release_source();
+        return refuse(ScreenshotStatus::kReadbackFailed, "readback buffer not created");
+    }
+    if (FAILED(device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(&allocator))) ||
+        !allocator ||
+        FAILED(device->CreateCommandList(
+            0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+            __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&list))) ||
+        !list ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                   reinterpret_cast<void**>(&fence))) ||
+        !fence) {
+        release_gpu();
+        release_source();
+        return refuse(ScreenshotStatus::kReadbackFailed, "readback objects not created");
+    }
+    event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!event) {
+        release_gpu();
+        release_source();
+        return refuse(ScreenshotStatus::kReadbackFailed, "readback event not created");
+    }
+
+    D3D12_RESOURCE_BARRIER to_source{};
+    to_source.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_source.Transition.pResource = source_buffer;
+    to_source.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_source.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    to_source.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &to_source);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = readback;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = source_buffer;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER to_present{};
+    to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_present.Transition.pResource = source_buffer;
+    to_present.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_present.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    list->ResourceBarrier(1, &to_present);
+    if (FAILED(list->Close())) {
+        release_gpu();
+        release_source();
+        return refuse(ScreenshotStatus::kReadbackFailed, "readback list not closed");
+    }
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    const uint64_t fence_value = 1;
+    if (FAILED(queue->Signal(fence, fence_value)) ||
+        FAILED(fence->SetEventOnCompletion(fence_value, event)) ||
+        WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
+        release_gpu();
+        release_source();
+        return refuse(ScreenshotStatus::kReadbackFailed, "readback fence wait timed out");
+    }
+
+    std::vector<std::uint8_t> image;
+    ScreenshotStatus status = ScreenshotStatus::kReadbackFailed;
+    void* mapped = nullptr;
+    D3D12_RANGE range{0, static_cast<SIZE_T>(total_bytes)};
+    if (SUCCEEDED(readback->Map(0, &range, &mapped)) && mapped) {
+        ScreenshotFormatRequest request;
+        request.width = static_cast<std::uint32_t>(width);
+        request.height = static_cast<std::uint32_t>(height);
+        request.row_pitch = footprint.Footprint.RowPitch;
+        request.format = pixel_format;
+        status = FormatScreenshotBmp(static_cast<const std::uint8_t*>(mapped),
+                                     static_cast<std::size_t>(total_bytes), request, &image);
+        D3D12_RANGE empty_range{0, 0};
+        readback->Unmap(0, &empty_range);
+    }
+    release_gpu();
+    release_source();
+    if (status != ScreenshotStatus::kOk) {
+        return refuse(status, status == ScreenshotStatus::kOversize ? "image over the size cap"
+                                                                   : "readback conversion refused");
+    }
+
+    const std::string stem = SanitizeCaptureStem(requested_name);
+    const std::filesystem::path image_path = directory / (stem + ".bmp");
+    const std::filesystem::path record_path = directory / (stem + ".capture.txt");
+    {
+        std::ofstream out(image_path, std::ios::binary);
+        if (!out) return refuse(ScreenshotStatus::kWriteFailed, "image file not opened");
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+        if (!out) return refuse(ScreenshotStatus::kWriteFailed, "image file not written");
+    }
+    ScreenshotRecord record;
+    record.image_name = image_path.filename().string();
+    record.width = static_cast<std::uint32_t>(width);
+    record.height = static_cast<std::uint32_t>(height);
+    record.pixel_format = std::string(ScreenshotPixelFormatName(pixel_format));
+    record.image_bytes = image.size();
+    record.frame = serial;
+    const std::string record_text = FormatScreenshotRecord(record);
+    {
+        std::ofstream out(record_path, std::ios::binary);
+        if (!out) return refuse(ScreenshotStatus::kWriteFailed, "capture record not opened");
+        out.write(record_text.data(), static_cast<std::streamsize>(record_text.size()));
+        if (!out) return refuse(ScreenshotStatus::kWriteFailed, "capture record not written");
+    }
+
+    const std::string written = image_path.string();
+    StoreCaptureString(out_path, out_path_capacity, out_path_used, written);
+    StoreCaptureString(out_reason, out_reason_capacity, nullptr, "ok");
+    std::fprintf(stderr,
+                 "[Blackwall][xdisplay-capture] wrote image=%s record=%s width=%u height=%u "
+                 "format=%s bytes=%zu frame=%llu\n",
+                 image_path.filename().string().c_str(), record_path.filename().string().c_str(),
+                 width, height, record.pixel_format.c_str(), image.size(),
+                 static_cast<unsigned long long>(serial));
+    return static_cast<int32_t>(ScreenshotStatus::kOk);
+}
+
+// ---------------------------------------------------------------------------
 // F35: present composition (the console's HUD layers), plane scaling and HDR10
 // ---------------------------------------------------------------------------
 //
@@ -21754,6 +22126,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                     }
                     const uint64_t val = ++obj->present_fence_val;
                     obj->pc_queue->Signal(obj->present_fence, val);
+                    // Issue #1227: the back buffer just presented is what a
+                    // later XDisplay Capture call reads back. No allocation:
+                    // only the source pointers and their reference counts move.
+                    if (presented) NotePresentedBackBuffer(obj, bb);
                 }
                 bb->Release();
             }

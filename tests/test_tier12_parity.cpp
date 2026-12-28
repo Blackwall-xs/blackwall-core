@@ -172,7 +172,13 @@ int main() {
         void* cap = nullptr;
         CHECK(QueryApiImpl(&kApiCapture, &kApiCapture, &cap) == XGR_S_OK && cap != nullptr);
         using FnScreenshot = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*);
-        CHECK(Slot<FnScreenshot>(cap, 3)(cap, "shot.png") == XGR_E_NOTIMPL);
+        // Issue #1227: with no presented frame behind it the Capture slot
+        // fails closed (the bridge is not loaded in this device-free test) and
+        // records no path; the slot's written-path getter stays empty.
+        CHECK(Slot<FnScreenshot>(cap, 3)(cap, "shot.png") == XGR_E_FAIL);
+        using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, size_t*);
+        size_t cap_path_size = 0;
+        CHECK(Slot<FnPathSize>(cap, 4)(cap, &cap_path_size) == XGR_E_NOTFOUND);
         CHECK(Slot<FnRelease>(cap, 2)(cap) == 0u);
 
         // XSpeechSynthesizer

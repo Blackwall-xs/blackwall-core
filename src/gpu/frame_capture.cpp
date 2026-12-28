@@ -1168,4 +1168,122 @@ Frame SyntheticTitleFrame() {
     return recorder.frame();
 }
 
+// --- XDisplay screenshot formatter (issue #1227) -----------------------------
+
+const char* ScreenshotStatusName(ScreenshotStatus status) noexcept {
+    switch (status) {
+        case ScreenshotStatus::kOk: return "ok";
+        case ScreenshotStatus::kNoSwapchain: return "no-swapchain-yet";
+        case ScreenshotStatus::kUnsupportedFormat: return "unsupported-format";
+        case ScreenshotStatus::kOversize: return "oversize";
+        case ScreenshotStatus::kInvalidReadback: return "invalid-readback";
+        case ScreenshotStatus::kNoRunDirectory: return "no-run-directory";
+        case ScreenshotStatus::kReadbackFailed: return "readback-failed";
+        case ScreenshotStatus::kWriteFailed: return "write-failed";
+        case ScreenshotStatus::kBridgeUnavailable: return "capture-bridge-unavailable";
+    }
+    return "unsupported-format";
+}
+
+std::string_view ScreenshotPixelFormatName(ScreenshotPixelFormat format) noexcept {
+    switch (format) {
+        case ScreenshotPixelFormat::kRgba8: return "R8G8B8A8_UNORM";
+        case ScreenshotPixelFormat::kBgra8: return "B8G8R8A8_UNORM";
+        case ScreenshotPixelFormat::kUnsupported: return "unsupported";
+    }
+    return "unsupported";
+}
+
+namespace {
+
+void StoreLe16(std::uint8_t* out, std::uint16_t value) {
+    out[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    out[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+}
+
+void StoreLe32(std::uint8_t* out, std::uint32_t value) {
+    out[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    out[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    out[2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    out[3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+}
+
+}  // namespace
+
+ScreenshotStatus FormatScreenshotBmp(const std::uint8_t* readback, std::size_t readback_bytes,
+                                     const ScreenshotFormatRequest& request,
+                                     std::vector<std::uint8_t>* out_image) {
+    if (out_image != nullptr) out_image->clear();
+    if (request.format == ScreenshotPixelFormat::kUnsupported) {
+        return ScreenshotStatus::kUnsupportedFormat;
+    }
+    if (request.width == 0 || request.height == 0 || readback == nullptr || out_image == nullptr) {
+        return ScreenshotStatus::kInvalidReadback;
+    }
+    const std::uint64_t min_pitch = static_cast<std::uint64_t>(request.width) * 4ull;
+    // The BMP row stride is 4-byte aligned and the image cap covers the whole
+    // file, so an oversize request is refused before any pixels are copied.
+    const std::uint64_t bmp_stride = (min_pitch * 3u / 4u + 3u) & ~3ull;
+    const std::uint64_t pixel_bytes = bmp_stride * static_cast<std::uint64_t>(request.height);
+    const std::uint64_t image_bytes = kScreenshotBmpHeaderBytes + pixel_bytes;
+    if (pixel_bytes > 0xFFFFFFFFull || image_bytes > 0xFFFFFFFFull) {
+        return ScreenshotStatus::kOversize;
+    }
+    if (image_bytes > request.max_image_bytes) return ScreenshotStatus::kOversize;
+
+    if (request.row_pitch < min_pitch) return ScreenshotStatus::kInvalidReadback;
+    const std::uint64_t needed = static_cast<std::uint64_t>(request.row_pitch) *
+                                     static_cast<std::uint64_t>(request.height - 1u) +
+                                 min_pitch;
+    if (needed > readback_bytes) return ScreenshotStatus::kInvalidReadback;
+
+    std::vector<std::uint8_t> image(static_cast<std::size_t>(image_bytes), 0u);
+    std::uint8_t* hdr = image.data();
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    StoreLe32(hdr + 2, static_cast<std::uint32_t>(image_bytes));
+    StoreLe32(hdr + 10, static_cast<std::uint32_t>(kScreenshotBmpHeaderBytes));
+    StoreLe32(hdr + 14, 40u);  // BITMAPINFOHEADER
+    StoreLe32(hdr + 18, request.width);
+    StoreLe32(hdr + 22, request.height);
+    StoreLe16(hdr + 26, 1u);
+    StoreLe16(hdr + 28, 24u);
+    StoreLe32(hdr + 34, static_cast<std::uint32_t>(pixel_bytes));
+
+    const bool bgra = request.format == ScreenshotPixelFormat::kBgra8;
+    for (std::uint32_t y = 0; y < request.height; ++y) {
+        const std::uint32_t src_y = request.height - 1u - y;
+        const std::uint8_t* src = readback + static_cast<std::size_t>(src_y) * request.row_pitch;
+        std::uint8_t* dst = image.data() + kScreenshotBmpHeaderBytes +
+                            static_cast<std::size_t>(y) * static_cast<std::size_t>(bmp_stride);
+        for (std::uint32_t x = 0; x < request.width; ++x) {
+            const std::uint8_t c0 = src[x * 4u + 0u];
+            const std::uint8_t c1 = src[x * 4u + 1u];
+            const std::uint8_t c2 = src[x * 4u + 2u];
+            dst[x * 3u + 0u] = bgra ? c0 : c2;
+            dst[x * 3u + 1u] = c1;
+            dst[x * 3u + 2u] = bgra ? c2 : c0;
+        }
+    }
+    *out_image = std::move(image);
+    return ScreenshotStatus::kOk;
+}
+
+std::string FormatScreenshotRecord(const ScreenshotRecord& record) {
+    char line[256];
+    std::string out;
+    out.append("blackwall-xdisplay-capture v1\n");
+    std::snprintf(line, sizeof(line), "image=%s\n", record.image_name.c_str());
+    out.append(line);
+    std::snprintf(line, sizeof(line), "width=%u\nheight=%u\n", record.width, record.height);
+    out.append(line);
+    std::snprintf(line, sizeof(line), "format=%s\n", record.pixel_format.c_str());
+    out.append(line);
+    std::snprintf(line, sizeof(line), "image_bytes=%zu\nframe=%llu\n", record.image_bytes,
+                  static_cast<unsigned long long>(record.frame));
+    out.append(line);
+    if (out.size() > kScreenshotRecordMaxBytes) out.resize(kScreenshotRecordMaxBytes);
+    return out;
+}
+
 }  // namespace blackwall::gpu::capture

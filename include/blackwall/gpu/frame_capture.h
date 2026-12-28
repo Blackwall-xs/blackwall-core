@@ -306,4 +306,70 @@ bool ReadCapture(std::string_view text, Frame* out, std::string* error);
 // translation, the replay and the tool are exercised by the same stream.
 Frame SyntheticTitleFrame();
 
+// --- XDisplay screenshot formatter (issue #1227) ----------------------------
+//
+// The Capture table hands a readback of the last presented back buffer here.
+// The formatter turns the linear readback into one size-capped BMP image and
+// names the bounded failure instead of writing a partial file: an image over
+// the cap is refused before any pixel is copied, and a pixel format the
+// formatter does not support is refused with its own name. The cap is over the
+// whole image file (header and padded rows), so the memory the capture path
+// holds is bounded by the same number.
+
+inline constexpr std::size_t kScreenshotMaxImageBytes = 16u << 20;  // 16 MiB
+inline constexpr std::size_t kScreenshotBmpHeaderBytes = 54;
+inline constexpr std::size_t kScreenshotRecordMaxBytes = 2048;
+
+enum class ScreenshotPixelFormat : std::uint32_t {
+    kRgba8 = 0,
+    kBgra8 = 1,
+    kUnsupported = 2,
+};
+
+// The named outcomes of a screenshot capture attempt. `kOk` is success; every
+// other value is a fail-closed refusal with a documented name.
+enum class ScreenshotStatus : std::uint32_t {
+    kOk = 0,
+    kNoSwapchain = 1,
+    kUnsupportedFormat = 2,
+    kOversize = 3,
+    kInvalidReadback = 4,
+    kNoRunDirectory = 5,
+    kReadbackFailed = 6,
+    kWriteFailed = 7,
+    kBridgeUnavailable = 8,
+};
+
+const char* ScreenshotStatusName(ScreenshotStatus status) noexcept;
+std::string_view ScreenshotPixelFormatName(ScreenshotPixelFormat format) noexcept;
+
+struct ScreenshotFormatRequest {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    // Row pitch of the readback in bytes, as the copy footprint reported it.
+    std::uint32_t row_pitch = 0;
+    ScreenshotPixelFormat format = ScreenshotPixelFormat::kUnsupported;
+    std::size_t max_image_bytes = kScreenshotMaxImageBytes;
+};
+
+// Converts the readback into a bottom-up 24-bit BMP image. On success fills
+// `out_image` with the complete file and answers kOk. Any refusal leaves
+// `out_image` empty and writes nothing.
+ScreenshotStatus FormatScreenshotBmp(const std::uint8_t* readback, std::size_t readback_bytes,
+                                     const ScreenshotFormatRequest& request,
+                                     std::vector<std::uint8_t>* out_image);
+
+// The small text record written beside the image. It carries only the generic
+// capture facts: the image file name, its dimensions, pixel format and size and
+// the presented frame number. No path and no title name is recorded.
+struct ScreenshotRecord {
+    std::string image_name;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::string pixel_format;
+    std::size_t image_bytes = 0;
+    std::uint64_t frame = 0;
+};
+std::string FormatScreenshotRecord(const ScreenshotRecord& record);
+
 }  // namespace blackwall::gpu::capture
