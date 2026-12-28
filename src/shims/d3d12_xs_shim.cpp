@@ -19624,11 +19624,19 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyAddRef(void* self, uintptr_t, uintptr_
         static_cast<XboxD3D12CommandQueueProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
+// Issue #1227: the XDisplay capture source keeps a raw pointer to the queue
+// whose back buffer it last recorded (never a strong reference, so a title's
+// queue release still destroys it) and one reference on that back buffer. The
+// queue's final release forgets the source and drops the back buffer reference
+// before the swap chain and device are torn down.
+void ForgetPresentedCaptureSource(XboxD3D12CommandQueueProxy* obj);
+
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
+        ForgetPresentedCaptureSource(obj);
         if (obj->present_event) CloseHandle(obj->present_event);
         ReleaseShadowFlush(obj->shadow_flush);
         obj->shadow_flush = nullptr;
@@ -20849,15 +20857,24 @@ XDisplayCaptureSource& PresentedCaptureSource() {
     return *source;
 }
 
+void ForgetPresentedCaptureSource(XboxD3D12CommandQueueProxy* obj) {
+    if (!obj) return;
+    XDisplayCaptureSource& source = PresentedCaptureSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.queue != obj) return;
+    if (source.back_buffer) source.back_buffer->Release();
+    source.back_buffer = nullptr;
+    source.queue = nullptr;
+    source.width = 0;
+    source.height = 0;
+    source.format = DXGI_FORMAT_UNKNOWN;
+}
+
 void NotePresentedBackBuffer(XboxD3D12CommandQueueProxy* obj, ID3D12Resource* bb) {
     if (!obj || !bb) return;
     XDisplayCaptureSource& source = PresentedCaptureSource();
     std::lock_guard<std::mutex> lock(source.mutex);
-    if (source.queue != obj) {
-        if (source.queue) QueueProxyRelease(source.queue, 0, 0, 0);
-        obj->ref_count.fetch_add(1, std::memory_order_relaxed);
-        source.queue = obj;
-    }
+    source.queue = obj;
     if (source.back_buffer != bb) {
         if (source.back_buffer) source.back_buffer->Release();
         bb->AddRef();
@@ -20940,7 +20957,8 @@ extern "C" BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayC
         return static_cast<int32_t>(status);
     };
 
-    XboxD3D12CommandQueueProxy* source_queue = nullptr;
+    ID3D12Device* source_device = nullptr;
+    ID3D12CommandQueue* source_command_queue = nullptr;
     ID3D12Resource* source_buffer = nullptr;
     UINT width = 0;
     UINT height = 0;
@@ -20952,8 +20970,14 @@ extern "C" BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayC
         if (!source.queue || !source.back_buffer || !source.queue->swapchain) {
             return refuse(ScreenshotStatus::kNoSwapchain, nullptr);
         }
-        source_queue = source.queue;
-        source_queue->ref_count.fetch_add(1, std::memory_order_relaxed);
+        // Take our own references on the device, queue and back buffer while
+        // the source lock is held, rather than a reference on the queue proxy:
+        // that proxy is destroyed by the title's own last Release and must not
+        // be kept alive by a capture or by merely having recorded a present.
+        source_device = source.queue->pc_device;
+        if (source_device) source_device->AddRef();
+        source_command_queue = source.queue->pc_queue;
+        if (source_command_queue) source_command_queue->AddRef();
         source_buffer = source.back_buffer;
         source_buffer->AddRef();
         width = source.width;
@@ -20963,7 +20987,8 @@ extern "C" BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayC
     }
     const auto release_source = [&]() {
         if (source_buffer) source_buffer->Release();
-        if (source_queue) QueueProxyRelease(source_queue, 0, 0, 0);
+        if (source_command_queue) source_command_queue->Release();
+        if (source_device) source_device->Release();
     };
 
     const ScreenshotPixelFormat pixel_format = CapturePixelFormat(format);
@@ -20994,8 +21019,8 @@ extern "C" BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK BlackwallXDisplayC
         return refuse(ScreenshotStatus::kWriteFailed, "run directory not created");
     }
 
-    ID3D12Device* device = source_queue->pc_device;
-    ID3D12CommandQueue* queue = source_queue->pc_queue;
+    ID3D12Device* device = source_device;
+    ID3D12CommandQueue* queue = source_command_queue;
     if (!device || !queue) {
         release_source();
         return refuse(ScreenshotStatus::kNoSwapchain, "no host device behind the swap chain");
