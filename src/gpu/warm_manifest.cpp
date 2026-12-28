@@ -929,6 +929,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_THREAD_PLACEMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_THREAD_PRIORITY", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #1205: the title priority ceiling only schedules title threads;
+        // no cached translation bytes or warm-cache identity change.
+        {"BLACKWALL_THREAD_PRIORITY_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_THREAD_SAMPLE_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TITLE_ID", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TLS_SLOT0_REDIRECT", WarmEnvCacheClass::kRuntimeOnly},

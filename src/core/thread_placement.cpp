@@ -909,7 +909,29 @@ CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
             processors.push_back(processor);
         }
     }
-    return FromProcessors(std::move(processors));
+    CpuTopology topology = FromProcessors(std::move(processors));
+    // Preserve the host's own efficiency-class count when the descriptors carry
+    // it: a hybrid host can report classes that map onto the same CoreClass or
+    // more than two classes, and the title priority classifier needs the host's
+    // raw numbering rather than the collapsed P/E pair.
+    uint32_t distinct_classes = 0;
+    uint8_t seen_classes[16] = {};
+    for (const CoreDescriptor& core : cores) {
+        bool seen = false;
+        for (uint32_t i = 0; i < distinct_classes; ++i) {
+            if (seen_classes[i] == core.efficiency_class) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && distinct_classes < 16u) {
+            seen_classes[distinct_classes++] = core.efficiency_class;
+        }
+    }
+    if (distinct_classes != 0) {
+        topology.distinct_efficiency_classes_ = distinct_classes;
+    }
+    return topology;
 }
 
 CpuTopology CpuTopology::FromProcessors(std::vector<LogicalProcessor> processors) {
@@ -947,6 +969,7 @@ CpuTopology CpuTopology::FromProcessors(std::vector<LogicalProcessor> processors
     }
     topology.ccds_ = topology.processors_.empty() ? 0u : max_ccd + 1u;
     topology.heterogeneous_ = topology.performance_cores_ > 0 && topology.efficiency_cores_ > 0;
+    topology.distinct_efficiency_classes_ = topology.heterogeneous_ ? 2u : 1u;
     return topology;
 }
 

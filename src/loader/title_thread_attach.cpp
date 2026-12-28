@@ -3,6 +3,7 @@
 
 #include "blackwall/loader/title_thread_attach.h"
 
+#include "blackwall/core/thread_priority.h"
 #include "blackwall/loader/thread_lifecycle.h"
 
 #include <algorithm>
@@ -109,6 +110,13 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
     if (reason != kThreadAttachReason && reason != kThreadDetachReason) {
         return;
     }
+    // Issue #1205: a title thread that attaches above its host class ceiling is
+    // lowered once before any guest code runs on it. The call is a no-op on a
+    // non-clamping host, for the switch off, and for a thread the runner itself
+    // raised or a recording thread.
+    if (reason == kThreadAttachReason) {
+        (void)ApplyTitleThreadPriorityCeilingToCurrentThread();
+    }
     // Guest images with TLS callbacks subscribe to the lifecycle registry; the
     // runner's TLS callback is the one delivery path that reaches them even
     // though their carrier modules are not known to the title DLL registry.
@@ -151,6 +159,10 @@ uint64_t ForwardedAttachCount() {
 
 uint64_t ForwardedDetachCount() {
     return g_forwarded_detach.load(std::memory_order_relaxed);
+}
+
+uint64_t TitleThreadPriorityClampedCount() {
+    return TitleThreadPriorityClampStatsSnapshot().clamped;
 }
 
 // The `.CRT$XLX` placement: the linker collects this section into the

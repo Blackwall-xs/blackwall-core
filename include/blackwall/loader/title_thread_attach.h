@@ -67,4 +67,8 @@ extern "C" void BLACKWALL_TLS_CALLBACK_API TitleThreadAttachCallback(void* insta
 uint64_t ForwardedAttachCount();
 uint64_t ForwardedDetachCount();
 
+// Issue #1205: how many attaching title threads were lowered to the host
+// class priority ceiling.
+uint64_t TitleThreadPriorityClampedCount();
+
 }  // namespace blackwall::loader

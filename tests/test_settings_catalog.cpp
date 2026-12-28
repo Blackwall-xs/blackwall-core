@@ -507,6 +507,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", "uint"},
     {"BLACKWALL_THREAD_PLACEMENT", "bool"},
     {"BLACKWALL_THREAD_PRIORITY", "enum"},
+    {"BLACKWALL_THREAD_PRIORITY_CEILING", "enum"},
     {"BLACKWALL_THREAD_SAMPLE_MS", "uint"},
     {"BLACKWALL_TITLE_ID", "hex"},
     {"BLACKWALL_TLS_SLOT0_REDIRECT", "bool"},
