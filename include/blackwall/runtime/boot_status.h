@@ -75,4 +75,19 @@ std::string FormatBootStatusTitle(const BootStatusSnapshot& snapshot);
 // the switch is off.
 void AttachBootStatusToWindow(void* native_window);
 
+// Issue #1245: the direct paint path for a host-owned window whose own window
+// procedure paints the boot status instead of a subclass. True while the
+// switch is on and no frame has been presented. Always false off Windows.
+bool BootStatusSurfaceActive();
+
+// Paints the black status surface, the centered animated Blackwall logo and
+// the current status line into a client device context (an HDC on Windows) of
+// the given size. Returns false and paints nothing off Windows, when the
+// switch is off, when a frame has been presented or for an invalid size.
+bool PaintBootStatusSurface(void* native_dc, int width, int height);
+
+// The live title (base title plus status line) while the surface is active, or
+// the base title once a frame has been presented or the switch is off.
+std::string CurrentBootStatusTitle();
+
 }  // namespace blackwall::runtime

@@ -142,6 +142,52 @@ void TestAttachSetsStatusTitle() {
 #endif
 }
 
+void TestSurfacePaint() {
+#if defined(_WIN32)
+    // Issue #1245: the present window paints this surface directly in its own
+    // window procedure, so verify the exact paint path turns a white surface
+    // black and draws the logo and status line, and that exact 0 turns it off.
+    _putenv_s("BLACKWALL_BOOT_STATUS", "");
+    blackwall::runtime::SetBootStatusPhase(blackwall::runtime::BootStatusPhase::Guest);
+    SX_REQUIRE(blackwall::runtime::BootStatusSurfaceActive());
+    const std::string title = blackwall::runtime::CurrentBootStatusTitle();
+    SX_REQUIRE(title.rfind("Blackwall - Xbox Series X|S - guest | pipeline created/refused ", 0) == 0);
+
+    HDC screen = GetDC(nullptr);
+    SX_REQUIRE(screen != nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+    SX_REQUIRE(memory != nullptr);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 320, 200);
+    SX_REQUIRE(bitmap != nullptr);
+    const HGDIOBJ old_bitmap = SelectObject(memory, bitmap);
+    RECT all = {0, 0, 320, 200};
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(memory, &all, white);
+    DeleteObject(white);
+    SX_REQUIRE(blackwall::runtime::PaintBootStatusSurface(memory, 320, 200));
+    SX_REQUIRE(GetPixel(memory, 4, 4) == RGB(0, 0, 0));
+    int non_black = 0;
+    for (int y = 0; y < 200; y += 4) {
+        for (int x = 0; x < 320; x += 4) {
+            const COLORREF pixel = GetPixel(memory, x, y);
+            if (pixel != RGB(0, 0, 0) && pixel != CLR_INVALID) ++non_black;
+        }
+    }
+    SX_REQUIRE(non_black > 0);
+
+    _putenv_s("BLACKWALL_BOOT_STATUS", "0");
+    SX_REQUIRE(!blackwall::runtime::BootStatusSurfaceActive());
+    SX_REQUIRE(!blackwall::runtime::PaintBootStatusSurface(memory, 320, 200));
+    _putenv_s("BLACKWALL_BOOT_STATUS", "");
+    SX_REQUIRE(blackwall::runtime::BootStatusSurfaceActive());
+
+    SelectObject(memory, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -152,5 +198,6 @@ int main() {
     TestProcessPhase();
     TestSwitch();
     TestAttachSetsStatusTitle();
+    TestSurfacePaint();
     return 0;
 }

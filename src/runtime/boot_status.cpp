@@ -174,12 +174,10 @@ COLORREF BlendToBlack(unsigned char r, unsigned char g, unsigned char b, float o
                static_cast<int>(b * opacity));
 }
 
-void PaintBootStatusWindow(HWND hwnd, HDC target_dc, const BootStatusSnapshot& snapshot) {
-    RECT client = {};
-    GetClientRect(hwnd, &client);
-    const int width = client.right - client.left;
-    const int height = client.bottom - client.top;
+void PaintBootStatusWindow(int width, int height, HDC target_dc,
+                           const BootStatusSnapshot& snapshot) {
     if (width <= 0 || height <= 0) return;
+    RECT client = {0, 0, width, height};
 
     HDC memory = CreateCompatibleDC(target_dc);
     if (memory == nullptr) return;
@@ -331,7 +329,10 @@ LRESULT CALLBACK BootStatusWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 auto it = g_boot_status_windows.find(hwnd);
                 if (it != g_boot_status_windows.end()) snapshot = it->second.snapshot;
             }
-            PaintBootStatusWindow(hwnd, dc, snapshot);
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            PaintBootStatusWindow(client.right - client.left, client.bottom - client.top, dc,
+                                  snapshot);
             EndPaint(hwnd, &paint);
             return 0;
         }
@@ -435,13 +436,56 @@ void AttachBootStatusToWindow(void* native_window) {
         if (g_boot_status_windows.find(hwnd) != g_boot_status_windows.end()) return;
         g_boot_status_windows[hwnd] = BootStatusWindowState{old_proc, snapshot};
     }
-    SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BootStatusWindowProc));
+    if (SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BootStatusWindowProc)) == 0 &&
+        GetLastError() != 0) {
+        std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
+        g_boot_status_windows.erase(hwnd);
+        return;
+    }
     SetTimer(hwnd, kBootStatusTimerId, kBootStatusTimerMs, nullptr);
     SetTimer(hwnd, kBootStatusAnimationTimerId, kBootStatusAnimationMs, nullptr);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    // Issue #1245: force the first black paint synchronously so the window is
+    // never left showing a white default surface before the first tick.
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     UpdateWindow(hwnd);
 #else
     (void)native_window;
+#endif
+}
+
+bool BootStatusSurfaceActive() {
+#if defined(_WIN32)
+    if (!BootStatusEnabled()) return false;
+    return !CollectBootStatusSnapshot().first_frame_presented;
+#else
+    return false;
+#endif
+}
+
+bool PaintBootStatusSurface(void* native_dc, int width, int height) {
+#if defined(_WIN32)
+    if (native_dc == nullptr || width <= 0 || height <= 0) return false;
+    if (!BootStatusEnabled()) return false;
+    const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
+    if (snapshot.first_frame_presented) return false;
+    PaintBootStatusWindow(width, height, static_cast<HDC>(native_dc), snapshot);
+    return true;
+#else
+    (void)native_dc;
+    (void)width;
+    (void)height;
+    return false;
+#endif
+}
+
+std::string CurrentBootStatusTitle() {
+#if defined(_WIN32)
+    if (!BootStatusEnabled()) return kBootStatusBaseTitle;
+    const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
+    if (snapshot.first_frame_presented) return kBootStatusBaseTitle;
+    return FormatBootStatusTitle(snapshot);
+#else
+    return kBootStatusBaseTitle;
 #endif
 }
 

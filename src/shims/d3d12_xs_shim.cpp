@@ -20473,8 +20473,51 @@ void ToggleFullscreen(HWND hwnd) {
     restore = FullscreenRestore{};
 }
 
+// Issue #1245: the present window paints the pre-first-frame boot status from
+// its own window procedure. A subclass installed after CreateWindowEx did not
+// paint reliably (the visible window stayed white), so the black background,
+// animated logo and status line live directly in BlackwallPresentWndProc and
+// stop as soon as a frame has been presented.
+constexpr UINT_PTR kPresentStatusTimerId = 0xB101;
+constexpr UINT_PTR kPresentAnimationTimerId = 0xB102;
+constexpr UINT kPresentStatusTimerMs = 1000;
+constexpr UINT kPresentAnimationMs = 40;
+
 LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND:
+        if (blackwall::runtime::BootStatusSurfaceActive()) return 1;
+        break;
+    case WM_PAINT:
+        if (blackwall::runtime::BootStatusSurfaceActive()) {
+            PAINTSTRUCT paint = {};
+            HDC dc = BeginPaint(hwnd, &paint);
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            blackwall::runtime::PaintBootStatusSurface(dc, client.right - client.left,
+                                                       client.bottom - client.top);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == kPresentStatusTimerId || wp == kPresentAnimationTimerId) {
+            if (!blackwall::runtime::BootStatusSurfaceActive()) {
+                KillTimer(hwnd, kPresentStatusTimerId);
+                KillTimer(hwnd, kPresentAnimationTimerId);
+                SetWindowTextA(hwnd, blackwall::runtime::kBootStatusBaseTitle);
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+            if (wp == kPresentStatusTimerId) {
+                SetWindowTextA(hwnd, blackwall::runtime::CurrentBootStatusTitle().c_str());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1 << 29))) {  // Alt+Enter
             if (!(lp & (1 << 30))) ToggleFullscreen(hwnd);
@@ -20487,6 +20530,8 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY: {
+        KillTimer(hwnd, kPresentStatusTimerId);
+        KillTimer(hwnd, kPresentAnimationTimerId);
         FullscreenRestore* restore = WindowFullscreenRestore(hwnd);
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
         delete restore;
@@ -20548,13 +20593,20 @@ DWORD WINAPI PresentWindowThread(void* param) {
     if (hwnd) {
         FullscreenRestore* restore = new FullscreenRestore{};
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(restore));
-        // Issue #1243: this is the window the owner actually sees before the
-        // first presented frame. Attach the boot status subclass before the
-        // window is first shown, so the first paint is black with the logo and
-        // the status line; it removes itself once a frame has been presented.
-        blackwall::runtime::AttachBootStatusToWindow(hwnd);
+        // Issue #1245: this is the window the owner actually sees before the
+        // first presented frame. Its own window procedure paints the boot
+        // status, and the timers keep the logo animating and the status line
+        // current until a frame presents; then the timers stop and the base
+        // title returns.
+        if (blackwall::runtime::BootStatusSurfaceActive()) {
+            SetWindowTextA(hwnd, blackwall::runtime::CurrentBootStatusTitle().c_str());
+            SetTimer(hwnd, kPresentStatusTimerId, kPresentStatusTimerMs, nullptr);
+            SetTimer(hwnd, kPresentAnimationTimerId, kPresentAnimationMs, nullptr);
+        }
         if (!hidden) {
             ShowWindow(hwnd, SW_SHOW);
+            RedrawWindow(hwnd, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
             UpdateWindow(hwnd);
         }
     }
