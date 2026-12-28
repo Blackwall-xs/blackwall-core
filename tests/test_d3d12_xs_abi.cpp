@@ -2689,6 +2689,9 @@ int RunPipelineCacheDescStatsProbe() {
     SX_CHECK_EQ(stats.ComSwept, uint64_t{0});
     SX_CHECK_EQ(stats.ComCeilingRefused, uint64_t{0});
     SX_CHECK_EQ(stats.ComResident, uint64_t{0});
+    // Issue #1225: the cache-desc record call count and record ceiling refusals.
+    SX_CHECK_EQ(stats.ComRecordCalls, uint64_t{0});
+    SX_CHECK_EQ(stats.ComRecordCeilingRefused, uint64_t{0});
     return 0;
 }
 

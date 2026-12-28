@@ -2599,6 +2599,48 @@ void ThePreloadRefusalJournalSkipsARefusedState() {
     SX_REQUIRE(after_reset_run->Stats().refused_previously == 0u);
 }
 
+// Issue #1225: the cache-desc record call ceiling. Device free: the record
+// call count includes reuse hits and creations, a new record past the ceiling
+// is refused while a reuse hit is still answered, and the refusal is counted
+// separately from the created-state ceiling.
+void TheCacheDescRecordCallCeilingRefusesNewRecords() {
+    SX_REQUIRE(PsoRecordCallCeilingFromValue(nullptr) == 0u);
+    SX_REQUIRE(PsoRecordCallCeilingFromValue("0") == 0u);
+    SX_REQUIRE(PsoRecordCallCeilingFromValue(" 7") == 0u);
+    SX_REQUIRE(PsoRecordCallCeilingFromValue("7") == 7u);
+    SX_REQUIRE(PsoRecordCallCeilingFromValue("99999999999") == 10000000u);
+
+    ComPsoCacheRecord record(/*resident_ceiling=*/4096, /*created_ceiling=*/0);
+    record.SetRecordCeiling(2);
+    bool refused_by_record_ceiling = false;
+    SX_REQUIRE(record.Admit(0xA, PsoKind::kGraphics, PsoChainRole::kNone,
+                            /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kCreate);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    // A reuse hit spends a record call and is still answered.
+    SX_REQUIRE(record.Admit(0xA, PsoKind::kGraphics, PsoChainRole::kNone,
+                            /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    SX_REQUIRE(record.record_calls() == 2u);
+    // Past the ceiling a new record is refused and counted.
+    SX_REQUIRE(record.Admit(0xB, PsoKind::kGraphics, PsoChainRole::kNone,
+                            /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kRefused);
+    SX_REQUIRE(refused_by_record_ceiling);
+    SX_REQUIRE(!record.Holds(0xB));
+    SX_REQUIRE(record.Admit(0xA, PsoKind::kGraphics, PsoChainRole::kNone,
+                            /*record_call=*/true, &refused_by_record_ceiling) ==
+               ComPsoCacheRecord::Decision::kReuse);
+    SX_REQUIRE(!refused_by_record_ceiling);
+    const ComCacheRecordStats stats = record.Stats();
+    SX_REQUIRE(stats.created == 1u);
+    SX_REQUIRE(stats.reused == 2u);
+    SX_REQUIRE(stats.record_calls == 3u);
+    SX_REQUIRE(stats.record_ceiling_refused == 1u);
+    SX_REQUIRE(stats.ceiling_refused == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -2639,6 +2681,7 @@ int main() {
     TheFamilyPrefetchQueuesSiblingsOnce();
     AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
     AQueuedFamilyLiftJobKeepsItsCacheAlive();
+    TheCacheDescRecordCallCeilingRefusesNewRecords();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

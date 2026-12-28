@@ -8283,20 +8283,38 @@ bool PsoCreatedCeilingArmed() {
     return ShimPsoCreatedCeiling() != 0;
 }
 
+// Issue #1225: the cache-desc record call ceiling on the COM cache-record path,
+// read per call like the created-state ceiling so a run that turns it on or off
+// between records is obeyed.
+uint64_t ShimPsoRecordCallCeiling() {
+    const std::string name(blackwall::gpu::kPsoRecordCallCeilingEnvVar);
+    return blackwall::gpu::PsoRecordCallCeilingFromValue(std::getenv(name.c_str()));
+}
+
+bool PsoRecordCallCeilingArmed() {
+    return ShimPsoRecordCallCeiling() != 0;
+}
+
 // True when the COM cache-record path keeps its created states, answers a repeat
-// from them and sweeps them: the eviction switch or the created-state ceiling
-// arms it. With both off the COM path is the creation it was.
+// from them and sweeps them: the eviction switch or either ceiling arms it.
+// With all off the COM path is the creation it was.
 bool ComPsoCacheRecordArmed() {
-    return PsoEvictionArmed() || PsoCreatedCeilingArmed();
+    return PsoEvictionArmed() || PsoCreatedCeilingArmed() ||
+           PsoRecordCallCeilingArmed();
 }
 
 // Issue #1219: process-wide counters for the COM cache-record residency record,
 // read by BlackwallGetPipelineCacheDescStats beside the record counters.
+// Issue #1225: g_com_record_calls counts cache-desc record calls answered
+// (reuse hits and creations alike) and g_com_record_record_ceiling_refused the
+// new records the record call ceiling refused.
 std::atomic<uint64_t> g_com_record_created{0};
 std::atomic<uint64_t> g_com_record_reused{0};
 std::atomic<uint64_t> g_com_record_swept{0};
 std::atomic<uint64_t> g_com_record_ceiling_refused{0};
 std::atomic<uint64_t> g_com_record_resident{0};
+std::atomic<uint64_t> g_com_record_calls{0};
+std::atomic<uint64_t> g_com_record_record_ceiling_refused{0};
 
 // A count that never wraps under a rollback or a teardown that follows another.
 uint64_t ComRecordCountSub(std::atomic<uint64_t>& counter, uint64_t amount) {
@@ -24792,18 +24810,52 @@ bool RepairGraphicsStateLinkage(
 // state is never built.
 blackwall::gpu::ComPsoCacheRecord::Decision AdmitComCacheRecord(
     XboxD3D12DeviceProxy* obj, uint64_t key, blackwall::gpu::PsoChainRole role,
-    XboxD3D12SimpleObjectProxy** out_held) {
+    XboxD3D12SimpleObjectProxy** out_held, bool record_call = false,
+    bool* out_refused_by_record_ceiling = nullptr) {
     if (out_held != nullptr) *out_held = nullptr;
+    if (out_refused_by_record_ceiling != nullptr) *out_refused_by_record_ceiling = false;
     const uint64_t ceiling = ShimPsoCreatedCeiling();
+    const uint64_t record_ceiling = ShimPsoRecordCallCeiling();
     obj->com_pso_record.SetCreatedCeiling(ceiling);
+    obj->com_pso_record.SetRecordCeiling(record_ceiling);
     static std::atomic<bool> s_ceiling_armed_logged{false};
     if (ceiling != 0 && !s_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "[Blackwall][pipeline] created_ceiling armed ceiling=%llu\n",
                      static_cast<unsigned long long>(ceiling));
     }
+    // Issue #1225: one armed line and one bounded exhaustion line for the
+    // record call ceiling, separate from the created-state ceiling lines.
+    static std::atomic<bool> s_record_ceiling_armed_logged{false};
+    if (record_ceiling != 0 &&
+        !s_record_ceiling_armed_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[Blackwall][pipeline] record_ceiling armed ceiling=%llu\n",
+                     static_cast<unsigned long long>(record_ceiling));
+    }
+    bool refused_by_record_ceiling = false;
     const blackwall::gpu::ComPsoCacheRecord::Decision decision =
-        obj->com_pso_record.Admit(key, blackwall::gpu::PsoKind::kGraphics, role);
+        obj->com_pso_record.Admit(key, blackwall::gpu::PsoKind::kGraphics, role, record_call,
+                                  &refused_by_record_ceiling);
     if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
+        if (refused_by_record_ceiling) {
+            if (out_refused_by_record_ceiling != nullptr) {
+                *out_refused_by_record_ceiling = true;
+            }
+            g_com_record_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<bool> s_record_ceiling_exhausted_logged{false};
+            if (!s_record_ceiling_exhausted_logged.exchange(true, std::memory_order_relaxed)) {
+                const uint32_t result = static_cast<uint32_t>(E_OUTOFMEMORY);
+                std::fprintf(stderr,
+                             "[Blackwall][pipeline] record_ceiling_exhausted ceiling=%llu "
+                             "records=%llu refused=%llu result=0x%08X\n",
+                             static_cast<unsigned long long>(record_ceiling),
+                             static_cast<unsigned long long>(
+                                 obj->com_pso_record.record_calls()),
+                             static_cast<unsigned long long>(
+                                 obj->com_pso_record.Stats().record_ceiling_refused),
+                             result);
+            }
+            return decision;
+        }
         static std::atomic<uint32_t> s_ceiling_hits{0};
         const uint32_t hit = s_ceiling_hits.fetch_add(1, std::memory_order_relaxed) + 1;
         g_com_record_ceiling_refused.fetch_add(1, std::memory_order_relaxed);
@@ -24818,6 +24870,8 @@ blackwall::gpu::ComPsoCacheRecord::Decision AdmitComCacheRecord(
     }
     if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse) {
         g_com_record_reused.fetch_add(1, std::memory_order_relaxed);
+        // Issue #1225: a reuse hit on a cache-desc record is a record call.
+        if (record_call) g_com_record_calls.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(obj->com_pso_mutex);
         auto held = obj->com_pso_cache.find(key);
         if (held != obj->com_pso_cache.end() && held->second != nullptr) {
@@ -24828,6 +24882,7 @@ blackwall::gpu::ComPsoCacheRecord::Decision AdmitComCacheRecord(
     }
     g_com_record_created.fetch_add(1, std::memory_order_relaxed);
     g_com_record_resident.fetch_add(1, std::memory_order_relaxed);
+    if (record_call) g_com_record_calls.fetch_add(1, std::memory_order_relaxed);
     return decision;
 }
 
@@ -29773,9 +29828,12 @@ intptr_t CreatePipelineStateCacheDescBody(
         const uint64_t record_key = blackwall::gpu::ComCacheDescRecordKey(record_key_inputs);
         XboxD3D12SimpleObjectProxy* held = nullptr;
         // The chain role is not known before the stages are translated; the
-        // early admission names the plain graphics role.
+        // early admission names the plain graphics role. Issue #1225: this is a
+        // cache-desc record call, counted toward the record call ceiling.
+        bool refused_by_record_ceiling = false;
         const blackwall::gpu::ComPsoCacheRecord::Decision decision = AdmitComCacheRecord(
-            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held);
+            obj, record_key, blackwall::gpu::PsoChainRole::kNone, &held,
+            /*record_call=*/true, &refused_by_record_ceiling);
         if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kReuse &&
             held != nullptr) {
             *out = held;
@@ -29797,7 +29855,9 @@ intptr_t CreatePipelineStateCacheDescBody(
         if (decision == blackwall::gpu::ComPsoCacheRecord::Decision::kRefused) {
             g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
             if (TraceEnabled()) {
-                CacheRecordRefused(seen, pDesc, record_size, "created ceiling reached",
+                CacheRecordRefused(seen, pDesc, record_size,
+                                   refused_by_record_ceiling ? "record call ceiling reached"
+                                                             : "created ceiling reached",
                                    static_cast<uint32_t>(E_OUTOFMEMORY));
             }
             return static_cast<intptr_t>(E_OUTOFMEMORY);
@@ -32119,6 +32179,10 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
     out_stats->ComCeilingRefused =
         g_com_record_ceiling_refused.load(std::memory_order_relaxed);
     out_stats->ComResident = g_com_record_resident.load(std::memory_order_relaxed);
+    // Issue #1225: the cache-desc record call count and record call refusals.
+    out_stats->ComRecordCalls = g_com_record_calls.load(std::memory_order_relaxed);
+    out_stats->ComRecordCeilingRefused =
+        g_com_record_record_ceiling_refused.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -32145,6 +32209,8 @@ extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
     g_com_record_swept.store(0, std::memory_order_relaxed);
     g_com_record_ceiling_refused.store(0, std::memory_order_relaxed);
     g_com_record_resident.store(0, std::memory_order_relaxed);
+    g_com_record_calls.store(0, std::memory_order_relaxed);
+    g_com_record_record_ceiling_refused.store(0, std::memory_order_relaxed);
 }
 
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
