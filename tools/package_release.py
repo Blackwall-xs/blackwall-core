@@ -209,11 +209,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.platform == "windows-x64":
         blackwall_exe = os.path.join(args.build_dir, "blackwall.exe")
-        lilith_exe = os.path.join(args.build_dir, "apps", "lilith", "lilith.exe")
         verify_binary_version(blackwall_exe, "Blackwall", version)
-        verify_binary_version(lilith_exe, "Lilith", version)
         shutil.copy2(blackwall_exe, os.path.join(stage_dir, "blackwall.exe"))
-        shutil.copy2(lilith_exe, os.path.join(stage_dir, "lilith.exe"))
         for fname in sorted(os.listdir(args.build_dir)):
             if fname.lower().endswith(".dll"):
                 shutil.copy2(os.path.join(args.build_dir, fname), os.path.join(stage_dir, fname))
@@ -241,12 +238,6 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.copy2(src, os.path.join(dst_d3d12, fname))
         ext = "zip"
     else:
-        lilith_bin = os.path.join(args.build_dir, "apps", "lilith", "lilith")
-        verify_binary_version(lilith_bin, "Lilith", version)
-        shutil.copy2(lilith_bin, os.path.join(stage_dir, "lilith"))
-        desktop_file = os.path.join(args.build_dir, "apps", "lilith", "lilith.desktop")
-        if os.path.isfile(desktop_file):
-            shutil.copy2(desktop_file, os.path.join(stage_dir, "lilith.desktop"))
         ext = "tar.gz"
 
     shutil.copy2(VERSION_FILE, os.path.join(stage_dir, "VERSION"))
