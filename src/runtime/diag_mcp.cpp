@@ -1680,12 +1680,12 @@ bool RoundTripControlEndpoint(const std::string& endpoint, const std::string& re
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (fd < 0) return false;
-    std::string send = request;
-    send.push_back('\n');
+    std::string payload = request;
+    payload.push_back('\n');
     size_t sent = 0;
     bool ok = true;
-    while (sent < send.size()) {
-        const ssize_t n = send(fd, send.data() + sent, send.size() - sent, 0);
+    while (sent < payload.size()) {
+        const ssize_t n = send(fd, payload.data() + sent, payload.size() - sent, 0);
         if (n <= 0) {
             ok = false;
             break;
