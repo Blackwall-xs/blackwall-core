@@ -2001,12 +2001,14 @@ inline constexpr uint64_t kDefaultPsoBlobPrefetchBytes = 16ull * 1024ull * 1024u
 // Issue #577: how long an end-of-run or device-teardown flush waits for the
 // writer queue to drain before it reports what is still pending.
 inline constexpr int kPsoBlobFlushBoundMs = 2000;
-// Arms the eviction of cold graphics states from host memory. It is off unless a
-// run asks for it, because dropping a state the driver still holds changes what a
-// later creation costs.
+// Arms the eviction of cold graphics states from host memory. Issue #1196: an
+// unset value is armed on an interactive boot and stays off otherwise; an
+// explicit off spelling (0, off, false, no) always turns it off, and any other
+// non-empty value arms it, which is what the switch did before.
 inline constexpr std::string_view kPsoEvictEnvVar = "BLACKWALL_PSO_EVICT";
 // How many graphics states a device keeps resident before its cold ones are
-// candidates for eviction.
+// candidates for eviction. Issue #1196: the documented ceiling an unset value
+// resolves on an interactive boot is kDefaultPsoResidentGraphics (4096).
 inline constexpr std::string_view kPsoResidentEnvVar = "BLACKWALL_PSO_RESIDENT_MAX";
 // The file name prefix of one state's blob, followed by its hexadecimal key and
 // ".bin".
@@ -2046,6 +2048,11 @@ uint64_t PsoDriverFileIdentity(const std::string& path);
 // The resident-state ceiling a published value names, clamped to
 // [1, 1'000'000]. Anything else is the default.
 uint32_t PsoResidentCeilingFromValue(const char* value);
+
+// Issue #1196: the eviction switch resolved for one boot. Unset or empty
+// resolves `interactive_boot`; an explicit off spelling (0, off, false, no) is
+// always off; any other value arms eviction, as the switch was read before.
+bool PsoEvictionSwitchFromValue(const char* value, bool interactive_boot);
 
 struct PsoBlobCacheStats {
     uint64_t stores = 0;         // blobs written
