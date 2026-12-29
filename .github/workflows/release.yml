@@ -65,11 +65,8 @@ jobs:
       - name: Configure CMake (Release, Warnings as Errors)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-      - name: Build blackwall, lilith, and lilith tests
-        run: cmake --build build --target blackwall lilith test_lilith_scaffold
-
-      - name: Run Lilith unit tests
-        run: ctest --test-dir build -R "^test_lilith_scaffold$" --output-on-failure
+      - name: Build blackwall
+        run: cmake --build build --target blackwall
 
       - name: Package Windows x64 release archive
         run: python tools/package_release.py --platform windows-x64 --build-dir build --out-dir dist
@@ -80,43 +77,8 @@ jobs:
           name: release-windows-x64
           path: dist/blackwall-v*-windows-x64.zip
 
-  build-linux-x86_64:
-    needs: verify-version
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Install Linux X11/Wayland/SDL3 build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
-            libxi-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-            libgl-dev pkg-config
-
-      - name: Configure CMake (Release, Warnings as Errors)
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
-
-      - name: Build lilith and lilith tests
-        run: cmake --build build --target lilith test_lilith_scaffold
-
-      - name: Run Lilith unit tests
-        run: ctest --test-dir build -R "^test_lilith_scaffold$" --output-on-failure
-
-      - name: Package Linux x86_64 release archive
-        run: python3 tools/package_release.py --platform linux-x86_64 --build-dir build --out-dir dist
-
-      - name: Upload Linux x86_64 release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-linux-x86_64
-          path: dist/blackwall-v*-linux-x86_64.tar.gz
-
   publish-release:
-    needs: [verify-version, build-windows-x64, build-linux-x86_64]
+    needs: [verify-version, build-windows-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -126,12 +88,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: release-windows-x64
-          path: release-artifacts
-
-      - name: Download Linux x86_64 archive
-        uses: actions/download-artifact@v4
-        with:
-          name: release-linux-x86_64
           path: release-artifacts
 
       - name: Generate and verify SHA256SUMS.txt
@@ -153,8 +109,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.verify-version.outputs.version }}
-          name: Blackwall & Lilith v${{ needs.verify-version.outputs.version }}
+          name: Blackwall Core v${{ needs.verify-version.outputs.version }}
           files: |
             release-artifacts/blackwall-v*.zip
-            release-artifacts/blackwall-v*.tar.gz
             release-artifacts/SHA256SUMS.txt
