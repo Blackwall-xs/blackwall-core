@@ -54,9 +54,9 @@ std::string ReadTextFile(const std::filesystem::path& p) {
 
 int main() {
     // Single-source SemVer alignment between blackwall-core and Lilith.
-    SX_REQUIRE(lilith::kVersionMajor == blackwall::kVersionMajor);
-    SX_REQUIRE(lilith::kVersionMinor == blackwall::kVersionMinor);
-    SX_REQUIRE(lilith::kVersionPatch == blackwall::kVersionPatch);
+    static_assert(lilith::kVersionMajor == blackwall::kVersionMajor);
+    static_assert(lilith::kVersionMinor == blackwall::kVersionMinor);
+    static_assert(lilith::kVersionPatch == blackwall::kVersionPatch);
     SX_REQUIRE(std::strcmp(lilith::kVersionString, blackwall::kVersionString) == 0);
     SX_REQUIRE(std::strcmp(lilith::kLicenseId, "GPL-3.0-or-later") == 0);
 
@@ -98,20 +98,20 @@ int main() {
 
     // Blackwall Design System v1.3.0 palette tokens and RGBA conversion.
     {
-        SX_REQUIRE(lilith::Palette::kBackground == 0x080808FFU);
-        SX_REQUIRE(lilith::Palette::kPanel == 0x121212FFU);
-        SX_REQUIRE(lilith::Palette::kCardGradientTop == 0x161618FFU);
-        SX_REQUIRE(lilith::Palette::kCardGradientBottom == 0x121213FFU);
-        SX_REQUIRE(lilith::Palette::kProgressTrack == 0x26262AFFU);
-        SX_REQUIRE(lilith::Palette::kAccentPrimary == 0xE50914FFU);
-        SX_REQUIRE(lilith::Palette::kAccentHover == 0xFF1F29FFU);
-        SX_REQUIRE(lilith::Palette::kSignalInfo == 0x22D3EEFFU);
-        SX_REQUIRE(lilith::Palette::kSignalWarn == 0xFBBF24FFU);
-        SX_REQUIRE(lilith::Palette::kSignalStage == 0xE879F9FFU);
-        SX_REQUIRE(lilith::Palette::kSignalPass == 0x4ADE80FFU);
-        SX_REQUIRE(lilith::Palette::kSignalFail == 0xF87171FFU);
-        SX_REQUIRE(lilith::Palette::kRadiusPill == 999.0f);
-        SX_REQUIRE(lilith::Palette::kAccentBarWidth == 3.0f);
+        static_assert(lilith::Palette::kBackground == 0x080808FFU);
+        static_assert(lilith::Palette::kPanel == 0x121212FFU);
+        static_assert(lilith::Palette::kCardGradientTop == 0x161618FFU);
+        static_assert(lilith::Palette::kCardGradientBottom == 0x121213FFU);
+        static_assert(lilith::Palette::kProgressTrack == 0x26262AFFU);
+        static_assert(lilith::Palette::kAccentPrimary == 0xE50914FFU);
+        static_assert(lilith::Palette::kAccentHover == 0xFF1F29FFU);
+        static_assert(lilith::Palette::kSignalInfo == 0x22D3EEFFU);
+        static_assert(lilith::Palette::kSignalWarn == 0xFBBF24FFU);
+        static_assert(lilith::Palette::kSignalStage == 0xE879F9FFU);
+        static_assert(lilith::Palette::kSignalPass == 0x4ADE80FFU);
+        static_assert(lilith::Palette::kSignalFail == 0xF87171FFU);
+        static_assert(lilith::Palette::kRadiusPill == 999.0f);
+        static_assert(lilith::Palette::kAccentBarWidth == 3.0f);
 
         float rgba[4] = {};
         lilith::RgbaToFloat4(lilith::Palette::kAccentPrimary, rgba);
@@ -520,6 +520,115 @@ int main() {
         SX_REQUIRE(!g2.Acquire(tmp.path, g_err));
         g1.Release();
         SX_REQUIRE(g2.Acquire(tmp.path, g_err));
+    }
+
+    // Blackwall Compatibility engine adapter (config, env, commands, CLI, profile separation).
+    {
+        std::string err;
+        lilith::CliOptions copts;
+        const char* argv_compat[] = {
+            "lilith", "--print-plan", "--stage", "warmup",
+            "--engine", "compatibility",
+            "--compat-renderer", "native",
+            "--compat-exe", "C:\\Games\\Title\\game.exe",
+        };
+        SX_REQUIRE(lilith::ParseCliArgs(10, argv_compat, copts, err) == lilith::CliAction::kDryRunPlan);
+        SX_REQUIRE(copts.engine == "compatibility");
+        SX_REQUIRE(copts.compat_renderer == "native");
+        SX_REQUIRE(copts.compat_exe_path == "C:\\Games\\Title\\game.exe");
+        SX_REQUIRE(err.empty());
+
+        const char* argv_bad_eng[] = {"lilith", "--engine", "unknown"};
+        SX_REQUIRE(lilith::ParseCliArgs(3, argv_bad_eng, copts, err) == lilith::CliAction::kError);
+        SX_REQUIRE(!err.empty());
+
+        const std::string help = lilith::FormatHelpText();
+        SX_REQUIRE(help.find("--engine") != std::string::npos);
+        SX_REQUIRE(help.find("--compat-renderer") != std::string::npos);
+        SX_REQUIRE(help.find("--compat-exe") != std::string::npos);
+
+        const std::string bad_compat_json = R"({
+            "schema_version": 1,
+            "engine": "bogus",
+            "compat_renderer": "quantum"
+        })";
+        const lilith::ConfigLoadResult clamped = lilith::LoadConfigFromString(bad_compat_json);
+        SX_REQUIRE(clamped.ok);
+        SX_REQUIRE(clamped.modified_on_load);
+        SX_REQUIRE(clamped.config.engine == "blackwall");
+        SX_REQUIRE(clamped.config.compat_renderer == "auto");
+
+        lilith::LauncherConfig ccfg;
+        ccfg.engine = "compatibility";
+        ccfg.compat_renderer = "native";
+        ccfg.compat_exe_path = "C:\\Games\\Title\\game.exe";
+        ccfg.package_dir = "C:\\Games\\Title";
+        ccfg.data_root = "C:\\LilithData";
+        ccfg.frame_cap = 60;
+        ccfg.pipeline_workers = 4;
+
+        const std::string serialized = lilith::SerializeConfig(ccfg);
+        const lilith::ConfigLoadResult reloaded = lilith::LoadConfigFromString(serialized);
+        SX_REQUIRE(reloaded.ok);
+        SX_REQUIRE(!reloaded.modified_on_load);
+        SX_REQUIRE(reloaded.config.engine == "compatibility");
+        SX_REQUIRE(reloaded.config.compat_renderer == "native");
+        SX_REQUIRE(reloaded.config.compat_exe_path == "C:\\Games\\Title\\game.exe");
+
+        const auto bw_prof = lilith::EngineProfileDir("C:\\LilithData", "blackwall");
+        const auto compat_prof = lilith::EngineProfileDir("C:\\LilithData", "compatibility");
+        SX_REQUIRE(bw_prof != compat_prof);
+        SX_REQUIRE(compat_prof.filename() == "compatibility");
+        SX_REQUIRE(bw_prof.filename() == "blackwall");
+
+        const std::vector<std::pair<std::string, std::string>> inherited = {
+            {"LILITH_STAGE", "stale"},
+            {"LARP_FRAME_RATE", "999"},
+            {"LARP_USER_EXTRA", "keep"},
+        };
+        const lilith::EnvBuildResult cenv = lilith::BuildChildEnvironment(ccfg, inherited);
+        auto find_cenv = [&](const std::string& k) -> std::string {
+            for (const auto& kv : cenv.env) {
+                if (kv.first == k) {
+                    return kv.second;
+                }
+            }
+            return "__UNSET__";
+        };
+        SX_REQUIRE(find_cenv("LILITH_STAGE") == "__UNSET__");
+        SX_REQUIRE(find_cenv("LARP_GAME_DIR") == "C:\\Games\\Title");
+        SX_REQUIRE(find_cenv("LARP_CACHE_DIR") == (compat_prof / "cache").string());
+        SX_REQUIRE(find_cenv("LARP_DATA_DIR") == (compat_prof / "data").string());
+        SX_REQUIRE(find_cenv("LARP_FRAME_RATE") == "60");
+        SX_REQUIRE(find_cenv("LARP_USER_EXTRA") == "keep");
+
+        const lilith::StageCommand cplay =
+            lilith::BuildStageCommand(lilith::LaunchStage::kPlay, ccfg);
+        SX_REQUIRE(cplay.executable == "bwcompat");
+        SX_REQUIRE(cplay.command_line.find("run") != std::string::npos);
+        SX_REQUIRE(cplay.command_line.find("game.exe") != std::string::npos);
+        SX_REQUIRE(cplay.command_line.find("--execute") != std::string::npos);
+        SX_REQUIRE(cplay.command_line.find("--unimplemented trap") != std::string::npos);
+        SX_REQUIRE(cplay.command_line.find("--console series-x") != std::string::npos);
+
+        const lilith::StageCommand cwarm =
+            lilith::BuildStageCommand(lilith::LaunchStage::kWarmup, ccfg, {}, false);
+        SX_REQUIRE(cwarm.below_normal_priority);
+        SX_REQUIRE(cwarm.command_line.find("prepare-shaders") != std::string::npos);
+        SX_REQUIRE(cwarm.command_line.find("--prepare-mode full") != std::string::npos);
+        SX_REQUIRE(cwarm.command_line.find("--native") != std::string::npos);
+        SX_REQUIRE(cwarm.command_line.find("--jobs 4") != std::string::npos);
+
+        const lilith::StageCommand cdoc =
+            lilith::BuildStageCommand(lilith::LaunchStage::kDoctor, ccfg);
+        SX_REQUIRE(cdoc.command_line == "bwcompat config");
+
+        const std::string cplan = lilith::FormatDryRunPlanJson(ccfg, cplay, cenv);
+        lilith::json::Value cplan_val;
+        std::string parse_err;
+        SX_REQUIRE(lilith::json::Parse(cplan, cplan_val, parse_err));
+        SX_REQUIRE(cplan_val.Find("engine")->AsStringOr() == "compatibility");
+        SX_REQUIRE(cplan_val.Find("compat_renderer")->AsStringOr() == "native");
     }
 
     std::cout << "[test_lilith_scaffold] PASSED (" << banner << ")\n";

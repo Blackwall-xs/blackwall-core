@@ -39,6 +39,14 @@ bool IsAllowedGpuBackend(std::string_view val) {
     return val == "d3d12" || val == "vulkan";
 }
 
+bool IsAllowedEngine(std::string_view val) {
+    return val == "blackwall" || val == "compatibility";
+}
+
+bool IsAllowedCompatRenderer(std::string_view val) {
+    return val == "auto" || val == "translated" || val == "native";
+}
+
 bool IsPathInsideDir(const std::filesystem::path& child, const std::filesystem::path& parent) {
     std::error_code ec;
     const auto canon_child = std::filesystem::weakly_canonical(child, ec);
@@ -135,6 +143,9 @@ std::uint64_t CurrentPid() {
 const std::vector<ConfigFieldDesc>& GetConfigSchemaTable() {
     static const std::vector<ConfigFieldDesc> kTable = {
         {"schema_version", ConfigFieldType::kInt, "1", 1, kConfigSchemaVersion, nullptr, "integer in [1, 1]"},
+        {"engine", ConfigFieldType::kEnum, "blackwall", 0, 0, "blackwall,compatibility", "one of {blackwall, compatibility}"},
+        {"compat_renderer", ConfigFieldType::kEnum, "auto", 0, 0, "auto,translated,native", "one of {auto, translated, native}"},
+        {"compat_exe_path", ConfigFieldType::kPath, "", 0, 0, nullptr, "empty or absolute path to title .exe for Blackwall Compatibility"},
         {"runner_path", ConfigFieldType::kPath, "", 0, 0, nullptr, "exists, absolute, .exe on Windows, != launcher, not in package_dir"},
         {"package_dir", ConfigFieldType::kPath, "", 0, 0, nullptr, "exists, directory, contains MicrosoftGame.Config"},
         {"cache_root", ConfigFieldType::kPath, "", 0, 0, nullptr, "absolute, writable directory, != runner_dir"},
@@ -313,6 +324,47 @@ ConfigLoadResult LoadConfigFromString(std::string_view json_text) {
     };
 
     read_clamped_int("schema_version", kConfigSchemaVersion, 1, kConfigSchemaVersion, cfg.schema_version);
+    if (const json::Value* ve = root.Find("engine")) {
+        if (!ve->IsString()) {
+            cfg.engine = "blackwall";
+            res.modified_on_load = true;
+            res.warnings.push_back("Config key 'engine' had invalid type; reset to 'blackwall'.");
+        } else {
+            const std::string lower = ToLowerAscii(ve->string_val);
+            if (!IsAllowedEngine(lower)) {
+                cfg.engine = "blackwall";
+                res.modified_on_load = true;
+                res.warnings.push_back("Config key 'engine' unsupported value '" + ve->string_val +
+                                       "'; clamped to 'blackwall'.");
+            } else {
+                if (lower != ve->string_val) {
+                    res.modified_on_load = true;
+                }
+                cfg.engine = lower;
+            }
+        }
+    }
+    if (const json::Value* vr = root.Find("compat_renderer")) {
+        if (!vr->IsString()) {
+            cfg.compat_renderer = "auto";
+            res.modified_on_load = true;
+            res.warnings.push_back("Config key 'compat_renderer' had invalid type; reset to 'auto'.");
+        } else {
+            const std::string lower = ToLowerAscii(vr->string_val);
+            if (!IsAllowedCompatRenderer(lower)) {
+                cfg.compat_renderer = "auto";
+                res.modified_on_load = true;
+                res.warnings.push_back("Config key 'compat_renderer' unsupported value '" + vr->string_val +
+                                       "'; clamped to 'auto'.");
+            } else {
+                if (lower != vr->string_val) {
+                    res.modified_on_load = true;
+                }
+                cfg.compat_renderer = lower;
+            }
+        }
+    }
+    read_string("compat_exe_path", cfg.compat_exe_path);
     read_string("runner_path", cfg.runner_path);
     read_string("package_dir", cfg.package_dir);
     read_string("cache_root", cfg.cache_root);
@@ -364,6 +416,9 @@ ConfigLoadResult LoadConfigFromString(std::string_view json_text) {
 std::string SerializeConfig(const LauncherConfig& cfg) {
     json::Value obj = json::Value::MakeObject();
     obj.Set("schema_version", json::Value::MakeInt(cfg.schema_version));
+    obj.Set("engine", json::Value::MakeString(cfg.engine));
+    obj.Set("compat_renderer", json::Value::MakeString(cfg.compat_renderer));
+    obj.Set("compat_exe_path", json::Value::MakeString(cfg.compat_exe_path));
     obj.Set("runner_path", json::Value::MakeString(cfg.runner_path));
     obj.Set("package_dir", json::Value::MakeString(cfg.package_dir));
     obj.Set("cache_root", json::Value::MakeString(cfg.cache_root));
@@ -394,6 +449,24 @@ bool ValidateConfigForSave(
 
     if (cfg.schema_version < 1 || cfg.schema_version > kConfigSchemaVersion) {
         errors_out.push_back("Unsupported schema_version: " + std::to_string(cfg.schema_version));
+    }
+    if (!IsAllowedEngine(cfg.engine)) {
+        errors_out.push_back("Invalid engine '" + cfg.engine + "' (expected 'blackwall' or 'compatibility').");
+    }
+    if (!IsAllowedCompatRenderer(cfg.compat_renderer)) {
+        errors_out.push_back("Invalid compat_renderer '" + cfg.compat_renderer +
+                             "' (expected 'auto', 'translated', or 'native').");
+    }
+    if (!cfg.compat_exe_path.empty()) {
+        const std::filesystem::path cep(cfg.compat_exe_path);
+        if (!cep.is_absolute()) {
+            errors_out.push_back("compat_exe_path must be an absolute path: " + cfg.compat_exe_path);
+        }
+#if defined(_WIN32)
+        else if (ToLowerAscii(cep.extension().string()) != ".exe") {
+            errors_out.push_back("compat_exe_path must have .exe extension: " + cfg.compat_exe_path);
+        }
+#endif
     }
     if (!IsAllowedGpuBackend(cfg.gpu_backend)) {
         errors_out.push_back("Invalid gpu_backend '" + cfg.gpu_backend + "' (expected 'd3d12' or 'vulkan').");
@@ -652,6 +725,12 @@ std::filesystem::path DefaultLauncherDataDir() {
 
 std::filesystem::path DefaultConfigPath() {
     return DefaultLauncherDataDir() / "lilith_config.json";
+}
+
+std::filesystem::path EngineProfileDir(const std::filesystem::path& data_root, std::string_view engine) {
+    const std::filesystem::path base = data_root.empty() ? DefaultLauncherDataDir() : data_root;
+    const std::string subdir = (engine == "compatibility") ? "compatibility" : "blackwall";
+    return base / "profiles" / subdir;
 }
 
 }  // namespace lilith

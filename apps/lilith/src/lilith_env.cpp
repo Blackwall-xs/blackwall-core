@@ -65,6 +65,13 @@ bool IsManagedSwitch(std::string_view key) {
     return false;
 }
 
+bool IsManagedCompatSwitch(std::string_view key) {
+    return EqualsCaseInsensitive(key, "LARP_GAME_DIR") ||
+           EqualsCaseInsensitive(key, "LARP_CACHE_DIR") ||
+           EqualsCaseInsensitive(key, "LARP_DATA_DIR") ||
+           EqualsCaseInsensitive(key, "LARP_FRAME_RATE");
+}
+
 bool IsSecretLikeKey(std::string_view key) {
     const std::string upper = ToUpperAscii(key);
     return upper.find("SECRET") != std::string::npos ||
@@ -190,8 +197,10 @@ EnvBuildResult BuildChildEnvironment(
     const std::filesystem::path& unclean_end_dir) {
     EnvBuildResult result;
 
-    // ENV-1, ENV-2, ENV-3: Strip LILITH_* and all managed BLACKWALL_* switches,
-    // while preserving user-defined BLACKWALL_* switches outside the managed set.
+    const bool is_compat = (cfg.engine == "compatibility");
+
+    // ENV-1, ENV-2, ENV-3: Strip LILITH_* and managed switches for the active engine,
+    // while preserving user-defined switches outside the managed set.
     for (const auto& kv : inherited_env) {
         if (kv.first.empty()) {
             continue;
@@ -199,7 +208,7 @@ EnvBuildResult BuildChildEnvironment(
         if (StartsWithCaseInsensitive(kv.first, kLauncherEnvPrefix)) {
             continue;
         }
-        if (IsManagedSwitch(kv.first)) {
+        if (is_compat ? IsManagedCompatSwitch(kv.first) : IsManagedSwitch(kv.first)) {
             continue;
         }
         if (EqualsCaseInsensitive(kv.first, "NO_COLOR")) {
@@ -208,27 +217,48 @@ EnvBuildResult BuildChildEnvironment(
         result.env.push_back(kv);
     }
 
-    // Write back non-default managed switches only (ENV-2).
-    if (cfg.gpu_backend == "vulkan") {
-        result.env.emplace_back("BLACKWALL_GPU_BACKEND", "vulkan");
-    }
-    if (cfg.frame_cap >= 0) {
-        result.env.emplace_back("BLACKWALL_FCAP", std::to_string(cfg.frame_cap));
-    }
-    if (cfg.pipeline_workers > 0) {
-        result.env.emplace_back("BLACKWALL_PIPELINE_WORKERS", std::to_string(cfg.pipeline_workers));
-    }
-    if (!cfg.save_root.empty()) {
-        result.env.emplace_back("BLACKWALL_SAVE_ROOT", cfg.save_root);
-    }
-    if (cfg.safe_mode) {
-        result.env.emplace_back("BLACKWALL_SAFE_MODE", "1");
-    }
-    if (cfg.dred_enabled) {
-        result.env.emplace_back("BLACKWALL_DRED", "1");
-    }
-    if (!unclean_end_dir.empty()) {
-        result.env.emplace_back("BLACKWALL_UNCLEAN_END_DIR", unclean_end_dir.string());
+    if (is_compat) {
+        const std::filesystem::path profile_dir =
+            EngineProfileDir(std::filesystem::path(cfg.data_root), "compatibility");
+        if (!cfg.package_dir.empty()) {
+            result.env.emplace_back("LARP_GAME_DIR", cfg.package_dir);
+        }
+        if (!cfg.cache_root.empty()) {
+            result.env.emplace_back("LARP_CACHE_DIR",
+                                    (std::filesystem::path(cfg.cache_root) / "compatibility").string());
+        } else if (!cfg.data_root.empty()) {
+            result.env.emplace_back("LARP_CACHE_DIR", (profile_dir / "cache").string());
+        }
+        if (!cfg.data_root.empty()) {
+            result.env.emplace_back("LARP_DATA_DIR", (profile_dir / "data").string());
+        }
+        if (cfg.frame_cap >= 0) {
+            result.env.emplace_back("LARP_FRAME_RATE", std::to_string(cfg.frame_cap));
+        }
+        (void)unclean_end_dir;
+    } else {
+        // Write back non-default managed switches only (ENV-2).
+        if (cfg.gpu_backend == "vulkan") {
+            result.env.emplace_back("BLACKWALL_GPU_BACKEND", "vulkan");
+        }
+        if (cfg.frame_cap >= 0) {
+            result.env.emplace_back("BLACKWALL_FCAP", std::to_string(cfg.frame_cap));
+        }
+        if (cfg.pipeline_workers > 0) {
+            result.env.emplace_back("BLACKWALL_PIPELINE_WORKERS", std::to_string(cfg.pipeline_workers));
+        }
+        if (!cfg.save_root.empty()) {
+            result.env.emplace_back("BLACKWALL_SAVE_ROOT", cfg.save_root);
+        }
+        if (cfg.safe_mode) {
+            result.env.emplace_back("BLACKWALL_SAFE_MODE", "1");
+        }
+        if (cfg.dred_enabled) {
+            result.env.emplace_back("BLACKWALL_DRED", "1");
+        }
+        if (!unclean_end_dir.empty()) {
+            result.env.emplace_back("BLACKWALL_UNCLEAN_END_DIR", unclean_end_dir.string());
+        }
     }
 
     // ENV-5: Colour is turned off.
@@ -238,7 +268,8 @@ EnvBuildResult BuildChildEnvironment(
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     for (const auto& kv : result.env) {
-        if (StartsWithCaseInsensitive(kv.first, "BLACKWALL_")) {
+        if (is_compat ? StartsWithCaseInsensitive(kv.first, "LARP_")
+                      : StartsWithCaseInsensitive(kv.first, "BLACKWALL_")) {
             result.blackwall_switches.push_back(kv);
         }
     }
@@ -254,38 +285,80 @@ StageCommand BuildStageCommand(
     const std::filesystem::path& run_dir) {
     StageCommand cmd;
     cmd.stage = stage;
-    cmd.executable = cfg.runner_path.empty() ? "blackwall" : cfg.runner_path;
+    const bool is_compat = (cfg.engine == "compatibility");
+    cmd.executable = cfg.runner_path.empty() ? (is_compat ? "bwcompat" : "blackwall") : cfg.runner_path;
 
-    switch (stage) {
-        case LaunchStage::kPlay:
-            cmd.args.push_back("boot");
-            cmd.args.push_back(cfg.package_dir);
-            if (!run_dir.empty()) {
-                cmd.args.push_back("--run-dir");
-                cmd.args.push_back(run_dir.string());
+    if (is_compat) {
+        switch (stage) {
+            case LaunchStage::kPlay: {
+                const std::string target =
+                    cfg.compat_exe_path.empty() ? cfg.package_dir : cfg.compat_exe_path;
+                cmd.args.push_back("run");
+                cmd.args.push_back(target);
+                cmd.args.push_back("--execute");
+                cmd.args.push_back("--unimplemented");
+                cmd.args.push_back("trap");
+                cmd.args.push_back("--console");
+                cmd.args.push_back("series-x");
+                cmd.below_normal_priority = false;
+                break;
             }
-            if (cfg.safe_mode) {
-                cmd.args.push_back("--safe-mode");
+            case LaunchStage::kWarmup: {
+                cmd.args.push_back("prepare-shaders");
+                if (!book_dir.empty()) {
+                    cmd.args.push_back(book_dir.string());
+                } else if (!cfg.package_dir.empty()) {
+                    cmd.args.push_back(cfg.package_dir);
+                }
+                cmd.args.push_back("--prepare-mode");
+                cmd.args.push_back(dry_run ? "fast" : "full");
+                if (cfg.compat_renderer == "native") {
+                    cmd.args.push_back("--native");
+                }
+                if (cfg.pipeline_workers > 0) {
+                    cmd.args.push_back("--jobs");
+                    cmd.args.push_back(std::to_string(cfg.pipeline_workers));
+                }
+                cmd.below_normal_priority = true;
+                break;
             }
-            cmd.below_normal_priority = false;
-            break;
-        case LaunchStage::kWarmup:
-            cmd.args.push_back("warm-pipeline-cache");
-            cmd.args.push_back(book_dir.string());
-            if (cfg.pipeline_workers > 0) {
-                cmd.args.push_back("--workers");
-                cmd.args.push_back(std::to_string(cfg.pipeline_workers));
-            }
-            if (dry_run) {
-                cmd.args.push_back("--dry-run");
-            }
-            cmd.below_normal_priority = true;
-            break;
-        case LaunchStage::kDoctor:
-            cmd.args.push_back("--doctor");
-            cmd.args.push_back("--json");
-            cmd.below_normal_priority = false;
-            break;
+            case LaunchStage::kDoctor:
+                cmd.args.push_back("config");
+                cmd.below_normal_priority = false;
+                break;
+        }
+    } else {
+        switch (stage) {
+            case LaunchStage::kPlay:
+                cmd.args.push_back("boot");
+                cmd.args.push_back(cfg.package_dir);
+                if (!run_dir.empty()) {
+                    cmd.args.push_back("--run-dir");
+                    cmd.args.push_back(run_dir.string());
+                }
+                if (cfg.safe_mode) {
+                    cmd.args.push_back("--safe-mode");
+                }
+                cmd.below_normal_priority = false;
+                break;
+            case LaunchStage::kWarmup:
+                cmd.args.push_back("warm-pipeline-cache");
+                cmd.args.push_back(book_dir.string());
+                if (cfg.pipeline_workers > 0) {
+                    cmd.args.push_back("--workers");
+                    cmd.args.push_back(std::to_string(cfg.pipeline_workers));
+                }
+                if (dry_run) {
+                    cmd.args.push_back("--dry-run");
+                }
+                cmd.below_normal_priority = true;
+                break;
+            case LaunchStage::kDoctor:
+                cmd.args.push_back("--doctor");
+                cmd.args.push_back("--json");
+                cmd.below_normal_priority = false;
+                break;
+        }
     }
 
     cmd.command_line = QuoteArg(cmd.executable);
@@ -302,6 +375,10 @@ std::string FormatDryRunPlanJson(
     const EnvBuildResult& env_res) {
     json::Value root = json::Value::MakeObject();
     root.Set("schema", json::Value::MakeString("lilith.dry-run-plan/1"));
+    root.Set("engine", json::Value::MakeString(cfg.engine));
+    if (cfg.engine == "compatibility") {
+        root.Set("compat_renderer", json::Value::MakeString(cfg.compat_renderer));
+    }
     root.Set("stage", json::Value::MakeString(LaunchStageName(cmd.stage)));
     root.Set("executable", json::Value::MakeString(cmd.executable));
     root.Set("command_line", json::Value::MakeString(cmd.command_line));

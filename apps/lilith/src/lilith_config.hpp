@@ -39,6 +39,9 @@ const std::vector<ConfigFieldDesc>& GetConfigSchemaTable();
 
 struct LauncherConfig {
     int schema_version = kConfigSchemaVersion;
+    std::string engine = "blackwall";
+    std::string compat_renderer = "auto";
+    std::string compat_exe_path;
     std::string runner_path;
     std::string package_dir;
     std::string cache_root;
@@ -116,5 +119,7 @@ bool SaveConfigToFile(
 // Returns default launcher data directory (e.g. %LOCALAPPDATA%/Blackwall/Lilith on Windows).
 std::filesystem::path DefaultLauncherDataDir();
 std::filesystem::path DefaultConfigPath();
+// Returns isolated per-engine profile directory under data_root (saves, shader cache, logs).
+std::filesystem::path EngineProfileDir(const std::filesystem::path& data_root, std::string_view engine);
 
 }  // namespace lilith
