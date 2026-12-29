@@ -232,7 +232,43 @@ size_t DxilRegPressureOptimizer::SinkStageInputs() {
         }
         if (def_block == mod.blocks_.size()) continue;
 
-        const auto uses = uses_of(id);
+        // The VGPR representation bitcast is a pure forwarding step. Keep it
+        // with the read so both move together; moving only the call would
+        // leave the cast holding the same live range across the outputs.
+        std::vector<uint32_t> chain{id};
+        uint32_t tail = id;
+        while (true) {
+            const auto tail_uses = uses_of(tail);
+            if (tail_uses.size() != 1u) break;
+            const Use& u = tail_uses.front();
+            if (u.is_phi || u.is_term || u.user_id == UINT32_MAX || u.block != def_block) break;
+            const auto& user = mod.insts_[u.user_id];
+            if (user.kind != InstDef::Kind::Cast ||
+                user.sub != static_cast<uint8_t>(dxil::Cast::Bitcast)) break;
+            chain.push_back(u.user_id);
+            tail = u.user_id;
+        }
+        size_t last_chain_pos = def_index;
+        bool chain_ordered = true;
+        bool chain_adjacent = true;
+        for (size_t k = 1u; k < chain.size(); ++k) {
+            const auto& body = mod.blocks_[def_block].body;
+            const auto it = std::find(body.begin(), body.end(), chain[k]);
+            if (it == body.end()) {
+                chain_ordered = false;
+                break;
+            }
+            const size_t at = static_cast<size_t>(it - body.begin());
+            if (at <= last_chain_pos) {
+                chain_ordered = false;
+                break;
+            }
+            if (at != last_chain_pos + 1u) chain_adjacent = false;
+            last_chain_pos = at;
+        }
+        if (!chain_ordered) continue;
+
+        const auto uses = uses_of(tail);
         if (uses.empty()) continue;
         bool any_phi = false;
         std::unordered_set<size_t> use_blocks;
@@ -242,32 +278,43 @@ size_t DxilRegPressureOptimizer::SinkStageInputs() {
         }
         if (any_phi) continue;
         if (use_blocks.size() == 1u && *use_blocks.begin() == def_block) {
-            size_t first_index = mod.blocks_[def_block].body.size();
+            auto& body = mod.blocks_[def_block].body;
+            size_t first_index = body.size();
             for (const auto& u : uses) {
                 if (u.block == def_block) first_index = std::min(first_index, u.body_index);
             }
-            if (first_index >= mod.blocks_[def_block].body.size()) continue;
-            if (first_index <= def_index + 1u) continue;
-            auto& body = mod.blocks_[def_block].body;
-            body.erase(body.begin() + static_cast<ptrdiff_t>(def_index));
-            const size_t target = first_index - 1u;
-            body.insert(body.begin() + static_cast<ptrdiff_t>(target), id);
+            if (first_index >= body.size()) continue;
+            if (last_chain_pos >= first_index) continue;
+            if (chain_adjacent && last_chain_pos + 1u >= first_index) continue;
+            const size_t target = first_index - chain.size();
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                const auto at = std::find(body.begin(), body.end(), *it);
+                if (at != body.end()) body.erase(at);
+            }
+            body.insert(body.begin() + static_cast<ptrdiff_t>(target),
+                        chain.begin(), chain.end());
             ++changed;
         } else if (use_blocks.size() == 1u) {
             const size_t target_block = *use_blocks.begin();
             if (!dominates(def_block, target_block)) continue;
             bool operands_ok = true;
-            for (const V& arg : mod.insts_[id].args) {
-                if (!value_available(arg, target_block)) {
-                    operands_ok = false;
-                    break;
+            for (uint32_t member : chain) {
+                for (const V& arg : mod.insts_[member].args) {
+                    if (!value_available(arg, target_block)) {
+                        operands_ok = false;
+                        break;
+                    }
                 }
+                if (!operands_ok) break;
             }
             if (!operands_ok) continue;
             auto& from_body = mod.blocks_[def_block].body;
-            from_body.erase(from_body.begin() + static_cast<ptrdiff_t>(def_index));
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                const auto at = std::find(from_body.begin(), from_body.end(), *it);
+                if (at != from_body.end()) from_body.erase(at);
+            }
             auto& to_body = mod.blocks_[target_block].body;
-            to_body.insert(to_body.begin(), id);
+            to_body.insert(to_body.begin(), chain.begin(), chain.end());
             ++changed;
         }
     }
