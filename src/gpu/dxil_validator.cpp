@@ -139,6 +139,7 @@ bool RuntimeDxilValidationEnabled() noexcept {
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 
@@ -381,11 +382,54 @@ void UnloadDxilValidator() noexcept {
     state.callable = false;
 }
 
+namespace {
+
+struct DxilCacheKey {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    size_t size = 0;
+    bool operator==(const DxilCacheKey& o) const {
+        return h1 == o.h1 && h2 == o.h2 && size == o.size;
+    }
+};
+
+struct DxilCacheKeyHash {
+    size_t operator()(const DxilCacheKey& k) const noexcept {
+        return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ull) ^ (k.size * 0xBF58476D1CE4E5B9ull));
+    }
+};
+
+DxilCacheKey MakeDxilCacheKey(const std::vector<uint8_t>& container) {
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 0x9E3779B97F4A7C15ull;
+    for (uint8_t b : container) {
+        h1 ^= b;
+        h1 *= 1099511628211ull;
+        h2 ^= static_cast<uint64_t>(b) + 0x9E3779B97F4A7C15ull + (h2 << 6) + (h2 >> 2);
+    }
+    return DxilCacheKey{h1, h2, container.size()};
+}
+
+std::mutex g_dxil_result_cache_mutex;
+std::unordered_map<DxilCacheKey, DxilValidationResult, DxilCacheKeyHash> g_dxil_result_cache;
+constexpr size_t kMaxDxilResultCacheEntries = 65536;
+
+}  // namespace
+
 DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container) {
     DxilValidationResult result;
     if (container.empty()) {
         result.error = "empty container";
         return result;
+    }
+
+    const DxilCacheKey cache_key = MakeDxilCacheKey(container);
+    {
+        std::lock_guard<std::mutex> cache_lock(g_dxil_result_cache_mutex);
+        const auto it = g_dxil_result_cache.find(cache_key);
+        if (it != g_dxil_result_cache.end()) {
+            return it->second;
+        }
     }
 
     // Everything from here on runs inside dxil.dll's own code: its DxcCreateInstance,
@@ -472,6 +516,13 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
     // Only the per-call operation result goes: the module and the validator are
     // the cached pair and stay loaded for the next module.
     op_result.Reset();
+    if (!result.call_failed) {
+        std::lock_guard<std::mutex> cache_lock(g_dxil_result_cache_mutex);
+        if (g_dxil_result_cache.size() >= kMaxDxilResultCacheEntries) {
+            g_dxil_result_cache.clear();
+        }
+        g_dxil_result_cache.emplace(cache_key, result);
+    }
     return result;
 }
 

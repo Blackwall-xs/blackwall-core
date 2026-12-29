@@ -113,11 +113,19 @@ bool TraceEnabled() {
     return on;
 }
 
-#define DS_LOG(...)                                                \
-    do {                                                           \
-        std::fprintf(stderr, "[Blackwall][dstorage] " __VA_ARGS__); \
-        std::fputc('\n', stderr);                                  \
-        std::fflush(stderr);                                       \
+#define DS_LOG(...)                                                             \
+    do {                                                                        \
+        char ds_buf_[512];                                                      \
+        int ds_len_ = std::snprintf(ds_buf_, sizeof(ds_buf_) - 2u,              \
+                                    "[Blackwall][dstorage] " __VA_ARGS__);      \
+        if (ds_len_ > 0) {                                                      \
+            size_t ds_n_ = static_cast<size_t>(ds_len_);                        \
+            if (ds_n_ >= sizeof(ds_buf_) - 1u) ds_n_ = sizeof(ds_buf_) - 2u;    \
+            ds_buf_[ds_n_++] = '\n';                                            \
+            DWORD ds_written_ = 0;                                              \
+            WriteFile(GetStdHandle(STD_ERROR_HANDLE), ds_buf_,                  \
+                      static_cast<DWORD>(ds_n_), &ds_written_, nullptr);        \
+        }                                                                       \
     } while (0)
 
 // Traces the first calls of a kind only; requests arrive by the thousand.
@@ -395,6 +403,7 @@ void* const kStatusArrayVtbl[kMaxSlots] = {
 struct File : Object {
     std::mutex mu;
     HANDLE handle = INVALID_HANDLE_VALUE;
+    std::string path;
 };
 
 void CloseFileLocked(File* file) {
@@ -752,19 +761,36 @@ bool ReadFileAt(HANDLE handle, void* destination, uint32_t size, uint64_t offset
     OVERLAPPED at{};
     at.Offset = static_cast<DWORD>(offset);
     at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    // Several queues can read from the same file at once, and every read here
+    // uses its own duplicate handle to the same file object. With hEvent left
+    // NULL, completion is signalled on the file object and concurrent reads
+    // wake each other's GetOverlappedResult, returning another request's byte
+    // count or zero. A private event per read keeps each wait on its own
+    // completion.
+    at.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!at.hEvent) {
+        const DWORD error = GetLastError();
+        SetLastError(error);
+        return false;
+    }
     DWORD read = 0;
     BOOL ok = ReadFile(handle, destination, size, &read, &at);
     if (!ok) {
         const DWORD error = GetLastError();
         if (error != ERROR_IO_PENDING) {
+            CloseHandle(at.hEvent);
             SetLastError(error);
             return false;
         }
         if (!GetOverlappedResult(handle, &at, &read, TRUE)) {
+            const DWORD wait_error = GetLastError();
+            CloseHandle(at.hEvent);
+            SetLastError(wait_error);
             return false;
         }
         ok = TRUE;
     }
+    CloseHandle(at.hEvent);
     if (!ok) return false;
     *out_read = read;
     return true;
@@ -835,7 +861,13 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
         if (!ReadFileFromObject(entry.file, destination, r.source_size, r.file_offset, &read)) {
             return HresultFromWin32(GetLastError());
         }
-        return read == r.source_size ? kOk : HresultFromWin32(ERROR_HANDLE_EOF);
+        if (read != r.source_size) {
+            DS_LOG("ReadFileFromObject short read: offset=%llu size=%u read=%u file=%s",
+                   static_cast<unsigned long long>(r.file_offset), r.source_size, read,
+                   (entry.file && !entry.file->path.empty()) ? entry.file->path.c_str() : "(none)");
+            return HresultFromWin32(ERROR_HANDLE_EOF);
+        }
+        return kOk;
     }
 
     std::vector<uint8_t> source_bytes(r.source_size);
@@ -951,12 +983,13 @@ void RunEntry(Queue* queue, const Entry& entry) {
     if (hr < 0) {
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1) < 16) {
-            DS_LOG("%s failed: hr=0x%08X options=0x%llx offset=%llu size=%u",
+            DS_LOG("%s failed: hr=0x%08X options=0x%llx offset=%llu size=%u file=%s",
                    entry.kind == EntryKind::kSignal ? "EnqueueSignal" : "request",
                    static_cast<unsigned>(hr),
                    static_cast<unsigned long long>(entry.request.options),
                    static_cast<unsigned long long>(entry.request.file_offset),
-                   entry.request.source_size);
+                   entry.request.source_size,
+                   (entry.file && !entry.file->path.empty()) ? entry.file->path.c_str() : "(none)");
         }
     }
     ReleaseEntry(entry);
@@ -1521,6 +1554,14 @@ int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void
         return hr;
     }
     blackwall::RecordBootShimFileOpened("dstorage-guest", std::wstring(path), true, 0);
+    LARGE_INTEGER fsize{};
+    if (GetFileSizeEx(handle, &fsize)) {
+        static std::atomic<int> size_logs{0};
+        if (size_logs.fetch_add(1) < 8) {
+            DS_LOG("OpenFile %ls -> handle=%p size=%lld", path, handle,
+                   static_cast<long long>(fsize.QuadPart));
+        }
+    }
     auto* file = new (std::nothrow) File();
     if (!file) {
         CloseHandle(handle);
@@ -1529,6 +1570,12 @@ int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void
     file->vtbl = kFileVtbl;
     file->destroy = &DestroyFile;
     file->handle = handle;
+    {
+        char utf8_path[260] = {};
+        WideCharToMultiByte(CP_UTF8, 0, open_path, -1, utf8_path, sizeof(utf8_path) - 1, nullptr,
+                            nullptr);
+        file->path = utf8_path;
+    }
     {
         FactoryState& state = TheFactoryState();
         std::lock_guard<std::mutex> lock(state.mu);

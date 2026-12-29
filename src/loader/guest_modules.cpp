@@ -586,12 +586,10 @@ struct GuestTlsArray {
     };
     KeyedBlock keyed[kGuestTlsKeyedModules];
 
-    ~GuestTlsArray() {
-        std::free(fallback.slots);
-        for (auto& entry : keyed) {
-            std::free(entry.block.slots);
-        }
-    }
+    // Freed by ReleaseGuestTlsArraysForCurrentThread from the runner's
+    // thread-detach callback, after guest DllMain and TLS callbacks have run.
+    // A thread_local destructor runs before that callback and would leave
+    // guest detach code reading a freed guest TLS array.
 };
 
 thread_local GuestTlsArray g_thread_tls_array;
@@ -756,6 +754,17 @@ void* GuestTlsArrayForCurrentThread(uintptr_t guest_rip) {
         }
     }
     return block->slots;
+}
+
+void ReleaseGuestTlsArraysForCurrentThread() {
+    GuestTlsArray& mine = g_thread_tls_array;
+    std::free(mine.fallback.slots);
+    mine.fallback = {};
+    for (auto& entry : mine.keyed) {
+        std::free(entry.block.slots);
+        entry.module_base = 0;
+        entry.block = {};
+    }
 }
 
 // Issue #1066 test seam: fills the calling thread's guest TLS array as if the

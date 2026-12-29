@@ -1637,6 +1637,220 @@ Status TranslateXboxShaderToPc(
             return Status::Error(StatusCode::ShaderError,
                                  "The container's native table holds no program for its stage");
         }
+        // Console vertex shaders built for an external fetch shader open with
+        // NOP padding, `s_swappc_b64 s[4:5], s[4:5]`, and an `s_branch` jumping
+        // over the inline descriptor fetch directly into `s_waitcnt`.  When the
+        // container carries an ISG1/ISGN input signature, neutralize those two
+        // control transfers so the inline descriptor fetch runs and pass the
+        // signature elements to the lifter to seed v4+ via `dx.op.loadInput`.
+        rdna2::NativeProgram fetch_patched_prog;
+        if (chosen->stage == rdna2::HwStage::Vs && chosen->code.size() >= 0x30u &&
+            xbox_bytecode.size() >= 32u &&
+            std::memcmp(xbox_bytecode.data(), "DXBC", 4) == 0) {
+            const uint8_t* code = chosen->code.data();
+            const size_t code_sz = chosen->code.size();
+            size_t at = 0;
+            size_t stub_off = SIZE_MAX;
+            size_t stub_words = 0;
+            while (at + 8u <= code_sz && at <= 0x40u) {
+                const uint32_t w0 = ReadU32(code + at);
+                if (w0 == 0x00000000u || (w0 & 0xFFFF0000u) == 0xbf800000u) {
+                    at += 4u;
+                } else if ((w0 & 0xFFFF0000u) == 0xd5800000u && at + 12u <= code_sz &&
+                           ((ReadU32(code + at + 4u) >> 18) & 0x1FFu) == 0xFFu) {
+                    at += 12u;
+                } else if (w0 == 0xbe842104u) {
+                    // The fetch-shader stub itself: `s_swappc_b64 s[4:5], s[4:5]`.
+                    // It is followed either by `s_inst_prefetch` (the call has
+                    // no inline fetch to skip) or by an `s_branch` jumping over
+                    // the inline descriptor fetch to an `s_waitcnt`.  Either
+                    // way the call and a skip branch cannot be honoured without
+                    // the console fetch shader beside the program.
+                    const uint32_t w1 = ReadU32(code + at + 4u);
+                    if ((w1 & 0xFFFF0000u) == 0xbfa00000u) {
+                        stub_off = at;
+                        stub_words = 1u;
+                    } else if ((w1 & 0xFFFF0000u) == 0xbf820000u) {
+                        const int32_t rel = static_cast<int16_t>(w1 & 0xFFFFu);
+                        const int64_t target =
+                            static_cast<int64_t>(at) + 8 + static_cast<int64_t>(rel) * 4;
+                        if (target > static_cast<int64_t>(at + 8u) &&
+                            target + 4 <= static_cast<int64_t>(code_sz) &&
+                            (ReadU32(code + static_cast<size_t>(target)) & 0xFFFF0000u) ==
+                                0xbf8c0000u) {
+                            stub_off = at;
+                            stub_words = 2u;
+                        }
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if (stub_off != SIZE_MAX) {
+                std::vector<rdna2::VsFetchInput> fetch_inputs;
+                const uint32_t part_count = ReadU32(xbox_bytecode.data() + 28u);
+                if (part_count <= 64u &&
+                    32ull + static_cast<uint64_t>(part_count) * 4ull <= xbox_bytecode.size()) {
+                    for (uint32_t pi = 0; pi < part_count; ++pi) {
+                        const uint32_t poff = ReadU32(xbox_bytecode.data() + 32u + pi * 4u);
+                        if (static_cast<uint64_t>(poff) + 8ull > xbox_bytecode.size()) continue;
+                        const bool is_isg1 =
+                            std::memcmp(xbox_bytecode.data() + poff, "ISG1", 4) == 0;
+                        const bool is_isgn =
+                            std::memcmp(xbox_bytecode.data() + poff, "ISGN", 4) == 0;
+                        if (!is_isg1 && !is_isgn) continue;
+                        const uint32_t psz = ReadU32(xbox_bytecode.data() + poff + 4u);
+                        if (static_cast<uint64_t>(poff) + 8ull + psz > xbox_bytecode.size() ||
+                            psz < 8u) {
+                            break;
+                        }
+                        const uint8_t* body = xbox_bytecode.data() + poff + 8u;
+                        const uint32_t cnt = ReadU32(body);
+                        const uint32_t tbl = ReadU32(body + 4u);
+                        const uint32_t stride = is_isg1 ? 32u : 24u;
+                        if (cnt > 64u ||
+                            static_cast<uint64_t>(tbl) + static_cast<uint64_t>(cnt) * stride >
+                                psz) {
+                            break;
+                        }
+                        struct RawSig {
+                            uint32_t reg = 0;
+                            rdna2::VsFetchInput input{};
+                        };
+                        std::vector<RawSig> raw;
+                        raw.reserve(cnt);
+                        bool valid = true;
+                        for (uint32_t ei = 0; ei < cnt; ++ei) {
+                            const uint8_t* e = body + tbl + ei * stride + (is_isg1 ? 4u : 0u);
+                            const uint32_t name_off = ReadU32(e + 0u);
+                            if (name_off >= psz) {
+                                valid = false;
+                                break;
+                            }
+                            size_t nend = name_off;
+                            while (nend < psz && body[nend] != 0) ++nend;
+                            if (nend == psz) {
+                                valid = false;
+                                break;
+                            }
+                            RawSig rs{};
+                            rs.input.name.assign(
+                                reinterpret_cast<const char*>(body + name_off), nend - name_off);
+                            rs.input.index = ReadU32(e + 4u);
+                            rs.input.sys_value = static_cast<uint8_t>(ReadU32(e + 8u) & 0xFFu);
+                            const uint32_t ct = ReadU32(e + 12u);
+                            rs.input.component_type =
+                                ct == 3u ? 9u : (ct == 2u ? 4u : (ct == 1u ? 5u : 9u));
+                            rs.reg = ReadU32(e + 16u);
+                            rs.input.mask = static_cast<uint8_t>(e[20] & 0xFu);
+                            raw.push_back(std::move(rs));
+                        }
+                        if (valid && !raw.empty()) {
+                            std::sort(raw.begin(), raw.end(),
+                                      [](const RawSig& a, const RawSig& b) {
+                                          return a.reg < b.reg;
+                                      });
+                            uint32_t vgpr = 4u;
+                            for (auto& rs : raw) {
+                                rs.input.vgpr_base = static_cast<uint8_t>(vgpr);
+                                uint32_t comps = 0u;
+                                for (uint32_t c = 0; c < 4u; ++c) {
+                                    if ((rs.input.mask & (1u << c)) != 0u) ++comps;
+                                }
+                                vgpr += comps;
+                                fetch_inputs.push_back(std::move(rs.input));
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!fetch_inputs.empty()) {
+                    fetch_patched_prog = *chosen;
+                    const uint32_t s_nop = 0xbf800000u;
+                    std::memcpy(fetch_patched_prog.code.data() + stub_off, &s_nop, 4u);
+                    if (stub_words >= 2u) {
+                        std::memcpy(fetch_patched_prog.code.data() + stub_off + 4u, &s_nop, 4u);
+                    }
+                    fetch_patched_prog.vs_fetch_inputs = std::move(fetch_inputs);
+                    chosen = &fetch_patched_prog;
+                }
+            }
+        }
+        // A console vertex shader with no external fetch shader receives its
+        // inputs directly in VGPRs: each ISG1/ISGN row names a semantic, its
+        // DXBC system value and the register column, the VGPR the value arrives
+        // in (`SV_VertexID` at register 0 is a full-screen triangle's vertex
+        // index).  Decode the rows for the lifter so it declares them on the
+        // host input signature and seeds the VGPRs through `dx.op.loadInput`,
+        // instead of leaving every input VGPR a constant 0.
+        rdna2::NativeProgram direct_patched_prog;
+        if (chosen->stage == rdna2::HwStage::Vs && chosen->vs_fetch_inputs.empty() &&
+            xbox_bytecode.size() >= 32u &&
+            std::memcmp(xbox_bytecode.data(), "DXBC", 4) == 0) {
+            std::vector<rdna2::VsDirectInput> direct_inputs;
+            const uint32_t part_count = ReadU32(xbox_bytecode.data() + 28u);
+            if (part_count <= 64u &&
+                32ull + static_cast<uint64_t>(part_count) * 4ull <= xbox_bytecode.size()) {
+                for (uint32_t pi = 0; pi < part_count; ++pi) {
+                    const uint32_t poff = ReadU32(xbox_bytecode.data() + 32u + pi * 4u);
+                    if (static_cast<uint64_t>(poff) + 8ull > xbox_bytecode.size()) continue;
+                    const bool is_isg1 =
+                        std::memcmp(xbox_bytecode.data() + poff, "ISG1", 4) == 0;
+                    const bool is_isgn =
+                        std::memcmp(xbox_bytecode.data() + poff, "ISGN", 4) == 0;
+                    if (!is_isg1 && !is_isgn) continue;
+                    const uint32_t psz = ReadU32(xbox_bytecode.data() + poff + 4u);
+                    if (static_cast<uint64_t>(poff) + 8ull + psz > xbox_bytecode.size() ||
+                        psz < 8u) {
+                        break;
+                    }
+                    const uint8_t* body = xbox_bytecode.data() + poff + 8u;
+                    const uint32_t cnt = ReadU32(body);
+                    const uint32_t tbl = ReadU32(body + 4u);
+                    const uint32_t stride = is_isg1 ? 32u : 24u;
+                    if (cnt == 0u || cnt > 64u ||
+                        static_cast<uint64_t>(tbl) + static_cast<uint64_t>(cnt) * stride >
+                            psz) {
+                        break;
+                    }
+                    bool valid = true;
+                    std::vector<rdna2::VsDirectInput> rows;
+                    for (uint32_t ei = 0; ei < cnt; ++ei) {
+                        const uint8_t* e = body + tbl + ei * stride + (is_isg1 ? 4u : 0u);
+                        const uint32_t name_off = ReadU32(e + 0u);
+                        if (name_off >= psz) {
+                            valid = false;
+                            break;
+                        }
+                        size_t nend = name_off;
+                        while (nend < psz && body[nend] != 0) ++nend;
+                        if (nend == psz) {
+                            valid = false;
+                            break;
+                        }
+                        rdna2::VsDirectInput row{};
+                        row.name.assign(reinterpret_cast<const char*>(body + name_off),
+                                        nend - name_off);
+                        row.index = ReadU32(e + 4u);
+                        row.sys_value = ReadU32(e + 8u);
+                        row.component_type = ReadU32(e + 12u);
+                        row.vgpr_base = static_cast<uint8_t>(
+                            std::min<uint32_t>(ReadU32(e + 16u), 255u));
+                        row.mask = static_cast<uint8_t>(e[20] & 0xFu);
+                        if (row.mask == 0u) continue;
+                        rows.push_back(std::move(row));
+                    }
+                    if (valid) direct_inputs = std::move(rows);
+                    break;
+                }
+            }
+            if (!direct_inputs.empty()) {
+                direct_patched_prog = *chosen;
+                direct_patched_prog.vs_direct_inputs = std::move(direct_inputs);
+                chosen = &direct_patched_prog;
+            }
+        }
         rdna2::LiftReport report{};
         // Stage F49: a pixel shader this machine has already seen stop a device is
         // lifted with the quad-helper fallback the learned table asks for. The hash

@@ -5,6 +5,7 @@
 
 #include "blackwall/core/thread_priority.h"
 #include "blackwall/loader/thread_lifecycle.h"
+#include "guest_modules.h"
 
 #include <algorithm>
 #include <atomic>
@@ -125,9 +126,6 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
                                                      : ThreadLifecycleEvent::Detach);
 #if defined(_WIN32)
     const auto current = Snapshot().load(std::memory_order_acquire);
-    if (current->empty()) {
-        return;
-    }
     using DllMainFn = int(__stdcall*)(void*, uint32_t, void*);
     for (const auto& entry : *current) {
         const auto main = reinterpret_cast<DllMainFn>(entry.dll_main);
@@ -140,6 +138,10 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
         g_forwarded_attach.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_forwarded_detach.fetch_add(1, std::memory_order_relaxed);
+        // This callback sits in .CRT$XLX, after the CRT's thread_local
+        // destructor pass. Guest detach code reads the guest TLS array, so free
+        // it only now, once no guest callback can still touch it.
+        guest::ReleaseGuestTlsArraysForCurrentThread();
     }
 #endif
 }

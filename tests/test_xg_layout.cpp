@@ -228,7 +228,8 @@ void TestComputer() {
     using LayoutFn = int32_t (BLACKWALL_XG_CALL*)(void*, void*);
     using SizeFn = uint64_t (BLACKWALL_XG_CALL*)(void*);
     using MipFn = uint64_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t);
-    using TexelFn = uint64_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+    using TexelFn = uint64_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t*);
+    using CoordFn = int32_t (BLACKWALL_XG_CALL*)(void*, uint64_t, uint32_t*, uint32_t*, uint64_t*, uint32_t*, uint32_t*, uint32_t*);
 
     // Slot 2 is the layout query; the object must survive it.
     std::vector<uint8_t> out(0x2000, 0xCD);
@@ -251,8 +252,18 @@ void TestComputer() {
     SX_REQUIRE(Slot<SizeFn>(computer, 3)(computer) == 0x56000);
     SX_REQUIRE(Slot<SizeFn>(computer, 4)(computer) == 0x1000);
     SX_REQUIRE(Slot<MipFn>(computer, 5)(computer, 0, 1) == 0x6000);
-    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 0, 1, 1, 0, 0) == 0x16014);
-    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 4, 15, 15, 0, 0) == 0xBFC);
+    SX_REQUIRE(Slot<MipFn>(computer, 5)(computer, 0, 99) == UINT64_MAX);
+    uint32_t bit = 0xDEADu;
+    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 0, 1, 1, 0, 0, &bit) == 0x16014);
+    SX_REQUIRE(bit == 0u);
+    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 4, 15, 15, 0, 0, nullptr) == 0xBFC);
+    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 0, 256, 0, 0, 0, nullptr) == UINT64_MAX);
+    SX_REQUIRE(Slot<TexelFn>(computer, 6)(computer, 0, 0, 0, 0, 0, 1, nullptr) == UINT64_MAX);
+    // A tiled plane cannot name the element that holds an arbitrary byte.
+    uint32_t cp = 7, cm = 7, cy = 7, cs = 7, csp = 7;
+    uint64_t cx = 7;
+    SX_REQUIRE(Slot<CoordFn>(computer, 7)(computer, 0x16014, &cp, &cm, &cx, &cy, &cs, &csp) ==
+               static_cast<int32_t>(0x80070057u));
 
     SX_REQUIRE(Slot<RefFn>(computer, 0)(computer) == 2);  // AddRef
     SX_REQUIRE(Slot<RefFn>(computer, 1)(computer) == 1);  // Release
@@ -275,8 +286,8 @@ void TestComputer() {
     for (uint32_t slice = 0; slice < 2; ++slice) {
         for (uint32_t mip = 0; mip < 2; ++mip) {
             const uint32_t dim = 64u >> mip;
-            ranges[n].first = Slot<TexelFn>(linear, 6)(linear, 0, mip, 0, 0, slice, 0);
-            ranges[n].last = Slot<TexelFn>(linear, 6)(linear, 0, mip, dim - 1, dim - 1, slice, 0) + 4;
+            ranges[n].first = Slot<TexelFn>(linear, 6)(linear, 0, mip, 0, 0, slice, 0, nullptr);
+            ranges[n].last = Slot<TexelFn>(linear, 6)(linear, 0, mip, dim - 1, dim - 1, slice, 0, nullptr) + 4;
             SX_REQUIRE(ranges[n].first < ranges[n].last && ranges[n].last <= linear_size);
             ++n;
         }
@@ -286,7 +297,56 @@ void TestComputer() {
             SX_REQUIRE(ranges[a].last <= ranges[b].first || ranges[b].last <= ranges[a].first);
         }
     }
+    // Slot 7 inverts slot 6 on a linear plane.
+    uint32_t qp = 9, qm = 9, qy = 9, qs = 9, qsp = 9;
+    uint64_t qx = 9;
+    const uint64_t q = Slot<TexelFn>(linear, 6)(linear, 0, 0, 3, 5, 1, 0, nullptr);
+    SX_REQUIRE(Slot<CoordFn>(linear, 7)(linear, q, &qp, &qm, &qx, &qy, &qs, &qsp) == 0);
+    SX_REQUIRE(qp == 0 && qm == 0 && qx == 3 && qy == 5 && qs == 1 && qsp == 0);
+    SX_REQUIRE(Slot<CoordFn>(linear, 7)(linear, linear_size, &qp, &qm, &qx, &qy, &qs, &qsp) ==
+               static_cast<int32_t>(0x80070057u));
     SX_REQUIRE(Slot<RefFn>(linear, 1)(linear) == 0);
+
+    // The D3D tiled-resource query and pattern/swizzle/sparse queries (slots 10-13)
+    // on a 64 KiB render-target layout with a packed mip tail.
+    XG_TEXTURE2D_DESC d64 = DescMode(256, 256, 4, kRgba8, XG_SWIZZLE_MODE_64KB_R_X);
+    void* bulk = nullptr;
+    SX_REQUIRE(XGCreateTexture2DComputer(&d64, &bulk) == 0 && bulk != nullptr);
+    using SparseFn = uint8_t (BLACKWALL_XG_CALL*)(void*);
+    using PatternFn = int32_t (BLACKWALL_XG_CALL*)(void*, uint32_t, void*);
+    using TilingFn = int32_t (BLACKWALL_XG_CALL*)(void*, uint32_t*, void*, void*, uint32_t*, uint32_t, void*);
+    using ViewFn = int32_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t*);
+    SX_REQUIRE(Slot<SparseFn>(bulk, 12)(bulk) == 0);
+    uint32_t pat[4] = {};
+    SX_REQUIRE(Slot<PatternFn>(bulk, 13)(bulk, 0, pat) == 0);
+    SX_REQUIRE(pat[0] == 67u && pat[1] == 128u && pat[2] == 128u && pat[3] == 1u);
+    struct PackedMips { uint8_t standard, packed; uint16_t reserved; uint32_t tiles, start; };
+    struct TileShape { uint32_t w, h, d; };
+    struct SubTiling { uint32_t width; uint16_t height, depth; uint32_t start; };
+    PackedMips pm{};
+    TileShape ts{};
+    SubTiling st[8]{};
+    uint32_t total = 0, count = 8;
+    SX_REQUIRE(Slot<TilingFn>(bulk, 10)(bulk, &total, &pm, &ts, &count, 0, st) == 0);
+    SX_REQUIRE(total == 6u);
+    SX_REQUIRE(pm.standard == 2 && pm.packed == 2 && pm.tiles == 1 && pm.start == 0u);
+    SX_REQUIRE(ts.w == 128u && ts.h == 128u && ts.d == 1u);
+    SX_REQUIRE(count == 2u && st[0].start == 2u && st[1].start == 1u);
+    SX_REQUIRE(Slot<RefFn>(bulk, 1)(bulk) == 0);
+    XG_TEXTURE2D_DESC dSparse = DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S_T);
+    void* sparse = nullptr;
+    SX_REQUIRE(XGCreateTexture2DComputer(&dSparse, &sparse) == 0);
+    SX_REQUIRE(Slot<SparseFn>(sparse, 12)(sparse) == 1);
+    SX_REQUIRE(Slot<RefFn>(sparse, 1)(sparse) == 0);
+    // A 64 KiB single-mip color target reports the typed render descriptor.
+    XG_TEXTURE2D_DESC dView = DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_R_X);
+    void* viewObj = nullptr;
+    SX_REQUIRE(XGCreateTexture2DComputer(&dView, &viewObj) == 0 && viewObj != nullptr);
+    uint32_t words[8] = {};
+    SX_REQUIRE(Slot<ViewFn>(viewObj, 11)(viewObj, 0, words) == 0);
+    SX_REQUIRE((words[3] >> 28) == 13u && ((words[3] >> 20) & 31u) == 27u);
+    SX_REQUIRE(words[5] == 0x80400000u);
+    SX_REQUIRE(Slot<RefFn>(viewObj, 1)(viewObj) == 0);
 }
 
 // Every texel of every subresource of a mode's block must land on its own bytes:

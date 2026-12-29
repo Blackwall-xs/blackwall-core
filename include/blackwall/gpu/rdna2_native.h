@@ -150,6 +150,36 @@ struct CacheInputElement {
     uint32_t offset = 0;  // byte offset inside the element's stream
 };
 
+// One vertex input element carried by a DXBC container's ISG1/ISGN part for a
+// vertex shader whose console prologue calls an external fetch shader
+// (`s_swappc_b64 s[4:5], s[4:5]`).  The host input layout delivers these
+// attributes through `dx.op.loadInput`, packed into consecutive VGPRs starting
+// at `vgpr_base` in mask order.
+struct VsFetchInput {
+    std::string name;
+    uint32_t index = 0;
+    uint8_t sys_value = 0;
+    uint8_t component_type = 9;  // DXIL component type (9 = f32)
+    uint8_t mask = 0xFu;
+    uint8_t vgpr_base = 4;
+};
+
+// One vertex input element carried by a DXBC container's ISG1/ISGN part for a
+// vertex shader that receives the element directly in VGPRs, with no external
+// fetch shader in front of it: a full-screen vertex program reading
+// SV_VertexID is the common case.  The register column is the VGPR the value
+// arrives in (0 for SV_VertexID on the console), the `sys_value` is the
+// container's own DXBC system-value number (0 for an arbitrary semantic, 6 for
+// SV_VertexID) and `component_type` its DXBC component type (1/2/3).
+struct VsDirectInput {
+    std::string name;
+    uint32_t index = 0;
+    uint32_t sys_value = 0;
+    uint32_t component_type = 3;
+    uint8_t mask = 0xFu;
+    uint8_t vgpr_base = 0;
+};
+
 struct NativeProgram {
     HwStage stage = HwStage::Cs;
     bool wave64 = true;
@@ -241,6 +271,14 @@ struct NativeProgram {
     // this program.  Empty means the blob was absent or refused, which keeps
     // the vertex loads on the fallback they had.
     std::vector<CacheInputElement> inputs;
+    // Console VS fetch-shader inputs decoded from the DXBC ISG1/ISGN part when
+    // the external fetch-shader trampoline is neutralized to run inline.
+    std::vector<VsFetchInput> vs_fetch_inputs;
+    // Console VS input-signature rows decoded from the DXBC ISG1/ISGN part for
+    // a vertex program with no fetch-shader trampoline: each row's value is
+    // delivered through `dx.op.loadInput` into the VGPR the register column
+    // names.
+    std::vector<VsDirectInput> vs_direct_inputs;
     // Set when the stage's root-layout metadata was read in full from its own
     // record (issue #301's pipeline-cache stage slots).  An empty layout and
     // used table then states that the program binds nothing, instead of

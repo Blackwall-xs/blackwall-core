@@ -708,6 +708,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #944: the copy shape compatibility plan changes which copies
         // reach the host at run time; it changes no cached bytes and no cache
         // identity.
+        {"BLACKWALL_D3D12X_CMDLIST_V5", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_COPY_COMPAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
@@ -822,7 +823,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #930: the in-memory byte cap of the lift cache drops resident
         // copies only and reads them back from the unchanged disk entry; it
         // changes no cached bytes and no cache identity.
+        {"BLACKWALL_LIFT_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LIFT_CACHE_MAX_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_LIFTER_TRACE_KIND", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LIST_CLOSE_TRANSIENT_CONST", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOCALE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOOP_COUNTER_CAP", WarmEnvCacheClass::kCacheAffecting},
