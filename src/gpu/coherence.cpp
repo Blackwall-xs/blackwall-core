@@ -209,6 +209,8 @@ Status WriteWatch::ReadRanges(bool reset, std::vector<DirtyRange>& out) {
     }
     return Status::Ok();
 #else
+    (void)reset;
+    (void)out;
     return Status::Error(StatusCode::NotImplemented, "Write watching needs Windows");
 #endif
 }

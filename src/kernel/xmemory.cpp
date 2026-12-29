@@ -119,6 +119,8 @@ Status WatchedDirtyRanges(void* base, size_t size,
     }
     return Status::Ok();
 #else
+    (void)base;
+    (void)size;
     return Status::Error(StatusCode::NotImplemented, "Write watching needs Windows");
 #endif
 }
