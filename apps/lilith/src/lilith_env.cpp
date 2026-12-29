@@ -66,10 +66,10 @@ bool IsManagedSwitch(std::string_view key) {
 }
 
 bool IsManagedCompatSwitch(std::string_view key) {
-    return EqualsCaseInsensitive(key, "LARP_GAME_DIR") ||
-           EqualsCaseInsensitive(key, "LARP_CACHE_DIR") ||
-           EqualsCaseInsensitive(key, "LARP_DATA_DIR") ||
-           EqualsCaseInsensitive(key, "LARP_FRAME_RATE");
+    return EqualsCaseInsensitive(key, "BWCOMPAT_GAME_DIR") ||
+           EqualsCaseInsensitive(key, "BWCOMPAT_CACHE_DIR") ||
+           EqualsCaseInsensitive(key, "BWCOMPAT_DATA_DIR") ||
+           EqualsCaseInsensitive(key, "BWCOMPAT_FRAME_RATE");
 }
 
 bool IsSecretLikeKey(std::string_view key) {
@@ -221,19 +221,19 @@ EnvBuildResult BuildChildEnvironment(
         const std::filesystem::path profile_dir =
             EngineProfileDir(std::filesystem::path(cfg.data_root), "compatibility");
         if (!cfg.package_dir.empty()) {
-            result.env.emplace_back("LARP_GAME_DIR", cfg.package_dir);
+            result.env.emplace_back("BWCOMPAT_GAME_DIR", cfg.package_dir);
         }
         if (!cfg.cache_root.empty()) {
-            result.env.emplace_back("LARP_CACHE_DIR",
+            result.env.emplace_back("BWCOMPAT_CACHE_DIR",
                                     (std::filesystem::path(cfg.cache_root) / "compatibility").string());
         } else if (!cfg.data_root.empty()) {
-            result.env.emplace_back("LARP_CACHE_DIR", (profile_dir / "cache").string());
+            result.env.emplace_back("BWCOMPAT_CACHE_DIR", (profile_dir / "cache").string());
         }
         if (!cfg.data_root.empty()) {
-            result.env.emplace_back("LARP_DATA_DIR", (profile_dir / "data").string());
+            result.env.emplace_back("BWCOMPAT_DATA_DIR", (profile_dir / "data").string());
         }
         if (cfg.frame_cap >= 0) {
-            result.env.emplace_back("LARP_FRAME_RATE", std::to_string(cfg.frame_cap));
+            result.env.emplace_back("BWCOMPAT_FRAME_RATE", std::to_string(cfg.frame_cap));
         }
         (void)unclean_end_dir;
     } else {
@@ -268,7 +268,7 @@ EnvBuildResult BuildChildEnvironment(
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     for (const auto& kv : result.env) {
-        if (is_compat ? StartsWithCaseInsensitive(kv.first, "LARP_")
+        if (is_compat ? StartsWithCaseInsensitive(kv.first, "BWCOMPAT_")
                       : StartsWithCaseInsensitive(kv.first, "BLACKWALL_")) {
             result.blackwall_switches.push_back(kv);
         }

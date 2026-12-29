@@ -2323,8 +2323,8 @@ Status LiftRdna2ToDxil(
     // component) - the gather is a sample-class op: dxil.dll's TextureGather
     // table (opcode 73) takes the texture handle AND the sampler handle, the
     // way the sibling sample ops above do and the way the reference lowerings
-    // emit it (larp-amd lower.rs builds `args = vec![h, sh]` and xsemu
-    // images.rs `base = [handle, handle, f32 x4, i32 x3]`). i316 first shipped
+    // emit it (two handles, followed by the coordinate and offset operands).
+    // i316 first shipped
     // this as a nine-parameter form with one handle, and dxil.dll refused
     // every module that named it with the same
     // "'dx.op.textureGather.f32' is not a DXILOpFunction for DXILOpcode

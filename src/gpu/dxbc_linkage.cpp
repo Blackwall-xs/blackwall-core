@@ -32,8 +32,8 @@ constexpr uint32_t kSfi0RequiresBarycentrics = 0x00020000u;
 // The system values the rasterizer generates between a vertex and a pixel
 // stage, per vkd3d-proton's generated-value list (libs/vkd3d/state.c:5118-5162
 // at 91320c71): an input the host provides itself is never a linkage failure
-// and is left alone. larp-amd's second implementation of the pre-flight skips
-// the same values for a pixel stage (SV_PrimitiveID 7, SV_Barycentrics 23).
+// and is left alone. The second reference implementation of the pre-flight
+// skips the same values for a pixel stage (SV_PrimitiveID 7, SV_Barycentrics 23).
 bool IsRasterizerGenerated(uint32_t sysval) {
     switch (sysval) {
         case 7:   // SV_PrimitiveID
@@ -448,7 +448,7 @@ CoverageDecision DecideCoverage(const std::vector<uint8_t>& vs_container,
         return decision;
     }
     // The barycentrics refusal, read from the pixel stage's own SFI0 feature
-    // flags the way larp-amd reads it (host.rs:527-534 at 3b762b7).
+    // flags the way the reference host reads it.
     const int ps_sfi0 = FindPart(ps_parts, "SFI0");
     if (ps_sfi0 >= 0 && ps_parts[static_cast<size_t>(ps_sfi0)].size >= 8u) {
         const uint64_t flags = static_cast<uint64_t>(ReadU32(ps_container.data() +
