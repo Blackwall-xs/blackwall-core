@@ -8,12 +8,14 @@
 
 // Issue #1237: the pre-first-frame bring-up status. A title that creates its
 // engine window before the first present leaves an empty white surface and no
-// way to tell a slow bring-up from a stall, so a low-rate timer writes the
-// current boot stage and the live pipeline and COM cache-record counters into
-// the title and a window subclass paints a solid black surface with the
-// animated Blackwall iceberg mark and the status line. Once a frame is
-// presented the subclass and timers are removed and the base title is
-// restored, so steady state rendering pays nothing.
+// way to tell a slow bring-up from a stall, so a topmost boot-status overlay
+// window owned by the runtime covers the primary screen with a solid black
+// surface, the animated Blackwall iceberg mark, the live boot stage and the
+// pipeline and COM cache-record counters, while the host present window paints
+// the same status directly in its window procedure. Once a frame is presented
+// the overlay stops, the status clears and the base title is restored, so
+// steady state rendering pays nothing. Issue #1247: the overlay is suppressed
+// in headless runs (BLACKWALL_HEADLESS truthy) and when the switch is off.
 
 namespace blackwall::runtime {
 
@@ -69,15 +71,16 @@ std::string FormatBootStatusLine(const BootStatusSnapshot& snapshot);
 // the base title, " - " and the status line.
 std::string FormatBootStatusTitle(const BootStatusSnapshot& snapshot);
 
-// Attaches a low-rate timer to a window the guest created, so the title shows
-// the status until the first frame presents. The timer removes itself and
-// restores the base title then. A no-op off Windows, on a null handle and when
-// the switch is off.
+// Issue #1237, #1247: starts the runtime-owned topmost boot-status overlay
+// that covers the primary screen with the black logo and live status until the
+// first frame presents or the target window goes away. A no-op off Windows, on
+// a null handle, when the switch is off and in headless mode.
 void AttachBootStatusToWindow(void* native_window);
 
 // Issue #1245: the direct paint path for a host-owned window whose own window
 // procedure paints the boot status instead of a subclass. True while the
-// switch is on and no frame has been presented. Always false off Windows.
+// switch is on, the run is not headless and no frame has been presented.
+// Always false off Windows.
 bool BootStatusSurfaceActive();
 
 // Paints the black status surface, the centered animated Blackwall logo and

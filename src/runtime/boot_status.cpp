@@ -15,7 +15,10 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+
+#include "blackwall/runtime/window_geometry.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -53,10 +56,9 @@ std::string FormatStatusBody(const BootStatusSnapshot& snapshot) {
 }
 
 #if defined(_WIN32)
-constexpr UINT_PTR kBootStatusTimerId = 0xB007;
-constexpr UINT_PTR kBootStatusAnimationTimerId = 0xB008;
-constexpr UINT kBootStatusTimerMs = 1000;
-constexpr UINT kBootStatusAnimationMs = 40;
+constexpr UINT_PTR kBootOverlayTimerId = 0xB201;
+constexpr UINT kBootOverlayTimerMs = 40;
+constexpr const char* kBootOverlayClassName = "BlackwallBootStatusOverlay";
 
 // The shim export is resolved per tick because the d3d12_xs module may not be
 // loaded when the guest creates its window: a short-lived window sees zeroes
@@ -103,13 +105,12 @@ BootStatusSnapshot CollectBootStatusSnapshot() {
     return snapshot;
 }
 
-struct BootStatusWindowState {
-    WNDPROC old_proc = nullptr;
-    BootStatusSnapshot snapshot;
-};
+std::mutex g_boot_overlay_targets_mutex;
+std::unordered_map<HWND, bool> g_boot_overlay_targets;
 
-std::mutex g_boot_status_windows_mutex;
-std::unordered_map<HWND, BootStatusWindowState> g_boot_status_windows;
+bool BootStatusSuppressedByHeadless() {
+    return IsHeadlessEnvValue(std::getenv("BLACKWALL_HEADLESS"));
+}
 
 struct FacetAnimation {
     float dx = 0.0f;
@@ -262,109 +263,44 @@ void PaintBootStatusWindow(int width, int height, HDC target_dc,
     DeleteDC(memory);
 }
 
-void StopBootStatusWindow(HWND hwnd, WNDPROC old_proc) {
-    KillTimer(hwnd, kBootStatusTimerId);
-    KillTimer(hwnd, kBootStatusAnimationTimerId);
-    SetWindowTextA(hwnd, kBootStatusBaseTitle);
-    if (old_proc != nullptr) {
-        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(old_proc));
-    }
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
-
-void RefreshBootStatusWindow(HWND hwnd) {
-    const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
-    WNDPROC old_proc = nullptr;
-    bool missing = false;
-    {
-        std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-        auto it = g_boot_status_windows.find(hwnd);
-        if (it == g_boot_status_windows.end()) {
-            missing = true;
-        } else {
-            old_proc = it->second.old_proc;
-            it->second.snapshot = snapshot;
-            if (snapshot.first_frame_presented) g_boot_status_windows.erase(it);
-        }
-    }
-    if (missing) return;
-    if (snapshot.first_frame_presented) {
-        StopBootStatusWindow(hwnd, old_proc);
-        return;
-    }
-    SetWindowTextA(hwnd, FormatBootStatusTitle(snapshot).c_str());
-    InvalidateRect(hwnd, nullptr, FALSE);
-}
-
-LRESULT ForwardWindowProc(WNDPROC proc, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (proc == nullptr) {
-        return IsWindowUnicode(hwnd) ? DefWindowProcW(hwnd, msg, wp, lp)
-                                     : DefWindowProcA(hwnd, msg, wp, lp);
-    }
-    return IsWindowUnicode(hwnd) ? CallWindowProcW(proc, hwnd, msg, wp, lp)
-                                 : CallWindowProcA(proc, hwnd, msg, wp, lp);
-}
-
-LRESULT CALLBACK BootStatusWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    WNDPROC old_proc = nullptr;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-        auto it = g_boot_status_windows.find(hwnd);
-        if (it != g_boot_status_windows.end()) {
-            old_proc = it->second.old_proc;
-            found = true;
-        }
-    }
-    if (!found) return ForwardWindowProc(nullptr, hwnd, msg, wp, lp);
+// Issue #1247: the visible white surface was the guest window itself, which
+// the subclass path could not paint reliably. A separate topmost overlay
+// owned by the runtime covers the primary screen with the black logo and live
+// status until the first frame presents or the target window goes away.
+LRESULT CALLBACK BootOverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
             PAINTSTRUCT paint = {};
             HDC dc = BeginPaint(hwnd, &paint);
-            BootStatusSnapshot snapshot;
-            {
-                std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-                auto it = g_boot_status_windows.find(hwnd);
-                if (it != g_boot_status_windows.end()) snapshot = it->second.snapshot;
-            }
             RECT client = {};
             GetClientRect(hwnd, &client);
-            PaintBootStatusWindow(client.right - client.left, client.bottom - client.top, dc,
-                                  snapshot);
+            PaintBootStatusSurface(dc, client.right - client.left, client.bottom - client.top);
             EndPaint(hwnd, &paint);
             return 0;
         }
-        case WM_TIMER:
-            if (wp == kBootStatusTimerId) {
-                RefreshBootStatusWindow(hwnd);
+        case WM_TIMER: {
+            const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
+            const HWND target =
+                reinterpret_cast<HWND>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+            if (snapshot.first_frame_presented || target == nullptr || !IsWindow(target) ||
+                !IsWindowVisible(target)) {
+                DestroyWindow(hwnd);
                 return 0;
             }
-            if (wp == kBootStatusAnimationTimerId) {
-                if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-            break;
-        case WM_NCDESTROY: {
-            {
-                std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-                auto it = g_boot_status_windows.find(hwnd);
-                if (it != g_boot_status_windows.end()) {
-                    old_proc = it->second.old_proc;
-                    g_boot_status_windows.erase(it);
-                }
-            }
-            KillTimer(hwnd, kBootStatusTimerId);
-            KillTimer(hwnd, kBootStatusAnimationTimerId);
-            return ForwardWindowProc(old_proc, hwnd, msg, wp, lp);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+                         GetSystemMetrics(SM_CYSCREEN), SWP_NOACTIVATE);
+            SetWindowTextA(hwnd, CurrentBootStatusTitle().c_str());
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
         default:
-            break;
+            return DefWindowProcA(hwnd, msg, wp, lp);
     }
-    return ForwardWindowProc(old_proc, hwnd, msg, wp, lp);
 }
 #endif
 
@@ -425,29 +361,41 @@ std::string FormatBootStatusTitle(const BootStatusSnapshot& snapshot) {
 
 void AttachBootStatusToWindow(void* native_window) {
 #if defined(_WIN32)
-    if (native_window == nullptr || !BootStatusEnabled()) return;
-    HWND hwnd = static_cast<HWND>(native_window);
-    const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
-    if (snapshot.first_frame_presented) return;
-    WNDPROC old_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtrA(hwnd, GWLP_WNDPROC));
-    if (old_proc == nullptr) return;
+    if (native_window == nullptr || !BootStatusEnabled() || BootStatusSuppressedByHeadless()) return;
+    const HWND target = static_cast<HWND>(native_window);
+    if (CollectBootStatusSnapshot().first_frame_presented) return;
     {
-        std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-        if (g_boot_status_windows.find(hwnd) != g_boot_status_windows.end()) return;
-        g_boot_status_windows[hwnd] = BootStatusWindowState{old_proc, snapshot};
+        std::lock_guard<std::mutex> lock(g_boot_overlay_targets_mutex);
+        if (g_boot_overlay_targets.find(target) != g_boot_overlay_targets.end()) return;
+        g_boot_overlay_targets[target] = true;
     }
-    if (SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BootStatusWindowProc)) == 0 &&
-        GetLastError() != 0) {
-        std::lock_guard<std::mutex> lock(g_boot_status_windows_mutex);
-        g_boot_status_windows.erase(hwnd);
-        return;
-    }
-    SetTimer(hwnd, kBootStatusTimerId, kBootStatusTimerMs, nullptr);
-    SetTimer(hwnd, kBootStatusAnimationTimerId, kBootStatusAnimationMs, nullptr);
-    // Issue #1245: force the first black paint synchronously so the window is
-    // never left showing a white default surface before the first tick.
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
-    UpdateWindow(hwnd);
+    std::thread([target]() {
+        WNDCLASSEXA wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = BootOverlayWndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.lpszClassName = kBootOverlayClassName;
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        RegisterClassExA(&wc);
+        const int screen_w = GetSystemMetrics(SM_CXSCREEN);
+        const int screen_h = GetSystemMetrics(SM_CYSCREEN);
+        const HWND overlay = CreateWindowExA(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kBootOverlayClassName, kBootStatusBaseTitle,
+            WS_POPUP | WS_VISIBLE, 0, 0, screen_w, screen_h, nullptr, nullptr, wc.hInstance,
+            nullptr);
+        if (overlay != nullptr) {
+            SetWindowLongPtrA(overlay, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(target));
+            SetTimer(overlay, kBootOverlayTimerId, kBootOverlayTimerMs, nullptr);
+            MSG msg = {};
+            while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_boot_overlay_targets_mutex);
+        g_boot_overlay_targets.erase(target);
+    }).detach();
 #else
     (void)native_window;
 #endif
@@ -455,7 +403,7 @@ void AttachBootStatusToWindow(void* native_window) {
 
 bool BootStatusSurfaceActive() {
 #if defined(_WIN32)
-    if (!BootStatusEnabled()) return false;
+    if (!BootStatusEnabled() || BootStatusSuppressedByHeadless()) return false;
     return !CollectBootStatusSnapshot().first_frame_presented;
 #else
     return false;
@@ -480,7 +428,7 @@ bool PaintBootStatusSurface(void* native_dc, int width, int height) {
 
 std::string CurrentBootStatusTitle() {
 #if defined(_WIN32)
-    if (!BootStatusEnabled()) return kBootStatusBaseTitle;
+    if (!BootStatusEnabled() || BootStatusSuppressedByHeadless()) return kBootStatusBaseTitle;
     const BootStatusSnapshot snapshot = CollectBootStatusSnapshot();
     if (snapshot.first_frame_presented) return kBootStatusBaseTitle;
     return FormatBootStatusTitle(snapshot);
