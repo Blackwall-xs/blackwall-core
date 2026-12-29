@@ -55,6 +55,40 @@ CliAction ParseCliArgs(int argc, const char* const* argv, CliOptions& opts_out, 
             }
             continue;
         }
+        if (std::strcmp(arg, "--engine") == 0) {
+            if (!next_val("--engine", opts_out.engine)) {
+                opts_out.action = CliAction::kError;
+                return opts_out.action;
+            }
+            if (opts_out.engine != "blackwall" && opts_out.engine != "compatibility") {
+                error_out = "Invalid --engine '" + opts_out.engine + "' (expected blackwall or compatibility)";
+                opts_out.action = CliAction::kError;
+                return opts_out.action;
+            }
+            continue;
+        }
+        if (std::strcmp(arg, "--compat-renderer") == 0) {
+            if (!next_val("--compat-renderer", opts_out.compat_renderer)) {
+                opts_out.action = CliAction::kError;
+                return opts_out.action;
+            }
+            if (opts_out.compat_renderer != "auto" &&
+                opts_out.compat_renderer != "translated" &&
+                opts_out.compat_renderer != "native") {
+                error_out = "Invalid --compat-renderer '" + opts_out.compat_renderer +
+                            "' (expected auto, translated, or native)";
+                opts_out.action = CliAction::kError;
+                return opts_out.action;
+            }
+            continue;
+        }
+        if (std::strcmp(arg, "--compat-exe") == 0) {
+            if (!next_val("--compat-exe", opts_out.compat_exe_path)) {
+                opts_out.action = CliAction::kError;
+                return opts_out.action;
+            }
+            continue;
+        }
         if (std::strcmp(arg, "--config") == 0) {
             if (!next_val("--config", opts_out.config_path)) {
                 opts_out.action = CliAction::kError;
@@ -96,6 +130,9 @@ std::string FormatHelpText() {
            "  --dry-run           Print the resolved launch plan and exit without spawning\n"
            "  --print-plan        Alias for --dry-run\n"
            "  --stage <stage>     Stage for --dry-run: play (default), warmup, or doctor\n"
+           "  --engine <engine>   Engine to run: blackwall (default) or compatibility\n"
+           "  --compat-renderer <mode>  Compatibility renderer: auto (default), translated, or native\n"
+           "  --compat-exe <path> Title executable for Blackwall Compatibility\n"
            "  --config <path>     Override launcher configuration file path\n"
            "  --package <dir>     Override title package directory\n"
            "  --runner <path>     Override blackwall runner executable path\n";

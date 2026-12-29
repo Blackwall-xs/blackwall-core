@@ -174,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", help="Optional git tag (vX.Y.Z) to verify against VERSION")
     parser.add_argument("--verify-manifest", help="Verify an existing staged package-manifest.json directory")
     parser.add_argument("--write-checksums", help="Write SHA256SUMS.txt for archives in this directory")
+    parser.add_argument("--compat-bin", help="Optional Blackwall Compatibility executable (bwcompat.exe) to bundle")
+    parser.add_argument("--compat-shaders", help="Optional compiled shader-replace directory to bundle beside bwcompat.exe")
+    parser.add_argument("--compat-credits", help="Optional CREDITS.md for Blackwall Compatibility (bundled as COMPATIBILITY_CREDITS.md)")
+    parser.add_argument("--compat-d3d12", help="Optional Agility SDK D3D12 folder (D3D12Core.dll, d3d12SDKLayers.dll) for bwcompat.exe")
     args = parser.parse_args(argv)
 
     version = read_repo_version()
@@ -213,6 +217,28 @@ def main(argv: list[str] | None = None) -> int:
         for fname in sorted(os.listdir(args.build_dir)):
             if fname.lower().endswith(".dll"):
                 shutil.copy2(os.path.join(args.build_dir, fname), os.path.join(stage_dir, fname))
+        if args.compat_bin:
+            if not os.path.isfile(args.compat_bin):
+                raise FileNotFoundError(f"Missing --compat-bin: {args.compat_bin}")
+            shutil.copy2(args.compat_bin, os.path.join(stage_dir, os.path.basename(args.compat_bin)))
+        if args.compat_shaders:
+            if not os.path.isdir(args.compat_shaders):
+                raise FileNotFoundError(f"Missing --compat-shaders dir: {args.compat_shaders}")
+            shutil.copytree(args.compat_shaders, os.path.join(stage_dir, "shader-replace"), dirs_exist_ok=True)
+        if args.compat_credits:
+            if not os.path.isfile(args.compat_credits):
+                raise FileNotFoundError(f"Missing --compat-credits: {args.compat_credits}")
+            shutil.copy2(args.compat_credits, os.path.join(stage_dir, "COMPATIBILITY_CREDITS.md"))
+        if args.compat_d3d12:
+            if not os.path.isdir(args.compat_d3d12):
+                raise FileNotFoundError(f"Missing --compat-d3d12 dir: {args.compat_d3d12}")
+            dst_d3d12 = os.path.join(stage_dir, "D3D12")
+            os.makedirs(dst_d3d12, exist_ok=True)
+            for fname in ("D3D12Core.dll", "d3d12SDKLayers.dll"):
+                src = os.path.join(args.compat_d3d12, fname)
+                if not os.path.isfile(src):
+                    raise FileNotFoundError(f"Missing Agility SDK runtime file: {src}")
+                shutil.copy2(src, os.path.join(dst_d3d12, fname))
         ext = "zip"
     else:
         lilith_bin = os.path.join(args.build_dir, "apps", "lilith", "lilith")

@@ -71,6 +71,9 @@ enum class CliAction {
 struct CliOptions {
     CliAction action = CliAction::kRunGui;
     std::string stage = "play";
+    std::string engine;
+    std::string compat_renderer;
+    std::string compat_exe_path;
     std::string config_path;
     std::string package_dir;
     std::string runner_path;
