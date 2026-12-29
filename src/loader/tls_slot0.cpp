@@ -1262,7 +1262,7 @@ void FindLeafGapRanges(const uint8_t* image, size_t image_size,
                 bool accepted = false;
                 size_t function_end = 0;
                 size_t guard = 0;
-                while (at < gap_end && guard++ < 512) {
+                while (at < gap_end && guard++ < 2048) {
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(start) + at;
                     const size_t remaining = gap_end - at;
                     if (p[0] == 0xCC || p[0] == 0x90) {
@@ -1279,22 +1279,31 @@ void FindLeafGapRanges(const uint8_t* image, size_t image_size,
                         break;
                     }
                     const bool terminator = IsLeafTerminator(p, length);
-                    at += length;
+                    const size_t next = at + length;
                     if (terminator) {
-                        function_end = at;
-                        const size_t aligned_next = (function_end + 15u) & ~size_t{15u};
+                        // A leaf function often has internal branches that end
+                        // in their own return or tail jump (for example a
+                        // lazy-init check). Only a terminator followed by
+                        // padding up to the next 16-byte boundary ends the
+                        // function; otherwise keep decoding the code that
+                        // follows the branch exit.
+                        const size_t aligned_next = (next + 15u) & ~size_t{15u};
                         const size_t pad_end = aligned_next < gap_end ? aligned_next : gap_end;
                         bool padded = true;
-                        for (size_t pad = function_end; pad < pad_end; ++pad) {
-                            const uint8_t byte = p[length + (pad - function_end)];
+                        for (size_t pad = next; pad < pad_end; ++pad) {
+                            const uint8_t byte = *(reinterpret_cast<const uint8_t*>(start) + pad);
                             if (byte != 0xCC && byte != 0x90) {
                                 padded = false;
                                 break;
                             }
                         }
-                        accepted = padded;
-                        break;
+                        if (padded) {
+                            function_end = next;
+                            accepted = true;
+                            break;
+                        }
                     }
+                    at = next;
                 }
                 if (accepted) {
                     out->push_back(TlsCodeRange{reinterpret_cast<const uint8_t*>(start) +

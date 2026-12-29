@@ -129,6 +129,11 @@ void* GuestTlsArrayForCurrentThread();
 // per module range instead of letting one global slot-0 block answer for all
 // of them. An unknown or zero RIP uses the shared fallback array.
 void* GuestTlsArrayForCurrentThread(uintptr_t guest_rip);
+// Frees the calling thread's guest TLS arrays. Called from the runner's
+// thread-detach TLS callback after guest DllMain and TLS callbacks have run;
+// those callbacks still read the guest TLS array, so it must outlive the
+// thread_local destructor pass that runs before the callback.
+void ReleaseGuestTlsArraysForCurrentThread();
 // Issue #1066 test seam: fills the calling thread's guest TLS array from
 // `host_array` as if `committed_slots` entries of it were committed, without
 // querying the TEB. Used to drive the late-growing host TLS array path.

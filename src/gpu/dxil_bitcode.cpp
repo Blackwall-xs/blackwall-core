@@ -2600,8 +2600,8 @@ std::vector<uint8_t> BitcodeModule::Write() const {
                         r.clear();
                         r.push_back(inst.aux_ty.id);
                         r.push_back(i32_ty_id);
-                        r.push_back(rel(inst.args[0]));
-                        r.push_back(0x42u);  // explicit allocated type, log2(4)
+                        r.push_back(abs_id(inst.args[0]));
+                        r.push_back(0x43u);
                         w.Record(19, r);
                         break;
                     case InstDef::Kind::Load:

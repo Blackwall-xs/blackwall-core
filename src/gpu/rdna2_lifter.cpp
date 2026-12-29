@@ -861,8 +861,11 @@ private:
                             const std::optional<uint32_t> index =
                                 RootRangeIndex(out, f.root_slot, f.cls);
                             if (index.has_value()) {
+                                // A scalar load over a root descriptor is lowered
+                                // through rawBufferLoad, so the register is a buffer
+                                // (see the matching use below).
                                 PushUse(out, f.cls, smem->base.code, *index, f.constant_index,
-                                        f.dynamic_index, false);
+                                        f.dynamic_index, false, false, false, true);
                             }
                             break;
                         }
@@ -880,7 +883,11 @@ private:
                     if (kind == RootKind::kConstants || kind == RootKind::kDescriptorTable) continue;
                     const std::optional<uint32_t> index = RootRangeIndex(out, root->root_slot, cls);
                     if (!index.has_value()) continue;
-                    PushUse(out, cls, smem->base.code, *index, 0u, false, base.spilled);
+                    // An s_load/s_buffer_load over a root SRV/UAV reads the view
+                    // as a raw or structured buffer (rawBufferLoad), so the
+                    // declaration follows that use like a buffer op does.
+                    PushUse(out, cls, smem->base.code, *index, 0u, false, base.spilled,
+                            false, false, true);
                 } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields); buf != nullptr) {
                     if (!NamesScalarRegister(buf->rsrc)) continue;
                     // i355: a `buffer_*` instruction is the buffer op family:
@@ -2203,6 +2210,8 @@ Status LiftRdna2ToDxil(
     const dxil::Ty dot4_i8_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t, i32_t});
     // dx.op.loadInput.f32(op, inputID, rowIndex, colIndex).
     const dxil::Ty load_input_ty = mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t});
+    // The integer form, which a system-value input such as SV_VertexID takes.
+    const dxil::Ty load_input_i32_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty rq_alloc_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty rq_trace_ty = mod.FuncTy(
         void_t,
@@ -2311,10 +2320,10 @@ Status LiftRdna2ToDxil(
     const dxil::Ty tex_sample_ty = sample_ty({f32_t});
     // dx.op.textureSampleLevel.f32 (lod in place of the clamp).
     const dxil::Ty tex_sample_level_ty = sample_ty({f32_t});
-    // dx.op.textureSampleBias.f32 (bias in place of the clamp).
-    const dxil::Ty tex_sample_bias_ty = sample_ty({f32_t});
-    // dx.op.textureSampleGrad.f32 (four gradient components, then the clamp).
-    const dxil::Ty tex_sample_grad_ty = sample_ty({f32_t, f32_t, f32_t, f32_t, f32_t});
+    // dx.op.textureSampleBias.f32 (bias, then the clamp).
+    const dxil::Ty tex_sample_bias_ty = sample_ty({f32_t, f32_t});
+    // dx.op.textureSampleGrad.f32 (ddx0..2, ddy0..2, then the clamp).
+    const dxil::Ty tex_sample_grad_ty = sample_ty({f32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t});
     // dx.op.textureSampleCmp.f32 (the reference value and the clamp).
     const dxil::Ty tex_sample_cmp_ty = sample_ty({f32_t, f32_t});
     // dx.op.textureSampleCmpLevelZero.f32 (the reference value, no clamp).
@@ -2345,6 +2354,7 @@ Status LiftRdna2ToDxil(
     bool use_store_out_f32 = false;
     bool use_cbuf_load = false;
     bool use_load_input = false;
+    bool use_load_input_i32 = false;
     bool use_create_handle = false;
     bool use_create_handle_from_binding = false;
     bool use_create_handle_from_heap = false;
@@ -2418,6 +2428,7 @@ Status LiftRdna2ToDxil(
     dxil::V store_out_f32_fn{};
     dxil::V cbuf_load_fn{};
     dxil::V load_input_fn{};
+    dxil::V load_input_i32_fn{};
     dxil::V create_handle_fn{};
     dxil::V create_handle_from_binding_fn{};
     dxil::V create_handle_from_heap_fn{};
@@ -2520,6 +2531,14 @@ Status LiftRdna2ToDxil(
                 "dx.op.loadInput.f32", load_input_ty, dxil::Attr::ReadOnly, false);
         }
         return load_input_fn;
+    };
+    auto ensure_load_input_i32 = [&]() -> dxil::V {
+        if (!use_load_input_i32) {
+            use_load_input_i32 = true;
+            load_input_i32_fn = mod.Function(
+                "dx.op.loadInput.i32", load_input_i32_ty, dxil::Attr::ReadOnly, false);
+        }
+        return load_input_i32_fn;
     };
 
     auto ensure_create_handle = [&]() -> dxil::V {
@@ -2908,10 +2927,23 @@ Status LiftRdna2ToDxil(
     // size is clamped to the array's first dword instead of indexing memory the
     // program never asked for.
     const uint32_t lds_dwords = LiftLdsDwords(program.lds_bytes);
+    const bool lds_shared_stage =
+        program.stage == HwStage::Cs || program.stage == HwStage::Gs ||
+        program.stage == HwStage::Ms || program.stage == HwStage::As;
     auto ensure_lds = [&]() -> dxil::V {
         if (!use_lds) {
             use_lds = true;
-            lds_global = mod.Global("lds", mod.Array(lds_dwords, i32_t), 3u);
+            if (lds_shared_stage) {
+                lds_global = mod.Global("lds", mod.Array(lds_dwords, i32_t), 3u);
+            } else {
+                // Vertex, pixel, tessellation and library stages cannot
+                // declare thread-group shared memory; their LDS is private
+                // per-invocation scratch, so allocate it in the entry block.
+                const dxil::Ty storage_ty = mod.NamedStruct(
+                    "LdsStorage", {mod.Array(lds_dwords, i32_t)});
+                const dxil::V storage = mod.EmitAlloca(0u, storage_ty);
+                lds_global = mod.EmitField(0u, storage, 0u);
+            }
         }
         return lds_global;
     };
@@ -2927,6 +2959,11 @@ Status LiftRdna2ToDxil(
     // makes the module state the console's own kind, space, shape and size
     // instead of the lowering's four-f32 default.
     std::vector<const ResourceBinding*> binding_meta;
+    // Sampled SRV registers seen via image_sample / image_gather, plus fallback
+    // non-colliding typed SRV slots when a reused register already holds a
+    // buffer SRV (e.g. s[20:23] buffer beside s[20:27] texture).
+    std::map<uint32_t, uint8_t> sampled_srv_regs;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> sampled_alt_slots;
     // Issue #459: the typed UAV shapes the image store lowerings resolve their
     // handle against (four f32 components, so the resource record states the
     // return type the handle annotation and dx.op.textureStore.f32 agree on).
@@ -3005,10 +3042,24 @@ Status LiftRdna2ToDxil(
     std::vector<std::pair<uint32_t, uint32_t>> mesh_out_ids;
     std::vector<std::pair<uint32_t, uint32_t>> mesh_prim_ids;
     std::vector<dxil::SigElement> prim_outputs;
+    static const bool s_trace_kind =
+        std::getenv("BLACKWALL_LIFTER_TRACE_KIND") != nullptr;
+    static std::atomic<uint32_t> s_trace_conflicts{0};
+    static std::atomic<uint32_t> s_trace_misses{0};
+    static std::atomic<uint32_t> s_trace_rawmeta{0};
     auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg,
                               const ResourceBinding* meta = nullptr) {
         for (size_t i = 0; i < bindings.size(); ++i) {
             if (bindings[i].kind == psv_kind && bindings[i].reg == reg) {
+                if (s_trace_kind && bindings[i].dxil_kind != dxil_kind &&
+                    s_trace_conflicts.fetch_add(1u) < 5000u) {
+                    std::fprintf(stderr,
+                                 "[Blackwall][lifter] KIND_CONFLICT stage=%u psv=%u reg=%u "
+                                 "existing_kind=%u new_kind=%u existing_meta=%d new_meta=%d\n",
+                                 static_cast<uint32_t>(program.stage), psv_kind, reg,
+                                 bindings[i].dxil_kind, dxil_kind,
+                                 binding_meta[i] != nullptr ? 1 : 0, meta != nullptr ? 1 : 0);
+                }
                 // A metadata-driven use states a better kind than the
                 // instruction-based guess, so it takes the entry over.
                 if (meta != nullptr && binding_meta[i] == nullptr) {
@@ -3411,7 +3462,7 @@ Status LiftRdna2ToDxil(
     // whose drivers need no fence because the caller never turns the option
     // on for them.
     auto emit_lds_wave_fence = [&]() {
-        if (!options.lds_wave_fences) return;
+        if (!options.lds_wave_fences || !lds_shared_stage) return;
         ++lds_fences_emitted;
         mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x09u)});
     };
@@ -3502,8 +3553,15 @@ Status LiftRdna2ToDxil(
                 props1 = meta->stride;
             } else if (meta->element_type != 0u) {
                 // A typed view: the component type, then the count.
+                uint32_t elem_type = meta->element_type;
+                if (kind == 0u && sampled_srv_regs.count(slot) != 0u) {
+                    const bool float_family =
+                        elem_type == 8u || elem_type == 9u ||
+                        (elem_type >= 11u && elem_type <= 14u);
+                    if (!float_family) elem_type = 9u;
+                }
                 const uint32_t components = meta->components != 0u ? meta->components : 4u;
-                props1 = (components << 8) | meta->element_type;
+                props1 = (components << 8) | elem_type;
             }
         } else if (dxil_kind == 13u) {
             props1 = 65536u;  // the constant buffer size the metadata declares
@@ -3689,15 +3747,121 @@ Status LiftRdna2ToDxil(
     // Records the binding a descriptor operand names, and returns the shape the
     // program's metadata states for it (or null).
     auto record_descriptor_binding = [&](uint32_t psv_kind, uint32_t fallback_kind,
-                                         uint8_t kind, uint32_t reg)
+                                         uint8_t kind, uint32_t reg,
+                                         uint32_t* out_dxil_kind = nullptr)
         -> const ResourceBinding* {
         const ResolvedBinding resolved = resolve_binding(kind, reg);
+        const uint32_t slot = bound_slot(resolved, reg);
+        if (s_trace_kind && resolved.meta == nullptr &&
+            (program.stage == HwStage::Vs || program.stage == HwStage::Ps) &&
+            (fallback_kind == 10u || fallback_kind == 11u || fallback_kind == 12u) &&
+            s_trace_misses.fetch_add(1u) < 2000u) {
+            std::fprintf(stderr,
+                         "[Blackwall][lifter] RAW_MISS stage=%u cls=%u reg=%u fallback=%u "
+                         "slot=%u metadata_driven=%d uses=%zu fetches=%zu bindings=%zu\n",
+                         static_cast<uint32_t>(program.stage), static_cast<uint32_t>(kind), reg,
+                         fallback_kind, slot, metadata_driven ? 1 : 0,
+                         resource_plan.uses.size(), resource_plan.fetches.size(),
+                         resource_plan.bindings.size());
+        }
+        if (s_trace_kind && resolved.meta != nullptr &&
+            (fallback_kind == 11u || fallback_kind == 12u) &&
+            resolved.meta->dxil_kind != 11u && resolved.meta->dxil_kind != 12u &&
+            s_trace_rawmeta.fetch_add(1u) < 2000u) {
+            std::fprintf(stderr,
+                         "[Blackwall][lifter] RAW_META_MISMATCH stage=%u cls=%u reg=%u fallback=%u "
+                         "meta_kind=%u bind_lower=%u use_descreg=%u use_img=%d use_samp=%d "
+                         "use_buf=%d use_dyn=%d use_regidx=%u\n",
+                         static_cast<uint32_t>(program.stage), static_cast<uint32_t>(kind), reg,
+                         fallback_kind, resolved.meta->dxil_kind, resolved.meta->lower_bound,
+                         resolved.use != nullptr ? resolved.use->descriptor_register : 0xFFFFFFFFu,
+                         resolved.use != nullptr && resolved.use->image ? 1 : 0,
+                         resolved.use != nullptr && resolved.use->sampled ? 1 : 0,
+                         resolved.use != nullptr && resolved.use->buffered ? 1 : 0,
+                         resolved.use != nullptr && resolved.use->dynamic_index ? 1 : 0,
+                         resolved.use != nullptr ? resolved.use->register_index : 0u);
+        }
         const uint32_t dxil_kind =
             resolved.meta != nullptr && resolved.meta->dxil_kind != 0u
                 ? resolved.meta->dxil_kind
                 : fallback_kind;
-        record_binding(psv_kind, dxil_kind, bound_slot(resolved, reg), resolved.meta);
+        record_binding(psv_kind, dxil_kind, slot, resolved.meta);
+        if (out_dxil_kind != nullptr) {
+            *out_dxil_kind = dxil_kind;
+            for (size_t i = 0; i < bindings.size(); ++i) {
+                if (bindings[i].kind == psv_kind && bindings[i].reg == slot) {
+                    *out_dxil_kind = bindings[i].dxil_kind;
+                    break;
+                }
+            }
+        }
         return resolved.meta;
+    };
+
+    auto bind_sampled_texture_handle = [&](size_t b, uint32_t fallback_kind, uint32_t reg,
+                                           uint32_t* out_dxil_kind,
+                                           bool gather_shape = false) -> dxil::V {
+        const ResolvedBinding resolved = resolve_binding(0u, reg);
+        uint32_t slot = bound_slot(resolved, reg);
+        const uint32_t dxil_kind =
+            resolved.meta != nullptr && resolved.meta->dxil_kind != 0u
+                ? resolved.meta->dxil_kind
+                : fallback_kind;
+        record_binding(4u, dxil_kind, slot, resolved.meta);
+        uint32_t effective_kind = dxil_kind;
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            if (bindings[i].kind == 4u && bindings[i].reg == slot) {
+                effective_kind = bindings[i].dxil_kind;
+                break;
+            }
+        }
+        const bool is_tex_kind =
+            effective_kind == 1u || effective_kind == 2u || effective_kind == 4u ||
+            effective_kind == 5u || effective_kind == 6u || effective_kind == 7u ||
+            effective_kind == 9u;
+        const bool is_gather_kind =
+            effective_kind == 2u || effective_kind == 5u || effective_kind == 7u ||
+            effective_kind == 9u;
+        if (!is_tex_kind || (gather_shape && !is_gather_kind)) {
+            uint32_t alt_kind = fallback_kind;
+            if (gather_shape && !(alt_kind == 2u || alt_kind == 5u || alt_kind == 7u ||
+                                  alt_kind == 9u)) {
+                alt_kind = 2u;
+            }
+            const auto key = std::make_pair(reg, alt_kind);
+            auto it = sampled_alt_slots.find(key);
+            if (it == sampled_alt_slots.end()) {
+                uint32_t alt = 128u;
+                for (const auto& bn : bindings) {
+                    if (bn.kind == 4u) {
+                        const uint32_t end = bn.reg + std::max<uint32_t>(1u, bn.reg_count);
+                        if (end > alt) alt = end;
+                    }
+                }
+                while (true) {
+                    bool clash = false;
+                    for (const auto& bn : bindings) {
+                        if (bn.kind == 4u && alt >= bn.reg &&
+                            alt < bn.reg + std::max<uint32_t>(1u, bn.reg_count)) {
+                            clash = true;
+                            alt = bn.reg + std::max<uint32_t>(1u, bn.reg_count);
+                            break;
+                        }
+                    }
+                    if (!clash) break;
+                }
+                it = sampled_alt_slots.emplace(key, alt).first;
+                record_binding(4u, alt_kind, alt, nullptr);
+            }
+            slot = it->second;
+            effective_kind = alt_kind;
+            sampled_srv_regs[slot] = 1u;
+            if (out_dxil_kind != nullptr) *out_dxil_kind = effective_kind;
+            return make_handle(b, 0u, slot, nullptr, nullptr);
+        }
+        sampled_srv_regs[slot] = 1u;
+        if (out_dxil_kind != nullptr) *out_dxil_kind = effective_kind;
+        return make_handle(b, 0u, slot, resolved.use, resolved.meta);
     };
 
     // The bits of the float `v`.
@@ -4460,7 +4624,11 @@ Status LiftRdna2ToDxil(
                         const dxil::V m = mod.EmitSelect(b, neg, minus, s);
                         q = to_float(norm_quotient(b, m, w - 1u));
                         const dxil::V sgn = mod.EmitSelect(b, neg, sign, zero);
-                        q = mod.EmitBin(b, dxil::Bin::Or, q, sgn);
+                        const dxil::V q_bits =
+                            mod.EmitCast(b, dxil::Cast::Bitcast, q, i32_t);
+                        q = mod.EmitCast(
+                            b, dxil::Cast::Bitcast,
+                            mod.EmitBin(b, dxil::Bin::Or, q_bits, sgn), f32_t);
                     } else {
                         const dxil::V f = mod.EmitCast(b, dxil::Cast::SiToFp, s, f32_t);
                         const dxil::V max = mod.F32Bits(f32_bits(static_cast<float>(top)));
@@ -5701,6 +5869,110 @@ Status LiftRdna2ToDxil(
         auto as_bits = [&](dxil::V f) -> dxil::V {
             return mod.EmitCast(cur, dxil::Cast::Bitcast, f, i64_t);
         };
+        // The 32-bit and 16-bit class compares (VOPC/VOP3). The second source
+        // is the class mask, not a value, so the generic compare branch below
+        // never reads them. The class bits are the same ten the f64 form
+        // numbers: sNaN, qNaN, -inf, -normal, -denormal, -0, +0, +denormal,
+        // +normal, +inf.
+        if (name == "v_cmp_class_f32" || name == "v_cmpx_class_f32" ||
+            name == "v_cmp_class_f16" || name == "v_cmpx_class_f16") {
+            if (v.src.size() < 2u) return false;
+            const bool is_16 = name.find("_f16") != std::string_view::npos;
+            const dxil::V bits = is_16
+                ? half_src(inst, v, 0u)
+                : reg_bits(read_op(cur, inst, v.src[0]));
+            const dxil::V cls_mask = reg_bits(read_op(cur, inst, v.src[1]));
+            const dxil::V zero = mod.I32(0);
+            dxil::V sign{};
+            dxil::V exp_field{};
+            dxil::V mantissa{};
+            dxil::V exp_max{};
+            if (is_16) {
+                sign = mod.EmitBin(cur, dxil::Bin::And, bits, mod.I32(0x8000u));
+                exp_field = mod.EmitBin(
+                    cur, dxil::Bin::And,
+                    mod.EmitBin(cur, dxil::Bin::LShr, bits, mod.I32(10)), mod.I32(0x1Fu));
+                mantissa = mod.EmitBin(cur, dxil::Bin::And, bits, mod.I32(0x3FFu));
+                exp_max = mod.I32(0x1Fu);
+            } else {
+                sign = mod.EmitBin(cur, dxil::Bin::And, bits, mod.I32(0x80000000u));
+                exp_field = mod.EmitBin(
+                    cur, dxil::Bin::And,
+                    mod.EmitBin(cur, dxil::Bin::LShr, bits, mod.I32(23)), mod.I32(0xFFu));
+                mantissa = mod.EmitBin(cur, dxil::Bin::And, bits, mod.I32(0x7FFFFFu));
+                exp_max = mod.I32(0xFFu);
+            }
+            const dxil::V zero_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, zero);
+            const dxil::V zero_man = mod.EmitCmp(cur, dxil::pred::kEq, mantissa, zero);
+            const dxil::V inf_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, exp_max);
+            const dxil::V is_neg = mod.EmitCmp(cur, dxil::pred::kNe, sign, zero);
+            const dxil::V is_pos = mod.EmitCmp(cur, dxil::pred::kEq, sign, zero);
+            const dxil::V is_neg_zero = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_neg);
+            const dxil::V is_pos_zero = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_pos);
+            const dxil::V is_denormal = mod.EmitBin(
+                cur, dxil::Bin::And, zero_exp,
+                mod.EmitCmp(cur, dxil::pred::kNe, mantissa, zero));
+            const dxil::V is_normal = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitCmp(cur, dxil::pred::kUgtI, exp_field, zero),
+                mod.EmitCmp(cur, dxil::pred::kUltI, exp_field, exp_max));
+            const dxil::V is_inf = mod.EmitBin(cur, dxil::Bin::And, inf_exp, zero_man);
+            const dxil::V is_nan = mod.EmitBin(
+                cur, dxil::Bin::And, inf_exp,
+                mod.EmitCmp(cur, dxil::pred::kNe, mantissa, zero));
+            const uint32_t quiet_bit = is_16 ? (1u << 9) : (1u << 22);
+            const dxil::V quiet = mod.EmitCmp(
+                cur, dxil::pred::kNe,
+                mod.EmitBin(cur, dxil::Bin::And, mantissa, mod.I32(quiet_bit)), zero);
+            const dxil::V is_snan = mod.EmitBin(
+                cur, dxil::Bin::And, is_nan,
+                mod.EmitBin(cur, dxil::Bin::Xor, quiet, mod.Bool(true)));
+            const dxil::V is_qnan = mod.EmitBin(cur, dxil::Bin::And, is_nan, quiet);
+            auto class_match = [&](dxil::V cond, FpClass cls) -> dxil::V {
+                const dxil::V bit = mod.I32(FpClassBit(cls));
+                return mod.EmitBin(
+                    cur, dxil::Bin::And, cond,
+                    mod.EmitCmp(cur, dxil::pred::kNe,
+                                mod.EmitBin(cur, dxil::Bin::And, cls_mask, bit), zero));
+            };
+            auto with_class = [&](dxil::V acc, dxil::V cond, FpClass cls) -> dxil::V {
+                return mod.EmitBin(cur, dxil::Bin::Or, acc, class_match(cond, cls));
+            };
+            dxil::V any_match = class_match(is_snan, FpClass::kSnan);
+            any_match = with_class(any_match, is_qnan, FpClass::kQnan);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_inf, is_neg),
+                                   FpClass::kNegInf);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_normal, is_neg),
+                                   FpClass::kNegNormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_neg),
+                                   FpClass::kNegDenormal);
+            any_match = with_class(any_match, is_neg_zero, FpClass::kNegZero);
+            any_match = with_class(any_match, is_pos_zero, FpClass::kPosZero);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_pos),
+                                   FpClass::kPosDenormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_normal, is_pos),
+                                   FpClass::kPosNormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_inf, is_pos),
+                                   FpClass::kPosInf);
+            const dxil::V result =
+                mod.EmitSelect(cur, any_match, mod.I32(UINT32_MAX), zero);
+            if (name.rfind("v_cmpx_", 0) == 0) {
+                write_exec_mask(cur, inst, {result, result}, SaveMaskForm{});
+            } else {
+                assign_first_write(inst, result);
+            }
+            return true;
+        }
         if (name == "v_add_f64" || name == "v_mul_f64" || name == "v_fma_f64" ||
             name == "v_min_f64" || name == "v_max_f64") {
             if (v.src.size() < 2u) return false;
@@ -7299,6 +7571,135 @@ Status LiftRdna2ToDxil(
                              {mod.I32(169), index, mod.I32(0), mod.I32(0), mod.I32(0)});
             }
         }
+        if (program.stage == HwStage::Vs && b == 0u && !program.vs_fetch_inputs.empty()) {
+            // Seed VGPRs populated by a console vertex fetch shader directly
+            // from the host input signature via `dx.op.loadInput.f32`.
+            for (const rdna2::VsFetchInput& fi : program.vs_fetch_inputs) {
+                uint8_t kind = 0u;
+                switch (fi.sys_value) {
+                    case 0u: kind = 0u; break;    // arbitrary semantic
+                    case 1u: kind = 3u; break;    // SV_Position
+                    case 2u: kind = 11u; break;   // SV_ClipDistance
+                    case 3u: kind = 12u; break;   // SV_CullDistance
+                    case 4u: kind = 13u; break;   // SV_RenderTargetArrayIndex
+                    case 5u: kind = 14u; break;   // SV_ViewportArrayIndex
+                    case 6u: kind = 1u; break;    // SV_VertexID
+                    case 7u: kind = 6u; break;    // SV_PrimitiveID
+                    case 8u: kind = 2u; break;    // SV_InstanceID
+                    case 9u: kind = 9u; break;    // SV_IsFrontFace
+                    case 10u: kind = 8u; break;   // SV_SampleIndex
+                    default: continue;            // an unmodelled system value
+                }
+                uint8_t max_col = 0;
+                for (uint32_t col = 0; col < 4u; ++col) {
+                    if ((fi.mask & (1u << col)) != 0u) {
+                        max_col = static_cast<uint8_t>(col + 1u);
+                    }
+                }
+                dxil::SigElement se{};
+                se.name = fi.name;
+                se.index = fi.index;
+                se.kind = kind;
+                se.comp = fi.component_type;
+                se.interp = 0u;
+                se.row = static_cast<uint32_t>(inputs.size());
+                se.col = 0u;
+                se.cols = max_col == 0u ? 4u : max_col;
+                se.usage = static_cast<uint8_t>(fi.mask & 0xFu);
+                const uint32_t sig_id = static_cast<uint32_t>(inputs.size());
+                inputs.push_back(std::move(se));
+                uint32_t vgpr = fi.vgpr_base;
+                for (uint32_t col = 0; col < 4u; ++col) {
+                    if ((fi.mask & (1u << col)) == 0u) continue;
+                    const dxil::V fval = mod.EmitCall(
+                        cur, ensure_load_input(),
+                        {mod.I32(4), mod.I32(sig_id), mod.I32(0),
+                         mod.I8(static_cast<uint8_t>(col)), mod.Undef(i32_t)});
+                    const dxil::V bits = mod.EmitCast(cur, dxil::Cast::Bitcast, fval, i32_t);
+                    for (uint32_t h = 0; h < halves; ++h) {
+                        val_map.half = static_cast<uint8_t>(h);
+                        for (const auto& [reg, ssa_val] : ir.inputs) {
+                            if (reg == Reg::V(vgpr)) {
+                                val_map[ssa_val] = bits;
+                            }
+                        }
+                    }
+                    ++vgpr;
+                }
+            }
+            val_map.half = 0;
+        }
+        if (program.stage == HwStage::Vs && b == 0u && !program.vs_direct_inputs.empty()) {
+            // Seed VGPRs a console vertex program reads directly (with no fetch
+            // shader in front of it) from the host input signature through
+            // `dx.op.loadInput`.  The container's ISG1/ISGN row names the
+            // semantic, its system value (converted here to the DXIL semantic
+            // kind), its component type and the VGPR it arrives in.
+            for (const rdna2::VsDirectInput& di : program.vs_direct_inputs) {
+                uint8_t kind = 0u;
+                switch (di.sys_value) {
+                    case 0u: kind = 0u; break;    // arbitrary semantic
+                    case 1u: kind = 3u; break;    // SV_Position
+                    case 2u: kind = 11u; break;   // SV_ClipDistance
+                    case 3u: kind = 12u; break;   // SV_CullDistance
+                    case 4u: kind = 13u; break;   // SV_RenderTargetArrayIndex
+                    case 5u: kind = 14u; break;   // SV_ViewportArrayIndex
+                    case 6u: kind = 1u; break;    // SV_VertexID
+                    case 7u: kind = 6u; break;    // SV_PrimitiveID
+                    case 8u: kind = 2u; break;    // SV_InstanceID
+                    case 9u: kind = 9u; break;    // SV_IsFrontFace
+                    case 10u: kind = 8u; break;   // SV_SampleIndex
+                    default: continue;            // an unmodelled system value
+                }
+                uint8_t max_col = 0u;
+                for (uint32_t col = 0; col < 4u; ++col) {
+                    if ((di.mask & (1u << col)) != 0u) {
+                        max_col = static_cast<uint8_t>(col + 1u);
+                    }
+                }
+                if (max_col == 0u) continue;
+                const uint8_t comp = di.component_type == 1u ? 5u
+                                   : di.component_type == 2u ? 4u
+                                   : 9u;
+                dxil::SigElement se{};
+                se.name = di.name;
+                se.index = di.index;
+                se.kind = kind;
+                se.comp = comp;
+                se.interp = 0u;
+                se.row = static_cast<uint32_t>(inputs.size());
+                se.col = 0u;
+                se.cols = max_col;
+                se.usage = static_cast<uint8_t>(di.mask & 0xFu);
+                const uint32_t sig_id = static_cast<uint32_t>(inputs.size());
+                inputs.push_back(std::move(se));
+                uint32_t vgpr = di.vgpr_base;
+                for (uint32_t col = 0; col < 4u; ++col) {
+                    if ((di.mask & (1u << col)) == 0u) continue;
+                    const dxil::V bits = (comp == 5u || comp == 4u)
+                        ? mod.EmitCall(cur, ensure_load_input_i32(),
+                                       {mod.I32(4), mod.I32(sig_id), mod.I32(0),
+                                        mod.I8(static_cast<uint8_t>(col)),
+                                        mod.Undef(i32_t)})
+                        : mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                       mod.EmitCall(cur, ensure_load_input(),
+                                                    {mod.I32(4), mod.I32(sig_id), mod.I32(0),
+                                                     mod.I8(static_cast<uint8_t>(col)),
+                                                     mod.Undef(i32_t)}),
+                                       i32_t);
+                    for (uint32_t h = 0; h < halves; ++h) {
+                        val_map.half = static_cast<uint8_t>(h);
+                        for (const auto& [reg, ssa_val] : ir.inputs) {
+                            if (reg == Reg::V(vgpr)) {
+                                val_map[ssa_val] = bits;
+                            }
+                        }
+                    }
+                    ++vgpr;
+                }
+            }
+            val_map.half = 0;
+        }
         // The guest lanes one host thread runs, one after the other.  A
         // program on its own wave size, or on the split mapping, has one of
         // them; the paired mapping has the two halves of a 64-lane guest wave,
@@ -7871,7 +8272,7 @@ Status LiftRdna2ToDxil(
                     for (const auto& [r, sv] : inst.reads) {
                         if (r.kind == Reg::Kind::Scc) { scc_val = get_val(sv, i1_t); break; }
                     }
-                    assign_first_write(inst, mod.EmitSelect(cur, scc_val, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
+                    assign_first_write(inst, mod.EmitSelect(cur, scc_val, reg_bits(read_op(cur, inst, sop->src[0])), reg_bits(read_op(cur, inst, sop->src[1]))));
                 } else if ((name == "s_bitcmp0_b32" || name == "s_bitcmp1_b32") && sop->src.size() >= 2) {
                     const dxil::V a = read_op(cur, inst, sop->src[0]);
                     const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[1]), mod.I32(31u));
@@ -8245,14 +8646,22 @@ Status LiftRdna2ToDxil(
                     }();
                     const DescriptorFetch* fetch =
                         metadata_driven ? resource_plan.FindFetch(descriptor_register) : nullptr;
+                    // A use is a root SRV/UAV descriptor load only when the
+                    // resolver found it over a root descriptor (and marked it
+                    // buffered).  A plain image use at the same register code
+                    // is not that: lowering the load as a raw buffer would put
+                    // rawBufferLoad on a texture-declared handle, which dxil.dll
+                    // refuses.
+                    const auto root_buffer_use = [&](ResourceClass cls,
+                                                     uint32_t reg) -> const DescriptorUse* {
+                        if (!metadata_driven) return nullptr;
+                        const DescriptorUse* use = resource_plan.FindUse(cls, reg);
+                        return (use != nullptr && use->buffered) ? use : nullptr;
+                    };
                     const DescriptorUse* root_srv =
-                        metadata_driven
-                            ? resource_plan.FindUse(ResourceClass::kSrv, smem->base.code)
-                            : nullptr;
+                        root_buffer_use(ResourceClass::kSrv, smem->base.code);
                     const DescriptorUse* root_uav =
-                        metadata_driven
-                            ? resource_plan.FindUse(ResourceClass::kUav, smem->base.code)
-                            : nullptr;
+                        root_buffer_use(ResourceClass::kUav, smem->base.code);
                     // Issue #403: collect a run of up to four consecutive scalar
                     // `s_buffer_load_dword` reads over the same descriptor and
                     // scalar offset at contiguous byte offsets.  The run is
@@ -8292,15 +8701,9 @@ Status LiftRdna2ToDxil(
                                     : nullptr;
                             if (next_fetch != nullptr) break;
                             const DescriptorUse* next_srv =
-                                metadata_driven
-                                    ? resource_plan.FindUse(ResourceClass::kSrv,
-                                                            next_smem->base.code)
-                                    : nullptr;
+                                root_buffer_use(ResourceClass::kSrv, next_smem->base.code);
                             const DescriptorUse* next_uav =
-                                metadata_driven
-                                    ? resource_plan.FindUse(ResourceClass::kUav,
-                                                            next_smem->base.code)
-                                    : nullptr;
+                                root_buffer_use(ResourceClass::kUav, next_smem->base.code);
                             const bool next_srv_flag = next_srv != nullptr;
                             const bool next_uav_flag =
                                 next_srv == nullptr && next_uav != nullptr;
@@ -8520,7 +8923,7 @@ Status LiftRdna2ToDxil(
                         val = mod.EmitBin(cur, dxil::Bin::Or, placed,
                                           mod.EmitBin(cur, dxil::Bin::And, old, keep));
                     }
-                    assign_first_write(inst, val);
+                    assign_first_write(inst, reg_bits(val));
                 } else {
                     record_unsupported(name);
                     for (const auto& [r, sv] : inst.writes) {
@@ -8536,14 +8939,23 @@ Status LiftRdna2ToDxil(
                         buf->soffset.code != kOperandNull) {
                         at = mod.EmitBin(cur, dxil::Bin::Add, at, read_op(cur, inst, buf->soffset));
                     }
-                    if (buf->offen && buf->addr.kind == Operand::Kind::Vector &&
-                        buf->addr.dwords >= 2u) {
-                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
-                                         read_vgpr_at(cur, inst, buf->addr, 1));
-                    }
-                    if (buf->idxen && buf->addr.kind == Operand::Kind::Vector) {
-                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
-                                         read_vgpr_at(cur, inst, buf->addr, 0));
+                    if (buf->addr.kind == Operand::Kind::Vector) {
+                        // The address register(s): with both index and offset
+                        // enabled the index is VGPR[vaddr] and the byte offset
+                        // VGPR[vaddr+1]; with only one of the two enabled it is
+                        // the single VGPR[vaddr] (a byte offset for offen, an
+                        // element index for idxen).
+                        if (buf->offen && buf->idxen && buf->addr.dwords >= 2u) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_vgpr_at(cur, inst, buf->addr, 1));
+                        } else if (buf->offen && !buf->idxen) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_vgpr_at(cur, inst, buf->addr, 0));
+                        }
+                        if (buf->idxen) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_vgpr_at(cur, inst, buf->addr, 0));
+                        }
                     }
                     return at;
                 };
@@ -8734,10 +9146,10 @@ Status LiftRdna2ToDxil(
                     std::vector<dxil::V> vals;
                     vals.reserve(count);
                     for (uint32_t k = 0; k < count; ++k) {
-                        vals.push_back(mod.EmitCall(
+                        vals.push_back(as_i32(mod.EmitCall(
                             cur, ensure_load_input(),
                             {mod.I32(4), mod.I32(id), mod.I32(0), mod.I8(static_cast<uint8_t>(k)),
-                             vid}));
+                             vid})));
                     }
                     write_results(inst, vals);
                 } else if (buf->data.has_value()) {
@@ -9459,13 +9871,13 @@ Status LiftRdna2ToDxil(
                             write_results(inst, {old});
                         }
                     } else if (is_gather) {
-                        const ResourceBinding* gather_meta =
-                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        uint32_t gather_dxil_kind = kind;
+                        const dxil::V h = bind_sampled_texture_handle(
+                            cur, kind, img->rsrc.code, &gather_dxil_kind, true);
                         // The gather is a sample-class op: its sampler rides
                         // the call beside the texture (i316 fix, see the
                         // prototype's note above).
                         record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
-                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const dxil::V sh =
                             make_descriptor_handle(cur, 3, img->sampler->code);
                         const bool half_gather =
@@ -9498,14 +9910,12 @@ Status LiftRdna2ToDxil(
                             }
                             if (channels.empty()) channels.push_back(0u);
                             uint32_t declared_ncoords = ncoords;
-                            if (gather_meta != nullptr && gather_meta->dxil_kind != 0u) {
-                                switch (gather_meta->dxil_kind) {
-                                    case 1u: declared_ncoords = 1u; break;
-                                    case 2u: case 6u: declared_ncoords = 2u; break;
-                                    case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
-                                    case 9u: declared_ncoords = 4u; break;
-                                    default: break;
-                                }
+                            switch (gather_dxil_kind) {
+                                case 1u: declared_ncoords = 1u; break;
+                                case 2u: case 6u: declared_ncoords = 2u; break;
+                                case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
+                                case 9u: declared_ncoords = 4u; break;
+                                default: break;
                             }
                             const dxil::V dims = mod.EmitCall(
                                 cur, ensure_get_dims(), {mod.I32(72), h, mod.I32(0)});
@@ -9602,9 +10012,17 @@ Status LiftRdna2ToDxil(
                             }
                             write_results(inst, vals);
                         } else {
+                            uint32_t declared_ncoords = ncoords;
+                            switch (gather_dxil_kind) {
+                                case 1u: declared_ncoords = 1u; break;
+                                case 2u: case 6u: declared_ncoords = 2u; break;
+                                case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
+                                case 9u: declared_ncoords = 4u; break;
+                                default: break;
+                            }
                             std::vector<dxil::V> cs;
                             for (uint32_t k = 0; k < 4u; ++k) {
-                                cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
+                                cs.push_back(k < declared_ncoords ? coord_f32(k) : mod.Undef(f32_t));
                             }
                             // The channel the gather reads is the one bit the
                             // dmask carries; the reference lowerings pass its
@@ -9624,37 +10042,25 @@ Status LiftRdna2ToDxil(
                             write_results(inst, vals);
                         }
                     } else if (is_sample) {
-                        const ResourceBinding* view_meta =
-                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        uint32_t sample_dxil_kind = kind;
+                        const dxil::V h = bind_sampled_texture_handle(
+                            cur, kind, img->rsrc.code, &sample_dxil_kind);
                         record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
-                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const dxil::V sh =
                             make_descriptor_handle(cur, 3, img->sampler->code);
                         // The coordinates of the view, and `undef` for the
                         // ones its dimensions do not take (dxil.dll refuses a
-                        // value there).  The count follows the view the
-                        // program's tables declare, not the instruction's own
-                        // dimension: the game binds array views to slots its
-                        // shaders sample with 2D instructions and takes the
-                        // layer the descriptor itself names, so a declared
-                        // array shape needs its layer coordinate defined (the
-                        // coordinate reads hand over zero past what the
-                        // instruction carries).
+                        // value there).  The count follows the resource kind
+                        // declared in the module (metadata when present, else
+                        // the first binding recorded for the slot) so reused
+                        // descriptor registers never emit extra coordinates.
                         uint32_t declared_ncoords = ncoords;
-                        if (view_meta != nullptr && view_meta->dxil_kind != 0u) {
-                            // The coordinate count dxil.dll demands of the
-                            // declared shape: 1D 1; 1DArray and 2D 2; 3D, Cube
-                            // and 2DArray 3; CubeArray 4.  A dimension the
-                            // instruction does not carry reads its register
-                            // undefined on the console, so the lift hands over
-                            // zero for it, the bound view's first layer.
-                            switch (view_meta->dxil_kind) {
-                                case 1u: declared_ncoords = 1u; break;
-                                case 2u: case 6u: declared_ncoords = 2u; break;
-                                case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
-                                case 9u: declared_ncoords = 4u; break;
-                                default: break;
-                            }
+                        switch (sample_dxil_kind) {
+                            case 1u: declared_ncoords = 1u; break;
+                            case 2u: case 6u: declared_ncoords = 2u; break;
+                            case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
+                            case 9u: declared_ncoords = 4u; break;
+                            default: break;
                         }
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
@@ -9666,22 +10072,27 @@ Status LiftRdna2ToDxil(
                         // The texel offsets: as many as the view has spatial
                         // dimensions, `undef` past them (dxil.dll refuses a
                         // value there).
-                        const uint32_t spatial =
-                            (img->dim & 7u) == 2u ? 3u
-                            : (((img->dim & 7u) == 0u || (img->dim & 7u) == 4u) ? 1u : 2u);
+                        uint32_t spatial = 2u;
+                        switch (sample_dxil_kind) {
+                            case 1u: case 6u: spatial = 1u; break;
+                            case 4u: spatial = 3u; break;
+                            case 5u: case 9u: spatial = 0u; break;
+                            default: spatial = 2u; break;
+                        }
                         std::vector<dxil::V> os = {mod.Undef(i32_t), mod.Undef(i32_t),
                                                    mod.Undef(i32_t)};
                         if (has_offset) {
                             const dxil::V w = read_vgpr(cur, inst, addr_reg(0));
-                            for (uint32_t k = 0; k < 2u && k < spatial; ++k) {
-                                const uint32_t shift = (k == 0u) ? 26u : 18u;
+                            for (uint32_t k = 0; k < 3u && k < spatial; ++k) {
+                                const uint32_t shift = (k == 0u) ? 26u : (k == 1u ? 18u : 10u);
                                 const dxil::V t =
                                     mod.EmitBin(cur, dxil::Bin::Shl, w, mod.I32(shift));
                                 os[k] = mod.EmitBin(cur, dxil::Bin::AShr, t, mod.I32(26));
                             }
-                        }
-                        for (uint32_t k = 0; k < 2u && k < spatial; ++k) {
-                            if (!has_offset) os[k] = mod.I32(0);
+                        } else {
+                            for (uint32_t k = 0; k < 3u && k < spatial; ++k) {
+                                os[k] = mod.I32(0);
+                            }
                         }
                         // The level, the bias, the comparison value and the
                         // clamp, each in the register the ISA gives it.
@@ -9737,8 +10148,10 @@ Status LiftRdna2ToDxil(
                             args[0] = mod.I32(63);
                             args.push_back(grad_f32(g0));
                             args.push_back(grad_f32(g0 + (img->a16 ? 1u : 0u)));
+                            args.push_back(mod.Undef(f32_t));
                             args.push_back(grad_f32(g1));
                             args.push_back(grad_f32(g1 + (img->a16 ? 1u : 0u)));
+                            args.push_back(mod.Undef(f32_t));
                             args.push_back(has_clamp ? extra_f32() : zero_f);
                             res = mod.EmitCall(cur, ensure_tex_sample_grad(), args);
                         } else if (has_bias) {
@@ -9757,6 +10170,7 @@ Status LiftRdna2ToDxil(
                             }
                             args[0] = mod.I32(61);
                             args.push_back(bias);
+                            args.push_back(has_clamp ? extra_f32() : zero_f);
                             res = mod.EmitCall(cur, ensure_tex_sample_bias(), args);
                         } else if (has_level || has_lz) {
                             const dxil::V lod = has_level ? extra_f32() : zero_f;
@@ -9776,8 +10190,11 @@ Status LiftRdna2ToDxil(
                         write_results(inst, vals);
                     } else {
                         // A load.
+                        uint32_t load_dxil_kind = kind;
                         const ResourceBinding* view_meta =
-                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code,
+                                                      &load_dxil_kind);
+                        (void)view_meta;
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         // The multi-element loads: the packed-channel `_pck2`/
                         // `_pck4` forms and, since issue #630, the un-packed
@@ -9798,10 +10215,7 @@ Status LiftRdna2ToDxil(
                         // coordinate, not an offset, and a cube takes no
                         // offset at all).
                         uint32_t off_dims = 3u;
-                        const uint32_t declared_kind =
-                            view_meta != nullptr && view_meta->dxil_kind != 0u
-                                ? view_meta->dxil_kind
-                                : kind;
+                        const uint32_t declared_kind = load_dxil_kind;
                         switch (declared_kind) {
                             case 1u: case 6u: off_dims = 1u; break;
                             case 2u: case 7u: off_dims = 2u; break;
@@ -10568,9 +10982,50 @@ Status LiftRdna2ToDxil(
                         cur, dxil::Bin::Or, low,
                         mod.EmitBin(cur, dxil::Bin::Shl, high, mod.I32(16u))));
                 } else if (name == "v_cndmask_b32" && valu->src.size() >= 3) {
-                    const dxil::V m = read_op(cur, inst, valu->src[2]);
+                    const dxil::V m = reg_bits(read_op(cur, inst, valu->src[2]));
                     const dxil::V cond = mod.EmitCmp(cur, dxil::pred::kNe, m, mod.I32(0));
-                    assign_first_write(inst, mod.EmitSelect(cur, cond, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
+                    assign_first_write(inst, mod.EmitSelect(cur, cond, reg_bits(read_op(cur, inst, valu->src[1])), reg_bits(read_op(cur, inst, valu->src[0]))));
+                } else if ((name == "v_interp_p1ll_f16" || name == "v_interp_p1lv_f16" ||
+                            name == "v_interp_p2_f16") &&
+                           !valu->src.empty() &&
+                           valu->src[0].kind == Operand::Kind::Attr) {
+                    // The half-precision interpolation forms decode as VOP3,
+                    // with the attribute in the first source slot. A pixel
+                    // program reads the interpolated attribute at the pixel,
+                    // converts it to f16 and writes it into the low or high
+                    // half of the destination, keeping the other half.
+                    if (program.stage != HwStage::Ps) {
+                        record_unsupported(name);
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = mod.I32(0);
+                        }
+                    } else {
+                        const Operand attr = valu->src[0];
+                        const uint32_t id = input_element(attr.code, 2u);
+                        const dxil::V val = mod.EmitCall(
+                            cur, ensure_load_input(),
+                            {mod.I32(4), mod.I32(id), mod.I32(0), mod.I8(attr.chan),
+                             mod.Undef(i32_t)});
+                        const dxil::V bits = mod.EmitBin(
+                            cur, dxil::Bin::And, to_f16(val), mod.I32(0xFFFFu));
+                        const dxil::V old = inst.writes.empty()
+                                                ? mod.I32(0)
+                                                : reg_bits(read_op(
+                                                      cur, inst,
+                                                      Operand::Vector(
+                                                          static_cast<uint8_t>(
+                                                              inst.writes[0].first.index),
+                                                          1)));
+                        const dxil::V placed = attr.high
+                                                   ? mod.EmitBin(cur, dxil::Bin::Shl, bits,
+                                                                 mod.I32(16))
+                                                   : bits;
+                        const dxil::V keep = mod.I32(attr.high ? 0x0000FFFFu
+                                                               : 0xFFFF0000u);
+                        assign_first_write(
+                            inst, mod.EmitBin(cur, dxil::Bin::Or, placed,
+                                              mod.EmitBin(cur, dxil::Bin::And, old, keep)));
+                    }
                 } else if ((name.rfind("v_cmp_", 0) == 0 || name.rfind("v_cmpx_", 0) == 0) &&
                            valu->src.size() >= 2 &&
                            // The class compares take a class mask in their second
@@ -10768,8 +11223,8 @@ Status LiftRdna2ToDxil(
                             mod.I32(current_half()));
                         eq = mod.EmitBin(cur, dxil::Bin::And, eq, own_half);
                     }
-                    const dxil::V old_v = read_op(cur, inst, *valu->dst);
-                    assign_first_write(inst, mod.EmitSelect(cur, eq, read_op(cur, inst, valu->src[0]), old_v));
+                    const dxil::V old_v = reg_bits(read_op(cur, inst, *valu->dst));
+                    assign_first_write(inst, mod.EmitSelect(cur, eq, reg_bits(read_op(cur, inst, valu->src[0])), old_v));
                 } else if ((name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") && valu->src.size() >= 2) {
                     // The count runs over the guest wave's lanes, which is what
                     // makes the high form count the upper 32 lanes even when the
@@ -11861,7 +12316,8 @@ Status LiftRdna2ToDxil(
                     // device-wide wave sync, and the group fence is the closest
                     // thing it can express (the stated gap in
                     // `docs/TIER3_PROGRESS.md`).
-                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x09u)});
+                    mod.EmitCall(cur, ensure_barrier(),
+                                 {mod.I32(80u), mod.I32(lds_shared_stage ? 0x09u : 0x02u)});
                 } else if (!ds->data.empty()) {
                     const dxil::V ptr = lds_ptr(ds_byte_off);
                     const dxil::V v0 = read_op(cur, inst, ds->data[0]);
@@ -11959,7 +12415,7 @@ Status LiftRdna2ToDxil(
                         // - the validator takes the wider of the two - so the
                         // write is the UAV global alone (stage F39).
                         mod.EmitCall(cur, ensure_barrier(),
-                                     {mod.I32(80u), mod.I32(0x5u)});
+                                     {mod.I32(80u), mod.I32(lds_shared_stage ? 0x5u : 0x2u)});
                     }
                 } else if (name == "s_wakeup" || name == "s_icache_inv" ||
                            name == "s_version" || name == "s_subvector_loop_begin" ||
@@ -12044,15 +12500,19 @@ Status LiftRdna2ToDxil(
                 // export that is also `done` finishes the shader there: the
                 // rest of the block is not reachable for any lane.
                 // The console's null exports: the pixel stage's discard target
-                // (9) and, on the non-mesh stages, the dummy targets the GFX10
-                // ISA names past the param range (32 and up), whose lanes the
-                // hardware discards.  A module that named them an element of a
-                // vertex signature would run past the registers the stage has.
-                // A mesh stage's own export region starts at 32, so its targets
-                // past there are real outputs and are not skipped.
+                // (9) and the GFX10 null target (8).  On the stages with
+                // parameter exports the targets from 32 up are `param0..31`,
+                // real outputs: the console's own container lists them in its
+                // output signature (a VS `exp param0` at target 32 is its
+                // TEXCOORD0 row).  Only the compute stages have no exports past
+                // the parameter range to keep.
+                const bool param_export_stage = program.stage == HwStage::Vs ||
+                                                program.stage == HwStage::Hs ||
+                                                program.stage == HwStage::Es ||
+                                                program.stage == HwStage::Gs;
                 if (exp->target == kExpNullTarget || exp->target == kExpNullTargetGfx10 ||
                     (program.stage != HwStage::Ps && program.stage != HwStage::Ms &&
-                     exp->target >= 32u)) {
+                     !param_export_stage && exp->target >= 32u)) {
                     if (program.stage == HwStage::Ps && exp->vm && exp->src[3].has_value()) {
                         const dxil::V keep_mask = read_op(cur, inst, *exp->src[3]);
                         const dxil::V keep = mod.EmitCmp(
@@ -12167,8 +12627,12 @@ Status LiftRdna2ToDxil(
                         // primitive, as the container's PSG1 part says.
                         se.interp = mesh_prim_attr ? 1u : 0u;
                     } else {
-                        se.index = is_mrt ? exp->target
-                                          : (is_pos ? 0u : static_cast<uint32_t>(exp->target));
+                        se.index =
+                            is_mrt ? exp->target
+                                   : (is_pos ? 0u
+                                             : (exp->target >= 32u
+                                                    ? static_cast<uint32_t>(exp->target) - 32u
+                                                    : static_cast<uint32_t>(exp->target)));
                         se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
                         se.interp = 0u;
                     }
@@ -12178,6 +12642,32 @@ Status LiftRdna2ToDxil(
                     // which is the render target slot; the other stages pack
                     // their elements from row 0.
                     se.row = is_mesh ? mesh_id : (export_target_is_row ? exp->target : 0u);
+                    if (!is_mesh && program.stage == HwStage::Vs && exp->target >= 32u) {
+                        // A vertex parameter export (param0..31, console target
+                        // 32..63) cannot keep its target as the row: the row
+                        // must fit the 32-row signature limit, and param0 is
+                        // the TEXCOORD0 row the pixel stage reads at row 0.
+                        // Use the parameter number as the row and step over a
+                        // row another element already holds.
+                        const uint32_t param = static_cast<uint32_t>(exp->target) - 32u;
+                        uint32_t row = param;
+                        auto row_used = [&](uint32_t r) {
+                            for (const auto& e : sig) {
+                                if (e.row == r) return true;
+                            }
+                            return false;
+                        };
+                        if (row >= 32u || row_used(row)) {
+                            row = 32u;
+                            for (uint32_t cand = 0; cand < 32u; ++cand) {
+                                if (!row_used(cand)) {
+                                    row = cand;
+                                    break;
+                                }
+                            }
+                        }
+                        se.row = row;
+                    }
                     se.col = 0u;
                     se.cols = 4u;
                     bool found = false;
@@ -13022,7 +13512,8 @@ Status LiftRdna2ToDxil(
     for (size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
         const uint32_t cls = psv_to_cls(b.kind);
-        const bool sampled = sampled_binding(binding_meta[i]);
+        const bool sampled =
+            sampled_binding(binding_meta[i]) || (cls == 0u && sampled_srv_regs.count(b.reg) != 0u);
         // Deduplicate by (class, register).
         bool found = false;
         for (auto& r : res_recs) {
@@ -13078,7 +13569,11 @@ Status LiftRdna2ToDxil(
                         }
                         break;
                     case 1u:  // UAV
-                        struct_ty = mod.NamedStruct("struct.RWByteAddressBuffer", {i32_t});
+                        if (kind >= 1u && kind <= 9u) {
+                            struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
+                        } else {
+                            struct_ty = mod.NamedStruct("struct.RWByteAddressBuffer", {i32_t});
+                        }
                         break;
                     case 2u:  // CBV
                         struct_ty = mod.NamedStruct("struct.ConstantBuffer", {i32_t});
@@ -13120,7 +13615,10 @@ Status LiftRdna2ToDxil(
                 // family one, which dxil.dll refuses a sample read of.
                 const uint32_t declared_element = r.meta != nullptr ? r.meta->element_type : 0u;
                 if (r.sampled) {
-                    const uint32_t sample_element = declared_element <= 5u ? 9u : declared_element;
+                    const bool float_family =
+                        declared_element == 8u || declared_element == 9u ||
+                        (declared_element >= 11u && declared_element <= 14u);
+                    const uint32_t sample_element = float_family ? declared_element : 9u;
                     tags = mod.MdNode({md_i32(0), md_i32(sample_element)});
                 } else if (r.meta != nullptr && r.meta->element_type != 0u) {
                     // The element type the program's used table records.
@@ -13145,6 +13643,10 @@ Status LiftRdna2ToDxil(
                 std::optional<dxil::Md> tags = std::nullopt;
                 if (r.meta != nullptr && r.meta->element_type != 0u) {
                     tags = mod.MdNode({md_i32(0), md_i32(r.meta->element_type)});
+                } else if (kind >= 1u && kind <= 9u) {
+                    // A typed texture UAV needs a defined element type; the
+                    // same f32 fallback the sampled SRVs use.
+                    tags = mod.MdNode({md_i32(0), md_i32(9)});
                 }
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
@@ -13236,6 +13738,41 @@ Status LiftRdna2ToDxil(
         return mod.MdNode(std::move(list));
     };
 
+    // r66: the console's spare position exports (targets 13..15) are the misc
+    // vector and the clip/cull distance vectors, not further SV_Position rows.
+    // dxil.dll allows one SV_Position and refuses the module with "Semantic
+    // 'SV_Position' overlap at 0" when the export names repeat. Keep POS0 as
+    // SV_Position and name each spare position export as an unused TEXCOORD row;
+    // the rasterizer ignores it and the signature stays valid.
+    if (!is_mesh) {
+        auto tex_index_used = [&](uint32_t index) {
+            for (const auto& e : outputs) {
+                if (e.name == "TEXCOORD" && e.index == index) return true;
+            }
+            return false;
+        };
+        bool seen_position = false;
+        for (auto& e : outputs) {
+            if (e.name != "SV_Position") continue;
+            if (!seen_position) {
+                seen_position = true;
+                continue;
+            }
+            e.name = "TEXCOORD";
+            e.kind = 0u;
+            e.interp = 0u;
+            uint32_t index = 32u;
+            for (uint32_t cand = 31u;; --cand) {
+                if (!tex_index_used(cand)) {
+                    index = cand;
+                    break;
+                }
+                if (cand == 0u) break;
+            }
+            e.index = index;
+        }
+    }
+
     // i322: a vertex program a pairing's consumer reads through rows its own
     // exports do not provide declares those rows here, once the program's own
     // exports are known and before any representation of the output signature
@@ -13250,6 +13787,10 @@ Status LiftRdna2ToDxil(
     // behind it. A re-point that would put two elements on one register is
     // skipped, not traded for an interface the host refuses for a second
     // reason.
+    // r58: output elements and columns that no export writes still have to be
+    // stored, or the host refuses the declared-but-unwritten row with linkage
+    // error #664. The entry block stores a zero for each of them.
+    std::vector<std::pair<uint32_t, uint8_t>> extra_zero_stores;
     if (!options.extra_outputs.empty() && program.stage == HwStage::Vs) {
         // The DXBC component type the consumer's row carries, in the encoding
         // the module's own elements use (1 i1, 4 i32, 5 u32, 9 f32).
@@ -13271,47 +13812,84 @@ Status LiftRdna2ToDxil(
             }
             return true;
         };
+        // Two-pass reassignment so permutations (e.g. VS TEXCOORD0=r0,
+        // TEXCOORD1=r1 vs PS TEXCOORD1=r0, TEXCOORD0=r1) move atomically
+        // instead of blocking each other on a single-item collision check.
+        std::vector<uint32_t> planned_rows(outputs.size(), 0u);
+        std::vector<uint8_t> has_planned_row(outputs.size(), 0u);
+        std::vector<const ExtraOutputRow*> unmatched_extras;
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            if (outputs[i].row.has_value()) {
+                planned_rows[i] = static_cast<uint32_t>(*outputs[i].row);
+                has_planned_row[i] = 1u;
+            }
+        }
+        std::vector<uint8_t> row_reassigned(outputs.size(), 0u);
+        std::vector<std::pair<size_t, const ExtraOutputRow*>> matched_updates;
         for (const ExtraOutputRow& extra : options.extra_outputs) {
-            dxil::SigElement* match = nullptr;
-            for (dxil::SigElement& candidate : outputs) {
-                if (candidate.index != extra.index) continue;
-                if (!equals_ignore_case(candidate.name, extra.name)) continue;
-                match = &candidate;
+            size_t match_idx = outputs.size();
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                if (outputs[i].index != extra.index) continue;
+                if (!equals_ignore_case(outputs[i].name, extra.name)) continue;
+                match_idx = i;
                 break;
             }
-            const uint8_t mask = static_cast<uint8_t>(extra.mask & 0xFu);
-            if (match != nullptr) {
-                const bool same_register = match->row.has_value() &&
-                                           static_cast<uint32_t>(*match->row) ==
-                                               extra.register_index;
-                const uint8_t declared = static_cast<uint8_t>(
-                    ((1u << match->cols) - 1u) << match->col);
-                const bool mask_ok = (mask & static_cast<uint8_t>(~declared & 0xFu)) == 0u;
-                const uint8_t comp = comp_from_dxbc(extra.component_type);
-                if (same_register && mask_ok && match->comp == comp) continue;
-                if (match->row.has_value() && !same_register) {
-                    // A re-point must not put two elements on one register.
-                    bool collides = false;
-                    for (const dxil::SigElement& other : outputs) {
-                        if (&other == match || !other.row.has_value()) continue;
-                        if (static_cast<uint32_t>(*other.row) == extra.register_index) {
-                            collides = true;
-                            break;
-                        }
-                    }
-                    if (collides) continue;
-                    match->row = extra.register_index;
+            if (match_idx < outputs.size()) {
+                matched_updates.emplace_back(match_idx, &extra);
+                if (outputs[match_idx].row.has_value() &&
+                    static_cast<uint32_t>(*outputs[match_idx].row) != extra.register_index) {
+                    planned_rows[match_idx] = extra.register_index;
+                    has_planned_row[match_idx] = 1u;
+                    row_reassigned[match_idx] = 1u;
                 }
-                if (!mask_ok) {
-                    // The row's declared columns are contiguous from its own
-                    // column in this representation, so covering the union
-                    // means the whole row.
-                    match->col = 0u;
-                    match->cols = 4u;
-                }
-                if (match->comp != comp) match->comp = comp;
-                continue;
+            } else {
+                unmatched_extras.push_back(&extra);
             }
+        }
+        // Commit row re-points only when the full planned assignment has no
+        // two elements sharing a register (and no unmatched element collides).
+        bool planned_collision = false;
+        for (size_t i = 0; i < outputs.size() && !planned_collision; ++i) {
+            if (!has_planned_row[i]) continue;
+            for (size_t j = i + 1u; j < outputs.size(); ++j) {
+                if (has_planned_row[j] && planned_rows[i] == planned_rows[j]) {
+                    planned_collision = true;
+                    break;
+                }
+            }
+        }
+        if (!planned_collision) {
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                if (row_reassigned[i]) outputs[i].row = planned_rows[i];
+            }
+        }
+        for (const auto& [match_idx, extra_ptr] : matched_updates) {
+            dxil::SigElement& match = outputs[match_idx];
+            const ExtraOutputRow& extra = *extra_ptr;
+            const uint8_t mask = static_cast<uint8_t>(extra.mask & 0xFu);
+            const uint8_t declared = static_cast<uint8_t>(
+                ((1u << match.cols) - 1u) << match.col);
+            const bool mask_ok = (mask & static_cast<uint8_t>(~declared & 0xFu)) == 0u;
+            const uint8_t comp = comp_from_dxbc(extra.component_type);
+            if (!mask_ok) {
+                // The row's declared columns are contiguous from its own
+                // column in this representation, so covering the union
+                // means the whole row.  Every column the export does not
+                // write is stored as zero from the entry block.
+                match.col = 0u;
+                match.cols = 4u;
+                for (uint8_t c = 0; c < 4u; ++c) {
+                    if ((match.usage & static_cast<uint8_t>(1u << c)) == 0u) {
+                        extra_zero_stores.emplace_back(
+                            static_cast<uint32_t>(match_idx), c);
+                    }
+                }
+                match.usage = 0xFu;
+            }
+            if (match.comp != comp) match.comp = comp;
+        }
+        for (const ExtraOutputRow* extra_ptr : unmatched_extras) {
+            const ExtraOutputRow& extra = *extra_ptr;
             dxil::SigElement added{};
             added.name = extra.name;
             added.index = extra.index;
@@ -13323,6 +13901,25 @@ Status LiftRdna2ToDxil(
             added.cols = 4u;
             added.usage = 0xF;
             outputs.push_back(std::move(added));
+            const uint32_t added_id = static_cast<uint32_t>(outputs.size() - 1u);
+            for (uint8_t c = 0; c < 4u; ++c) {
+                extra_zero_stores.emplace_back(added_id, c);
+            }
+        }
+    }
+    if (!extra_zero_stores.empty() && program.stage == HwStage::Vs &&
+        !dxil_blocks.empty()) {
+        // The prologue is the entry block when the first guest block carries
+        // phis; otherwise the first guest block is.  Its body runs before the
+        // terminator, so the stores precede every guest path; the real exports
+        // overwrite the columns they write later.
+        const size_t store_block =
+            entry_prologue != SIZE_MAX ? entry_prologue : dxil_blocks[0];
+        const dxil::V store_fn = ensure_store_out_f32();
+        for (const auto& [out_index, column] : extra_zero_stores) {
+            mod.EmitCall(store_block, store_fn,
+                         {mod.I32(5), mod.I32(out_index), mod.I32(0),
+                          mod.I8(column), mod.F32Bits(0u)});
         }
     }
 
@@ -13466,6 +14063,20 @@ Status LiftRdna2ToDxil(
     // alone must not set it: a module with no raw declaration and the bit
     // declared is refused ("Flags declared=1048592, actual=1048576").  The
     // bit lands on the module only when a declaration above earned it.
+    // DXIL validator 1.8 requires UAVsAtEveryStage (bit 16) for a non-PS/CS
+    // graphics stage that declares any UAV, and dxil.dll checks the SFI0
+    // feature bit (0x4) beside it.  The stage's UAVs are in the resource
+    // list (kind 7) whatever the program's op family was.
+    if (program.stage == HwStage::Vs || program.stage == HwStage::Es ||
+        program.stage == HwStage::Hs || program.stage == HwStage::Gs ||
+        program.stage == HwStage::Ls) {
+        for (const auto& b : bindings) {
+            if (b.kind == 7u) {
+                shader_flags |= (1ull << 16);  // UAVS_AT_EVERY_STAGE
+                break;
+            }
+        }
+    }
     std::vector<std::optional<dxil::Md>> prop_entries;
     // A DXR library states its feature flags on the module's entry, not on an
     // export's: dxc writes them there as an i64 beside the module's resource
@@ -13764,6 +14375,7 @@ Status LiftRdna2ToDxil(
     if (shader_flags & (1ull << 31)) sfi0_features |= 0x4000000ull;  // SAMPLER_DESCRIPTOR_HEAP_INDEXING
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
     if (shader_flags & (1ull << 13)) sfi0_features |= 0x800ull;      // TYPED_UAV_LOAD_ADDITIONAL_FORMATS
+    if (shader_flags & (1ull << 16)) sfi0_features |= 0x4ull;        // D3D_SHADER_FEATURE_UAVS_AT_EVERY_STAGE
     std::vector<uint8_t> sfi0(8u, 0u);
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart(inputs, true);
@@ -14244,6 +14856,28 @@ uint64_t LiftOptionsDigest(
         h = Fold(h, input.format);
         h = Fold(h, input.offset);
         h = Fold(h, 0x1E7C8ull);  // the input-element row boundary
+    }
+    h = Fold(h, program.vs_fetch_inputs.size());
+    for (const VsFetchInput& input : program.vs_fetch_inputs) {
+        h = Fold(h, input.name.size());
+        for (char c : input.name) h = Fold(h, static_cast<uint64_t>(c));
+        h = Fold(h, input.index);
+        h = Fold(h, input.sys_value);
+        h = Fold(h, input.component_type);
+        h = Fold(h, input.mask);
+        h = Fold(h, input.vgpr_base);
+        h = Fold(h, 0x1E7C9ull);  // the fetch-input row boundary
+    }
+    h = Fold(h, program.vs_direct_inputs.size());
+    for (const VsDirectInput& input : program.vs_direct_inputs) {
+        h = Fold(h, input.name.size());
+        for (char c : input.name) h = Fold(h, static_cast<uint64_t>(c));
+        h = Fold(h, input.index);
+        h = Fold(h, input.sys_value);
+        h = Fold(h, input.component_type);
+        h = Fold(h, input.mask);
+        h = Fold(h, input.vgpr_base);
+        h = Fold(h, 0x1E7CAull);  // the direct-input row boundary
     }
     h = Fold(h, options.host_wave_size);
     h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
