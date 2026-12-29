@@ -3128,6 +3128,7 @@ struct Entry {
 
 const Entry* Entries(size_t* count) {
     static const Entry kEntries[] = {
+#if defined(_WIN32)
         // The virtual drives.
         {"kernel32.dll", "CreateFileW", reinterpret_cast<void*>(&HleCreateFileW)},
         {"kernel32.dll", "CreateFileA", reinterpret_cast<void*>(&HleCreateFileA)},
@@ -3149,7 +3150,6 @@ const Entry* Entries(size_t* count) {
         {"kernel32.dll", "WriteFile", reinterpret_cast<void*>(&HleWriteFile)},
         {"kernel32.dll", "CloseHandle", reinterpret_cast<void*>(&HleCloseHandle)},
         {"kernel32.dll", "RtlPcToFileHeader", reinterpret_cast<void*>(&HleRtlPcToFileHeader)},
-#if defined(_WIN32)
         // The console's allocation types and its low-address habit.
         {"kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&HleVirtualAlloc)},
         // F75 (#221): the permission changes the Zen 2 VEH emulator's
@@ -3212,10 +3212,12 @@ const Entry* Entries(size_t* count) {
         {"ucrtbase.dll", "_wchmod", reinterpret_cast<void*>(&HleWchmod)},
         {"ucrtbase.dll", "_wutime64", reinterpret_cast<void*>(&HleWutime64)},
         {"ucrtbase.dll", "fread", reinterpret_cast<void*>(&HleFread)},
+#if defined(_WIN32)
         // The guest C++ throw, raised through the host runtime with the
         // throw site's image made to unwind first.
         {"vcruntime140.dll", "_CxxThrowException",
          reinterpret_cast<void*>(&HleCxxThrowException)},
+#endif
         {"msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
          reinterpret_cast<void*>(&HleFiopenWide)},
         {"msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",

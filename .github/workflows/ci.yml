@@ -621,6 +621,15 @@ jobs:
         id: changes
         uses: ./.github/actions/classify-docs-only
 
+      - name: Install Linux X11/Wayland/SDL3 build dependencies
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+            libxi-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libgl-dev pkg-config
+
       - name: Configure CMake
         if: steps.changes.outputs.docs_only != 'true'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
@@ -628,6 +637,12 @@ jobs:
       - name: Build the portable Vulkan host tests
         if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_vulkan_sync2_host test_vulkan_memory_host test_vulkan_descriptor_buffer_host test_vulkan_present_ext_host
+
+      - name: Build lilith and test_lilith_scaffold (Release, Warnings as Errors)
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          cmake --build build --target lilith test_lilith_scaffold
+          ctest --test-dir build -R "^test_lilith_scaffold$" --output-on-failure
 
       - name: Run the portable Vulkan tests without a display
         if: steps.changes.outputs.docs_only != 'true'

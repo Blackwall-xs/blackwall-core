@@ -22,7 +22,7 @@
 // that makes the wait explicit:
 //
 //     cold -> compiling -> ready
-//       \        \           \
+//       \        \           \  (fault)
 //        +--------+-----------+--> faulted
 //
 // The gate owns the state, the bounded queue that holds input offered before

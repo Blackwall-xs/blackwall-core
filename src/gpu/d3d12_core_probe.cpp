@@ -647,7 +647,7 @@ Status ProbeD3D12Capabilities(void*, D3D12CoreCapabilities&) {
 }
 
 std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities&,
-                                                 const D3D12CoreRequirements& = {}) {
+                                                 const D3D12CoreRequirements&) {
     return {"D3D12 is a Windows API"};
 }
 
@@ -656,7 +656,7 @@ std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities&) {
 }
 
 std::string FormatD3D12CoreReport(const D3D12CoreCapabilities&,
-                                 const D3D12CoreRequirements& = {}) {
+                                 const D3D12CoreRequirements&) {
     return "D3D12 is a Windows API\n";
 }
 

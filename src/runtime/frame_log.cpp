@@ -1826,6 +1826,8 @@ std::string FormatCpuFlightSnapshot(const CpuFlightSnapshot& snapshot) {
     return out;
 }
 
+CpuFlightRecorder::CpuFlightRecorder() : CpuFlightRecorder(Config{}) {}
+
 CpuFlightRecorder::CpuFlightRecorder(Config config) : state_(std::make_unique<State>()) {
     state_->config = config;
 }

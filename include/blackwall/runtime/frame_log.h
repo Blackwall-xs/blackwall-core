@@ -433,7 +433,8 @@ public:
         uint64_t cooldown_us = kCpuFlightRecorderCooldownMs * 1000;
     };
 
-    explicit CpuFlightRecorder(Config config = Config{});
+    CpuFlightRecorder();
+    explicit CpuFlightRecorder(Config config);
     ~CpuFlightRecorder();
     CpuFlightRecorder(const CpuFlightRecorder&) = delete;
     CpuFlightRecorder& operator=(const CpuFlightRecorder&) = delete;

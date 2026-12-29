@@ -119,6 +119,7 @@ bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
     return true;
 }
 
+#if defined(_WIN32)
 BoundedBootOutcome RunDiagnoseBoot(const DiagnoseOptions& options,
                                    const std::string& log_path) {
     BoundedBootRequest request;
@@ -129,6 +130,7 @@ BoundedBootOutcome RunDiagnoseBoot(const DiagnoseOptions& options,
     request.label = "diagnose";
     return RunBoundedBoot(request);
 }
+#endif
 
 }  // namespace
 

@@ -162,7 +162,7 @@ XmemHooksGuard::~XmemHooksGuard() {
     }
 }
 #else
-XmemHooksGuard::XmemHooksGuard(const MappedPeImage&, const std::string&) = default;
+XmemHooksGuard::XmemHooksGuard(const MappedPeImage&, const std::string&) {}
 XmemHooksGuard::~XmemHooksGuard() = default;
 #endif
 
