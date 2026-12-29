@@ -45,8 +45,10 @@
 #include <string>
 #include <vector>
 
-#include <d3d12.h>
-#include <d3dcompiler.h>
+#if defined(_WIN32)
+#  include <d3d12.h>
+#  include <d3dcompiler.h>
+#endif
 
 #include "blackwall/gpu/pipeline_startup_limits.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -55,6 +57,7 @@ namespace blackwall {
 namespace gpu {
 namespace {
 
+#if defined(_WIN32)
 // The register span the console's bindless model resolves for a table's class:
 // every register of the class in the table's space lands on its own heap slot,
 // so a range covering the span binds whatever register a module declares.  The
@@ -93,12 +96,10 @@ struct CoverageSerializeCall {
     HRESULT hr = E_FAIL;
 };
 
-D3D12_SHADER_VISIBILITY VisibilityOfStage(uint32_t stage_visibility) {
-    return static_cast<D3D12_SHADER_VISIBILITY>(stage_visibility);
-}
-
 // One (class, space, register) a used-table row accounts for, classified the
 // way the lift classifies it (`ClassOfUsedEntry`).
+#endif  // _WIN32
+
 DescriptorClass ClassOfRow(uint32_t root_type, uint32_t resource_type) {
     switch (root_type) {
         case 2u: return DescriptorClass::kCbv;
@@ -115,12 +116,12 @@ DescriptorClass ClassOfRow(uint32_t root_type, uint32_t resource_type) {
 }
 
 uint32_t RangeTypeOfClass(DescriptorClass cls) {
-    switch (cls) {
-        case DescriptorClass::kUav: return D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        case DescriptorClass::kCbv: return D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-        case DescriptorClass::kSampler: return D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-        default: return D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    }
+    return static_cast<uint32_t>(cls);
+}
+
+#if defined(_WIN32)
+D3D12_SHADER_VISIBILITY VisibilityOfStage(uint32_t stage_visibility) {
+    return static_cast<D3D12_SHADER_VISIBILITY>(stage_visibility);
 }
 
 struct SourceRange {
@@ -262,9 +263,13 @@ void ComplementGaps(const std::vector<std::pair<uint32_t, uint32_t>>& taken,
     if (at < kCoverageRegisters) out.emplace_back(at, kCoverageRegisters - at);
 }
 
+#endif  // _WIN32
+
 }  // namespace
 
+#if defined(_WIN32)
 extern "C" long BW_PSO_SEH_CALL CoverageSerializeVersionedRootSigBody(void* context);
+#endif
 
 void DeclaredSpansFromUsedRows(const rdna2::UsedResourceEntry* rows, size_t count,
                                uint32_t stage_visibility,
@@ -316,6 +321,7 @@ void DeclaredSpansFromUsedRows(const rdna2::UsedResourceEntry* rows, size_t coun
     }
 }
 
+#if defined(_WIN32)
 bool RootSignatureCoversSpans(const uint8_t* blob, size_t bytes,
                               const DeclaredDescriptorSpan* spans, size_t span_count) {
     if (span_count == 0) return true;
@@ -631,6 +637,19 @@ extern "C" long BW_PSO_SEH_CALL CoverageSerializeVersionedRootSigBody(void* cont
 void BwPsoSignatureCoverageArmSerializeFault(int32_t armed) {
     g_coverage_serialize_fault_arm.store(armed != 0 ? 1 : 0, std::memory_order_relaxed);
 }
+#else
+bool RootSignatureCoversSpans(const uint8_t* /*blob*/, size_t /*bytes*/,
+                              const DeclaredDescriptorSpan* /*spans*/, size_t span_count) {
+    return span_count == 0;
+}
+
+bool BuildRootSignatureCoverage(const uint8_t* /*blob*/, size_t /*bytes*/,
+                                std::vector<uint8_t>& /*out_blob*/) {
+    return false;
+}
+
+void BwPsoSignatureCoverageArmSerializeFault(int32_t /*armed*/) {}
+#endif
 
 }  // namespace gpu
 }  // namespace blackwall

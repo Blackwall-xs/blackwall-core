@@ -123,6 +123,7 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
     ThreadLifecycleDispatch::Instance().Dispatch(reason == kThreadAttachReason
                                                      ? ThreadLifecycleEvent::Attach
                                                      : ThreadLifecycleEvent::Detach);
+#if defined(_WIN32)
     const auto current = Snapshot().load(std::memory_order_acquire);
     if (current->empty()) {
         return;
@@ -140,6 +141,7 @@ void ForwardThreadEventToTitleDlls(uint32_t reason) {
     } else {
         g_forwarded_detach.fetch_add(1, std::memory_order_relaxed);
     }
+#endif
 }
 
 extern "C" void BLACKWALL_TLS_CALLBACK_API TitleThreadAttachCallback(void* instance,

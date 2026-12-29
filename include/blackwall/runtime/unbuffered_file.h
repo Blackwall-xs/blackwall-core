@@ -49,6 +49,7 @@
 
 namespace blackwall::runtime::unbuffered_file {
 
+#if defined(_WIN32)
 // Called by the CreateFile hooks for every handle a guest opens. Handles
 // opened without `FILE_FLAG_NO_BUFFERING` are ignored; the rest are
 // remembered with the access and share mode a buffered reopen needs.
@@ -65,6 +66,7 @@ void NoteGuestClose(HANDLE handle);
 // `*out_result` plus the thread's last error for it.
 bool TryBufferedFallback(HANDLE file, LPVOID buffer, DWORD length, LPDWORD read,
                          LPOVERLAPPED overlapped, BOOL* out_result);
+#endif
 
 // How many guest handles are recorded right now. Drops to zero as the guest
 // closes them; a count that stays up after teardown is a leak of a handle

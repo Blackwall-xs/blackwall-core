@@ -44,12 +44,14 @@ namespace {
 
 constexpr size_t kPageSize = 4096;
 
+#if defined(_WIN32)
 // The host's `MEM_WRITE_WATCH`: the pages of the region are watched, and
 // the writes of a thread that goes through them are told.
 constexpr DWORD kMemWriteWatch = 0x00200000;
 constexpr DWORD kMemReserve = 0x00002000;
 constexpr DWORD kMemCommit = 0x00001000;
 constexpr DWORD kWriteWatchFlagReset = 0x01;
+#endif
 
 }  // namespace
 

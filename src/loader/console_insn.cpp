@@ -14,9 +14,12 @@
 #if defined(_WIN32)
 #  include <windows.h>
 #  include <immintrin.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
 #  if defined(_MSC_VER)
 #    include <intrin.h>
-#  else
+#  elif defined(__GNUC__) || defined(__clang__)
 #    include <cpuid.h>
 #  endif
 #endif
@@ -786,8 +789,8 @@ uint64_t EvalInsertq(uint64_t dst, uint64_t src, uint8_t len, uint8_t idx) {
 bool HostHasClwb() {
 #if defined(_M_X64) || defined(__x86_64__)
     static const bool has = []() {
-        int regs[4] = {};
 #if defined(_MSC_VER)
+        int regs[4] = {};
         __cpuid(regs, 0);
         if (regs[0] < 7) {
             return false;
@@ -795,6 +798,7 @@ bool HostHasClwb() {
         __cpuidex(regs, 7, 0);
         return (regs[1] & (1u << 24)) != 0;
 #else
+        unsigned int regs[4] = {};
         if (__get_cpuid_count(7, 0, &regs[0], &regs[1], &regs[2], &regs[3]) == 0) {
             return false;
         }

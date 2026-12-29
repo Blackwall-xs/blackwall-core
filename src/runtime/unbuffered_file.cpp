@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 namespace blackwall::runtime::unbuffered_file {
+#if defined(_WIN32)
 namespace {
 
 struct Record {
@@ -266,5 +267,16 @@ void ResetForTest() {
     }
     Records().clear();
 }
+#else
+size_t RegisteredHandleCount() {
+    return 0;
+}
+
+uint64_t FallbackCount() {
+    return 0;
+}
+
+void ResetForTest() {}
+#endif
 
 }  // namespace blackwall::runtime::unbuffered_file
