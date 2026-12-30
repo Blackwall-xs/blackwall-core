@@ -583,8 +583,8 @@ int main() {
 
         const std::vector<std::pair<std::string, std::string>> inherited = {
             {"LILITH_STAGE", "stale"},
-            {"LARP_FRAME_RATE", "999"},
-            {"LARP_USER_EXTRA", "keep"},
+            {"BWCOMPAT_FRAME_RATE", "999"},
+            {"BWCOMPAT_USER_EXTRA", "keep"},
         };
         const lilith::EnvBuildResult cenv = lilith::BuildChildEnvironment(ccfg, inherited);
         auto find_cenv = [&](const std::string& k) -> std::string {
@@ -596,11 +596,11 @@ int main() {
             return "__UNSET__";
         };
         SX_REQUIRE(find_cenv("LILITH_STAGE") == "__UNSET__");
-        SX_REQUIRE(find_cenv("LARP_GAME_DIR") == "C:\\Games\\Title");
-        SX_REQUIRE(find_cenv("LARP_CACHE_DIR") == (compat_prof / "cache").string());
-        SX_REQUIRE(find_cenv("LARP_DATA_DIR") == (compat_prof / "data").string());
-        SX_REQUIRE(find_cenv("LARP_FRAME_RATE") == "60");
-        SX_REQUIRE(find_cenv("LARP_USER_EXTRA") == "keep");
+        SX_REQUIRE(find_cenv("BWCOMPAT_GAME_DIR") == "C:\\Games\\Title");
+        SX_REQUIRE(find_cenv("BWCOMPAT_CACHE_DIR") == (compat_prof / "cache").string());
+        SX_REQUIRE(find_cenv("BWCOMPAT_DATA_DIR") == (compat_prof / "data").string());
+        SX_REQUIRE(find_cenv("BWCOMPAT_FRAME_RATE") == "60");
+        SX_REQUIRE(find_cenv("BWCOMPAT_USER_EXTRA") == "keep");
 
         const lilith::StageCommand cplay =
             lilith::BuildStageCommand(lilith::LaunchStage::kPlay, ccfg);

@@ -30,12 +30,12 @@
 // SV_Barycentrics, SV_ShadingRate to a pixel stage) are left alone.
 //
 // The repair is refused, not attempted, when the pixel stage's SFI0 feature
-// flags set D3D_SHADER_REQUIRES_BARYCENTRICS, mirroring larp-amd's
-// zero_gs_rect_eligible (crates/larp-gpu/src/pipeline/host.rs:527-534 at
-// 3b762b7): a stage that depends on rasterizer-generated barycentric data is
-// left failing with the host's own refusal instead of being handed a widened
-// interface. Every other failure of this module - a container that does not
-// parse, a signature part that is truncated, a repaired register map that
+// flags set D3D_SHADER_REQUIRES_BARYCENTRICS, mirroring the reference host's
+// zero_gs_rect_eligible rule: a stage that depends on rasterizer-generated
+// barycentric data is left failing with the host's own refusal instead of
+// being handed a widened interface. Every other failure of this module - a
+// container that does not parse, a signature part that is truncated, a
+// repaired register map that
 // would collide - is also a refusal: the caller keeps the original containers
 // and the state fails exactly as it did before this module existed.
 
